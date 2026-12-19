@@ -69,7 +69,7 @@
 
 ## 源码与测试
 
-Mac 应用使用 Swift 和系统框架。Lightroom 插件位于 Lightroom/LumaBridge.lrplugin，使用 Lua 和 Lightroom SDK。安装 Apple Command Line Tools 后，在当前目录执行 ./test.sh 运行临时图库测试。退出 Luma 后执行 ./build.sh 生成 build/Luma.app 并进行本机临时签名。重新签名后系统可能再次请求网络卷权限。
+Mac 应用使用 Swift 和系统框架。Lightroom 插件位于 Lightroom/LumaBridge.lrplugin，使用 Lua 和 Lightroom SDK。安装 Apple Command Line Tools 后，在当前目录执行 ./test.sh 运行临时图库测试。退出 Luma 后执行 ./build.sh，构建并签名验证成功后自动安装或更新 `/Applications/Luma.app`。重新签名后系统可能再次请求网络卷权限。
 
 ## 照片信息与排除文件夹
 
