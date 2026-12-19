@@ -4,7 +4,6 @@ import SQLite3
 
 let fm = FileManager.default
 let prefs = UserDefaults.standard
-let defaultRoot = "/Volumes/media/photos"
 let home = fm.homeDirectoryForCurrentUser
 let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent(
     "Luma", isDirectory: true)

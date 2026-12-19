@@ -26,7 +26,7 @@ enum Filter: Int, CaseIterable {
     }
 }
 final class Browser: NSView {
-    var root = prefs.string(forKey: "root") ?? defaultRoot
+    var root = prefs.string(forKey: "root") ?? ""
     var target = importRoot(prefs.string(forKey: "target"))
     let db: Ratings
     let pipe = Pipeline()
@@ -93,6 +93,7 @@ final class Browser: NSView {
         a.runModal()
     }
     func load(_ refresh: Bool = false) {
+        guard !root.isEmpty else { settings(); return }
         cancelWarm()
         scanning?.stop()
         let flag = StopFlag()
@@ -125,7 +126,7 @@ final class Browser: NSView {
                 let days = Dictionary(grouping: photos, by: \.date)
                 DispatchQueue.main.async { [self] in
                     guard scanning === flag else { return }
-                    if refresh { pipe.reset() }
+                    if refresh { pipe.reset(path) }
                     scanning = nil
                     job = ""
                     library = photos
@@ -158,8 +159,8 @@ final class Browser: NSView {
                     scanning = nil
                     job = ""
                     online = false
-                    status = "扫描失败"
-                    if !onMac { alert("无法读取图库", error.localizedDescription + "\n可在左下角连接服务器或更换文件夹。") }
+                    status = library.isEmpty ? "离线或不可读" : "离线 · 使用缓存"
+                    if !onMac { toast("请连接 NAS 或更换照片目录，也可按 ⌘2 浏览本机") }
                     needsDisplay = true
                 }
             }
@@ -313,30 +314,21 @@ final class Browser: NSView {
             return
         }
         guard let u = folderPanel("选择已挂载的 NAS 或本机照片文件夹") else { return }
-        root = u.path
-        prefs.set(root, forKey: "root")
-        history = []
-        library = []
-        dates = []
-        byDate = [:]
-        countRated = 0
-        onMac = false
-        prefs.set(false, forKey: "onMac")
-        online = false
-        status = "连接中"
-        sideY = 0
-        setDay(nil)
-        load()
+        var draft = LibrarySettings()
+        if draft.source != u.path { draft.name = "" }
+        draft.source = u.path
+        draft.save()
+        applySettings()
     }
     func connect() {
-        guard let url = URL(string: "smb://AIOServer._smb._tcp.local/media") else { return }
+        guard let url = LibrarySettings().share else { settings(tab: 2); return }
         NSWorkspace.shared.open(url)
         toast("挂载后点击刷新，或选择新的照片文件夹")
     }
     func help() {
         alert(
             "Luma   ·   快捷键",
-            "↑ ↓   或   ← →       上一张 / 下一张\n双指滑动                 单张模式切图\n1 – 5                        评分\n·  或  0                    清除评分（1 左侧键）\n⇧ 数字                    评分并前进\nA                               切换评分后前进\n⌘ Z                          撤销上次评分并返回\nG  /  E                      网格 / 单张\n空格                         切换网格与单张\nZ                               原大查看，拖动平移\nTab  /  F                  隐藏侧栏 / 胶片带\n⌘ F                          搜索文件名或路径\n⌘ P                          预读设置和缓存当天预览\n⌘ 1 / 2                    NAS / 已拷到 Mac\n⌘ 3                          LrC 0 星\n⌘ R                          刷新当前来源\n⌘ ⇧ E                      拷到 Mac 或同步到 NAS\n\n评分保存在本机。按 ? 随时打开此窗口。"
+            "↑ ↓   或   ← →       上一张 / 下一张\n双指滑动                 单张模式切图\n1 – 5                        评分\n·  或  0                    清除评分（1 左侧键）\n⇧ 数字                    评分并前进\nA                               切换评分后前进\n⌘ Z                          撤销上次评分并返回\nG  /  E                      网格 / 单张\n空格                         切换网格与单张\nZ                               原大查看，拖动平移\nTab  /  F                  隐藏侧栏 / 胶片带\n⌘ F                          搜索文件名或路径\n⌘ P                          预读设置和缓存当天预览\n⌘ 1 / 2                    照片来源 / 已拷到 Mac\n⌘ 3                          LrC 0 星\n⌘ R                          刷新当前来源\n⌘ ⇧ E                      拷到 Mac 或同步到 NAS\n\n评分保存在本机。按 ? 随时打开此窗口。"
         )
     }
     override func keyDown(with e: NSEvent) {

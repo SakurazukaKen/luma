@@ -30,10 +30,14 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(browser)
         NSApp.activate(ignoringOtherApps: true)
-        browser.onMac = prefs.bool(forKey: "onMac")
+        browser.onMac = browser.root.isEmpty || prefs.bool(forKey: "onMac")
         if browser.onMac { browser.day = prefs.string(forKey: "macDay") }
         browser.loadMac()
-        browser.load()
+        browser.pipe.source = browser.onMac ? "" : browser.root
+        if browser.root.isEmpty {
+            browser.status = "未设置来源"
+            DispatchQueue.main.async { self.browser.settings() }
+        } else { browser.load() }
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if browser.copying != nil {
@@ -71,16 +75,17 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         app.addItem(
             withTitle: "关于 Luma", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
             keyEquivalent: "")
+        add(app, "设置…", ",", 21)
         app.addItem(.separator())
         app.addItem(withTitle: "隐藏 Luma", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         app.addItem(withTitle: "退出 Luma", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let library = group("图库")
-        add(library, "NAS 照片", "1", 18)
+        add(library, "照片来源", "1", 18)
         add(library, "已拷到 Mac", "2", 19)
         add(library, "本机 · LrC 0 星", "3", 20)
         library.addItem(.separator())
         add(library, "选择照片目录…", "o", 1)
-        add(library, "连接 AIOServer…", "k", 2)
+        add(library, "连接 NAS…", "k", 2)
         add(library, "刷新或停止扫描", "r", 3)
         add(library, "在访达中显示原片", "j", 4)
         library.addItem(.separator())
@@ -113,6 +118,7 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func act(_ sender: NSMenuItem) {
         let b = browser!
         switch sender.tag {
+        case 21: b.settings()
         case 1: b.source()
         case 2: b.connect()
         case 3: b.refresh()

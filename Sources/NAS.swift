@@ -88,6 +88,7 @@ func extendIndex(_ root: String, receipts: [BackupReceipt]) throws {
 
 extension Browser {
     func backupDialog() {
+        guard !root.isEmpty else { settings(); return }
         guard onMac, !macLoading, scanning == nil, copying == nil else {
             toast("请等待索引或传输完成")
             return

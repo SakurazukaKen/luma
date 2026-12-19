@@ -2,7 +2,7 @@ import AppKit
 import CryptoKit
 import ImageIO
 
-let defaultTarget = home.appendingPathComponent("ImportPhotos", isDirectory: true)
+let defaultTarget = fm.urls(for: .picturesDirectory, in: .userDomainMask)[0].appendingPathComponent("Luma", isDirectory: true)
 let xmpNS = "http://ns.adobe.com/xap/1.0/"
 let rdfNS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 func sidecar(_ url: URL, _ stars: Int) throws {
@@ -68,8 +68,7 @@ func verifiedCopy(_ src: URL, _ dst: URL) throws {
 
 func importRoot(_ stored: String?) -> URL {
     guard let stored, !stored.isEmpty else { return defaultTarget }
-    let url = dir(stored).standardizedFileURL
-    return url.path == defaultTarget.appendingPathComponent("Luma").path ? defaultTarget : url
+    return dir(stored).standardizedFileURL
 }
 
 // Keep camera-local dates independent of the Mac's time zone.

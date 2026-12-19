@@ -24,8 +24,29 @@ let original = try String(contentsOf: day.appendingPathComponent("A.xmp"), encod
 precondition(original == xml)
 let copied = try Data(contentsOf: batch.appendingPathComponent("2026/2026-01-01/A.ARW"))
 precondition(copied == jpg)
-precondition(defaultTarget.path == home.path + "/ImportPhotos")
-precondition(importRoot(home.path + "/ImportPhotos/Luma").path == defaultTarget.path)
+let suite = "LumaTests." + UUID().uuidString
+let store = UserDefaults(suiteName: suite)!
+var config = LibrarySettings(store)
+precondition(config.source.isEmpty && config.folders.isEmpty && config.share == nil)
+precondition(defaultTarget == fm.urls(for: .picturesDirectory, in: .userDomainMask)[0].appendingPathComponent("Luma", isDirectory: true))
+for invalid in ["https://example.invalid/share", "smb://user:password@example.invalid/share", "smb://example.invalid"] {
+    config.address = invalid
+    precondition(config.share == nil)
+}
+config.address = "smb://example.invalid/share"
+config.source = root.path
+config.destination = batch.path
+config.folders = [day.path, root.path]
+config.name = "Test"
+config.save(store)
+let saved = LibrarySettings(store)
+precondition(saved.share != nil && saved.source == root.path && saved.destination == batch.path)
+precondition(saved.folders == config.folders && saved.name == config.name)
+store.set("keep", forKey: "epoch")
+LibrarySettings.reset(store)
+precondition(LibrarySettings(store).source.isEmpty && LibrarySettings(store).destination == defaultTarget.path)
+precondition(store.string(forKey: "epoch") == "keep" && LibrarySettings(store).share == nil)
+store.removePersistentDomain(forName: suite)
 precondition(importRoot(batch.path).path == batch.path)
 precondition(canonicalDate("260913") == "2026-09-13")
 precondition(canonicalDate("2026-02-29") == nil)

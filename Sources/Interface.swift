@@ -190,7 +190,7 @@ extension Browser {
             icon(i == 0 ? "square.grid.2x2" : "rectangle", r, 13, on ? ink : dim, .semibold)
             hit(r) { [unowned self] in switchMode(i == 0) }
         }
-        let title = day.map { year($0) + " 年 " + displayDate($0) } ?? (onMac ? "本机照片" : "NAS 照片")
+        let title = day.map { year($0) + " 年 " + displayDate($0) } ?? (onMac ? "本机照片" : "照片来源")
         let space = w - left - 455
         label(
             query.isEmpty ? title : "“" + query + "”", R(x: left + 142, y: 5, width: space, height: 26), 14, ink,
@@ -242,7 +242,7 @@ extension Browser {
         box(R(x: 0, y: 57, width: w, height: 1), line)
         label("照片来源", R(x: 20, y: 65, width: 110, height: 25), 11, dim, .semibold)
         let sources = [
-            ("NAS 照片", "externaldrive.connected.to.line.below", library.count),
+            ("照片来源", "externaldrive.connected.to.line.below", library.count),
             ("已拷到 Mac", "desktopcomputer", countCopied),
         ]
         func row(
@@ -279,7 +279,7 @@ extension Browser {
         }
         let start = CGFloat(2 + groups.count) * 33 + 104
         box(R(x: 18, y: start, width: w - 36, height: 1), line)
-        label(onMac ? "本机拍摄日期" : "NAS 拍摄日期", R(x: 20, y: start + 7, width: 160, height: 24), 11, dim, .semibold)
+        label(onMac ? "本机拍摄日期" : "来源拍摄日期", R(x: 20, y: start + 7, width: 160, height: 24), 11, dim, .semibold)
         let clip = R(x: 0, y: start + 35, width: w, height: h - start - 35 - 98)
         let dates = scopeDates
         let years = Set(dates.map(year)).sorted(by: >)
@@ -327,7 +327,7 @@ extension Browser {
         box(R(x: 0, y: h - 91, width: w, height: 1), line)
         icon("externaldrive.connected.to.line.below", R(x: 14, y: h - 82, width: 32, height: 36), 16, sub)
         label(
-            root == defaultRoot ? "AIOServer" : dir(root).lastPathComponent,
+            sourceTitle,
             R(x: 50, y: h - 85, width: w - 95, height: 26), 13, ink, .semibold)
         box(R(x: 51, y: h - 55, width: 6, height: 6), online ? accent : gold, 3)
         label(status, R(x: 63, y: h - 62, width: w - 78, height: 20), 11, sub)

@@ -119,7 +119,10 @@ final class Pipeline {
     private var failures = [String: Date]()
     private var demand = [Request]()
     private var generation = 0
-    private var epoch: String { prefs.string(forKey: "epoch") ?? "v1" }
+    var source = ""
+    private var epoch: String {
+        prefs.string(forKey: "epoch." + hashName(source)) ?? prefs.string(forKey: "epoch") ?? "v1"
+    }
     var changed: (() -> Void)?
     var preload = 8
     private var writes = 0
@@ -152,9 +155,9 @@ final class Pipeline {
             }
         }
     }
-    func reset() {
+    func reset(_ root: String) {
         generation += 1
-        prefs.set(UUID().uuidString, forKey: "epoch")
+        prefs.set(UUID().uuidString, forKey: "epoch." + hashName(root))
         details.removeAllObjects()
         previews.removeAllObjects()
         tiles.removeAllObjects()

@@ -119,9 +119,10 @@ extension Browser {
     var scopeDays: [String: [Shot]] { onMac ? macDays : byDate }
     var scopePhotos: [Shot] { onMac ? mac.photos : library }
     var scopeRated: Int { onMac ? macRated : countRated }
-    var lastKey: String { onMac ? "macLast" : "last" }
-    var dayKey: String { onMac ? "macDay" : "day" }
+    var lastKey: String { onMac ? "macLast" : "last." + hashName(root) }
+    var dayKey: String { onMac ? "macDay" : "day." + hashName(root) }
     func switchLibrary(_ local: Bool, filter choice: Filter = .all) {
+        if !local && root.isEmpty { settings(); return }
         stopSlide()
         let changing = local != onMac
         if changing {
@@ -129,6 +130,7 @@ extension Browser {
             cancelWarm()
         }
         onMac = local
+        pipe.source = local ? "" : root
         prefs.set(local, forKey: "onMac")
         filter = choice
         day = nil
@@ -150,8 +152,7 @@ extension Browser {
         macLoading = true
         needsDisplay = true
         let catalog = Lightroom.active
-        var roots = [defaultTarget, home.appendingPathComponent("Pictures/2026", isDirectory: true)]
-        if target.path != defaultTarget.path { roots.append(target) }
+        let roots = Set([target.path] + LibrarySettings().folders).map(dir)
         let links = Set(db.locations.values.map { ($0 as NSString).deletingLastPathComponent })
         DispatchQueue.global(qos: .userInitiated).async {
             let result = LocalIndex.read(catalog: catalog, roots: roots, linkedFolders: links)
