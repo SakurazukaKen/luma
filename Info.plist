@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.sakura.Luma</string>
+<key>CFBundleExecutable</key><string>Luma</string>
+<key>CFBundleName</key><string>Luma</string>
+<key>CFBundleIconFile</key><string>Luma</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>1.3</string>
+<key>CFBundleVersion</key><string>4</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSNetworkVolumesUsageDescription</key><string>读取你选择的 NAS 照片目录，用于浏览及复制选中的照片。</string>
+<key>NSLocalNetworkUsageDescription</key><string>连接你的局域网照片库。</string>
+</dict></plist>

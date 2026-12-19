@@ -1,0 +1,1 @@
+_G.LumaStop = true

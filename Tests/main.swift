@@ -1,0 +1,255 @@
+import AppKit
+import SQLite3
+
+let base = dir(CommandLine.arguments[1])
+let root = base.appendingPathComponent("fixture")
+let day = root.appendingPathComponent("260101")
+try fm.createDirectory(at: day, withIntermediateDirectories: true)
+let _ = NSApplication.shared
+let bitmap = NSBitmapImageRep(
+    bitmapDataPlanes: nil, pixelsWide: 200, pixelsHigh: 100, bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false,
+    isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+let jpg = bitmap.representation(using: .jpeg, properties: [:])!
+for n in ["A.ARW", "a.JPG", "B.JPG", "C.JPG", "A.acr"] { try jpg.write(to: day.appendingPathComponent(n)) }
+let xml =
+    "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"\(rdfNS)\"><rdf:Description xmlns:xmp=\"\(xmpNS)\" xmp:Rating=\"1\" xmp:Label=\"Red\"/></rdf:RDF></x:xmpmeta>"
+try Data(xml.utf8).write(to: day.appendingPathComponent("A.xmp"))
+let shots = assemble(try scan(root.path, progress: { _ in }, cancelled: { false }), root: root.path)
+precondition(shots.count == 3 && shots[0].paired && shots[0].files.count == 4)
+let batch = try prepareDestination(base.appendingPathComponent("mac"), root: root.path)
+for shot in shots { try transfer(shot, 5, root: root.path, destination: batch) }
+let result = try String(contentsOf: batch.appendingPathComponent("2026/2026-01-01/A.xmp"), encoding: .utf8)
+precondition(result.contains("Rating=\"5\"") && result.contains("Red"))
+let original = try String(contentsOf: day.appendingPathComponent("A.xmp"), encoding: .utf8)
+precondition(original == xml)
+let copied = try Data(contentsOf: batch.appendingPathComponent("2026/2026-01-01/A.ARW"))
+precondition(copied == jpg)
+precondition(defaultTarget.path == home.path + "/ImportPhotos")
+precondition(importRoot(home.path + "/ImportPhotos/Luma").path == defaultTarget.path)
+precondition(importRoot(batch.path).path == batch.path)
+precondition(canonicalDate("260913") == "2026-09-13")
+precondition(canonicalDate("2026-02-29") == nil)
+precondition(canonicalDate("250412-13") == nil)
+try transfer(shots[0], 5, root: root.path, destination: batch)
+do {
+    try transfer(shots[0], 2, root: root.path, destination: batch)
+    fatalError("existing XMP overwritten")
+} catch is ImportConflict {}
+let retained = try String(contentsOf: batch.appendingPathComponent("2026/2026-01-01/A.xmp"), encoding: .utf8)
+precondition(retained == result)
+let conflictURL = batch.appendingPathComponent("2026/2026-01-01/B.JPG")
+try Data("original".utf8).write(to: conflictURL)
+do {
+    try transfer(shots[1], 5, root: root.path, destination: batch)
+    fatalError("existing image overwritten")
+} catch is ImportConflict {}
+let protected = try Data(contentsOf: conflictURL)
+precondition(protected == Data("original".utf8))
+let timeDir = root.appendingPathComponent("250412-13")
+try fm.createDirectory(at: timeDir, withIntermediateDirectories: true)
+let timed = timeDir.appendingPathComponent("Test.JPG")
+let dest = CGImageDestinationCreateWithURL(timed as CFURL, "public.jpeg" as CFString, 1, nil)!
+let tags = [kCGImagePropertyExifDictionary: [kCGImagePropertyExifDateTimeOriginal: "2025:04:13 00:05:06"]]
+CGImageDestinationAddImage(dest, bitmap.cgImage!, tags as CFDictionary)
+precondition(CGImageDestinationFinalize(dest))
+let dated = assemble([["250412-13", "Test.JPG"]], root: root.path)[0]
+let exported = try transfer(dated, 4, root: root.path, destination: batch)
+precondition(exported.path == batch.path + "/2025/2025-04-13")
+let names = try fm.contentsOfDirectory(atPath: batch.path)
+precondition(Set(names) == Set(["2025", "2026"]))
+let mockCatalog = base.appendingPathComponent("mock.lrcat")
+var fixtureDB: OpaquePointer?
+precondition(sqlite3_open(mockCatalog.path, &fixtureDB) == SQLITE_OK)
+let sql = """
+    CREATE TABLE AgLibraryRootFolder(id_local,absolutePath);
+    CREATE TABLE AgLibraryFolder(id_local,rootFolder,pathFromRoot);
+    CREATE TABLE AgLibraryFile(id_local,folder,idx_filename);
+    CREATE TABLE Adobe_images(rootFile,captureTime,rating);
+    INSERT INTO AgLibraryRootFolder VALUES (1,'\(root.path)/');
+    INSERT INTO AgLibraryFolder VALUES(1,1,'260101/');
+    INSERT INTO AgLibraryFile VALUES(1,1,'A.ARW'),(2,1,'a.JPG'),(3,1,'B.JPG');
+    INSERT INTO Adobe_images VALUES(1,'2025-12-31T16:03:00',5),(2,'2025-12-31T16:03:00',0),(3,'2026-01-01T00:00:00',NULL);
+    """
+precondition(sqlite3_exec(fixtureDB, sql, nil, nil, nil) == SQLITE_OK)
+sqlite3_close(fixtureDB)
+let macIndex = LocalIndex.read(catalog: mockCatalog, roots: [root, root, day])
+precondition(macIndex.warnings.isEmpty && macIndex.catalogRows == 3 && macIndex.photos.count == 4)
+precondition(macIndex.ratings[shots[0].id] == 5 && macIndex.ratings[shots[1].id] == 0)
+let localDB = try Ratings(base.appendingPathComponent("local.sqlite"))
+localDB.catalogStars = macIndex.ratings
+let localBrowser = Browser(localDB)
+localBrowser.onMac = true
+localBrowser.mac = macIndex
+localBrowser.macDays = Dictionary(grouping: macIndex.photos, by: \.date)
+localBrowser.rebuild()
+precondition(localBrowser.list.count == 4)
+localBrowser.setFilter(.lrZero)
+precondition(localBrowser.list.count == 1 && localBrowser.current?.stem == "B")
+localBrowser.setFilter(.catalogued)
+precondition(localBrowser.list.count == 2)
+localBrowser.setFilter(.unmanaged)
+precondition(localBrowser.list.count == 2)
+localBrowser.setDay("251231")
+precondition(localBrowser.list.count == 1 && localBrowser.current?.paired == true)
+let fakeShare = base.appendingPathComponent("network-test", isDirectory: true)
+try fm.createDirectory(at: fakeShare, withIntermediateDirectories: true)
+do {
+    _ = try requireNAS(fakeShare.path)
+    fatalError("local folder wrongly treated as mounted share")
+} catch {}
+let item = BackupItem(photo: shots[0], value: 5, catalogDate: "251231", bytes: 0)
+let receipt = try backupGroup(item, base: fakeShare)
+precondition(receipt.day == "251231" && !receipt.existing)
+let files = try fm.contentsOfDirectory(atPath: fakeShare.path + "/251231")
+precondition(Set(files) == Set(shots[0].files))
+let again = try backupGroup(item, base: fakeShare)
+precondition(again.existing)
+try Data("do not replace".utf8).write(to: fakeShare.appendingPathComponent("251231/a.JPG"))
+do {
+    _ = try backupGroup(item, base: fakeShare)
+    fatalError("overwrote conflict")
+} catch is ImportConflict {}
+let kept = try Data(contentsOf: fakeShare.appendingPathComponent("251231/a.JPG"))
+precondition(kept == Data("do not replace".utf8))
+let unscored = BackupItem(photo: shots[1], value: 0, catalogDate: "260101", bytes: 0)
+let b0 = try backupGroup(unscored, base: fakeShare)
+let remoteShot = assemble([b0.row], root: fakeShare.path)[0]
+try localDB.link(remoteShot.id, shots[1].id)
+precondition(localDB.onDisk(remoteShot))
+localDB.present.remove(shots[1].id)
+precondition(!localDB.onDisk(remoteShot))
+precondition(fm.fileExists(atPath: shots[1].path(shots[1].main)))
+print(
+    "PASS · local catalog, grouping, rating protection, source filters, date, no-overwrite, 0-star sync and repeat sync"
+)
+
+let db = base.appendingPathComponent("db")
+try Ratings(db).set(shots[0].id, 4)
+let r = try Ratings(db)
+precondition(r.stars[shots[0].id] == 4)
+let b = Browser(r)
+b.library = shots
+b.byDate = ["260101": shots]
+b.dates = ["260101"]
+b.auto = false
+b.countRated = 1
+b.rebuild()
+func key(_ k: UInt16, _ shift: Bool = false, _ chars: String = "") {
+    let e = NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: shift ? .shift : [], timestamp: 0, windowNumber: 0,
+        context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: k)!
+    b.keyDown(with: e)
+}
+key(50)
+precondition(r.stars[shots[0].id] == 0)
+b.undo()
+key(42, false, "·")
+precondition(r.stars[shots[0].id] == 0)
+b.undo()
+key(29)
+precondition(r.stars[shots[0].id] == 0)
+b.undo()
+key(50, true)
+precondition(b.index == 1 && r.stars[shots[0].id] == 0)
+b.undo()
+key(125)
+precondition(b.index == 1)
+key(126)
+key(21, true)
+precondition(b.index == 1)
+b.setFilter(.unrated)
+key(23, true)
+precondition(b.index == 0 && b.current?.id == shots[2].id)
+b.undo()
+precondition(b.current?.id == shots[1].id && r.stars[shots[1].id] == 0)
+b.setFilter(.four)
+precondition(b.list.count == 1)
+b.setFilter(.all)
+var warmed = false
+b.pipe.warm(shots, StopFlag()) { done, errors in
+    precondition(errors == 0)
+    warmed = done == shots.count
+}
+func waitFor(_ check: () -> Bool) {
+    let start = Date()
+    while !check() && -start.timeIntervalSinceNow < 5 {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+    }
+    precondition(check())
+}
+waitFor { warmed }
+try fm.moveItem(at: root, to: base.appendingPathComponent("offline"))
+b.pipe.preload = 8
+b.pipe.update(shots, 0, 1, [0, 1, 2], false, false)
+waitFor { shots.allSatisfy { b.pipe.get($0, .view) != nil } }
+let window = NSWindow(contentRect: b.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+window.contentView = b
+b.media = R(x: 214, y: 58, width: 1100, height: 540)
+b.select(0, reset: true)
+func swipe(_ x: CGFloat, _ y: CGFloat, _ phase: NSEvent.Phase, _ t: TimeInterval, momentum: NSEvent.Phase = []) {
+    b.swipeDelta(x, y, phase: phase, momentum: momentum, time: t)
+}
+swipe(-2, 0, .began, 0)
+swipe(-70, 1, .changed, 0.1)
+precondition(b.index == 0)
+if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+    precondition(b.slide != nil)
+    precondition(b.slide!.track.affineTransform().tx < 0)
+}
+swipe(0, 0, .ended, 0.2)
+precondition(b.index == 1)
+if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+    precondition(b.slide?.track.animation(forKey: "slide") != nil)
+    precondition(b.slide?.outgoing.opacity == 0 && b.slide?.incoming.opacity == 1)
+    precondition(b.slide?.outgoing.animation(forKey: "blend") != nil)
+    let end = b.slide!.incoming.frame.offsetBy(dx: b.slide!.track.affineTransform().tx, dy: 0)
+    let area = R(origin: .zero, size: b.media.size).insetBy(dx: 14, dy: 12)
+    precondition(end == pictureFrame(b.pipe.get(shots[1], .view)!, area))
+}
+swipe(-100, 0, [], 0.25, momentum: .changed)
+precondition(b.index == 1)
+waitFor { b.slide == nil }
+swipe(-7, 1, .began, 1)
+swipe(0, 0, .ended, 1.1)
+precondition(b.index == 1)
+swipe(8, -94, .began, 2)
+swipe(0, 0, .ended, 2.1)
+precondition(b.index == 2)
+swipe(-96, 1, .began, 3)
+swipe(0, 0, .ended, 3.1)
+precondition(b.index == 2)
+swipe(100, 1, .began, 4)
+swipe(0, 0, .cancelled, 4.1)
+precondition(b.index == 2)
+swipe(72, 1, .began, 5)
+swipe(0, 0, .ended, 5.1)
+precondition(b.index == 1)
+b.toggleZoom()
+swipe(-90, 1, .began, 6)
+swipe(0, 0, .ended, 6.1)
+precondition(b.index == 1 && b.slide == nil)
+b.switchMode(true)
+swipe(-90, 1, .began, 7)
+swipe(0, 0, .ended, 7.1)
+precondition(b.index == 1)
+b.switchMode(false)
+b.lastSwitch = 0
+key(125)
+if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { precondition(b.slide != nil) }
+key(126)
+precondition(b.index == 1 && b.slide == nil)
+let fakeCatalog = base.appendingPathComponent("Test.lrcat")
+try Data().write(to: fakeCatalog)
+let local = batch.appendingPathComponent("2026/2026-01-01")
+let paired = ImportItem(shot: shots[0], folder: local, rating: 5)
+let lone = ImportItem(shot: shots[1], folder: local, rating: 2)
+precondition(paired.path.hasSuffix("A.ARW") && paired.pair.hasSuffix("a.JPG") && lone.pair.isEmpty)
+let job = try Lightroom.enqueue([paired, lone], catalog: fakeCatalog, in: base.appendingPathComponent("delivery"))
+let content = try String(contentsOf: job, encoding: .utf8)
+precondition(content == "\(fakeCatalog.path)\n5\t\(paired.path)\t\(paired.pair)\n2\t\(lone.path)\t\n")
+precondition(Lightroom.report(job, expected: 2) == nil)
+try Data("OK\tphoto1\nOK\tphoto2\n".utf8).write(to: job.appendingPathExtension("result"))
+precondition(Lightroom.report(job, expected: 2)?.contains("2 组") == true)
+print(
+    "PASS · LrC queue, ratings, animation handoff, photo dates, direct imports, file conflicts, XMP, pairing, dot and zero, undo, auto advance, two-axis gestures, cancellation, inertia, transitions, repeat keys, offline previews"
+)
