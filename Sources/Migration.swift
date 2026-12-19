@@ -25,6 +25,7 @@ struct Candidates {
 
 extension Browser {
     func candidates(_ scope: MigrationScope, skipCopied: Bool = false) -> Candidates {
+        if onMac && mac.catalog == nil && scope.requiresZero { return Candidates() }
         if scope == .current { return Candidates(photos: current.map { [$0] } ?? []) }
         var result = Candidates()
         var seen = Set<String>()

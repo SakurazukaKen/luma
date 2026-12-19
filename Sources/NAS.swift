@@ -115,15 +115,21 @@ extension Browser {
         title.frame = R(x: 0, y: 91, width: 90, height: 22)
         view.addSubview(title)
         let picker = NSPopUpButton(frame: R(x: 0, y: 57, width: 548, height: 30))
+        picker.autoenablesItems = false
         for (index, choice) in choices.enumerated() {
             let label = choice.0
+            if choice.1.requiresZero && mac.catalog == nil {
+                picker.addItem(withTitle: label + " · LrC 导入状态未知")
+                picker.lastItem?.isEnabled = false
+                continue
+            }
             let group = groups[index]
             let photos = group.photos.map(item)
             let size = ByteCountFormatter.string(
                 fromByteCount: photos.reduce(0) { $0 + $1.bytes }, countStyle: .file)
             picker.addItem(withTitle: "\(label)    ·    \(number(photos.count)) 组    ·    \(size)   \(group.summary)")
         }
-        picker.selectItem(at: 0)
+        if mac.catalog == nil { picker.select(nil) } else { picker.selectItem(at: 0) }
         view.addSubview(picker)
         let label = NSTextField(labelWithString: "目标    " + root + "/拍摄日期（如 260913）/")
         label.frame = R(x: 3, y: 26, width: 427, height: 20)
@@ -139,6 +145,7 @@ extension Browser {
         a.addButton(withTitle: "开始同步")
         a.addButton(withTitle: "取消")
         guard a.runModal() == .alertFirstButtonReturn else { return }
+        guard choices.indices.contains(picker.indexOfSelectedItem) else { toast("请选择同步范围"); return }
         let queue = groups[picker.indexOfSelectedItem].photos.map(item)
         guard !queue.isEmpty else {
             toast("这个范围内没有照片")

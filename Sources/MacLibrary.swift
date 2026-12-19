@@ -48,10 +48,12 @@ struct LocalIndex {
 
     static func read(catalog: URL?, roots: [URL], linkedFolders: Set<String> = []) -> LocalIndex {
         var result = LocalIndex()
-        result.catalog = catalog
         var catalogData = [String: (rating: Int, date: String, files: Set<String>)]()
         if let catalog {
-            do { catalogData = try catalogInfo(catalog) } catch {
+            do {
+                catalogData = try catalogInfo(catalog)
+                result.catalog = catalog
+            } catch {
                 result.warnings.append(error.localizedDescription)
             }
         } else {

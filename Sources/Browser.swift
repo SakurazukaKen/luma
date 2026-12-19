@@ -8,6 +8,7 @@ enum Filter: Int, CaseIterable {
             "未导入 LrC",
         ][rawValue]
     }
+    var requiresCatalog: Bool { [.catalogued, .unmanaged, .lrZero].contains(self) }
     var usesRating: Bool {
         [.unrated, .rated, .three, .four, .five, .lrZero].contains(self)
     }
@@ -180,7 +181,11 @@ final class Browser: NSView {
     }
     func rebuild(_ keep: String? = nil, at fallback: Int = 0) {
         let source = day.flatMap { scopeDays[$0] } ?? scopePhotos
-        list = filter == .all ? source : source.filter { filter.accepts($0, db) }
+        if onMac && mac.catalog == nil && filter.requiresCatalog {
+            list = []
+        } else {
+            list = filter == .all ? source : source.filter { filter.accepts($0, db) }
+        }
         if filter.usesRating {
             list.removeAll { exclusion($0.folder) != nil }
         }
@@ -411,7 +416,7 @@ final class Browser: NSView {
             } ?? "没有照片"
         let source =
             onMac
-            ? "本机 · \(filter.title) · LrC \(mac.catalogIDs.count) 组 · LrC 0 星 \(lrZeroCount) 组"
+            ? mac.catalog == nil ? "本机 · LrC 导入状态未知" : "本机 · \(filter.title) · LrC \(mac.catalogIDs.count) 组 · LrC 0 星 \(lrZeroCount) 组"
             : "照片来源 · " + status
         return (grid ? "网格 " : "单张 ") + info + " · " + source + " " + batchStatus
     }

@@ -152,7 +152,7 @@ extension Browser {
             icon("photo.on.rectangle.angled", R(x: x, y: y - 58, width: width, height: 42), 32, dim)
             label(
                 (onMac ? macLoading : scanning != nil)
-                    ? "正在读取照片目录" : scopePhotos.isEmpty ? "没有可用的照片" : "当前范围没有符合条件的照片",
+                    ? "正在读取照片目录" : onMac && mac.catalog == nil && filter.requiresCatalog ? "LrC 导入状态未知" : scopePhotos.isEmpty ? "没有可用的照片" : "当前范围没有符合条件的照片",
                 R(x: x, y: y, width: width, height: 30), 17, ink, .medium, .center)
             label(
                 onMac ? (mac.warnings.first ?? "已拷到 Mac") : (job.isEmpty ? status : job),
@@ -253,14 +253,14 @@ extension Browser {
             ("已拷到 Mac", "desktopcomputer", countCopied),
         ]
         func row(
-            _ index: Int, _ text: String, _ symbol: String, _ count: Int, _ on: Bool, action: @escaping () -> Void
+            _ index: Int, _ text: String, _ symbol: String, _ count: Int?, _ on: Bool, action: @escaping () -> Void
         ) {
             let r = R(x: 10, y: 93 + CGFloat(index) * 33, width: w - 20, height: 31)
             if on || r.contains(hover) { box(r, on ? active : over, 7) }
             icon(symbol, R(x: 16, y: r.minY, width: 30, height: 31), 13, on ? accent : sub)
             label(text, R(x: 49, y: r.minY, width: 100, height: 31), 13, on ? accent : ink, .medium)
             label(
-                number(count), R(x: 140, y: r.minY, width: w - 162, height: 31), 11, on ? accent : dim, .medium,
+                count.map(number) ?? "—", R(x: 140, y: r.minY, width: w - 162, height: 31), 11, on ? accent : dim, .medium,
                 .right, mono: true)
             hit(r, action)
         }
@@ -276,7 +276,8 @@ extension Browser {
             groups.append((.unmanaged, "folder", mac.photos.count - mac.catalogIDs.count))
         }
         for (i, item) in groups.enumerated() {
-            row(i + 2, item.0.title, item.1, item.2, day == nil && filter == item.0) { [unowned self] in
+            let count = item.0.requiresCatalog && mac.catalog == nil ? nil : item.2
+            row(i + 2, item.0.title, item.1, count, day == nil && filter == item.0) { [unowned self] in
                 day = nil
                 prefs.removeObject(forKey: dayKey)
                 query = ""
@@ -455,7 +456,7 @@ extension Browser {
         label(s.stem, R(x: x + 19, y: y + 6, width: len, height: 24), 14, ink, .semibold)
         label(
             s.format + "   ·   " + s.date
-                + (onMac ? (db.catalogStars[s.id] == nil ? "   ·   本机" : "   ·   LrC") : ""),
+                + (onMac ? (mac.catalog == nil ? "   ·   导入状态未知" : db.catalogStars[s.id] == nil ? "   ·   本机" : "   ·   LrC") : ""),
             R(x: x + 19, y: y + 29, width: len, height: 20), 11, sub, .medium)
         hit(R(x: x, y: y, width: len + 20, height: 56)) { [unowned self] in revealFile() }
         let rating = db.value(s)
@@ -513,7 +514,7 @@ extension Browser {
                 11, sub, .medium)
             icon("chevron.up", R(x: x + 110, y: y, width: 18, height: 32), 9, dim)
             label(
-                "↑ ↓  或双指滑动切换      1–5  评分      · / 0  清除      ⌘ Z  撤销",
+                onMac && mac.catalog == nil ? "LrC 导入状态未知 · 请检查目录后按 ⌘R 刷新" : "↑ ↓  或双指滑动切换      1–5  评分      · / 0  清除      ⌘ Z  撤销",
                 R(x: x + 147, y: y, width: width - 343, height: 32), 11, dim, .medium)
         }
         if task.isEmpty || (batchStatus.isEmpty && job.isEmpty) {

@@ -19,9 +19,17 @@ struct Lightroom {
     static var running: Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty }
     static var active: URL? {
         let hint = try? String(contentsOf: folder.appendingPathComponent("active"), encoding: .utf8)
-        if let hint, hint.hasSuffix(".lrcat"), fm.fileExists(atPath: hint + ".lock") { return file(hint) }
-        let path = UserDefaults(suiteName: bundleID)?.string(forKey: "libraryToLoad20")
-        if let path, path.hasSuffix(".lrcat"), fm.fileExists(atPath: path) { return file(path) }
+        let preferred = UserDefaults(suiteName: bundleID)?.string(forKey: "libraryToLoad20")
+        return resolveCatalog(hint: hint, preferred: preferred, running: running)
+    }
+
+    static func resolveCatalog(hint: String?, preferred: String?, running: Bool) -> URL? {
+        // The plug-in records the last open catalog. Its lock normally disappears on quit.
+        let paths = [hint, preferred].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        for path in paths where path.hasPrefix("/") && ext(path) == "lrcat" {
+            guard fm.fileExists(atPath: path) else { continue }
+            if !running || fm.fileExists(atPath: path + ".lock") { return file(path) }
+        }
         return nil
     }
     static var separateJPG: Bool {
