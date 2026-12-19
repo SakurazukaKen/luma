@@ -8,6 +8,9 @@ enum Filter: Int, CaseIterable {
             "未导入 LrC",
         ][rawValue]
     }
+    var usesRating: Bool {
+        [.unrated, .rated, .three, .four, .five, .lrZero].contains(self)
+    }
     func accepts(_ s: Shot, _ db: Ratings) -> Bool {
         let v = db.value(s)
         switch self {
@@ -30,6 +33,8 @@ final class Browser: NSView {
     var target = importRoot(prefs.string(forKey: "target"))
     let db: Ratings
     let pipe = Pipeline()
+    var excluded = Set(prefs.stringArray(forKey: "excludedFolders") ?? [])
+    var eligibleCount = 0, macEligibleCount = 0
     var library = [Shot](), list = [Shot]()
     var byDate = [String: [Shot]](), dates = [String]()
     var filter = Filter.all, day: String?, query = ""
@@ -40,6 +45,13 @@ final class Browser: NSView {
     var history = [(Shot, Int)]()
     var index = 0, direction = 1
     var current: Shot? { list.indices.contains(index) ? list[index] : nil }
+    var infoOpen = prefs.bool(forKey: "photoInfo")
+    var showInfo: Bool { infoOpen && !grid }
+    var infoScroll: CGFloat = 0, infoLimit: CGFloat = 0
+    var moreInfo = false
+    var markedDates: Set<String> { onMac ? markedLocal : markedRemote }
+    var markedLocal = Set<String>(), markedRemote = Set<String>()
+    var folderRows = [(R, String)]()
     var grid = false, zoom = false, auto = prefs.bool(forKey: "auto")
     var side = true { didSet { stopSlide() } }
     var strip = true { didSet { stopSlide() } }
@@ -132,7 +144,7 @@ final class Browser: NSView {
                     library = photos
                     byDate = days
                     dates = days.keys.sorted(by: >)
-                    countRated = photos.reduce(0) { $0 + ((db.stars[$1.id] ?? 0) > 0 ? 1 : 0) }
+                    recount()
 
                     let last = firstOpen ? prefs.string(forKey: lastKey) : current?.id
                     if firstOpen {
@@ -169,6 +181,9 @@ final class Browser: NSView {
     func rebuild(_ keep: String? = nil, at fallback: Int = 0) {
         let source = day.flatMap { scopeDays[$0] } ?? scopePhotos
         list = filter == .all ? source : source.filter { filter.accepts($0, db) }
+        if filter.usesRating {
+            list.removeAll { exclusion($0.folder) != nil }
+        }
         if !query.isEmpty { list = list.filter { $0.id.localizedCaseInsensitiveContains(query) } }
         let idx = keep.flatMap { id in list.firstIndex { $0.id == id } } ?? fallback
         index = 0
@@ -240,6 +255,7 @@ final class Browser: NSView {
             alert("评分未保存", error.localizedDescription)
             return false
         }
+        if exclusion(s.folder) != nil { return true }
         let change = (v > 0 ? 1 : 0) - (old > 0 ? 1 : 0)
         if onMac {
             macRated += change
@@ -275,7 +291,7 @@ final class Browser: NSView {
             day = s.date
             prefs.set(day, forKey: dayKey)
         }
-        if !filter.accepts(s, db) { filter = .all }
+        if !filter.accepts(s, db) || (filter.usesRating && exclusion(s.folder) != nil) { filter = .all }
         if !query.isEmpty && !s.id.localizedCaseInsensitiveContains(query) { query = "" }
         rebuild(s.id)
         toast("已撤销  " + s.stem)
@@ -328,7 +344,7 @@ final class Browser: NSView {
     func help() {
         alert(
             "Luma   ·   快捷键",
-            "↑ ↓   或   ← →       上一张 / 下一张\n双指滑动                 单张模式切图\n1 – 5                        评分\n·  或  0                    清除评分（1 左侧键）\n⇧ 数字                    评分并前进\nA                               切换评分后前进\n⌘ Z                          撤销上次评分并返回\nG  /  E                      网格 / 单张\n空格                         切换网格与单张\nZ                               原大查看，拖动平移\nTab  /  F                  隐藏侧栏 / 胶片带\n⌘ F                          搜索文件名或路径\n⌘ P                          预读设置和缓存当天预览\n⌘ 1 / 2                    照片来源 / 已拷到 Mac\n⌘ 3                          LrC 0 星\n⌘ R                          刷新当前来源\n⌘ ⇧ E                      拷到 Mac 或同步到 NAS\n\n评分保存在本机。按 ? 随时打开此窗口。"
+            "↑ ↓   或   ← →       上一张 / 下一张\n双指滑动                 单张模式切图\n1 – 5                        评分\n·  或  0                    清除评分（1 左侧键）\n⇧ 数字                    评分并前进\nA                               切换评分后前进\n⌘ Z                          撤销上次评分并返回\nG  /  E                      网格 / 单张\n空格                         切换网格与单张\nZ                               原大查看，拖动平移\nI                               照片信息栏\nTab  /  F                  隐藏侧栏 / 胶片带\n⌘ F                          搜索文件名或路径\n⌘ P                          预读设置和缓存当天预览\n⌘ 1 / 2                    照片来源 / 已拷到 Mac\n⌘ 3                          LrC 0 星\n⌘ R                          刷新当前来源\n⌘ ⇧ E                      拷到 Mac 或同步到 NAS\n\n评分保存在本机。按 ? 随时打开此窗口。"
         )
     }
     override func keyDown(with e: NSEvent) {
@@ -375,6 +391,7 @@ final class Browser: NSView {
             }
         default:
             switch e.charactersIgnoringModifiers?.lowercased() {
+            case "i": toggleInfo()
             case "g": switchMode(true)
             case "e": switchMode(false)
             case "z": toggleZoom()
@@ -452,6 +469,11 @@ final class Browser: NSView {
         let p = convert(event.locationInWindow, from: nil)
         let dy = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1 : 24)
         let dx = event.scrollingDeltaX * (event.hasPreciseScrollingDeltas ? 1 : 24)
+        if showInfo && inspector.contains(p) {
+            infoScroll = min(infoLimit, max(0, infoScroll - dy))
+            needsDisplay = true
+            return
+        }
         if event.hasPreciseScrollingDeltas && !grid && !zoom && (stroke != nil || media.contains(p)) {
             swipeDelta(dx, dy, phase: event.phase, momentum: event.momentumPhase, time: event.timestamp)
             return

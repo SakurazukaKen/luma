@@ -117,6 +117,7 @@ extension Browser {
         hit(r, action)
     }
     override func draw(_ dirtyRect: NSRect) {
+        folderRows.removeAll(keepingCapacity: true)
         hits.removeAll(keepingCapacity: true)
         box(bounds, bg)
         let w = bounds.width
@@ -124,7 +125,7 @@ extension Browser {
         let x = sidebar
         let railHeight: CGFloat = strip && !grid ? 104 : 0
         let bottom = h - 32 - railHeight - 56
-        media = R(x: x, y: 58, width: width, height: bottom - 58)
+        media = R(x: x, y: 58, width: width - (showInfo && current != nil ? 280 : 0), height: bottom - 58)
         rail = R(x: x, y: bottom + 56, width: width, height: railHeight)
         var visible = [Int]()
         if !list.isEmpty {
@@ -140,11 +141,12 @@ extension Browser {
                 if high > low { visible = Array(low..<high) }
             }
         }
-        pipe.update(list, index, direction, visible, zoom, grid)
+        pipe.update(list, index, direction, visible, zoom, grid, info: showInfo)
         if let s = current {
             if grid { drawGrid(visible) } else { drawPhoto(s) }
             if !grid && strip { drawFilm(visible) }
             drawControls(s, bottom)
+            if showInfo { drawInspector(s) }
         } else {
             let y = media.midY
             icon("photo.on.rectangle.angled", R(x: x, y: y - 58, width: width, height: 42), 32, dim)
@@ -191,7 +193,12 @@ extension Browser {
             hit(r) { [unowned self] in switchMode(i == 0) }
         }
         let title = day.map { year($0) + " 年 " + displayDate($0) } ?? (onMac ? "本机照片" : "照片来源")
-        let space = w - left - 455
+        if !grid {
+            button(R(x: w - 345, y: 13, width: 34, height: 32), "info.circle", "", infoOpen) {
+                [unowned self] in toggleInfo()
+            }
+        }
+        let space = w - left - 495
         label(
             query.isEmpty ? title : "“" + query + "”", R(x: left + 142, y: 5, width: space, height: 26), 14, ink,
             .semibold)
@@ -261,7 +268,7 @@ extension Browser {
             row(i, source.0, source.1, source.2, onMac == (i == 1)) { [unowned self] in switchLibrary(i == 1) }
         }
         var groups: [(Filter, String, Int)] = [
-            (.unrated, "circle.dashed", scopePhotos.count - scopeRated), (.rated, "star", scopeRated),
+            (.unrated, "circle.dashed", (onMac ? macEligibleCount : eligibleCount) - scopeRated), (.rated, "star", scopeRated),
         ]
         if onMac {
             groups.append((.catalogued, "photo.stack", mac.catalogIDs.count))
@@ -306,6 +313,10 @@ extension Browser {
                     let r = R(x: 10, y: y, width: w - 20, height: 30)
                     defer { y += 31 }
                     if !clip.intersects(r) { continue }
+                    folderRows.append((r.intersection(clip), d))
+                    if markedDates.contains(d) {
+                        icon("minus.circle", R(x: 15, y: y, width: 20, height: 30), 12, gold)
+                    }
                     let on = day == d
                     if on || r.contains(hover) { box(r, on ? active : over, 6) }
                     label(
@@ -437,7 +448,7 @@ extension Browser {
     func drawControls(_ s: Shot, _ y: CGFloat) {
         let x = sidebar
         let w = bounds.width
-        let mid = media.midX
+        let mid = sidebar + width / 2
         box(R(x: x, y: y, width: width, height: 56), panelColor)
         box(R(x: x, y: y, width: width, height: 1), line)
         let len = min(285, width / 2 - 144)

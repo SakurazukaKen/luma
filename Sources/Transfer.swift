@@ -142,7 +142,7 @@ func transfer(_ shot: Shot, _ stars: Int, root: String, destination: URL) throws
         guard folder.resolvingSymlinksInPath().path == folder.path else { throw fault("日期目录指向其他位置，已停止") }
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
     }
-    if let r = shot.raw, ext(r) != "dng" {
+    if stars > 0, let r = shot.raw, ext(r) != "dng" {
         let name = shot.files.first { ext($0) == "xmp" } ?? shot.stem + ".xmp"
         try sidecar(temp.appendingPathComponent(name), stars)
     }

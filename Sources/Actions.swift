@@ -3,7 +3,7 @@ import AppKit
 extension Browser {
     func refresh() {
         if onMac {
-            loadMac()
+            loadMac(refresh: true)
             return
         }
         if copying != nil {
@@ -52,16 +52,13 @@ extension Browser {
             backupDialog()
             return
         }
-        let rated = list.filter { (db.stars[$0.id] ?? 0) > 0 }
-        guard !rated.isEmpty else {
-            alert("当前范围内没有星标照片", "按 1–5 评分后再拷贝，或切换到「已评分」查看全部星标照片。")
-            return
-        }
+        guard let selected = current else { toast("当前范围没有照片"); return }
+        let rated = migrationPhotos(single: false).filter { (db.stars[$0.id] ?? 0) > 0 }
         let a = NSAlert()
         a.messageText = "拷到 Mac 并导入 Lightroom Classic"
-        a.informativeText = "按拍摄日期归档到「年份 / 年-月-日」，例如 2026/2026-09-13。保留 NAS 原件，不覆盖本机同名文件。"
+        a.informativeText = "按拍摄日期归档到「年份 / 年-月-日」，例如 2026/2026-09-13。保留 NAS 原件，不覆盖本机同名文件。" + exclusionSummary
         let v = NSView(frame: R(x: 0, y: 0, width: 404, height: 220))
-        let t = NSTextField(labelWithString: "评分范围")
+        let t = NSTextField(labelWithString: "拷贝范围")
         t.frame = R(x: 0, y: 191, width: 85, height: 20)
         v.addSubview(t)
         let popup = NSPopUpButton(frame: R(x: 86, y: 187, width: 300, height: 28))
@@ -69,8 +66,12 @@ extension Browser {
             let c = rated.filter { (db.stars[$0.id] ?? 0) >= n }.count
             popup.addItem(withTitle: "\(n) 星及以上    ·    \(c) 组")
         }
+        popup.addItem(withTitle: "当前照片 · " + selected.main)
+        if db.stars[selected.id, default: 0] == 0 {
+            a.informativeText += "\n未评分的当前照片仅拷贝到 Mac，保留原有 XMP，不自动导入 LrC。"
+        }
         v.addSubview(popup)
-        let skip = NSButton(checkboxWithTitle: "跳过已按相同星级拷贝的照片", target: nil, action: nil)
+        let skip = NSButton(checkboxWithTitle: "批量时跳过已按相同星级拷贝的照片", target: nil, action: nil)
         skip.state = .on
         skip.frame = R(x: 0, y: 154, width: 385, height: 24)
         v.addSubview(skip)
@@ -98,7 +99,8 @@ extension Browser {
         a.addButton(withTitle: "开始拷贝")
         a.addButton(withTitle: "取消")
         guard a.runModal() == .alertFirstButtonReturn else { return }
-        let queue = rated.compactMap { s -> (Shot, Int)? in
+        let single = popup.indexOfSelectedItem == 5
+        let queue = single ? [(selected, db.stars[selected.id] ?? 0)] : rated.compactMap { s -> (Shot, Int)? in
             let value = db.stars[s.id] ?? 0
             return value <= popup.indexOfSelectedItem
                 || (skip.state == .on && db.onDisk(s) && (db.copies[s.id] == nil || db.copies[s.id] == value))
@@ -109,11 +111,12 @@ extension Browser {
             return
         }
         if sync.isEnabled { prefs.set(sync.state != .on, forKey: "noLR") }
-        if sync.state == .on && queue.contains(where: { $0.0.paired }) && Lightroom.separateJPG {
+        let useLR = sync.state == .on && queue[0].1 > 0
+        if useLR && queue.contains(where: { $0.0.paired }) && Lightroom.separateJPG {
             alert("请先关闭独立 JPEG 导入", "在 Lightroom Classic 偏好设置的「常规」里，关闭将 RAW 旁的 JPEG 视为单独照片，再重新拷贝。")
             return
         }
-        startTransfer(queue, catalog: sync.state == .on ? catalog : nil)
+        startTransfer(queue, catalog: useLR ? catalog : nil)
     }
     func startTransfer(_ queue: [(Shot, Int)], catalog: URL?) {
         let path = root
@@ -270,7 +273,7 @@ extension Browser {
         warming = flag
         warmStatus = "准备缓存 \(date) · 点击停止"
         needsDisplay = true
-        pipe.warm(shots, flag) { [weak self] count, errors in
+        pipe.warm(shots, flag, info: showInfo) { [weak self] count, errors in
             guard let self, self.warming === flag else { return }
             if count == shots.count {
                 self.cancelWarm()

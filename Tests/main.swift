@@ -27,6 +27,7 @@ precondition(copied == jpg)
 let suite = "LumaTests." + UUID().uuidString
 let store = UserDefaults(suiteName: suite)!
 var config = LibrarySettings(store)
+config.exclusions = [day.path]
 precondition(config.source.isEmpty && config.folders.isEmpty && config.share == nil)
 precondition(defaultTarget == fm.urls(for: .picturesDirectory, in: .userDomainMask)[0].appendingPathComponent("Luma", isDirectory: true))
 for invalid in ["https://example.invalid/share", "smb://user:password@example.invalid/share", "smb://example.invalid"] {
@@ -40,6 +41,7 @@ config.folders = [day.path, root.path]
 config.name = "Test"
 config.save(store)
 let saved = LibrarySettings(store)
+precondition(saved.exclusions == [day.path])
 precondition(saved.share != nil && saved.source == root.path && saved.destination == batch.path)
 precondition(saved.folders == config.folders && saved.name == config.name)
 store.set("keep", forKey: "epoch")
@@ -153,7 +155,7 @@ b.library = shots
 b.byDate = ["260101": shots]
 b.dates = ["260101"]
 b.auto = false
-b.countRated = 1
+b.recount()
 b.rebuild()
 func key(_ k: UInt16, _ shift: Bool = false, _ chars: String = "") {
     let e = NSEvent.keyEvent(
@@ -187,9 +189,10 @@ b.setFilter(.four)
 precondition(b.list.count == 1)
 b.setFilter(.all)
 var warmed = false
-b.pipe.warm(shots, StopFlag()) { done, errors in
+b.pipe.update(shots, 0, 1, [], false, false, info: true)
+b.pipe.warm(shots + [dated], StopFlag(), info: true) { done, errors in
     precondition(errors == 0)
-    warmed = done == shots.count
+    warmed = done == shots.count + 1
 }
 func waitFor(_ check: () -> Bool) {
     let start = Date()
@@ -199,7 +202,15 @@ func waitFor(_ check: () -> Bool) {
     precondition(check())
 }
 waitFor { warmed }
+b.pipe.update([dated], 0, 1, [], false, false, info: true)
+waitFor { b.pipe.photoInfo?["拍摄时间"] == "2025:04:13 00:05:06" }
+b.pipe.update(shots, 0, 1, [], false, false, info: true)
+precondition(b.pipe.photoInfo?["拍摄时间"] == nil)
 try fm.moveItem(at: root, to: base.appendingPathComponent("offline"))
+let offlinePipe = Pipeline()
+offlinePipe.source = b.pipe.source
+offlinePipe.update([dated], 0, 1, [], false, false, info: true)
+waitFor { offlinePipe.photoInfo?["拍摄时间"] == "2025:04:13 00:05:06" }
 b.pipe.preload = 8
 b.pipe.update(shots, 0, 1, [0, 1, 2], false, false)
 waitFor { shots.allSatisfy { b.pipe.get($0, .view) != nil } }
@@ -274,3 +285,85 @@ precondition(Lightroom.report(job, expected: 2)?.contains("2 组") == true)
 print(
     "PASS · LrC queue, ratings, animation handoff, photo dates, direct imports, file conflicts, XMP, pairing, dot and zero, undo, auto advance, two-axis gestures, cancellation, inertia, transitions, repeat keys, offline previews"
 )
+
+localBrowser.setDay(nil)
+localBrowser.setFilter(.lrZero)
+localBrowser.setExcluded(day.path, true)
+precondition(localBrowser.list.isEmpty)
+localBrowser.setFilter(.all)
+precondition(localBrowser.list.count == 4)
+localBrowser.setExcluded(day.path, false)
+localBrowser.setExcluded(root.path, true)
+precondition(localBrowser.migrationPhotos(single: false).isEmpty)
+precondition(localBrowser.migrationPhotos(single: true).count == 1)
+localBrowser.setExcluded(root.path, false)
+b.switchMode(false)
+b.infoOpen = false
+key(34, false, "i")
+precondition(b.showInfo)
+b.switchMode(true)
+precondition(!b.showInfo)
+b.switchMode(false)
+precondition(b.showInfo)
+key(34, false, "i")
+
+b.setDay(nil)
+b.setExcluded(day.path, true)
+precondition(b.scopeRated == 0 && b.eligibleCount == 0)
+b.select(0, reset: true)
+b.rate(5)
+precondition(b.scopeRated == 0 && b.migrationPhotos(single: false).isEmpty)
+for f: Filter in [.unrated, .rated, .three, .five, .four] {
+    b.setFilter(f)
+    precondition(b.list.isEmpty)
+}
+b.undo()
+precondition(b.current?.id == shots[0].id)
+b.setExcluded(day.path, false)
+precondition(b.scopeRated == 1 && b.eligibleCount == 3)
+
+let series = base.appendingPathComponent("series")
+let shoot = series.appendingPathComponent("260101/sub")
+try fm.createDirectory(at: shoot, withIntermediateDirectories: true)
+func fixturePhoto(_ name: String, _ exif: [CFString: Any]) {
+    let url = shoot.appendingPathComponent(name)
+    let out = CGImageDestinationCreateWithURL(url as CFURL, "public.jpeg" as CFString, 1, nil)!
+    CGImageDestinationAddImage(out, bitmap.cgImage!, [kCGImagePropertyExifDictionary: exif] as CFDictionary)
+    precondition(CGImageDestinationFinalize(out))
+}
+fixturePhoto("T.ARW", [kCGImagePropertyExifFNumber: 2.8, kCGImagePropertyExifExposureTime: 0.4])
+fixturePhoto("T.JPG", [kCGImagePropertyExifFNumber: 8, kCGImagePropertyExifLensModel: "Test Lens"])
+try Data(xml.utf8).write(to: shoot.appendingPathComponent("T.xmp"))
+let pair = assemble([["260101/sub", "T.ARW", "T.JPG", "T.xmp"]], root: series.path)
+let checkPipe = Pipeline()
+checkPipe.source = series.path
+checkPipe.preload = 0
+checkPipe.update(pair, 0, 1, [], false, false, info: true)
+waitFor { checkPipe.photoInfo != nil }
+precondition(checkPipe.photoInfo?["光圈"] == "ƒ/2.8")
+precondition(checkPipe.photoInfo?["镜头"] == "Test Lens")
+precondition(checkPipe.photoInfo?["等效"] == nil)
+precondition(checkPipe.photoInfo?["快门"] == "0.4 s")
+let parent = series.appendingPathComponent("260101").path
+b.setExcluded(parent, true)
+let sibling = assemble([["260101-other", "Y.JPG"]], root: series.path)
+b.library = pair + sibling
+b.query = ""
+b.filter = .all
+b.rebuild()
+precondition(b.migrationPhotos(single: false).map(\.stem) == ["Y"])
+b.query = "260101/sub"
+b.rebuild()
+precondition(b.list.count == 1 && b.migrationPhotos(single: false).isEmpty)
+let chosen = b.migrationPhotos(single: true)[0]
+let singleFolder = try transfer(chosen, 0, root: series.path, destination: batch)
+let unchanged = try String(contentsOf: singleFolder.appendingPathComponent("T.xmp"), encoding: .utf8)
+precondition(unchanged == xml && fm.fileExists(atPath: singleFolder.appendingPathComponent("T.JPG").path))
+precondition(Browser(r).exclusion(shoot.path) == parent)
+b.setExcluded(parent, false)
+try fm.moveItem(at: series, to: base.appendingPathComponent("series-offline"))
+checkPipe.reset(series.path)
+precondition(checkPipe.photoInfo == nil)
+checkPipe.update(pair, 0, 1, [], false, false, info: true)
+waitFor { checkPipe.photoInfo?.isEmpty == true }
+print("PASS · EXIF, offline metadata, inspector, exclusions, explicit single transfer")

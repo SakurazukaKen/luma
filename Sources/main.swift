@@ -106,6 +106,7 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add(view, "原大  Z", "", 11)
         add(view, "切换侧栏  Tab", "", 12)
         add(view, "切换胶片带  F", "", 13)
+        add(view, "切换照片信息栏  I", "", 22)
         add(view, "评分后前进  A", "", 14)
         add(view, "预读设置与按日缓存…", "p", 16)
         view.addItem(.separator())
@@ -119,6 +120,7 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let b = browser!
         switch sender.tag {
         case 21: b.settings()
+        case 22: b.toggleInfo()
         case 1: b.source()
         case 2: b.connect()
         case 3: b.refresh()

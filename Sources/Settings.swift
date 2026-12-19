@@ -6,12 +6,14 @@ struct LibrarySettings {
     var folders: [String]
     var name: String
     var address: String
+    var exclusions: [String]
 
     init(_ store: UserDefaults = prefs) {
         source = store.string(forKey: "root") ?? ""
         destination = importRoot(store.string(forKey: "target")).path
         folders = store.stringArray(forKey: "extraRoots") ?? []
         name = store.string(forKey: "sourceName") ?? ""
+        exclusions = store.stringArray(forKey: "excludedFolders") ?? []
         address = store.string(forKey: "smbAddress") ?? ""
     }
 
@@ -25,6 +27,7 @@ struct LibrarySettings {
     }
 
     func save(_ store: UserDefaults = prefs) {
+        store.set(exclusions, forKey: "excludedFolders")
         store.set(source, forKey: "root")
         store.set(destination, forKey: "target")
         store.set(folders, forKey: "extraRoots")
@@ -33,7 +36,7 @@ struct LibrarySettings {
     }
 
     static func reset(_ store: UserDefaults = prefs) {
-        for key in ["root", "target", "extraRoots", "sourceName", "smbAddress"] {
+        for key in ["root", "target", "extraRoots", "sourceName", "smbAddress", "excludedFolders"] {
             store.removeObject(forKey: key)
         }
     }
@@ -119,6 +122,21 @@ private struct SettingsView: View {
                     }.disabled(draft.share == nil)
                     Spacer()
                 }.padding().tabItem { Text("NAS 连接") }.tag(2)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("包含子目录。仍可浏览、评分及手动迁移当前照片。")
+                    List(draft.exclusions, id: \.self) { path in
+                        HStack {
+                            Text(path).lineLimit(1).truncationMode(.middle).help(path)
+                            Spacer()
+                            Button("取消排除") { draft.exclusions.removeAll { $0 == path } }
+                                .buttonStyle(.borderless)
+                        }
+                    }
+                    Button("添加文件夹…") {
+                        if let url = choose("选择要排除的文件夹", local: false),
+                            !draft.exclusions.contains(url.path) { draft.exclusions.append(url.path) }
+                    }
+                }.padding().tabItem { Text("排除文件夹") }.tag(3)
             }
             if !folderError.isEmpty { Text(folderError).foregroundStyle(.orange) }
             HStack {
@@ -181,6 +199,11 @@ extension Browser {
     func applySettings() {
         let settings = LibrarySettings()
         target = dir(settings.destination)
+        if excluded != Set(settings.exclusions) {
+            excluded = Set(settings.exclusions)
+            recount()
+            rebuild(current?.id, at: index)
+        }
         if root != settings.source {
             scanning?.stop()
             scanning = nil
@@ -192,6 +215,7 @@ extension Browser {
             library = []
             dates = []
             byDate = [:]
+            eligibleCount = 0
             countRated = 0
             online = false
             status = root.isEmpty ? "未设置来源" : "连接中"

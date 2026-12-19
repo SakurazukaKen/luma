@@ -89,7 +89,7 @@ private func embedded(_ path: String, small: Bool) -> CGImage? {
     guard start + size <= b.count else { return nil }
     return image(b.subdata(in: start..<start + size), small ? 300 : 2560, orientation: rot)
 }
-func render(_ req: Request) -> CGImage? {
+func render(_ req: Request, opened: ((String, CGImageSource) -> Void)? = nil) -> CGImage? {
     let s = req.shot
     let tile = req.quality == .tile
     if req.quality != .detail, ["arw", "raf", "jpg", "jpeg"].contains(ext(s.main)),
@@ -104,6 +104,7 @@ func render(_ req: Request) -> CGImage? {
             file(s.path(name)) as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
             let cg = decode(src, tile ? 380 : req.quality == .detail ? 16000 : 2560)
         {
+            opened?(s.path(name), src)
             return cg
         }
     }
@@ -119,6 +120,8 @@ final class Pipeline {
     private var failures = [String: Date]()
     private var demand = [Request]()
     private var generation = 0
+    private let metadata = InfoLoader()
+    var photoInfo: PhotoInfo? { metadata.fields }
     var source = ""
     private var epoch: String {
         prefs.string(forKey: "epoch." + hashName(source)) ?? prefs.string(forKey: "epoch") ?? "v1"
@@ -140,7 +143,7 @@ final class Pipeline {
         }
         var files = [(URL, Date, Int)]()
         var size = 0
-        for url in paths where url.pathExtension == "jpg" {
+        for url in paths where ["jpg", "json"].contains(url.pathExtension) {
             if let v = try? url.resourceValues(forKeys: Set(keys)), let n = v.fileSize,
                 let d = v.contentModificationDate
             {
@@ -156,6 +159,7 @@ final class Pipeline {
         }
     }
     func reset(_ root: String) {
+        if source == root { metadata.update([], stamp: "", changed: changed) }
         generation += 1
         prefs.set(UUID().uuidString, forKey: "epoch." + hashName(root))
         details.removeAllObjects()
@@ -173,12 +177,14 @@ final class Pipeline {
         return false
     }
     func retry() {
+        metadata.update([], stamp: "", changed: changed)
+        changed?()
         failures.removeAll()
         pump()
     }
-    func update(_ list: [Shot], _ index: Int, _ direction: Int, _ visible: [Int], _ detail: Bool, _ grid: Bool) {
+    func update(_ list: [Shot], _ index: Int, _ direction: Int, _ visible: [Int], _ detail: Bool, _ grid: Bool, info: Bool = false) {
         demand = []
-        guard list.indices.contains(index) else { return }
+        guard list.indices.contains(index) else { metadata.update([], stamp: "", changed: changed); return }
         func add(_ i: Int, _ q: Quality) {
             if list.indices.contains(i) { demand.append(Request(shot: list[i], quality: q)) }
         }
@@ -190,6 +196,8 @@ final class Pipeline {
                 if j <= 2 { add(index - direction * j, .view) }
             }
         }
+        let photos = info && !grid ? demand.filter { $0.quality == .view }.map(\.shot) : []
+        metadata.update(photos, stamp: photos.isEmpty ? "" : epoch, changed: changed)
         for i in visible.sorted(by: { abs($0 - index) < abs($1 - index) }) { add(i, .tile) }
         pump()
     }
@@ -209,6 +217,7 @@ final class Pipeline {
             running[key] = q
             let gen = generation
             let stamp = epoch
+            let reuse = q == .view ? metadata.sourceStore : nil
             normal.async { [self] in
                 autoreleasepool {
                     let url = cacheBase.appendingPathComponent(hashName(stamp + key) + ".jpg", isDirectory: false)
@@ -220,7 +229,11 @@ final class Pipeline {
                         if let data = try? Data(contentsOf: larger) { cg = image(data, 360) }
                     }
                     let hit = cg != nil
-                    if !hit { cg = render(r) }
+                    if !hit {
+                        cg = render(r) { path, src in
+                            reuse?.setObject(src, forKey: (stamp + path) as NSString)
+                        }
+                    }
                     let result = cg
                     DispatchQueue.main.async { [self] in
                         running.removeValue(forKey: key)
@@ -253,8 +266,9 @@ final class Pipeline {
 }
 
 extension Pipeline {
-    func warm(_ shots: [Shot], _ stop: StopFlag, progress: @escaping (Int, Int) -> Void) {
+    func warm(_ shots: [Shot], _ stop: StopFlag, info: Bool = false, progress: @escaping (Int, Int) -> Void) {
         let stamp = epoch
+        let session = metadata.session
         DispatchQueue.global(qos: .utility).async {
             var missed = 0
             for (index, shot) in shots.enumerated() {
@@ -263,6 +277,12 @@ extension Pipeline {
                     let req = Request(shot: shot, quality: .view)
                     let url = cacheBase.appendingPathComponent(
                         hashName(stamp + req.key) + ".jpg", isDirectory: false)
+                    defer {
+                        if info && !stop.value && !session.value {
+                            let request = InfoRequest(shot: shot, stamp: stamp)
+                            if request.cached() == nil && request.read() == nil { missed += 1 }
+                        }
+                    }
                     if fm.fileExists(atPath: url.path) { return }
                     guard let pic = render(req), !stop.value, let data = compress(pic, 0.92) else {
                         missed += 1

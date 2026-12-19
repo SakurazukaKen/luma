@@ -146,7 +146,7 @@ extension Browser {
         if local { loadMac() }
     }
 
-    func loadMac() {
+    func loadMac(refresh: Bool = false) {
         let generation = UUID()
         macGeneration = generation
         macLoading = true
@@ -161,12 +161,12 @@ extension Browser {
                 guard generation == macGeneration else { return }
                 let keep = current?.id ?? prefs.string(forKey: "macLast")
                 macLoading = false
+                if refresh && result.warnings.isEmpty { pipe.reset("") }
                 mac = result
                 macDays = groups
                 macDates = groups.keys.sorted(by: >)
                 db.catalogStars = result.ratings
-                macRated = mac.photos.reduce(0) { $0 + (db.value($1) > 0 ? 1 : 0) }
-                lrZeroCount = mac.photos.filter { Filter.lrZero.accepts($0, db) }.count
+                recount()
                 db.present = Set(mac.photos.map(\.id))
                 countCopied = mac.photos.count
                 if onMac {

@@ -97,21 +97,22 @@ extension Browser {
             toast("当前范围没有照片")
             return
         }
-        let items = list.map { s in
+        func item(_ s: Shot) -> BackupItem {
             BackupItem(
                 photo: s, value: db.value(s), catalogDate: db.catalogStars[s.id] != nil ? s.date : nil,
                 bytes: mac.bytes[s.id] ?? 0)
         }
+        let items = migrationPhotos(single: false).map(item)
         let choices: [(String, [BackupItem])] = [
             ("已导入 LrC 的 0 星", items.filter { $0.value == 0 && db.catalogStars[$0.photo.id] == 0 }),
             ("未导入 LrC 且未评分", items.filter { $0.value == 0 && $0.catalogDate == nil }),
             ("全部未评分", items.filter { $0.value == 0 }),
-            ("当前照片", items.indices.contains(index) ? [items[index]] : []),
+            ("当前照片", migrationPhotos(single: true).map(item)),
             ("当前筛选的全部照片", items),
         ]
         let a = NSAlert()
         a.messageText = "同步到 NAS"
-        a.informativeText = "按拍摄日期分文件夹，整组复制并校验。已有文件内容相同则复用，不同则跳过整组。保留本机原片和 Lightroom 目录记录。"
+        a.informativeText = "按拍摄日期分文件夹，整组复制并校验。已有文件内容相同则复用，不同则跳过整组。保留本机原片和 Lightroom 目录记录。" + exclusionSummary
         let view = NSView(frame: R(x: 0, y: 0, width: 434, height: 119))
         let title = NSTextField(labelWithString: "同步范围")
         title.frame = R(x: 0, y: 91, width: 90, height: 22)
@@ -122,7 +123,7 @@ extension Browser {
                 fromByteCount: photos.reduce(0) { $0 + $1.bytes }, countStyle: .file)
             picker.addItem(withTitle: "\(label)    ·    \(number(photos.count)) 组    ·    \(size)")
         }
-        picker.selectItem(at: choices[0].1.isEmpty ? 3 : 0)
+        picker.selectItem(at: 0)
         view.addSubview(picker)
         let label = NSTextField(labelWithString: "目标    " + root + "/拍摄日期（如 260913）/")
         label.frame = R(x: 3, y: 26, width: 427, height: 20)
