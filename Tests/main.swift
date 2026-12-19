@@ -462,3 +462,28 @@ precondition(Lightroom.resolveCatalog(hint: mockCatalog.path, preferred: nil, ru
 let closedRecords = try LocalIndex.catalogInfo(closed!)
 precondition(closedRecords[shots[0].id]?.rating == 5 && closedRecords[shots[1].id]?.rating == 0)
 print("PASS · closed Lightroom catalog and unavailable import status")
+
+let titleWindow = NSWindow(contentRect: R(x: 50, y: 50, width: 800, height: 480),
+    styleMask: [.titled, .fullSizeContentView, .resizable, .closable, .miniaturizable],
+    backing: .buffered, defer: false)
+let titleBrowser = Browser(r)
+titleWindow.contentView = titleBrowser
+titleWindow.titlebarAppearsTransparent = true
+titleWindow.titleVisibility = .hidden
+func doubleClickTitle(_ x: CGFloat) {
+    let point = titleBrowser.convert(NSPoint(x: x, y: 37), to: nil)
+    let event = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [],
+        timestamp: 0, windowNumber: titleWindow.windowNumber, context: nil,
+        eventNumber: 1, clickCount: 2, pressure: 1)!
+    titleBrowser.mouseDown(with: event)
+}
+let originalFrame = titleWindow.frame
+doubleClickTitle(400)
+waitFor { titleWindow.frame.width > originalFrame.width }
+doubleClickTitle(400)
+waitFor { titleWindow.frame == originalFrame }
+var clickedButton = false
+titleBrowser.hit(R(x: 220, y: 13, width: 34, height: 32)) { clickedButton = true }
+doubleClickTitle(230)
+precondition(clickedButton && titleWindow.frame == originalFrame)
+print("PASS · title bar zoom, restore and toolbar button priority")

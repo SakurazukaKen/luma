@@ -458,6 +458,14 @@ final class Browser: NSView {
             needsDisplay = true
             return
         }
+        if p.y >= 0, p.y < 58, let window, !window.styleMask.contains(.fullScreen) {
+            if event.clickCount == 2 {
+                window.performZoom(self)
+            } else if event.clickCount == 1 {
+                window.performDrag(with: event)
+            }
+            return
+        }
         if media.contains(p) && !grid {
             if event.clickCount == 2 { toggleZoom() }
             pan = NSPoint(x: p.x - offset.x, y: p.y - offset.y)
