@@ -3,6 +3,15 @@ import SQLite3
 
 let base = dir(CommandLine.arguments[1])
 let root = base.appendingPathComponent("fixture")
+if CommandLine.arguments.contains("--offline") {
+    _ = NSApplication.shared
+    let pipeline = Pipeline()
+    let photo = assemble([["250412-13", "Test.JPG"]], root: root.path)
+    precondition(!fm.fileExists(atPath: root.path))
+    pipeline.update(photo, 0, 1, [], false, false, info: true)
+    waitFor { pipeline.photoInfo?[.captured] == "2025:04:13 00:05:06" }
+    exit(0)
+}
 let day = root.appendingPathComponent("260101")
 try fm.createDirectory(at: day, withIntermediateDirectories: true)
 let _ = NSApplication.shared
@@ -202,15 +211,19 @@ func waitFor(_ check: () -> Bool) {
     precondition(check())
 }
 waitFor { warmed }
-b.pipe.update([dated], 0, 1, [], false, false, info: true)
-waitFor { b.pipe.photoInfo?["拍摄时间"] == "2025:04:13 00:05:06" }
 b.pipe.update(shots, 0, 1, [], false, false, info: true)
-precondition(b.pipe.photoInfo?["拍摄时间"] == nil)
+precondition(b.pipe.photoInfo?[.captured] == nil)
 try fm.moveItem(at: root, to: base.appendingPathComponent("offline"))
+let restarted = Process()
+restarted.executableURL = file(CommandLine.arguments[0])
+restarted.arguments = [base.path, "--offline"]
+try restarted.run()
+restarted.waitUntilExit()
+precondition(restarted.terminationStatus == 0)
 let offlinePipe = Pipeline()
 offlinePipe.source = b.pipe.source
 offlinePipe.update([dated], 0, 1, [], false, false, info: true)
-waitFor { offlinePipe.photoInfo?["拍摄时间"] == "2025:04:13 00:05:06" }
+waitFor { offlinePipe.photoInfo?[.captured] == "2025:04:13 00:05:06" }
 b.pipe.preload = 8
 b.pipe.update(shots, 0, 1, [0, 1, 2], false, false)
 waitFor { shots.allSatisfy { b.pipe.get($0, .view) != nil } }
@@ -294,8 +307,8 @@ localBrowser.setFilter(.all)
 precondition(localBrowser.list.count == 4)
 localBrowser.setExcluded(day.path, false)
 localBrowser.setExcluded(root.path, true)
-precondition(localBrowser.migrationPhotos(single: false).isEmpty)
-precondition(localBrowser.migrationPhotos(single: true).count == 1)
+precondition(localBrowser.candidates(.all).photos.isEmpty)
+precondition(localBrowser.candidates(.current).photos.count == 1)
 localBrowser.setExcluded(root.path, false)
 b.switchMode(false)
 b.infoOpen = false
@@ -312,7 +325,7 @@ b.setExcluded(day.path, true)
 precondition(b.scopeRated == 0 && b.eligibleCount == 0)
 b.select(0, reset: true)
 b.rate(5)
-precondition(b.scopeRated == 0 && b.migrationPhotos(single: false).isEmpty)
+precondition(b.scopeRated == 0 && b.candidates(.all).photos.isEmpty)
 for f: Filter in [.unrated, .rated, .three, .five, .four] {
     b.setFilter(f)
     precondition(b.list.isEmpty)
@@ -340,10 +353,10 @@ checkPipe.source = series.path
 checkPipe.preload = 0
 checkPipe.update(pair, 0, 1, [], false, false, info: true)
 waitFor { checkPipe.photoInfo != nil }
-precondition(checkPipe.photoInfo?["光圈"] == "ƒ/2.8")
-precondition(checkPipe.photoInfo?["镜头"] == "Test Lens")
-precondition(checkPipe.photoInfo?["等效"] == nil)
-precondition(checkPipe.photoInfo?["快门"] == "0.4 s")
+precondition(checkPipe.photoInfo?[.aperture] == "ƒ/2.8")
+precondition(checkPipe.photoInfo?[.lens] == "Test Lens")
+precondition(checkPipe.photoInfo?[.equivalent] == nil)
+precondition(checkPipe.photoInfo?[.shutter] == "0.4 s")
 let parent = series.appendingPathComponent("260101").path
 b.setExcluded(parent, true)
 let sibling = assemble([["260101-other", "Y.JPG"]], root: series.path)
@@ -351,11 +364,11 @@ b.library = pair + sibling
 b.query = ""
 b.filter = .all
 b.rebuild()
-precondition(b.migrationPhotos(single: false).map(\.stem) == ["Y"])
+precondition(b.candidates(.all).photos.map(\.stem) == ["Y"])
 b.query = "260101/sub"
 b.rebuild()
-precondition(b.list.count == 1 && b.migrationPhotos(single: false).isEmpty)
-let chosen = b.migrationPhotos(single: true)[0]
+precondition(b.list.count == 1 && b.candidates(.all).photos.isEmpty)
+let chosen = b.candidates(.current).photos[0]
 let singleFolder = try transfer(chosen, 0, root: series.path, destination: batch)
 let unchanged = try String(contentsOf: singleFolder.appendingPathComponent("T.xmp"), encoding: .utf8)
 precondition(unchanged == xml && fm.fileExists(atPath: singleFolder.appendingPathComponent("T.JPG").path))
@@ -367,3 +380,59 @@ precondition(checkPipe.photoInfo == nil)
 checkPipe.update(pair, 0, 1, [], false, false, info: true)
 waitFor { checkPipe.photoInfo?.isEmpty == true }
 print("PASS · EXIF, offline metadata, inspector, exclusions, explicit single transfer")
+
+// Remove the source after browsing to test what the user can still see offline.
+let preloadRoot = base.appendingPathComponent("preload")
+try fm.createDirectory(at: preloadRoot, withIntermediateDirectories: true)
+let namesForPreload = (0..<10).map { "P\($0).JPG" }
+for name in namesForPreload { try jpg.write(to: preloadRoot.appendingPathComponent(name)) }
+let neighbors = assemble([[""] + namesForPreload], root: preloadRoot.path)
+let preloader = Pipeline()
+preloader.source = preloadRoot.path
+preloader.preload = 4
+preloader.update(neighbors, 5, -1, [], false, false, info: true)
+waitFor { preloader.photoInfo?[.dimensions] != nil }
+RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+preloader.update(neighbors, 5, -1, [], false, false, info: false)
+try fm.moveItem(at: preloadRoot, to: base.appendingPathComponent("preload-offline"))
+preloader.preload = 0
+for i in [1, 7, 0, 8] {
+    preloader.update(neighbors, i, 1, [], false, false, info: true)
+    waitFor { preloader.photoInfo != nil }
+    precondition((preloader.photoInfo?[.dimensions] != nil) == (i == 1 || i == 7))
+}
+print("PASS · reverse preload depth and offline boundaries")
+b.library = pair + shots
+b.query = ""
+b.setExcluded(parent, true)
+let fiveStar = b.candidates(.stars(5))
+precondition(fiveStar.skipped == 0 && fiveStar.photos.isEmpty)
+precondition(b.candidates(.all).skipped == 1)
+precondition(b.candidates(.stars(4)).photos.map(\.stem) == ["A"])
+b.setExcluded(parent, false)
+try fm.moveItem(at: base.appendingPathComponent("series-offline"), to: series)
+let rawFile = shoot.appendingPathComponent("T.ARW")
+let movedRaw = series.appendingPathComponent("T.ARW")
+try fm.moveItem(at: rawFile, to: movedRaw)
+let incomplete = Pipeline()
+incomplete.source = series.path
+incomplete.update(pair, 0, 1, [], false, false, info: true)
+waitFor { incomplete.photoInfo != nil }
+try fm.moveItem(at: movedRaw, to: rawFile)
+let restored = Pipeline()
+restored.source = series.path
+restored.update(pair, 0, 1, [], false, false, info: true)
+waitFor { restored.photoInfo != nil }
+precondition(restored.photoInfo?[.aperture] == "ƒ/2.8")
+
+// Queue a cached completion, then change the selection before the main run loop delivers it.
+let rapid = Pipeline()
+var stale = false
+rapid.changed = { [weak rapid] in if rapid?.photoInfo?[.captured] != nil { stale = true } }
+rapid.preload = 0
+rapid.update([dated], 0, 1, [], false, false, info: true)
+Thread.sleep(forTimeInterval: 0.05)
+rapid.update(shots, 0, 1, [], false, false, info: true)
+RunLoop.current.run(until: Date().addingTimeInterval(0.3))
+precondition(!stale && rapid.photoInfo?[.dimensions] != nil)
+print("PASS · cold restart, transfer scopes, RAW recovery and rapid selection")

@@ -53,28 +53,17 @@ extension Browser {
             return
         }
         guard let selected = current else { toast("当前范围没有照片"); return }
-        let rated = migrationPhotos(single: false).filter { (db.stars[$0.id] ?? 0) > 0 }
         let a = NSAlert()
-        a.messageText = "拷到 Mac 并导入 Lightroom Classic"
-        a.informativeText = "按拍摄日期归档到「年份 / 年-月-日」，例如 2026/2026-09-13。保留 NAS 原件，不覆盖本机同名文件。" + exclusionSummary
-        let v = NSView(frame: R(x: 0, y: 0, width: 404, height: 220))
+        a.messageText = "拷到 Mac"
+        a.informativeText = "按拍摄日期归档到「年份 / 年-月-日」。保留 NAS 原件，不覆盖本机同名文件。"
+        let v = ExportOptions(self, selected: selected)
+        defer { v.stopCounting() }
         let t = NSTextField(labelWithString: "拷贝范围")
-        t.frame = R(x: 0, y: 191, width: 85, height: 20)
+        t.frame = R(x: 0, y: 217, width: 85, height: 20)
         v.addSubview(t)
-        let popup = NSPopUpButton(frame: R(x: 86, y: 187, width: 300, height: 28))
-        for n in 1...5 {
-            let c = rated.filter { (db.stars[$0.id] ?? 0) >= n }.count
-            popup.addItem(withTitle: "\(n) 星及以上    ·    \(c) 组")
-        }
-        popup.addItem(withTitle: "当前照片 · " + selected.main)
         if db.stars[selected.id, default: 0] == 0 {
             a.informativeText += "\n未评分的当前照片仅拷贝到 Mac，保留原有 XMP，不自动导入 LrC。"
         }
-        v.addSubview(popup)
-        let skip = NSButton(checkboxWithTitle: "批量时跳过已按相同星级拷贝的照片", target: nil, action: nil)
-        skip.state = .on
-        skip.frame = R(x: 0, y: 154, width: 385, height: 24)
-        v.addSubview(skip)
         let catalog = Lightroom.active
         let sync = NSButton(checkboxWithTitle: "拷贝后自动导入 LrC 并同步星级", target: nil, action: nil)
         sync.isEnabled = catalog != nil
@@ -99,13 +88,7 @@ extension Browser {
         a.addButton(withTitle: "开始拷贝")
         a.addButton(withTitle: "取消")
         guard a.runModal() == .alertFirstButtonReturn else { return }
-        let single = popup.indexOfSelectedItem == 5
-        let queue = single ? [(selected, db.stars[selected.id] ?? 0)] : rated.compactMap { s -> (Shot, Int)? in
-            let value = db.stars[s.id] ?? 0
-            return value <= popup.indexOfSelectedItem
-                || (skip.state == .on && db.onDisk(s) && (db.copies[s.id] == nil || db.copies[s.id] == value))
-                ? nil : (s, value)
-        }
+        let queue = v.queue
         if queue.isEmpty {
             alert("没有需要拷贝的照片", "请检查星级范围和跳过选项。")
             return

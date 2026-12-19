@@ -33,7 +33,7 @@ final class Browser: NSView {
     var target = importRoot(prefs.string(forKey: "target"))
     let db: Ratings
     let pipe = Pipeline()
-    var excluded = Set(prefs.stringArray(forKey: "excludedFolders") ?? [])
+    var excluded = Set(LibrarySettings().exclusions)
     var eligibleCount = 0, macEligibleCount = 0
     var library = [Shot](), list = [Shot]()
     var byDate = [String: [Shot]](), dates = [String]()

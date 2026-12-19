@@ -102,26 +102,26 @@ extension Browser {
                 photo: s, value: db.value(s), catalogDate: db.catalogStars[s.id] != nil ? s.date : nil,
                 bytes: mac.bytes[s.id] ?? 0)
         }
-        let items = migrationPhotos(single: false).map(item)
-        let choices: [(String, [BackupItem])] = [
-            ("已导入 LrC 的 0 星", items.filter { $0.value == 0 && db.catalogStars[$0.photo.id] == 0 }),
-            ("未导入 LrC 且未评分", items.filter { $0.value == 0 && $0.catalogDate == nil }),
-            ("全部未评分", items.filter { $0.value == 0 }),
-            ("当前照片", migrationPhotos(single: true).map(item)),
-            ("当前筛选的全部照片", items),
+        let choices: [(String, MigrationScope)] = [
+            ("已导入 LrC 的 0 星", .catalogZero), ("未导入 LrC 且未评分", .unmanagedZero),
+            ("全部未评分", .unrated), ("当前照片", .current), ("当前筛选的全部照片", .all),
         ]
+        let groups = choices.map { candidates($0.1) }
         let a = NSAlert()
         a.messageText = "同步到 NAS"
-        a.informativeText = "按拍摄日期分文件夹，整组复制并校验。已有文件内容相同则复用，不同则跳过整组。保留本机原片和 Lightroom 目录记录。" + exclusionSummary
-        let view = NSView(frame: R(x: 0, y: 0, width: 434, height: 119))
+        a.informativeText = "按拍摄日期分文件夹，整组复制并校验。已有文件内容相同则复用，不同则跳过整组。保留本机原片和 Lightroom 目录记录。"
+        let view = NSView(frame: R(x: 0, y: 0, width: 550, height: 119))
         let title = NSTextField(labelWithString: "同步范围")
         title.frame = R(x: 0, y: 91, width: 90, height: 22)
         view.addSubview(title)
-        let picker = NSPopUpButton(frame: R(x: 0, y: 57, width: 432, height: 30))
-        for (label, photos) in choices {
+        let picker = NSPopUpButton(frame: R(x: 0, y: 57, width: 548, height: 30))
+        for (index, choice) in choices.enumerated() {
+            let label = choice.0
+            let group = groups[index]
+            let photos = group.photos.map(item)
             let size = ByteCountFormatter.string(
                 fromByteCount: photos.reduce(0) { $0 + $1.bytes }, countStyle: .file)
-            picker.addItem(withTitle: "\(label)    ·    \(number(photos.count)) 组    ·    \(size)")
+            picker.addItem(withTitle: "\(label)    ·    \(number(photos.count)) 组    ·    \(size)   \(group.summary)")
         }
         picker.selectItem(at: 0)
         view.addSubview(picker)
@@ -139,15 +139,15 @@ extension Browser {
         a.addButton(withTitle: "开始同步")
         a.addButton(withTitle: "取消")
         guard a.runModal() == .alertFirstButtonReturn else { return }
-        let queue = choices[picker.indexOfSelectedItem].1
+        let queue = groups[picker.indexOfSelectedItem].photos.map(item)
         guard !queue.isEmpty else {
             toast("这个范围内没有照片")
             return
         }
-        startBackup(queue, scope: picker.indexOfSelectedItem)
+        startBackup(queue, scope: choices[picker.indexOfSelectedItem].1)
     }
 
-    func startBackup(_ queue: [BackupItem], scope: Int) {
+    func startBackup(_ queue: [BackupItem], scope: MigrationScope) {
         let path = root
         let catalog = mac.catalog
         let flag = StopFlag()
@@ -184,7 +184,7 @@ extension Browser {
                     var result = ""
                     var dest = ""
                     do {
-                        if scope <= 2 {
+                        if scope.requiresZero {
                             if catalog != nil && Date().timeIntervalSince(checked) > 20 {
                                 guard let catalog, Lightroom.active?.path == catalog.path else {
                                     throw fault("当前 LrC 目录已切换或不可用，请刷新本机图库。")
@@ -193,8 +193,8 @@ extension Browser {
                                 checked = Date()
                             }
                             let latest = DispatchQueue.main.sync { self.db.value(s) }
-                            if latest > 0 || (ratings[s.id] ?? 0) > 0 || (scope == 0 && ratings[s.id] != 0)
-                                || (scope == 1 && ratings[s.id] != nil)
+                            if latest > 0 || (ratings[s.id] ?? 0) > 0 || (scope == .catalogZero && ratings[s.id] != 0)
+                                || (scope == .unmanagedZero && ratings[s.id] != nil)
                             {
                                 throw ImportConflict(message: "星级或入库状态已变更，已跳过")
                             }

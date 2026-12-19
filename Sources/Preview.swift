@@ -121,6 +121,7 @@ final class Pipeline {
     private var demand = [Request]()
     private var generation = 0
     private let metadata = InfoLoader()
+    var infoUnavailable: Bool { metadata.unavailable }
     var photoInfo: PhotoInfo? { metadata.fields }
     var source = ""
     private var epoch: String {

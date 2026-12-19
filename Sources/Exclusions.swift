@@ -29,20 +29,19 @@ extension Browser {
 
     func setExcluded(_ path: String, _ enabled: Bool) {
         let folder = dir(path).standardizedFileURL.path
-        if enabled { excluded.insert(folder) } else { excluded.remove(folder) }
-        prefs.set(excluded.sorted(), forKey: "excludedFolders")
+        var settings = LibrarySettings()
+        var paths = excluded
+        if enabled { paths.insert(folder) } else { paths.remove(folder) }
+        settings.exclusions = paths.sorted()
+        settings.saveExclusions()
+        applyExclusions(paths)
+    }
+
+    func applyExclusions(_ paths: Set<String>) {
+        guard paths != excluded else { return }
+        excluded = paths
         recount()
         rebuild(current?.id, at: index)
-    }
-
-    func migrationPhotos(single: Bool) -> [Shot] {
-        if single { return current.map { [$0] } ?? [] }
-        return list.filter { exclusion($0.folder) == nil }
-    }
-
-    var exclusionSummary: String {
-        let skipped = Set(list.lazy.filter { self.exclusion($0.folder) != nil }.map(\.id))
-        return skipped.isEmpty ? "" : "\n批量迁移已跳过 \(skipped.count) 组排除目录中的照片。"
     }
 
     func recount() {

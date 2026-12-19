@@ -26,8 +26,12 @@ struct LibrarySettings {
         return parts.url
     }
 
-    func save(_ store: UserDefaults = prefs) {
+    func saveExclusions(_ store: UserDefaults = prefs) {
         store.set(exclusions, forKey: "excludedFolders")
+    }
+
+    func save(_ store: UserDefaults = prefs) {
+        saveExclusions(store)
         store.set(source, forKey: "root")
         store.set(destination, forKey: "target")
         store.set(folders, forKey: "extraRoots")
@@ -199,11 +203,7 @@ extension Browser {
     func applySettings() {
         let settings = LibrarySettings()
         target = dir(settings.destination)
-        if excluded != Set(settings.exclusions) {
-            excluded = Set(settings.exclusions)
-            recount()
-            rebuild(current?.id, at: index)
-        }
+        applyExclusions(Set(settings.exclusions))
         if root != settings.source {
             scanning?.stop()
             scanning = nil

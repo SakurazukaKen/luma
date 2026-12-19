@@ -125,7 +125,7 @@ extension Browser {
         let x = sidebar
         let railHeight: CGFloat = strip && !grid ? 104 : 0
         let bottom = h - 32 - railHeight - 56
-        media = R(x: x, y: 58, width: width - (showInfo && current != nil ? 280 : 0), height: bottom - 58)
+        media = R(x: x, y: 58, width: width - (showInfo && current != nil ? Self.inspectorWidth : 0), height: bottom - 58)
         rail = R(x: x, y: bottom + 56, width: width, height: railHeight)
         var visible = [Int]()
         if !list.isEmpty {

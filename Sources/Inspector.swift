@@ -1,6 +1,8 @@
 import AppKit
 
 extension Browser {
+    static let inspectorWidth: CGFloat = 280
+
     func toggleInfo() {
         guard !grid else { return }
         stopSlide()
@@ -10,7 +12,7 @@ extension Browser {
     }
 
     var inspector: R {
-        R(x: media.maxX, y: media.minY, width: 280, height: media.height)
+        R(x: media.maxX, y: media.minY, width: Self.inspectorWidth, height: media.height)
     }
 
     func drawInspector(_ shot: Shot) {
@@ -19,7 +21,7 @@ extension Browser {
         let w = area.width - 32
         let fields = pipe.photoInfo
         let missing = fields == nil ? "…" : "—"
-        func value(_ key: String) -> String { fields?[key] ?? missing }
+        func value(_ key: PhotoField) -> String { fields?[key] ?? missing }
         var y = area.minY + 12 - infoScroll
         func row(_ height: CGFloat) -> R {
             defer { y += height }
@@ -41,10 +43,10 @@ extension Browser {
                 options: .usesLineFragmentOrigin, attributes: attrs).height
             string.draw(in: row(ceil(height) + 4), withAttributes: attrs)
         }
-        func field(_ title: String, _ text: String? = nil) {
+        func field(_ title: String, _ key: PhotoField, _ suffix: String = "") {
             let r = row(23)
             label(title, r, 12, sub)
-            label(text ?? value(title), r, 13, ink, .medium, .right, mono: true)
+            label(value(key) + suffix, r, 13, ink, .medium, .right, mono: true)
         }
         box(area, panelColor)
         box(R(x: area.minX, y: area.minY, width: 1, height: area.height), line)
@@ -57,23 +59,29 @@ extension Browser {
             }
             y += 6
             wrapped(shot.main, size: 14)
-            label(value("尺寸") + "   ·   " + value("大小"), row(20), 12, sub)
+            label(value(.dimensions) + "   ·   " + value(.size), row(20), 12, sub)
             if fields?.isEmpty == true {
-                label(onMac || !online ? "离线，暂无拍摄信息" : "无法读取拍摄信息", row(24), 12, gold)
+                label(pipe.infoUnavailable ? "离线，暂无拍摄信息" : "无法读取拍摄信息", row(24), 12, gold)
             }
             section("拍摄参数")
-            let equivalent = fields?["等效"].map { "（等效 " + $0 + "）" } ?? ""
-            field("焦距", value("焦距") + equivalent)
-            for name in ["光圈", "快门", "ISO", "曝光补偿"] { field(name) }
+            let equivalent = fields?[.equivalent].map { "（等效 " + $0 + "）" } ?? ""
+            field("焦距", .focalLength, equivalent)
+            field("光圈", .aperture)
+            field("快门", .shutter)
+            field("ISO", .iso)
+            field("曝光补偿", .compensation)
             section("拍摄设备")
-            wrapped("机型    " + value("机型"), size: 13)
-            wrapped("镜头    " + value("镜头"), color: sub)
-            field("拍摄时间")
+            wrapped("机型    " + value(.camera), size: 13)
+            wrapped("镜头    " + value(.lens), color: sub)
+            field("拍摄时间", .captured)
             button(row(30), moreInfo ? "chevron.down" : "chevron.right", "更多拍摄信息") {
                 [unowned self] in moreInfo.toggle()
             }
             if moreInfo {
-                for name in ["曝光模式", "测光模式", "白平衡", "闪光灯"] { field(name) }
+                field("曝光模式", .program)
+                field("测光模式", .metering)
+                field("白平衡", .whiteBalance)
+                field("闪光灯", .flash)
             }
             section("文件位置")
             for name in shot.files where !["acr", "xmp"].contains(ext(name)) {
