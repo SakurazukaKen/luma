@@ -25,7 +25,7 @@ local function runJob(cat, file)
     local entries = {}
     for line in body:gmatch("[^\n]+") do
         if line ~= target then
-            local rating, path, pair = line:match("^([1-5])\t(/[^\t]+)\t([^\t]*)$")
+            local rating, path, pair = line:match("^([0-5])\t(/[^\t]+)\t([^\t]*)$")
             assert(path and path:match("/%d%d%d%d/%d%d%d%d%-%d%d%-%d%d/[^/]+$"), "无效导入路径")
             entries[#entries+1] = {rating=tonumber(rating),path=path,pair=pair}
         end
@@ -55,7 +55,8 @@ local function runJob(cat, file)
         local ratings=cat:withWriteAccessDo("Luma · 同步星级",function()
             for i=first,last do
                 local e=entries[i]
-                if not e.err and e.photo then
+                -- Zero means import only. Preserve any rating from XMP or an existing catalog entry.
+                if not e.err and e.photo and e.rating > 0 then
                     local ok,msg=Tasks.pcall(function()
                         if e.photo:getRawMetadata("rating")~=e.rating then
                             e.photo:setRawMetadata("rating",e.rating)
@@ -71,7 +72,7 @@ local function runJob(cat, file)
             if not e.err then
                 local ok,msg=Tasks.pcall(function()
                     local photo=assert(cat:findPhotoByPath(e.path),"导入后未找到照片")
-                    assert(photo:getRawMetadata("rating")==e.rating,"星级未同步")
+                    if e.rating > 0 then assert(photo:getRawMetadata("rating")==e.rating,"星级未同步") end
                     if e.pair~="" then assert(not cat:findPhotoByPath(e.pair),"JPEG 已单独列出") end
                 end)
                 if not ok then e.err=clean(msg) end

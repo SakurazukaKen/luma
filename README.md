@@ -30,7 +30,7 @@
 点「拷到 Mac…」时，默认勾选「拷贝后自动导入 LrC 并同步星级」。勾选框下方显示目标目录。保留勾选，复制并校验成功的照片会在原位置添加到该目录。取消勾选可仅复制文件。Luma 会记住这个选择。
 
 - **成组显示**。插件只提交每组主文件。ARW 或 RAF 与同名 JPG 一起存放，保持 LrC 的「将 RAW 旁边的 JPEG 视为单独照片」关闭。已单独导入的 JPG 不会自动移除或合并。
-- **星级**。插件通过 [Lightroom SDK](https://lrc.mcor.dev/modules/LrPhoto.html) 写入并核对目录星级，单独的 JPG、DNG 也支持。已存在的同路径主文件会复用。专有 RAW 还会在本机生成或合并 XMP，保留其余字段，ACR 随组复制。另见 [Adobe 元数据说明](https://helpx.adobe.com/lightroom-classic/desktop/organize-photos-in-lightroom-classic/advanced-metadata-actions.html)。
+- **星级**。插件通过 [Lightroom SDK](https://lrc.mcor.dev/modules/LrPhoto.html) 写入并核对目录星级，单独的 JPG、DNG 也支持。已存在的同路径主文件会复用。已评分的专有 RAW 还会在本机生成或合并 XMP，保留其余字段，ACR 随组复制。另见 [Adobe 元数据说明](https://helpx.adobe.com/lightroom-classic/desktop/organize-photos-in-lightroom-classic/advanced-metadata-actions.html)。
 - **目录选择**。拷贝开始时锁定目标目录。如果 LrC 未运行，Luma 会尝试打开最近使用的目录。若中途切换了目录，任务会等待原目标重新打开。主菜单「图库 → LrC 导入状态」可查看排队情况和最近一次结果。任务与结果存放在 ~/Library/Application Support/Luma/Bridge/。拷贝记录另存于 ~/Library/Application Support/Luma/TransferLogs/。
 - **插件**。本机已安装 LumaBridge.lrplugin，LrC 启动时加载。在另一台 Mac 上，先执行源码目录中的 ./install-plugin.sh，再重新打开 LrC。可在 LrC 的增效工具管理器中检查「Luma · 选片导入」是否启用。
 - 优先采用照片的 EXIF 原始拍摄日期，缺失时使用来源路径中的明确日期。日期无法确定时跳过该组，原因写入记录。同名文件内容相同则复用，内容不同则整组跳过，保留本机已有照片及 XMP。
@@ -77,4 +77,4 @@ Mac 应用使用 Swift 和系统框架。Lightroom 插件位于 Lightroom/LumaBr
 
 在照片信息栏点「排除此文件夹」、右键左侧日期或进入「设置 → 排除文件夹」管理目录。规则按完整路径覆盖子目录和新增照片。日期旁的减号表示其中有已排除的照片。取消排除时注意显示的路径，取消父目录规则会影响其下所有子目录。
 
-已排除的照片仍可按日期浏览、搜索和打分。评分筛选和双向批量迁移会跳过这些照片。需要单独迁移时，在「拷到 Mac」或「同步到 NAS」中明确选择「当前照片」，整组处理且保留排除规则。未评分的单张拷到 Mac 时保留已有 XMP，不自动导入 Lightroom Classic。
+已排除的照片仍可按日期浏览、搜索和打分。评分筛选和双向批量迁移会跳过这些照片。需要单独迁移时，在「拷到 Mac」或「同步到 NAS」中明确选择「当前照片」，整组处理且保留排除规则。未评分的单张也遵循自动导入选项。启用后插件会导入主文件，保留已有 XMP 和 Lightroom 星级。

@@ -36,7 +36,8 @@ struct Lightroom {
         var body = catalog.path + "\n"
         let invalid = CharacterSet(charactersIn: "\t\n\r")
         for item in items {
-            guard (1...5).contains(item.rating),
+            guard (0...5).contains(item.rating) else { throw fault("导入星级必须为 0–5") }
+            guard
                 [catalog.path, item.path, item.pair].allSatisfy({ $0.rangeOfCharacter(from: invalid) == nil })
             else {
                 throw fault("文件路径包含无法传递的字符")
@@ -52,7 +53,7 @@ struct Lightroom {
         }
         let rows = result.split(separator: "\n")
         let ok = rows.filter { $0.hasPrefix("OK\t") }.count
-        if ok == expected && ok == rows.count { return "LrC 已确认 \(ok) 组照片和星级。" }
+        if ok == expected && ok == rows.count { return "LrC 已确认 \(ok) 组照片，已核对指定的星级。" }
         let problem = rows.first { !$0.hasPrefix("OK\t") }?.split(separator: "\t").dropFirst().first
         return "LrC 已确认 \(ok) / \(expected) 组。" + (problem.map(String.init) ?? "请查看导入记录。")
     }

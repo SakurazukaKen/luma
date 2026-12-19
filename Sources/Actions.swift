@@ -62,7 +62,7 @@ extension Browser {
         t.frame = R(x: 0, y: 217, width: 85, height: 20)
         v.addSubview(t)
         if db.stars[selected.id, default: 0] == 0 {
-            a.informativeText += "\n未评分的当前照片仅拷贝到 Mac，保留原有 XMP，不自动导入 LrC。"
+            a.informativeText += "\n未评分照片可自动导入，保留原有 XMP 和 LrC 星级。"
         }
         let catalog = Lightroom.active
         let sync = NSButton(checkboxWithTitle: "拷贝后自动导入 LrC 并同步星级", target: nil, action: nil)
@@ -94,7 +94,7 @@ extension Browser {
             return
         }
         if sync.isEnabled { prefs.set(sync.state != .on, forKey: "noLR") }
-        let useLR = sync.state == .on && queue[0].1 > 0
+        let useLR = sync.state == .on
         if useLR && queue.contains(where: { $0.0.paired }) && Lightroom.separateJPG {
             alert("请先关闭独立 JPEG 导入", "在 Lightroom Classic 偏好设置的「常规」里，关闭将 RAW 旁的 JPEG 视为单独照片，再重新拷贝。")
             return
