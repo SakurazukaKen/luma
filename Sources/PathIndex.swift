@@ -96,7 +96,7 @@ final class PathIndex {
 
     func record(_ move: PathMove) throws {
         let before = move.reversing ? move.publishedMembers : move.originals
-        let after = move.reversing ? move.originals : move.publishedMembers
+        let after = move.reversing ? move.atOrigin : move.publishedMembers
         let old = move.reversing ? move.output : move.shot
         var new = move.reversing ? move.shot : move.output
         if !new.isVideo {

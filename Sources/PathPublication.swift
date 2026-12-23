@@ -101,7 +101,8 @@ extension PathMove {
         }
         guard originals.count == shot.files.count else { throw fault("缺少原件核验记录") }
         try checkMembers(in: dir(shot.folder), stem: shot.stem, expected: shot.files, source: true)
-        for member in originals { try member.verify(at: member.original) }
+        guard atOrigin.count == originals.count else { throw fault("原件恢复不完整") }
+        for member in atOrigin { try member.verify(at: member.original) }
         for url in targets {
             let pinned = try PinnedFile(url, allowVideo: shot.isVideo)
             var info = stat()
@@ -110,10 +111,10 @@ extension PathMove {
             }
         }
         if copying {
-            guard let reversed, reversed.members == copies, reversed.retained == originals,
+            guard let reversed, reversed.members == (network?.members ?? copies), reversed.retained == atOrigin,
                   try JSONDecoder().decode(BinEntry.self, from: Data(contentsOf: reversed.manifest(BinEntry.directory))) == reversed
             else { throw fault("撤销回收记录已变化") }
-            for member in copies { try member.verify(at: member.location(reversed.id)) }
+            for member in reversed.members { try member.verify(at: member.location(reversed.id)) }
         }
         if pending != nil { try removeMarker(targetMarker) }
         return true
@@ -129,8 +130,8 @@ extension PathMove {
         let existing = try TransferReceipt.read(from)
         let other = try TransferReceipt.read(to)
         if let reservation, fm.fileExists(atPath: reservation.target.path) {
-            guard existing?.attempt == token, existing?.complete == false, existing?.files == shot.files,
-                  other?.attempt == token, other?.complete == false, other?.files == targets.map(\.lastPathComponent)
+            guard existing?.attempt == token, existing?.complete == false, existing?.files == (reversing ? targets.map(\.lastPathComponent) : shot.files),
+                  other?.attempt == token, other?.complete == false, other?.files == (reversing ? shot.files : targets.map(\.lastPathComponent))
             else { throw fault("中断写入的回执已变化") }
         }
         guard other == nil || other?.attempt == token else { throw fault("目标已有其他传输记录") }
@@ -195,40 +196,53 @@ extension PathMove {
               try FileStamp.read(marker) == stamp, unlink(marker.path) == 0 else { throw fault("无法更新整理回执") }
     }
 
+    mutating func copy(_ member: BinMember, to url: URL, record: URL, flag: StopFlag) throws -> BinMember {
+        try PinnedFile(member.original, allowVideo: shot.isVideo).check(member.stamp)
+        var stamp: FileStamp?
+        let pinned = try PinnedFile(url, allowVideo: shot.isVideo)
+        let digest: Data
+        if let reservation, fm.fileExists(atPath: url.path) {
+            stamp = try reservation.resume(pinned, from: member, flag: flag)
+            digest = member.digest
+        } else {
+            digest = try streamHash(member.original, to: url, pinned: pinned, reserved: { held in
+                reservation = CopyReservation(url, held)
+                try save(record)
+            }, created: { stamp = $0 }, traffic: { _, _ in
+                #if LUMA_TESTING
+                if CommandLine.arguments.dropFirst().first == "--path-prefix-interruption" { _exit(91) }
+                #endif
+                try flag.checkpoint()
+            })
+        }
+        guard let stamp, digest == member.digest else { throw fault("复制时源文件已变化") }
+        #if LUMA_TESTING
+        if CommandLine.arguments.dropFirst().first == "--path-copy-interruption" { _exit(91) }
+        #endif
+        reservation = nil
+        return BinMember(original: url, stamp: stamp, digest: digest)
+    }
+
     mutating func writeCopies(_ record: URL, flag: StopFlag) throws {
-        for i in copies.count..<originals.count {
-            let member = originals[i]
-            try PinnedFile(member.original, allowVideo: shot.isVideo).check(member.stamp)
-            let url = targets[i]
-            var stamp: FileStamp?
-            let pinned = try PinnedFile(url, allowVideo: shot.isVideo)
-            let digest: Data
-            if let reservation, fm.fileExists(atPath: url.path) {
-                stamp = try reservation.resume(pinned, from: member, flag: flag)
-                digest = member.digest
-            } else {
-                digest = try streamHash(member.original, to: url, pinned: pinned, reserved: { held in
-                    reservation = CopyReservation(url, held)
-                    try save(record)
-                }, created: { stamp = $0 }, traffic: { _, _ in
-                    #if LUMA_TESTING
-                    if CommandLine.arguments.dropFirst().first == "--path-prefix-interruption" { _exit(91) }
-                    #endif
-                    try flag.checkpoint()
-                })
-            }
-            guard let stamp, digest == member.digest else { throw fault("复制时源文件已变化") }
-            #if LUMA_TESTING
-            if CommandLine.arguments.dropFirst().first == "--path-copy-interruption" { _exit(91) }
-            #endif
-            reservation = nil
-            copies.append(BinMember(original: url, stamp: stamp, digest: digest))
+        let leaving = reversing ? copies : originals
+        let arriving = reversing ? originals.map(\.original) : targets
+        let written = reversing ? restored?.count ?? 0 : copies.count
+        guard leaving.count == arriving.count, written <= arriving.count else { throw fault("整理清单不完整") }
+        for i in written..<leaving.count {
+            let copied = try copy(leaving[i], to: arriving[i], record: record, flag: flag)
+            if reversing { restored?.append(copied) }
+            else { copies.append(copied) }
             try save(record)
         }
+        if network != nil { try stageRecycle(leaving, record: record, flag: flag) }
     }
 
     mutating func readback(_ record: URL, batch: UUID, flag: StopFlag, recheck: () throws -> Void) throws {
         guard copies.count == originals.count else { throw fault("缺少整组回读证据") }
+        if let network {
+            try publishNetwork(network, record: record, batch: batch, flag: flag, recheck: recheck)
+            return
+        }
         if reversed == nil {
             try checkMembers(in: destination, stem: input.destinationStem, expected: targets.map(\.lastPathComponent))
             for member in copies {

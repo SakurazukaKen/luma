@@ -130,7 +130,7 @@ struct BinEntry: Codable, Equatable {
         guard !members.isEmpty, Set(members.map { $0.original.path }).count == members.count,
               members.allSatisfy({ !isRecyclePath($0.original.path) && $0.digest.count == 32 }) else { throw fault("回收记录异常") }
     }
-    private func checkRecord(in directory: URL) throws {
+    func requireManifest(in directory: URL) throws {
         try validate()
         let url = manifest(directory)
         _ = try FileStamp.read(url)
@@ -177,7 +177,7 @@ struct BinEntry: Codable, Equatable {
 
     func restore(in directory: URL = directory) throws {
         try requireLiveLibrary()
-        try checkRecord(in: directory)
+        try requireManifest(in: directory)
         var pending = [BinMember]()
         for member in members {
             let src = member.location(id)
@@ -192,6 +192,11 @@ struct BinEntry: Codable, Equatable {
             try PinnedFile(member.location(id), allowVideo: true).move(member.stamp, to: PinnedFile(member.original, allowVideo: true))
         }
         for member in members { try member.verify(at: member.original) }
+        try finishRestore(in: directory)
+    }
+
+    func finishRestore(in directory: URL) throws {
+        try requireManifest(in: directory)
         // A terminal receipt prevents an offline pre-restore manifest from winning later.
         let restored = directory.appendingPathComponent("Restored")
         try fm.createDirectory(at: restored, withIntermediateDirectories: true)
@@ -201,7 +206,7 @@ struct BinEntry: Codable, Equatable {
 
     func purge(allowLastCopy: Bool, in directory: URL = directory, clock: () -> Date = Date.init) throws {
         try requireLiveLibrary()
-        try checkRecord(in: directory)
+        try requireManifest(in: directory)
         guard eligible(at: clock()), !retained.isEmpty || allowLastCopy else { throw fault("保留期未满或未确认最后一份副本") }
         let deleted = directory.appendingPathComponent("Deleted")
         let journal = directory.appendingPathComponent(id.uuidString + ".purge")
@@ -239,7 +244,7 @@ struct BinEntry: Codable, Equatable {
         if next < members.count {
             for member in retained { try member.verify(at: member.original) }
         }
-        try checkRecord(in: directory)
+        try requireManifest(in: directory)
         try fm.createDirectory(at: deleted, withIntermediateDirectories: true)
         // Only this confirmed operation can unlink. A retry may account for a
         // missing member only through the last individually journaled intent.

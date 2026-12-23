@@ -422,4 +422,26 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
           current.frameVersion == previousFrame, current.sharedRevision == nil, peer.sent.isEmpty,
           client.library.first?.id == current.id else { throw fault("路径整理后离线索引需保留原画面，待 NAS 确认新版本 · " + preview.notice) }
     print("PASS · 配对图库离线重开保留已整理路径和画面，未向 NAS 发送评分或旧路径版本")
+    guard let networkBatch = preview.history.first, let recycle = BinEntry.history().first(where: {
+        $0.pathBatch == networkBatch.id && $0.members.count == 3
+    }) else { throw fault("NAS 同卷整理应独占创建、回读并在原卷回收") }
+    for member in recycle.members { try member.verify(at: member.location(recycle.id)) }
+    for target in group.targets { guard fm.fileExists(atPath: target.path) else { throw fault("缺少归档成员") } }
+    let occupied = old.appendingPathComponent("A.xmp")
+    try Data("other edit".utf8).write(to: occupied, options: .withoutOverwriting)
+    preview.undo(networkBatch)
+    try settle(preview)
+    guard !preview.notice.isEmpty, try Data(contentsOf: occupied) == Data("other edit".utf8),
+          !fm.fileExists(atPath: original.path) else { throw fault("撤销不能覆盖已有文件") }
+    try fm.moveItem(at: occupied, to: base.appendingPathComponent("other.xmp"))
+    preview.undo(networkBatch)
+    try settle(preview)
+    guard preview.notice.isEmpty, try Data(contentsOf: original) == before,
+          try Data(contentsOf: occupied) == Data("edit".utf8),
+          !group.targets.contains(where: { fm.fileExists(atPath: $0.path) }),
+          !BinEntry.history().contains(where: { $0.id == recycle.id }),
+          BinEntry.history().contains(where: { $0.pathBatch == networkBatch.id && $0.members.count == 3 }) else {
+        throw fault("NAS 组应可恢复原位置并回收归档副本 · " + preview.notice)
+    }
+    print("PASS · NAS 同卷整组回读后回收，撤销不覆盖并恢复原路径")
 }

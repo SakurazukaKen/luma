@@ -49,7 +49,10 @@ struct PathMove: Codable {
     let versions: [BrowseVersion.Member]
     var stamps: [FileStamp] { versions.map(\.stamp) }
     private(set) var originals = [BinMember]()
-    let copying: Bool
+    var copying: Bool
+    var network: NetworkCopies?
+    var restored: [BinMember]?
+    var atOrigin: [BinMember] { restored ?? originals }
     var token = UUID()
     var previous: TransferReceipt?
     var reservation: CopyReservation?
@@ -66,7 +69,8 @@ struct PathMove: Codable {
     init?(_ item: PathSuggestion, sameVolume: (dev_t, dev_t) -> Bool) {
         guard item.safe, let input = item.group, let destination = item.destination,
               let anchor = item.anchor, item.versions.count == item.files.count else { return nil }
-        copying = !sameVolume(item.versions[0].stamp.device, anchor.device)
+        copying = item.network || !sameVolume(item.versions[0].stamp.device, anchor.device)
+        if item.network { network = NetworkCopies() }
         self.input = input
         self.destination = destination
         self.anchor = anchor
@@ -85,6 +89,10 @@ struct PathMove: Codable {
               targets.allSatisfy({ shot.validTransferMember($0.lastPathComponent, stem: input.destinationStem) }),
               Set(targets).count == shot.files.count, !targets.contains(where: { $0.deletingLastPathComponent().path == shot.folder })
         else { throw fault("整理清单无效") }
+        if network == nil && retired == nil && BrowseDirectory.smbVolume(shot.folder) {
+            copying = true
+            network = NetworkCopies()
+        }
         guard originals.isEmpty else { return }
         guard stamps.allSatisfy({ $0.device == stamps[0].device }) else { throw fault("来源分属不同卷") }
         try checkMembers(in: dir(shot.folder), stem: shot.stem, expected: shot.files, source: true)
@@ -129,7 +137,10 @@ struct PathMove: Codable {
         for member in originals {
             var info = stat()
             guard lstat(member.original.path, &info) != 0, errno == ENOENT else { throw fault("原位置已占用") }
-            if let retired { try member.verify(at: member.location(retired.id)) }
+        }
+        if let retired {
+            guard retired.members.count == originals.count else { throw fault("原卷回收记录不完整") }
+            for member in retired.members { try member.verify(at: member.location(retired.id)) }
         }
     }
 
@@ -233,7 +244,13 @@ struct PathBatch: Codable, Identifiable {
                     try index.check(moves[i], in: catalog, undo: reverse)
                     let initial = reverse ? !moves[i].reversing : moves[i].originals.isEmpty
                     if reverse {
-                        if initial { try moves[i].checkUndo() }
+                        if initial {
+                            try moves[i].checkUndo()
+                            if moves[i].network != nil {
+                                moves[i].network = PathMove.NetworkCopies()
+                                moves[i].restored = []
+                            }
+                        }
                         else if try moves[i].finishRestoredUndo() {
                             try index.check(moves[i], in: catalog, undo: true)
                             try index.record(moves[i])
@@ -248,7 +265,9 @@ struct PathBatch: Codable, Identifiable {
                     if initial { try index.identify(moves[i], flag: flag) }
                     try moves[i].save(record)
                     try moves[i].begin()
-                    if moves[i].copying && !reverse { try moves[i].writeCopies(record, flag: flag) }
+                    if moves[i].copying && (!reverse || moves[i].network != nil) {
+                        try moves[i].writeCopies(record, flag: flag)
+                    }
                     ready.append(i)
                 } catch {
                     moves[i].failed(error, undo: undo)
