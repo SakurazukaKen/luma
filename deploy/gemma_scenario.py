@@ -121,11 +121,29 @@ async def search(**params):
     return json.loads((await retrieval.search(req)).body)
 
 
+# Archive sentinels: manual edits and unrelated analysis share the database.
+originals = {p: p.read_bytes() for p in root.glob("*.png")}
+rating = dict(id=str(uuid4()).upper(), field="rating", photo=lease["frame"], base=[], source="Mac", initial=False,
+              before=dict(choices={}), after=dict(choices={"Mac": 4}))
+assert call("mac", "ratings.sync", edits=[rating])["receipts"][0]["status"] == "accepted"
+person = dict(id=str(uuid4()).upper(), version=str(uuid4()).upper(),
+              profile=dict(cn="Example", aliases="", homepage="", notes="Manual"))
+assert call("mac", "people.sync", edits=[person])["receipts"] == ["accepted"]
+manual = call("mac", "people.sync")
+stars = call("mac", "ratings.sync")["events"]
+with database() as db:
+    db.execute("ALTER TABLE luma_ai.jobs ADD COLUMN IF NOT EXISTS faces bytea")
+    db.execute("ALTER TABLE luma_ai.jobs ADD COLUMN IF NOT EXISTS pose bytea")
+    db.execute("INSERT INTO luma_ai.jobs(profile,frame,faces,pose) VALUES (%s,%s,%s,NULL),(%s,%s,NULL,%s)",
+               (jobs.FACE_PROFILE, lease["frame"], b'{"detections":[]}', jobs.POSE_V4, lease["frame"], b'{"bodies":[]}'))
+
 # Simulate restoring a mixed pre-upgrade snapshot. Both copies used to be
 # covered by Large, only a has a current Gemma result.
 for restore in range(2):
     with database() as db:
         db.execute("""
+            CREATE TABLE luma_ai.inputs (LIKE luma_ai.inputs_eg2_f9972ac2_560 INCLUDING ALL);
+            CREATE TABLE luma_ai.delta (location text PRIMARY KEY, seq bigserial);
             CREATE TABLE luma_ai.inputs_787800c8 (LIKE luma_ai.inputs_eg2_f9972ac2_560 INCLUDING ALL);
             CREATE TABLE luma_ai.delta_787800c8 (location text PRIMARY KEY, seq bigserial);
             INSERT INTO luma_ai.inputs_787800c8 SELECT * FROM luma_ai.inputs_eg2_f9972ac2_560;
@@ -135,6 +153,16 @@ for restore in range(2):
                    (LARGE, groups["b"]["files"][0]["sha256"], FIRST + bytes(1024), LARGE))
     for _ in range(2):
         assert cli("init-gemma", "--experimental") == dict(state="unchanged")
+        with database() as db:
+            for name in ("inputs", "delta", "inputs_787800c8", "delta_787800c8"):
+                assert db.execute("SELECT to_regclass(%s)", ("luma_ai." + name,)).fetchone() == (None,)
+            assert db.execute("SELECT count(*) FROM luma_ai.jobs WHERE profile=%s", (LARGE,)).fetchone() == (0,)
+            assert dict(db.execute("SELECT profile,coalesce(faces,pose) FROM luma_ai.jobs WHERE profile IN (%s,%s)",
+                                   (jobs.FACE_PROFILE, jobs.POSE_V4))) == {
+                jobs.FACE_PROFILE: b'{"detections":[]}', jobs.POSE_V4: b'{"bodies":[]}'}
+        assert call("mac", "people.sync") == manual
+        assert call("mac", "ratings.sync")["events"] == stars
+        assert all(p.read_bytes() == data for p, data in originals.items())
         assert call("worker", "jobs.claim", profile=LARGE, backend="cuda")["state"] == "incompatible"
         assert call("worker", "jobs.submit", profile=LARGE, lease=lease["lease"],
                     vector=b64(FIRST + bytes(1024)))["state"] == "stale"
