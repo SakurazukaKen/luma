@@ -22,8 +22,8 @@ struct FaceExchange: Codable {
     }
     var pending = [Edit]()
 
-    mutating func enqueue(_ edit: PeopleChange, target: String) throws {
-        let fields: [String: Any]
+    mutating func enqueue(_ edit: PeopleChange, target: String, replacement: String?) throws {
+        var fields: [String: Any]
         // Only send confirmed NAS identities. Purely local choices migrate
         // with the corresponding detections once their frame is verified.
         func known(_ group: String) -> Bool {
@@ -36,10 +36,18 @@ struct FaceExchange: Codable {
         case let .cover(group, member):
             guard known(group), let face = members[member] else { return }
             fields = ["action":"cover", "group":group, "member":face]
-        case let .split(group, selected):
+        case let .split(group, selected, destination):
             let ids = selected.compactMap { members[$0] }
             guard known(group), !ids.isEmpty else { return }
-            fields = ["action":"split", "group":group, "members":ids]
+            switch destination {
+            case .existing(let destination):
+                guard known(destination) else { return }
+                fields = ["action":"move", "group":group, "members":ids, "target":destination]
+            case .new(let name):
+                fields = ["action":"split", "group":group, "members":ids, "newGroup":target]
+                if !name.isEmpty { fields["name"] = name }
+            }
+            if let replacement { fields["replacement"] = members[replacement] }
         case let .deny(groups):
             guard groups.count == 2, groups.allSatisfy(known) else { return }
             fields = ["action":"deny", "groups":groups]
