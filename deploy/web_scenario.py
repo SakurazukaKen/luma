@@ -915,6 +915,137 @@ class Gallery(Browser):
         await self.scan()
         self.assertEqual((await (await visible([item["revision"]])).json())["items"], [])
 
+    async def test_delayed_rating(self):
+        from rating_scenario import edit
+        for name in ("five", "clear"):
+            (self.folder / (name + ".jpg")).write_text("delayed rating " + name)
+        await self.photo()
+        port, _ = await self.start_devices()
+        mac = DeviceClient.pair(self.ip, port, await self.invite(), "Offline Mac")
+
+        async def photos():
+            return {row["name"]: row for row in (await (await self.client.get("/api/photos")).json())["items"]}
+
+        # At 16:00 a Mac with a stable clock 90 seconds fast reconnects.
+        hour = 3600000
+        now = int(time.time() * 1000)
+        library = mac.call("ratings.sync")["library"]
+        for name, stars in (("five.jpg", 5), ("clear.jpg", 0)):
+            photo = (await photos())[name]["photo"]
+            early = dict(edit(photo, 3), at=now - 2*hour + 90000, offset=-90000)
+            web = dict(photo=photo, id=str(uuid.uuid4()).upper(), base=[], stars=stars,
+                       at=now - hour, offset=0, library=library, device=str(uuid.uuid4()))
+            receipt = await self.rate(web)
+            self.assertEqual(receipt.status, 200, await receipt.text())
+            for _ in range(2):
+                page = mac.call("ratings.sync", dict(library=library, edits=[early], sentAt=now + 90000))
+                self.assertEqual(page["receipts"], [dict(id=early["id"], status="accepted")])
+                self.assertEqual((await photos())[name]["rating"], dict(base=[web["id"]], stars=stars))
+                changes = [event["edit"] for event in page["events"] if event["edit"]["photo"] == photo]
+                self.assertEqual(changes[1:], [early])
+
+    @unittest.skipUnless(os.getenv("WEB_TEST_MAC"), "requires native Mac client")
+    async def test_offline_mac_replays(self):
+        for stars in (5, 0):
+            (self.folder / f"{stars}.jpg").write_text("offline Mac " + str(stars))
+        await self.photo()
+        port, _ = await self.start_devices()
+        mac = DeviceClient.pair(self.ip, port, await self.invite(), "Observer")
+        library = mac.call("ratings.sync")["library"]
+        for row in (await (await self.client.get("/api/photos")).json())["items"]:
+            source = self.folder / row["name"]
+            path = Path(os.environ["PGHOST"]) / source.stem / "ratings.sqlite"
+
+            async def native(mode):
+                await asyncio.to_thread(subprocess.run, [os.environ["WEB_TEST_MAC"], str(port), source,
+                                        path, "delayed-" + mode, source.stem],
+                                        input=await self.invite(), text=True, check=True)
+
+            await native("offline")
+            await asyncio.sleep(1.1)
+            web = dict(photo=row["photo"], id=str(uuid.uuid4()).upper(), stars=int(source.stem),
+                       base=[], library=library, device=str(uuid.uuid4()), at=int(time.time()*1000), offset=0)
+            self.assertEqual((await self.rate(web)).status, 200)
+            await native("resume")
+            result = (await (await self.client.get("/api/photos")).json())["items"]
+            item = next(x for x in result if x["photo"] == row["photo"])
+            self.assertEqual(item["rating"], dict(stars=web["stars"], base=[web["id"]]))
+
+    async def test_clock_jump_and_unrelated_edits(self):
+        from rating_scenario import edit
+        for name in ("disputed", "other"):
+            (self.folder / (name + ".jpg")).write_text("clock " + name)
+        await self.photo()
+        port, _ = await self.start_devices()
+        mac = DeviceClient.pair(self.ip, port, await self.invite(), "Offline Mac")
+        library = mac.call("ratings.sync")["library"]
+        response = await self.client.get("/api/photos")
+        self.assertEqual(response.headers.get("X-Luma-Library"), library)
+        now = int(response.headers["X-Luma-Time"])
+        first, other = (row["photo"] for row in (await response.json())["items"])
+        device = str(uuid.uuid4())
+
+        def web(photo, stars, base=()):
+            return dict(photo=photo, id=str(uuid.uuid4()).upper(), base=list(base), stars=stars,
+                        at=now - 5000, offset=0, library=library, device=device)
+
+        old, next_edit = web(first, 5), web(other, 4)
+        blocked = dict(old, library=str(uuid.uuid4()))
+        result = await (await self.rate(dict(edits=[blocked, next_edit]))).json()
+        self.assertEqual(result["receipts"][0]["error"], 409)
+        self.assertEqual(result["receipts"][1]["rating"]["stars"], 4)
+        self.assertEqual((await self.rate(old)).status, 200)
+        outlier = dict(edit(first, 2), at=now + 900000, offset=0)
+        prior = dict(edit(other, 1), at=now - 3600000, offset=0, base=[next_edit["id"]])
+        page = mac.call("ratings.sync", dict(library=library, edits=[outlier, prior], sentAt=now))
+        self.assertEqual([r["status"] for r in page["receipts"]], ["accepted", "accepted"])
+        status = {r["photo"]: r["rating"] for r in (await (await self.client.get("/api/photos")).json())["items"]}
+        self.assertEqual(status[other], dict(stars=1, base=[prior["id"]]))
+        self.assertIsNone(status[first]["stars"])
+        self.assertCountEqual(status[first]["base"], [old["id"], outlier["id"]])
+        undo = dict(photo=other, id=str(uuid.uuid4()).upper(), base=[next_edit["id"]], undoOf=next_edit["id"])
+        stale = await (await self.rate(undo)).json()
+        self.assertEqual(stale["status"], "stale")
+        self.assertEqual(stale["rating"], status[other])
+
+    async def test_mac_receives_change_notification(self):
+        (self.folder / "push.jpg").write_text("push to paired Mac")
+        item = await self.photo()
+        port, _ = await self.start_devices()
+        mac = DeviceClient.pair(self.ip, port, await self.invite(), "Watcher")
+        page = mac.call("ratings.sync")
+        request = dict(cursor=page["cursor"], library=page["library"])
+        waiting = asyncio.create_task(asyncio.to_thread(mac.call, "ratings.watch", request))
+        await asyncio.sleep(.2)
+        change = dict(photo=item["photo"], id=str(uuid.uuid4()).upper(), base=[], stars=5)
+        self.assertEqual((await self.rate(change)).status, 200)
+        self.assertEqual(await asyncio.wait_for(waiting, 4), {"changed": True})
+        self.assertEqual(mac.call("ratings.watch", request), {"changed": True})
+        delta = mac.call("ratings.sync", request)
+        self.assertEqual([e["edit"]["id"] for e in delta["events"]], [change["id"]])
+
+    async def test_manual_observation_replay(self):
+        (self.folder / "manual.jpg").write_text("manual correction")
+        item = await self.photo()
+        port, _ = await self.start_devices()
+        mac = DeviceClient.pair(self.ip, port, await self.invite(), "Manual review")
+        library = mac.call("ratings.sync")["library"]
+        url = "/api/people/" + item["revision"]
+        frame = (await (await self.client.get(url)).json())["frame"]
+        change = dict(library=library, device=str(uuid.uuid4()), at=int(time.time()*1000), offset=0,
+                      id=str(uuid.uuid4()).upper(), version=str(uuid.uuid4()).upper(),
+                      person=dict(frame=frame, role="primary", box=[0,0,1,1], model="",
+                                  look="夜景", session="", representative=False))
+        for _ in range(2):
+            response = await self.client.post(url, json=change, headers={"Origin": self.origin})
+            self.assertEqual(response.status, 200)
+        rows = [e for e in mac.call("people.sync")["events"] if e["id"] == change["id"]]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["person"]["look"], "夜景")
+        self.assertEqual(rows[0]["at"], change["at"])
+        page = await (await self.client.get(url)).json()
+        self.assertNotIn(change["device"], str(page))
+
     async def test_live_ratings(self):
         (self.folder / "春.jpg").write_bytes(b"live photo")
         item = await self.photo()

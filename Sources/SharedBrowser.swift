@@ -97,10 +97,20 @@ extension Browser {
         guard sharedCheckpoint?.ratingsReconciled == true, sharedRatingMode != .off,
               edits.contains(where: { combined.shares($0.photo) }) else { return }
         #endif
+        scheduleRatingCheck()
+    }
+
+    func scheduleRatingCheck() {
+        guard !singlePhoto, !root.isEmpty, sharedRatingMode != .off else { return }
         sharedRatingMessage = "待提交"
         guard sharedRatingMode == .automatic else { return }
         ratingWakeup?.cancel()
-        let wakeup = DispatchWorkItem { [weak self] in self?.pollProtection() }
+        let wakeup = DispatchWorkItem { [weak self] in
+            #if LUMA2
+            if self?.checkingProtection == true { self?.pendingRatingCheck = true }
+            #endif
+            self?.pollProtection()
+        }
         ratingWakeup = wakeup
         DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: wakeup)
     }

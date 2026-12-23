@@ -62,7 +62,7 @@ extension Ratings {
                 else { throw fault("请先核对共享人物、画面及版本冲突") }
                 person.pose = decision
                 saved = PeopleEdit(id: edit.id, version: UUID(), base: edit.version,
-                                   profile: nil, person: person, source: "Mac")
+                                   profile: nil, person: person, source: "Mac", at: RatingChange.now, offset: identities.clockOffset)
                 try appendPeople(saved, pending: true)
             }
             if !sharing, let tags {

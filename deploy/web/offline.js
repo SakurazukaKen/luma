@@ -1,6 +1,7 @@
 // SHELL is supplied by webapp.py from the same allowlist as the static routes.
 // Keep disposable bytes entirely separate from the durable edit queue.
-const media = /^\/api\/photos\/[1-9][0-9]*\/(thumb|preview)$/;
+const media = /^\/api\/photos\/[1-9][0-9]*\/(thumb|preview|portrait)$/;
+const annotations = /^\/api\/people\/[1-9][0-9]*$/;
 let connection;
 function database() {
   return connection ??= new Promise((resolve, reject) => {
@@ -162,6 +163,14 @@ const decode = body => JSON.parse(new TextDecoder().decode(body));
 // receipt must not rewind a photo the tablet has since seen on another tab.
 async function updatePages(edit, response, before) {
   const result = await response.json();
+  if (edit?.edits) {
+    for (const [index, change] of edit.edits.entries()) {
+      const receipt = result.receipts?.[index];
+      if (receipt?.journal) await updatePages(change, Response.json(receipt,
+        { headers: { "X-Luma-Journal": receipt.journal } }), before);
+    }
+    return;
+  }
   if (edit && (result.id !== edit.id || result.field !== edit.field ||
       !["accepted", "stale"].includes(result.status))) return;
   const journal = edit ? response.headers.get("X-Luma-Journal") : result.version.journal;
@@ -207,12 +216,37 @@ async function updatePages(edit, response, before) {
   });
 }
 
+async function updateAnnotation(path, edit, before) {
+  await transaction("readwrite", (bytes, meta, sizes) => {
+    if (generation !== before) return;
+    const total = meta.get("total"), size = sizes.get(path), read = bytes.get(path);
+    read.onsuccess = () => {
+      const entry = read.result;
+      if (!entry || !size.result) return;
+      const page = decode(entry.body);
+      if (edit.person && edit.person.frame !== page.frame) return;
+      const list = edit.person ? page.people : page.profiles;
+      const index = list.findIndex(row => row.id === edit.id);
+      if (list[index]?.version !== edit.base) return;
+      const saved = { id: edit.id, version: edit.version, source: "Web" };
+      if (edit.person) saved.person = edit.person;
+      else saved.profile = { cn: edit.profile.cn };
+      if (index < 0) list.push(saved);
+      else list[index] = saved;
+      entry.body = new TextEncoder().encode(JSON.stringify(page)).buffer;
+      meta.put(total.result + entry.body.byteLength - size.result.size, "total");
+      sizes.put({ ...size.result, size: entry.body.byteLength }, path);
+      bytes.put(entry, path);
+    };
+  });
+}
+
 async function cached(path, before) {
   if (locked) return;
   const lease = await (await caches.open(access)).match("/");
   if (!lease || !(Number(await lease.text()) > Date.now())) return;
   let entry = await transaction("readonly", bytes => bytes.get(path));
-  if (!entry && media.test(path)) {
+  if (!entry && media.test(path) && !path.endsWith("/portrait")) {
     const alternate = path.endsWith("/preview") ? path.replace(/preview$/, "thumb") : path.replace(/thumb$/, "preview");
     entry = await transaction("readonly", bytes => bytes.get(alternate));
   }
@@ -243,7 +277,7 @@ async function cached(path, before) {
 const pendingImages = new Map();
 // One grid page, plus room for the viewer and its neighbors. When storage
 // stalls, skip extra copies before cloning the body. Always process 404s.
-const slots = { thumb: 72, preview: 4 };
+const slots = { thumb: 72, preview: 4, portrait: 2 };
 async function saveImage(path, kind, network, before) {
   const state = pendingImages.get(path) ?? { pending: 0, sent: 0, latest: 0 };
   pendingImages.set(path, state);
@@ -272,8 +306,9 @@ async function serve(event, path) {
   const { request } = event;
   const before = generation;
   const root = path === "/";
-  const preview = path.startsWith("/api/photos") || path === "/api/folders";
+  const preview = path.startsWith("/api/photos") || path === "/api/folders" || annotations.test(path);
   const edit = path === "/api/ratings" ? request.clone() : null;
+  const manual = annotations.test(path) && request.method === "POST" ? request.clone() : null;
   let response, saving;
   try {
     const network = fetch(request);
@@ -292,6 +327,12 @@ async function serve(event, path) {
   }
   if ([401, 403].includes(response.status) || root && response.ok && !expiry(response)) {
     await lock();
+  } else if (response.ok && manual) {
+    try {
+      if ((await response.clone().json()).status === "accepted") {
+        await updateAnnotation(path, await manual.json(), before);
+      }
+    } catch { /* A full read can refresh the preview later. */ }
   } else if (response.ok && (edit || path === "/api/photo-states")) {
     try { await updatePages(edit && await edit.json(), response.clone(), before); }
     catch { /* The server receipt remains authoritative. */ }
@@ -300,6 +341,14 @@ async function serve(event, path) {
   } else if (!saving && response.status === 200 && request.method === "GET") {
     try {
       const entry = await snapshot(response.clone());
+      if (annotations.test(path)) {
+        // Only the verified frame and saved manual observations. Exclude
+        // session-bound handles, contact details and private profile notes.
+        const { frame, people, profiles, cos } = decode(entry.body);
+        const names = profiles.map(({ id, version, source, profile }) =>
+          ({ id, version, source, profile: { cn: profile.cn } }));
+        entry.body = new TextEncoder().encode(JSON.stringify({ frame, people, profiles: names, cos })).buffer;
+      }
       if (preview) await storePreview(path, entry, before);
       else if (root) await authorize(expiry(response), before, [[path, entry]]);
       else if (before === generation) await transaction("readwrite", bytes => bytes.put(entry, path));
@@ -330,13 +379,13 @@ self.addEventListener("fetch", event => {
         if ([401, 403].includes(response.status) || pathname === "/api/password" && response.status === 204) await lock();
         return response;
       }));
-    } else if (pathname === "/api/ratings" || pathname === "/api/photo-states") {
+    } else if (pathname === "/api/ratings" || pathname === "/api/photo-states" || annotations.test(pathname)) {
       event.respondWith(serve(event, pathname));
     }
     return;
   }
   if (pathname === "/api/photos" || !search && (
-      pathname === "/api/folders" || media.test(pathname) || pathname === "/" || SHELL.includes(pathname))) {
+      pathname === "/api/folders" || annotations.test(pathname) || media.test(pathname) || pathname === "/" || SHELL.includes(pathname))) {
     event.respondWith(serve(event, pathname + search));
   } else if (pathname.startsWith("/api/") || pathname === "/") {
     event.respondWith(fetch(request).then(async response => {

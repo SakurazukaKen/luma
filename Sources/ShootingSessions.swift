@@ -237,7 +237,7 @@ extension Ratings {
                     throw fault("人物记录已变化，本批未撤销")
                 }
                 try appendPeople(PeopleEdit(id: current.id, version: UUID(), base: version, profile: nil,
-                                            person: before.person, source: "Mac"), pending: true)
+                                            person: before.person, source: "Mac", at: RatingChange.now, offset: identities.clockOffset), pending: true)
                 changed.append(current.id)
             }
             try peopleSQL("DELETE FROM session_batch WHERE seq=(SELECT MAX(seq) FROM session_batch)")

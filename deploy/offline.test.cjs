@@ -163,6 +163,41 @@ test("reopen the gallery offline with cached previews, never full size, session 
   }
 });
 
+test("offline annotation uses only the inspected frame and expires with gallery access", async () => {
+  const app = await browser(), online = app.respond;
+  const path = "/api/people/1", portrait = "/api/photos/1/portrait";
+  app.respond = function (url) {
+    if (url === path && this.online) return Response.json({
+      frame: "A", people: [{ id: "subject", version: "observed", person: { look: "夜景" } }],
+      profiles: [{ id: "model", profile: { cn: "艺名", notes: "private" } }], cos: [],
+      comparison: { subject: "session-bound" }
+    });
+    return online.call(this, url);
+  };
+  await app.request(path);
+  await app.request(portrait);
+  app.respond = function (url) {
+    if (url === path && this.online) return Response.json({ status: "accepted" });
+    return online.call(this, url);
+  };
+  await app.request(path, { method: "POST", body: JSON.stringify({
+    id: "subject", base: "observed", version: "saved", person: { frame: "A", look: "晚装" }
+  }) });
+  app.online = false;
+  app.restart();
+  const page = await (await app.request(path)).json();
+  assert.equal(page.people[0].person.look, "晚装");
+  assert.equal(page.profiles[0].profile.cn, "艺名");
+  assert.ok(!page.profiles[0].profile.notes && !page.comparison);
+  assert.equal(await (await app.request(portrait)).text(), portrait);
+  await assert.rejects(app.request("/api/people/2"));
+  app.online = true;
+  await app.request("/logout", { method: "POST" });
+  app.online = false;
+  await assert.rejects(app.request(path));
+  await assert.rejects(app.request(portrait));
+});
+
 test("session denial, login page, expiry and logout lock access even after worker restart", async () => {
   for (const reason of ["denied", "login", "expired", "logout"]) {
     const app = await browser();
