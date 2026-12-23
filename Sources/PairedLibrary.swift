@@ -108,6 +108,7 @@ extension Browser {
             var watch = false, watchPeople = false
             var reconciled: String?
             var archives = [String: Set<UUID>]()
+            var early = Set<String>()
             var uploads = [String: Shot]()
             defer {
                 DispatchQueue.main.async { [self] in
@@ -137,8 +138,8 @@ extension Browser {
                     } else if let paired, watch, !denied && !retry {
                         watchRatings(paired, root: path, people: watchPeople)
                         if !flag.value {
-                            receiveRatedOriginals()
-                            uploadRatedOriginals(uploads)
+                            transfers.earlyFrames = early
+                            receiveRatedOriginals(uploads: uploads)
                         }
                     }
                 }
@@ -204,17 +205,36 @@ extension Browser {
                 try flag.checkpoint()
                 if !unchanged { try shared.finishRatings(cursor: snapshot.state.cursor, mode: mode) }
                 if watch {
-                    do {
-                        try exchangeFaces(shared, device: connection, snapshot: snapshot, policy: policy, flag: flag)
-                    } catch DeviceFailure.unauthorized { throw DeviceFailure.unauthorized }
-                    catch is CancellationError { throw CancellationError() }
-                    catch { message += (message.isEmpty ? "" : " · ") + "人脸待同步 · " + error.localizedDescription }
                     reconciled = snapshot.state.cursor
                     for archive in RecycledCopies(directory: db.directory).records.compactMap(\.archivedRating) {
                         archives[archive.digest] = archive.version
                     }
                     let photos = Set(snapshot.photos.compactMap { $0.evidence?.digest })
-                    uploads = try localRatingPhotos(excluding: photos, flag: flag)
+                    let status = try connection.call("protection.check", ["token": page.token, "early": true])
+                    guard status["current"] as? Bool == true else { throw SharedResultFailure.changed }
+                    early = Set(status["early"] as? [String] ?? [])
+                    uploads = try localRatingPhotos(excluding: photos, flag: flag, early: early)
+                    // Check the actual next eligible transfer after ratings and
+                    // manual edits. A failed index exchange must not strand it.
+                    // The defer above still rechecks live state before starting.
+                    let urgent = db.owner { () -> Bool in
+                        guard root == path, online, !pendingRatingCheck, !flag.value,
+                              !transfers.busy, transfers.waiting.isEmpty else { return false }
+                        transfers.earlyFrames = early
+                        if !uploads.isEmpty, let task = readyUpload(uploads, policy: policy.access(local: localAIExcluded)),
+                           task.historical != true { return true }
+                        if transfers.rated.requests.values.contains(where: { !$0.historical && $0.ready <= transfers.clock() }) {
+                            transfers.rated.archives = archives
+                            return readyDownload(preparing: snapshot.state.cursor)?.historical == false
+                        }
+                        return false
+                    }
+                    if urgent { return }
+                    do {
+                        try exchangeFaces(shared, device: connection, snapshot: snapshot, policy: policy, flag: flag)
+                    } catch DeviceFailure.unauthorized { throw DeviceFailure.unauthorized }
+                    catch is CancellationError { throw CancellationError() }
+                    catch { message += (message.isEmpty ? "" : " · ") + "人脸待同步 · " + error.localizedDescription }
                 }
                 let selection = SharedResultSelection(gemma: true, meshes: snapshot.state.resultSelection?.meshes == true)
                 try exchangeResults(shared, device: connection, snapshot: snapshot, selection: selection,

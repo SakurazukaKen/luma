@@ -201,4 +201,27 @@ func testAutomaticReception(_ base: URL) throws {
                        validate: { _ in }, accepted: { _,_ in })
     expect(manual.complete && manual.proofs[image.id]?.count == 3, "关闭后可手动下载")
     print("PASS · 第二台 Mac 关闭自动接收，评分和手动下载可用")
+
+    let third = root.appendingPathComponent("Mac C")
+    let fresh = try seed("ZNew")
+    peer.history = []
+    peer.put(id, stars: 4)
+    peer.history[0]["initial"] = true
+    peer.put(fresh, stars: 2)
+    settings.receiveRated = true
+    settings.destination = third.path
+    settings.save()
+    client = try Browser(Ratings(root.appendingPathComponent("C/C.sqlite")))
+    client.ratingPeer = { peer }
+    client.transfers.clock = { time }
+    client.configureMacRatings(.automatic, pairing: peer.pairingID)
+    client.startLibrary()
+    waitForPhotos(client)
+    sync()
+    time.addTimeInterval(11)
+    sync()
+    let completed = client.transfers.jobs.filter { $0.complete && $0.destination == third.path }
+    expect(completed.min(by: { $0.date < $1.date })?.items.first?.photo.stem == "ZNew",
+           "可用传输槽应先接收新评分，历史原片排在后面")
+    print("PASS · 新评分和历史评分同时可接收时优先新照片")
 }

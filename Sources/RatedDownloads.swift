@@ -26,19 +26,35 @@ final class RatedDownloads {
 }
 
 extension Browser {
-    func receiveRatedOriginals() {
+    func receiveRatedOriginals(uploads: [String: Shot]? = nil) {
+        let upload = uploads.flatMap { readyUpload($0) }
+        if let upload, upload.historical != true {
+            enqueue(upload)
+        } else if let download = readyDownload() {
+            if let id = download.items.first?.photo.evidence?.digest {
+                // A failed group cannot spin on loadMac() or starve the next group.
+                transfers.rated.requests[id]?.ready = transfers.clock().addingTimeInterval(30)
+            }
+            enqueue(download)
+        } else if let upload {
+            enqueue(upload)
+        }
+    }
+
+    func readyDownload(preparing cursor: String? = nil) -> TransferJob? {
         let queue = transfers.rated
         let settings = LibrarySettings()
         guard settings.receiveRated, settings.source == root, settings.destination == target.path,
-              let state = sharedCheckpoint, state.cursor == queue.cursor,
+              let state = sharedCheckpoint, state.cursor == (cursor ?? queue.cursor),
               state.root == root, state.ratingsReconciled == true, state.ratingMode == .automatic,
               state.revoked != true, online, !singlePhoto, !macLoading, scanning == nil,
-              pairedSync == nil, pairedRetry == nil, !pendingRatingCheck,
-              copying == nil, !transfers.busy, transfers.waiting.isEmpty else { return }
+              (pairedSync == nil || cursor != nil), pairedRetry == nil, !pendingRatingCheck,
+              copying == nil, !transfers.busy, transfers.waiting.isEmpty else { return nil }
         let now = transfers.clock()
         var earliest: Date?
         var next = [String: RatedDownloads.Request]()
         var candidate: BatchInput?
+        var historical = true
         // A completed receipt covers the exact shared group at the time of
         // transfer. A later NAS companion or a replaced local primary must
         // go back through transfer planning and readback.
@@ -65,7 +81,8 @@ extension Browser {
             next[id] = request
             if request.ready > now {
                 earliest = min(earliest ?? request.ready, request.ready)
-            } else if candidate == nil {
+            } else if candidate == nil || (historical && !request.historical) {
+                historical = request.historical
                 candidate = BatchInput(photo: shot, rating: stars)
             }
         }
@@ -77,11 +94,11 @@ extension Browser {
             queue.wakeup = work
             DispatchQueue.main.asyncAfter(deadline: .now() + earliest.timeIntervalSince(now), execute: work)
         }
-        guard let candidate, let id = candidate.photo.evidence?.digest, let request = next[id] else { return }
+        guard let candidate, let id = candidate.photo.evidence?.digest, let request = next[id] else { return nil }
         guard RatedDownloads.hasSpace(target, minimumGB: settings.minimumFreeGB) else {
             queue.spaceRequired = settings.minimumFreeGB
             transfers.status = "自动接收已暂停 · 本机可用空间不足 " + String(settings.minimumFreeGB) + " GB"
-            return
+            return nil
         }
         var job = TransferJob(route: .download, source: root, destination: target.path, items: [candidate])
         job.automatic = true
@@ -91,9 +108,7 @@ extension Browser {
             $0.source == root && $0.destination == target.path && $0.items.first?.photo.evidence?.digest == id }) {
             job.id = retry.id
         }
-        // A failed group cannot spin on loadMac() or starve the next group.
-        queue.requests[id]?.ready = now.addingTimeInterval(30)
-        enqueue(job)
+        return job
     }
 
     // Run after readback, before the first final rename. A Web clear can

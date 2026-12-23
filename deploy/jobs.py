@@ -522,8 +522,8 @@ def surface_offer(profile, payload, reserved, offer):
 def manual_request(profile):
     """SQL for the shared job row j. Priority alone never grants an exception."""
     if profile == PROFILE:  # Legacy unattended scan also creates non-rated rows.
-        return "(NOT j.rated AND (j.focus OR j.target IS NOT NULL))"
-    return "(NOT j.rated)"
+        return "(j.early OR (NOT j.rated AND (j.focus OR j.target IS NOT NULL)))"
+    return "(j.early OR NOT j.rated)"
 
 
 def candidates(db, profile, device, extensions, reserved, *, probe, skip, limit=1, surface=False, repair=False):
@@ -555,9 +555,9 @@ def candidates(db, profile, device, extensions, reserved, *, probe, skip, limit=
     # A committed clear, undo or conflict must take effect before the next
     # lease even if the background enrollment cursor has not caught up.
     import rated_jobs
-    copy_check += f" AND (NOT j.rated OR j.backfill OR {rated_jobs.positive('g.photo')})"
-    fields = ("j.focus,j.priority,j.added,(j.rated OR j.backfill)" if probe else
-              f"j.frame,chosen.location,chosen.revision,(j.rated AND NOT j.focus AND j.target IS NULL),({manual})")
+    copy_check += f" AND (NOT j.rated OR j.backfill OR j.early OR {rated_jobs.positive('g.photo')})"
+    fields = (f"j.focus,j.priority,j.added,NOT {manual}" if probe else
+              f"j.frame,chosen.location,chosen.revision,(j.rated AND NOT j.early AND NOT j.focus AND j.target IS NULL),({manual})")
     lock = "" if probe else " FOR UPDATE OF j SKIP LOCKED"
     pending = f"j.{RESULT[profile]} IS NULL AND j.attempts<{MAX_ATTEMPTS}"
     cameras = ""
@@ -596,7 +596,7 @@ def candidates(db, profile, device, extensions, reserved, *, probe, skip, limit=
           AND (j.target IS NULL OR j.target=%s)
           AND (j.target IS NOT NULL OR %s::text[] IS NULL OR cardinality(%s::text[])>0)
           AND NOT j.held {prerequisite}
-        ORDER BY j.focus DESC,j.priority DESC,j.added,j.frame
+        ORDER BY j.focus DESC,j.early DESC,j.priority DESC,j.added,j.frame
         LIMIT %s
     """ + lock, (skip, extensions, reserved, extensions, extensions, reserved, reserved,
                  device, reserved, reserved, limit)).fetchall()
@@ -730,7 +730,7 @@ def leased(db, device, payload, replay=None, *, smb_size=None):
     import rated_jobs
     row = db.execute(f"""
         SELECT location,revision,frame,epoch,
-            (rated AND NOT backfill AND expires IS NOT NULL) AS rating_only
+            (rated AND NOT early AND NOT backfill AND expires IS NOT NULL) AS rating_only
         FROM luma_ai.jobs
         WHERE device=%s AND lease=%s AND profile=%s
           AND (expires>clock_timestamp() OR (expires IS NULL AND {RESULT[profile]}=%s)) {direct} FOR UPDATE

@@ -23,6 +23,7 @@ final class Manager: ObservableObject {
     var groupErrors = [String: String]()
     let rated = RatedDownloads()
     var clock: () -> Date = Date.init
+    var earlyFrames = Set<String>()
     var uploadWakeup: DispatchWorkItem?
     var ratingDeadlines = [UUID: Date]()
     var uploadHeads = [String: (versions: Set<UUID>, ready: Date)]()
@@ -336,7 +337,7 @@ extension Browser {
             } catch { problem = error.localizedDescription }
             #if LUMA2
             if task.automatic == true, flag.value,
-               let item = task.items.first, DispatchQueue.main.sync(execute: { self.db.knownStars(item.photo) == 0 }) {
+               let item = task.items.first, DispatchQueue.main.sync(execute: { self.db.knownStars(item.photo) == 0 && !self.isEarlyUpload(item.photo) }) {
                 run.ratingWithdrawn = true
                 run.resumePending = false
             }

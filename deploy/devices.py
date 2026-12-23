@@ -245,6 +245,7 @@ handlers = {
             "ratings.check": ratings.check, "people.sync": people.sync, "cos.sync": people.cos_sync,
             "views.sync": views.sync, "poses.sync": poses.sync,
             "surface.publish": surface_store.publish,
+            "jobs.early": rated_jobs.early,
             "jobs.overview": rated_jobs.overview, "jobs.rated": rated_jobs.mac, "jobs.selection": scheduler.selection,
             "jobs.status": dispatch_jobs.mac_status, "jobs.enqueue": dispatch_jobs.mac_enqueue},
     "worker": {"status": status, "protection.ack": protection.ack,
