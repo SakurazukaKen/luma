@@ -128,7 +128,11 @@ struct AnalysisAccess: Equatable {
 
     private func checkFolder(_ path: String) throws {
         guard exclusion(path) == nil else { throw fault("此文件夹已排除 AI 分析") }
-        guard !isRecyclePath(path), Set([safeParentPath(cacheBase.path)]).excludingFolder(safeParentPath(path)) == nil,
+        var caches = Set([safeParentPath(cacheBase.path)])
+        #if LUMA2
+        caches.insert(safeParentPath(OfflineThumbnails.directory.path))
+        #endif
+        guard !isRecyclePath(path), caches.excludingFolder(safeParentPath(path)) == nil,
             !path.split(separator: "/").contains(where: { $0.hasPrefix(".transfer-") })
         else { throw fault("不能使用缓存、传输临时文件或回收站中的内容") }
     }

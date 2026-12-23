@@ -68,10 +68,10 @@ extension Browser {
     private func checkOriginals() {
         guard !checkingMount, sharedCheckpoint != nil, sharedCheckpoint?.revoked != true else { return }
         checkingMount = true
-        let path = root
+        let path = root, mount = transfers.volumes.mount, service = sharedCheckpoint?.ratingService
         // A stale SMB mount can block access(2) for longer than a sync cycle.
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let readable = access(path, R_OK) == 0
+            let readable = OriginalMount.matches(mount(path), service: service, path: path)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.checkingMount = false
@@ -95,10 +95,7 @@ extension Browser {
         let started = RatingChange.now
         let priority = !folderPath.isEmpty ? folderPath : current?.folder ??
             prefs.string(forKey: lastKey).map { ($0 as NSString).deletingLastPathComponent }
-        let network = networkFolder || LibrarySettings().share.map {
-            let mount = "/Volumes/" + String($0.path.split(separator: "/").first ?? "")
-            return root == mount || root.hasPrefix(mount + "/")
-        } == true
+        let mount = transfers.volumes.mount
         checkOriginals()
         guard pairedRetry == nil else { return }
         transfers.rated.cursor = nil
@@ -163,7 +160,23 @@ extension Browser {
                 }
                 // A grant from the earlier stars-only client identifies this
                 // exact database, source and device even when SMB is absent.
-                guard network || saved != nil || state != nil || grant?.pairing == device.pairingID else { return }
+                let known = saved != nil || state != nil || grant?.pairing == device.pairingID
+                let key = OriginalMount.key(device.serviceID, path: path)
+                if !known || prefs.string(forKey: key) == nil {
+                    // A known library can finish metadata exchange without
+                    // waiting for a disconnected mount to respond.
+                    let actual = known ? nil : mount(path)
+                    if actual != .local, let expected = try OriginalMount.verified(device, path: path) {
+                        guard known || expected == actual else {
+                            message = "原片目录与配对 NAS 不一致，请核对共享和图库根目录"
+                            return
+                        }
+                        prefs.set(expected.identifier, forKey: key)
+                    } else if !known {
+                        if actual != .local { message = "无法核对共享图库根目录，自动关联已暂停" }
+                        return
+                    }
+                }
                 if !db.owner({ pairedBackupChecked }) {
                     try shared.prepare(automatic: true)
                     db.owner { pairedBackupChecked = true }

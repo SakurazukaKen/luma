@@ -321,6 +321,7 @@ extension TransferJob {
                                           accepted: (BatchInput, URL) throws -> Void) throws {
         let nas = route == .backup
         if route == .card { try checkCard(source, cardID, volumes) }
+        try volumes.checkMount()
         let base = try nas ? volumes.writableNAS(destination) : prepareDestination(dir(destination), root: source)
         guard !isRecyclePath(base.path) else { throw fault("回收站不能用作接收目录") }
         if route == .card {
@@ -374,6 +375,7 @@ extension TransferJob {
                 meter.name = s.main
                 try meter.update()
                 do {
+                    try volumes.checkMount()
                     try validate(item)
                     let stage = try autoreleasepool {
                         try StagedGroup(item, base: base, nas: nas, direct: nas, plan: plan,
@@ -406,7 +408,7 @@ extension TransferJob {
                         throw ImportConflict(message: "本批次内目标重名，请核对后重试")
                     }
                     let editRating = route == .download && !plan.reuseOnly && automatic != true
-                    try autoreleasepool { try stage.write(editRating: editRating) { try meter.update($0, $1) } }
+                    try autoreleasepool { try stage.write(editRating: editRating, checkMount: volumes.checkMount) { try meter.update($0, $1) } }
                     staged.append(stage)
                     meter.written += 1
                 } catch let e as ImportConflict {
@@ -423,6 +425,7 @@ extension TransferJob {
                 do {
                     let result = try autoreleasepool {
                         try stage.verify(beforePublish: {
+                            try volumes.checkMount()
                             try beforePublish(stage.input, stage.folder)
                             try meter.update()
                         }) { try meter.update($0, $1) }

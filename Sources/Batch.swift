@@ -299,7 +299,7 @@ final class StagedGroup {
         return path
     }
 
-    func write(editRating: Bool, traffic: Traffic) throws {
+    func write(editRating: Bool, checkMount: () throws -> Void = {}, traffic: Traffic) throws {
         var written = false
         defer { if !written { rollback() } }
         let s = input.photo
@@ -343,6 +343,7 @@ final class StagedGroup {
             publishing = try TransferReceipt(files: destinations, aiExcluded: excludeAI).begin(at: receipt, existing: reused)
         }
         for name in names {
+            try checkMount()
             let src = file(s.path(name))
             let dst = folder.appendingPathComponent(input.destinationName(name), isDirectory: false)
             var found = reused[dst.lastPathComponent] != nil

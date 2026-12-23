@@ -167,7 +167,10 @@ def pair(db, credential, payload):
 def status(db, device_id, payload):
     role, name = db.execute("SELECT role,name FROM public.devices WHERE id=%s",
                             (device_id,)).fetchone()
-    return {"id": str(device_id), "role": role, "name": name}
+    result = {"id": str(device_id), "role": role, "name": name}
+    if role == "mac" and payload.get("originals") is True:
+        result["smbRoot"] = os.getenv("LUMA_SMB_ROOT", "")
+    return result
 
 
 def sync_ratings(db, device_id, payload):

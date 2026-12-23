@@ -488,7 +488,11 @@ final class Browser: NSView {
                     if snapshot.state.revoked == true { return }
                     #endif
                     // Never block cold browsing on an unresponsive SMB mount.
+                    #if LUMA2
+                    let mounted = OriginalMount.matches(OriginalMount.read(path), service: snapshot.state.ratingService, path: path)
+                    #else
                     let mounted = access(path, R_OK) == 0
+                    #endif
                     DispatchQueue.main.async { [self] in
                         guard sharedCheckpoint?.cursor == snapshot.state.cursor, root == path,
                               scanning == nil, !flag.value else { return }
@@ -697,10 +701,6 @@ final class Browser: NSView {
         let path = root, peer = ratingPeer, checkpoint = sharedCheckpoint
         let library = db.identities.ratingLibrary?.uuidString.lowercased()
         let grant = macRatingGrant
-        let network = networkFolder || LibrarySettings().share.map {
-            let mount = "/Volumes/" + String($0.path.split(separator: "/").first ?? "")
-            return path == mount || path.hasPrefix(mount + "/")
-        } == true
         sendingSelection = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             defer {
@@ -714,7 +714,7 @@ final class Browser: NSView {
             }
             guard let owner = try? peer(),
                   checkpoint == nil || (checkpoint?.root == path && checkpoint?.ratingService == owner.serviceID),
-                  checkpoint != nil || network || grant?.pairing == owner.pairingID else { return }
+                  checkpoint != nil || grant?.pairing == owner.pairingID else { return }
             var fields: [String: Any] = ["active": true]
             fields["library"] = library
             _ = try? owner.call("jobs.selection", fields)

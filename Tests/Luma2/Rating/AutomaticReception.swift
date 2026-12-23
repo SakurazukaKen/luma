@@ -404,3 +404,32 @@ func testAutomaticReception(_ base: URL) throws {
            "恢复只补剩余缺件，保留清分后的副本、已存在原片与旧目录")
     print("PASS · 历史补齐跨重启保留暂停，空间恢复后只补缺件并保留旧目录")
 }
+
+func testUnverifiedNAS(_ base: URL) throws {
+    LibrarySettings.reset()
+    defer { LibrarySettings.reset() }
+    let root = base.appendingPathComponent("UnrelatedSMB")
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    var settings = LibrarySettings()
+    settings.source = root.path
+    settings.address = "smb://studio.invalid/library"
+    settings.save()
+    let peer = StarPeer()
+    let client = try Browser(Ratings(base.appendingPathComponent("unrelated.sqlite")))
+    client.ratingPeer = { peer }
+    client.networkFolder = true
+    peer.smbHost = "studio.invalid"
+    for (host, relative) in [("studio.invalid", "library/photos/2026"), ("other.invalid", "library/photos"),
+                             ("studio.invalid", "archive/photos"), ("studio.invalid", "library/photos")] {
+        client.transfers.volumes.mount = { _ in .smb(host: host, root: relative) }
+        client.resumePairedLibrary()
+        let deadline = Date().addingTimeInterval(5)
+        while client.checkingProtection && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        let matched = host == "studio.invalid" && relative == "library/photos"
+        expect(!client.checkingProtection && peer.requestedInventory == matched && peer.sent.isEmpty,
+               "仅配对服务声明的准确 SMB 图库根可自动绑定")
+    }
+    waitForPhotos(client)
+}

@@ -300,7 +300,18 @@ extension Browser {
             }
         }
         #endif
-        let volumes = m.volumes
+        var volumes = m.volumes
+        #if LUMA2
+        if task.automatic == true {
+            let service = sharedCheckpoint?.ratingService, path = root, read = volumes.mount
+            volumes.checkMount = {
+                guard OriginalMount.matches(read(path), service: service, path: path) else {
+                    throw fault("原片挂载已改变，请重新核对配对 NAS")
+                }
+            }
+        }
+        #endif
+        let verifiedVolumes = volumes
         // Leave user-initiated QoS for preview and search. New ratings
         // share the manual transfer class, ahead of historical copies.
         #if LUMA2
@@ -315,7 +326,7 @@ extension Browser {
             var checked = Date.distantPast
             do {
                 let access = try DispatchQueue.main.sync { try self.currentAnalysisAccess() }
-                try run.execute(meter, limit: limit, volumes: volumes, localPhotos: local, access: access, confirmAI: { source, destination in
+                try run.execute(meter, limit: limit, volumes: verifiedVolumes, localPhotos: local, access: access, confirmAI: { source, destination in
                     DispatchQueue.main.sync {
                         let panel = NSAlert()
                         panel.messageText = "目标副本可能进入 AI 分析范围"

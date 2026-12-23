@@ -5,6 +5,7 @@ import AppKit
 final class StarPeer: MacRatingDevice {
     let serviceID = "test-rating-service"
     let pairingID = "test-mac"
+    var smbHost: String?
     let page = ProtectionPage(epoch: 2, token: "approved", folders: [], history: [:], cleared: 0, deletions: [])
     var known = Set<String>()
     var local: String?
@@ -16,6 +17,7 @@ final class StarPeer: MacRatingDevice {
     var groups = [[String: Any]]()
     var history = [[String: Any]]()
     var sent = [[String: Any]]()
+    var requestedInventory = false
     var onRatingCheck: (() -> Void)?
     var disconnect = false
     var failBeforeCommit = false
@@ -27,6 +29,7 @@ final class StarPeer: MacRatingDevice {
     }
 
     func call(_ operation: String, _ payload: [String: Any]) throws -> [String: Any] {
+        if operation == "status", smbHost != nil { return ["smbRoot": "library/photos"] }
         if operation == "ratings.check" {
             onRatingCheck?()
             let event = history.last { $0["photo"] as? String == payload["photo"] as? String }
@@ -62,6 +65,7 @@ final class StarPeer: MacRatingDevice {
             return payload["early"] as? Bool == true ? ["current": true, "early": earlyFrames] : ["current": true]
         }
         if operation == "library.sync" {
+            requestedInventory = true
             return ["online": true, "count": groups.count, "groups": groups, "invalidate": [], "complete": payload["cursor"] != nil,
                     "reset": payload["cursor"] == nil, "cursor": UUID().uuidString, "excluded": [], "aiExcluded": []]
         }
