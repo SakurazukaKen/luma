@@ -150,6 +150,7 @@ extension Ratings {
                 edit.removeValue(forKey: "source")
                 return edit
             }
+            request["sentAt"] = RatingChange.now
             let result = try device.call("people.sync", request)
             let page = try JSONDecoder().decode(PeoplePage.self, from: JSONSerialization.data(withJSONObject: result))
             guard page.reset || batch.count == page.receipts.count else { throw fault("人物标注送达状态不明") }

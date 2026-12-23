@@ -1065,6 +1065,105 @@ class Gallery(Browser):
         page = await (await self.client.get(url)).json()
         self.assertNotIn(change["device"], str(page))
 
+    async def test_manual_order_mac(self):
+        if not (binary := os.getenv("WEB_TEST_MAC")):
+            self.skipTest("Native SQLite client requires macOS")
+        source = self.folder / "人物.jpg"
+        Image.new("RGB", (17, 23)).save(source)
+        item = await self.photo()
+        port, _ = await self.start_devices()
+        peer = DeviceClient.pair(self.ip, port, await self.invite(), "Reader")
+        library = peer.call("ratings.sync")["library"]
+        url = "/api/people/" + item["revision"]
+        frame = (await (await self.client.get(url)).json())["frame"]
+        path = Path(os.environ["PGHOST"]) / "manual.sqlite"
+
+        async def sync(stage):
+            result = await asyncio.to_thread(subprocess.check_output, [binary, str(port), source, path, stage],
+                                             input=await self.invite(), text=True)
+            return result.strip()
+
+        def uid():
+            return str(uuid.uuid4()).upper()
+
+        async def write(edit, status=200):
+            reply = await self.client.post(url, json=edit, headers={"Origin": self.origin})
+            self.assertEqual(reply.status, status, await reply.text())
+            if status == 200:
+                return await reply.json()
+
+        start = dict(library=library, device=uid(), at=int(time.time()*1000)-20000, offset=0,
+                     id=uid(), version=uid(), person=dict(frame=frame, role="primary", box=[0,0,1,1],
+                     model="", look="原始", session="", representative=False))
+        await write(start)
+        offline = int(await sync("manual-offline"))
+        await asyncio.sleep(1.2)
+        later = dict(start, version=uid(), base=start["version"], at=int(time.time()*1000),
+                     person=dict(start["person"], look="Web 后改"))
+        await write(later)
+        self.assertEqual(await sync("manual-check"), "Web 后改")
+        history = [e for e in peer.call("people.sync")["events"] if e["id"] == start["id"]]
+        self.assertEqual(sum(e["at"] == offline for e in history), 1)
+        self.assertEqual(history[-1]["person"]["look"], "Web 后改")
+        self.assertEqual(await sync("manual-check"), "Web 后改")
+
+        # The Web client can reconnect last too. Its retry gets the same effective value.
+        old = dict(start, version=uid(), base=start["version"], at=offline-5000)
+        for _ in range(2):
+            reply = await write(old)
+            self.assertEqual(reply["current"]["person"]["look"], "Web 后改")
+        # Clock drift makes a conflicting choice incomparable. Preserve it for review.
+        await write(dict(old, version=uid(), offset=900000), 409)
+        self.assertEqual((await (await self.client.get(url)).json())["people"][0]["person"]["look"], "Web 后改")
+
+    async def test_manual_corrected_clock_and_confirmation(self):
+        (self.folder / "portrait.jpg").write_text("manual confirmation")
+        item = await self.photo()
+        port, _ = await self.start_devices()
+        peer = DeviceClient.pair(self.ip, port, await self.invite(), "Reader")
+        library = peer.call("ratings.sync")["library"]
+        url = "/api/people/" + item["revision"]
+        frame = (await (await self.client.get(url)).json())["frame"]
+        now = int(time.time()*1000)
+
+        def uid():
+            return str(uuid.uuid4()).upper()
+
+        peer.call("cos.sync", dict(entries=[dict(id="manual-work", type="作品", name="星空")]))
+        empty = dict(work="", character="", costume="")
+        work = dict(empty, work="manual-work")
+        model = dict(id=uid(), version=uid(), profile=dict(cn="林", aliases="", homepage="", notes=""))
+        first = dict(id=uid(), version=uid(), person=dict(frame=frame, role="primary", box=[0,0,1,1],
+                     model="", look="", session="", representative=False))
+        manual = dict(first, version=uid(), base=first["version"], at=now-5000, offset=0,
+                      person=dict(first["person"], model=model["id"], cos=work, look="早"))
+        result = peer.call("people.sync", dict(library=library, sentAt=now, edits=[model, first, manual]))
+        self.assertEqual(result["receipts"], ["accepted"] * 3)
+        proposal = dict(model=model["id"], cos=work)
+        # Web clock is 60s behind. Its later edit wins, but a suggestion
+        # cannot demote the explicit confirmation that Web had not seen.
+        later = dict(first, version=uid(), base=first["version"], at=now-62000, offset=60000,
+                     library=library, device=uid(), person=dict(first["person"], look="晚", cos=empty, proposal=proposal))
+        reply = await self.client.post(url, json=later, headers={
+            "Origin": self.origin, "X-Luma-Sent-At": str(now-60000)})
+        self.assertEqual(reply.status, 200, await reply.text())
+        latest = (await reply.json())["current"]
+        self.assertEqual(latest["person"]["model"], model["id"])
+        self.assertEqual(latest["person"]["proposal"]["model"], "")
+        self.assertEqual(latest["person"]["cos"], work)
+        self.assertEqual(latest["person"]["proposal"]["cos"], empty)
+        self.assertEqual(latest["person"]["look"], "晚")
+        self.assertNotIn(later["device"], str(latest))
+        # A known child wins even across a clock rollback.
+        child = dict(id=first["id"], version=uid(), base=latest["version"], at=now-90000,
+                     person=dict(latest["person"], look="再改"))
+        ambiguous = dict(manual, version=uid(), at=child["at"]+20, person=dict(manual["person"], look="冲突"))
+        unrelated = dict(id=uid(), version=uid(), person=first["person"])
+        result = peer.call("people.sync", dict(library=library, edits=[child, ambiguous, unrelated]))
+        self.assertEqual(result["receipts"], ["accepted", "stale", "accepted"])
+        page = await (await self.client.get(url)).json()
+        self.assertCountEqual([row["person"]["look"] for row in page["people"]], ["再改", ""])
+
     async def test_live_ratings(self):
         (self.folder / "春.jpg").write_bytes(b"live photo")
         item = await self.photo()

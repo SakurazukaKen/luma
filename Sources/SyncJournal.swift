@@ -295,7 +295,10 @@ extension SyncJournal {
                         if sqlite3_column_int(state, 1) != 0 { blocked.insert(edit.id); return true }
                         base = sqlite3_column_text(state, 0).map { String(cString: $0) }
                     }
-                    guard base == edit.base?.uuidString else { blocked.insert(edit.id); return true }
+                    // A sibling can only be ordered by the service, which recorded
+                    // its clock correction when it first accepted that revision.
+                    guard base == edit.base?.uuidString || (base != nil && edit.base != nil && edit.at != nil)
+                    else { blocked.insert(edit.id); return true }
                     for id in [edit.person?.model, edit.person?.proposal?.model].compactMap({ $0 })
                         where !id.isEmpty && !profiles.contains(id) {
                         sqlite3_reset(model)

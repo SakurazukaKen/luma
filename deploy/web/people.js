@@ -67,7 +67,7 @@ export function peopleEditor(closePane, expireSession, showSubject, edits) {
     active?.remember();
     return drafts.size + profiles.size + writes.size;
   }
-  return { show, dirty };
+  return { show, dirty, received: (edit, latest) => active?.received(edit, latest) };
 }
 
 function openPeople(item, { drafts, profiles, writes, selected, closePane, expireSession, showSubject, queue }) {
@@ -631,5 +631,18 @@ function openPeople(item, { drafts, profiles, writes, selected, closePane, expir
       subjects.length === 1 ? subjects[0] : undefined);
   }
   load().catch(error => warn(error instanceof TypeError ? new Error("标注未缓存，请联网后核对。") : error));
-  return { close, remember, revision: item.revision };
+  function received(edit, latest) {
+    if (!page || saving) return;
+    const list = edit.person ? page.people : page.profiles;
+    const index = list.findIndex(row => row.version === edit.version);
+    if (index < 0) return; // a subsequent local revision is already visible
+    remember();
+    if (latest) {
+      list[index] = latest;
+      if (edit.person && current?.id === edit.id) choose(latest, true);
+      if (edit.profile && select.value === edit.id) { models(edit.id); showProfile(); }
+    }
+    if (!drafts.has(key()) && !profiles.has(profileKey)) status.textContent = "已同步";
+  }
+  return { close, remember, received, revision: item.revision };
 }
