@@ -193,13 +193,14 @@ class Outage(Browser):
         # Only the loopback test needs a relay. Swift verifies the bytes
         # returned by the SMB2 server before publishing its receipt.
         from impacket.smb3structs import FILE_CREATE
-        smb.createDirectory("NAS", "260105")
+        smb.createDirectory("NAS", "2026")
+        smb.createDirectory("NAS", "2026/2026-01-05")
         for name in [smb_scratch.RECEIPT, "blue.jpg", "blue.xmp"]:
             with (folder / name).open("rb") as data:
-                smb.putFile("NAS", "260105/" + name, data.read, mode=FILE_CREATE)
+                smb.putFile("NAS", "2026/2026-01-05/" + name, data.read, mode=FILE_CREATE)
         for name in ["blue.jpg", "blue.xmp"]:
             with (folder / name).open("wb") as data:
-                smb.getFile("NAS", "260105/" + name, data.write)
+                smb.getFile("NAS", "2026/2026-01-05/" + name, data.write)
 
     async def drill(self, runtime):
         root = Path(os.environ["PGHOST"])
@@ -268,8 +269,8 @@ class Outage(Browser):
         expected = {p.name: p.read_bytes() for p in source.iterdir()}
         await expect(b"written")
         if smb:
-            self.relay(smb, root / "transfer/260105")
-        folder = originals / "260105"
+            self.relay(smb, root / "transfer/2026/2026-01-05")
+        folder = originals / "2026/2026-01-05"
         marker = folder / smb_scratch.RECEIPT
         pending = json.loads(marker.read_bytes())
         self.assertIs(pending["complete"], False)
@@ -280,8 +281,8 @@ class Outage(Browser):
             self.assertEqual((plan["completed"], plan["waiting"]), (1, 0))
         await expect(b"verified")
         if smb:
-            with (root / "transfer/260105" / marker.name).open("rb") as data:
-                smb.putFile("NAS", "260105/" + marker.name, data.read)
+            with (root / "transfer/2026/2026-01-05" / marker.name).open("rb") as data:
+                smb.putFile("NAS", "2026/2026-01-05/" + marker.name, data.read)
         receipt = json.loads(marker.read_bytes())
         self.assertIs(receipt["complete"], True)
         self.assertCountEqual(receipt["files"], expected.keys())

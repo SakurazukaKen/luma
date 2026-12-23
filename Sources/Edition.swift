@@ -51,14 +51,25 @@ let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
 let cacheBase = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent(
     applicationID, isDirectory: true)
 
+private let retiredTargets = ["Luma", "Luma 2"].map {
+    fm.urls(for: .picturesDirectory, in: .userDomainMask)[0].appendingPathComponent($0, isDirectory: true).standardizedFileURL.path
+}
+
+func retiredImportRoot(_ url: URL) -> Bool {
+    retiredTargets.contains(url.standardizedFileURL.path)
+}
+
+let retiredImportNotice = "旧默认目录已停止接收。请使用新的接收目录重新发起传输。"
+
 #if LUMA_PREVIEW
 let defaultTarget = support.appendingPathComponent("DisabledImports", isDirectory: true)
 func importRoot(_ stored: String?) -> URL { defaultTarget }
 #else
-let defaultTarget = fm.urls(for: .picturesDirectory, in: .userDomainMask)[0].appendingPathComponent(applicationName, isDirectory: true)
+let defaultTarget = home.appendingPathComponent("ImportPhotos", isDirectory: true)
 func importRoot(_ stored: String?) -> URL {
     guard let stored, !stored.isEmpty else { return defaultTarget }
-    return URL(fileURLWithPath: stored, isDirectory: true).standardizedFileURL
+    let url = URL(fileURLWithPath: stored, isDirectory: true).standardizedFileURL
+    return retiredImportRoot(url) ? defaultTarget : url
 }
 
 #endif
@@ -176,7 +187,10 @@ struct LibrarySettings {
             source = selected
             singlePhoto = true
         }
-        destinationSelected = store.string(forKey: "target")?.isEmpty == false
+        // A previous default does not authorize a scan of the new location.
+        if let stored = store.string(forKey: "target"), !stored.isEmpty {
+            destinationSelected = !retiredImportRoot(URL(fileURLWithPath: stored, isDirectory: true))
+        }
         #endif
         folders = store.stringArray(forKey: "extraRoots") ?? []
         name = store.string(forKey: "sourceName") ?? ""

@@ -87,7 +87,7 @@ class RoundTrip(Browser):
             await asyncio.to_thread(subprocess.run, command, pass_fds=(mount.fd,) if mount else (),
                                     env=dict(os.environ, WEB_TEST_CATALOG=str(catalog.path)),
                                     text=True, check=True, input=code, timeout=45)
-            for folder, day in [(card, ""), (root / "Mac", "2026/2026-01-05"), (root / "originals", "260105")]:
+            for folder, day in [(card, ""), (root / "Mac", "2026/2026-01-05"), (root / "originals", "2026/2026-01-05")]:
                 files = sorted(f for f in folder.rglob("*") if f.is_file() and not f.name.startswith("."))
                 if (phase == "import" or mount) and folder == root / "originals":
                     self.assertFalse(files)
@@ -230,14 +230,14 @@ class RoundTrip(Browser):
         peer = await asyncio.to_thread(DeviceClient.pair, "127.0.0.1", port, await self.invite(), "另一台 Mac")
         before = await asyncio.to_thread(peer.call, "protection.sync")
         self.assertTrue((await asyncio.to_thread(peer.call, "protection.ack", before))["accepted"])
-        await asyncio.to_thread(subprocess.run, [sys.executable, "ingest.py", "exclude", "--ai", "260105"],
+        await asyncio.to_thread(subprocess.run, [sys.executable, "ingest.py", "exclude", "--ai", "2026/2026-01-05"],
                                 check=True)
         late = dict(photo=b["photo"], id=str(uuid.uuid4()), field="album:过期", initial=False,
                     source="Mac", base=[], before=dict(choices={}), after=dict(choices={"Mac": 1}))
         denied = await asyncio.to_thread(peer.call, "ratings.sync", dict(protection=before, edits=[late]))
         self.assertEqual(denied, {"changed": True})
         self.assertNotIn("album:过期", (await (await self.client.get("/api/photos")).json())["collections"])
-        removal = dict(id=str(uuid.uuid4()), location="260105/b", frame=b["photo"], action="soft", files=["B.JPG"])
+        removal = dict(id=str(uuid.uuid4()), location="2026/2026-01-05/b", frame=b["photo"], action="soft", files=["B.JPG"])
         await asyncio.to_thread(peer.call, "protection.sync", dict(records=[removal]))
         await mac("protect")
         page = await (await self.client.get("/api/photos")).json()
@@ -256,7 +256,7 @@ class RoundTrip(Browser):
         if mount:
             measured, digest = backup
             for name, checksum in measured.items():
-                print(checksum, f"{smb_scratch.DAY}/{name}")
+                print(checksum, f"{smb_scratch.YEAR}/{smb_scratch.DAY}/{name}")
             print("cleanup-roundtrip", digest)
 
 

@@ -158,7 +158,7 @@ func checkAnalysis(_ base: URL, image: CGImage) throws {
 
     // A mixed backup may resume. A refusal must leave the existing day intact.
     let destination = base.appendingPathComponent("backup")
-    let day = destination.appendingPathComponent("260101")
+    let day = destination.appendingPathComponent("2026/2026-01-01")
     try fm.createDirectory(at: day, withIntermediateDirectories: true)
     let other = day.appendingPathComponent("Other.jpg")
     try portrait.write(to: other)

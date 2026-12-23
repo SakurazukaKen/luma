@@ -99,7 +99,7 @@ with TemporaryDirectory() as tmp:
         transfer("complete")
         assert scan(root)
         assert inventory() == complete
-        (root / "260103" / "微光.JPG").write_bytes(b"external")
+        (root / "2026/2026-01-03" / "微光.JPG").write_bytes(b"external")
         assert scan(root)
         assert inventory()["count"] == 1
         assert scan(root, settle=0)
@@ -117,7 +117,7 @@ with TemporaryDirectory() as tmp:
         service.setUp()
         mac = DeviceClient.pair(service.host, service.port, admin("invite", "mac"), "离线图库")
         snapshot = mac.call("library.sync")
-        expected = ["260102/a", "260103/微光"] if os.environ.get("TRANSFER_TEST") else ["260102/a"]
+        expected = ["260102/a", "2026/2026-01-03/微光"] if os.environ.get("TRANSFER_TEST") else ["260102/a"]
         assert snapshot["reset"] and snapshot["complete"] and snapshot["count"] == len(expected)
         assert [g["location"] for g in snapshot["groups"]] == expected
         delta = mac.call("library.sync", {"cursor": snapshot["cursor"]})
@@ -145,9 +145,9 @@ with TemporaryDirectory() as tmp:
             moved = root.rename(root.with_name("absent"))
             subprocess.run([os.environ["TRANSFER_TEST"], tmp, root, "offline"], check=True)
             moved.rename(root)
-            (root / "260103").rename(root / ".deleted")
-            additions = root / "260105"
-            additions.mkdir()
+            (root / "2026/2026-01-03").rename(root / ".deleted")
+            additions = root / "2026/2026-01-05"
+            additions.mkdir(parents=True)
             for index in range(261):
                 (additions / f"IMG{index}.jpg").write_bytes(str(index).encode())
             scan(root)

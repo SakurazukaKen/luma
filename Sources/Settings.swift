@@ -65,6 +65,7 @@ private struct SettingsView: View {
             Spacer()
             Button("选择…") {
                 if let url = choose(title, local: local) {
+                    if local && retiredImportRoot(url) { folderError = retiredImportNotice; return }
                     if !local && !draft.source.isEmpty && url.path != draft.source { draft.name = "" }
                     path.wrappedValue = url.path
                 }

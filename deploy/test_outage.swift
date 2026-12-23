@@ -54,7 +54,7 @@ enum Outage {
         if mounted {
             var info = stat()
             guard try mountedTarget(args, drill: "outage-core") == destination,
-                  lstat(destination.appendingPathComponent("260105").path, &info) != 0, errno == ENOENT
+                  lstat(destination.appendingPathComponent("2026").path, &info) != 0, errno == ENOENT
             else { throw fault("需要空白 SMB 测试目标") }
         }
         let stage = try StagedGroup(BatchInput(photo: shot, rating: 0, catalogDate: "260105"),

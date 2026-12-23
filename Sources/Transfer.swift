@@ -51,22 +51,16 @@ func canonicalDate(_ value: String) -> String? {
     return String(format: "%04d-%02d-%02d", y, m, d)
 }
 
-func captureDay(_ shot: Shot, staged: URL) throws -> String {
-    for name in [shot.jpg, shot.raw, shot.main].compactMap({ $0 }) {
-        let url = staged.appendingPathComponent(name, isDirectory: false)
-        guard
-            let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-            let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any],
-            let value = exif[kCGImagePropertyExifDateTimeOriginal] as? String,
-            let date = canonicalDate(String(value.prefix(10)))
-        else { continue }
-        return date
+func captureDay(_ input: BatchInput) throws -> String {
+    let shot = input.photo
+    for name in [shot.photoName, shot.paired ? shot.jpg : nil].compactMap({ $0 }) {
+        if let day = Capture.read(file(shot.path(name)))?.day { return day }
     }
-    for part in shot.folder.split(separator: "/").reversed() {
-        if let date = canonicalDate(String(part)) { return date }
-    }
-    throw ImportConflict(message: "没有明确拍摄日期，已跳过")
+    // Shot.date is a browsing label and can come from a folder. Only use
+    // capture metadata bound to this photo or its matched catalog master.
+    if let date = input.catalogDate.flatMap(canonicalDate) ?? shot.capture?.day.flatMap(canonicalDate)
+        ?? shot.capture?.captured.flatMap({ canonicalDate(String($0.prefix(10))) }) { return date }
+    throw ImportConflict(message: "拍摄日期待核对 · " + shot.main)
 }
 
 struct ImportConflict: LocalizedError {
@@ -77,6 +71,7 @@ struct ImportConflict: LocalizedError {
 func prepareDestination(_ target: URL, root: String) throws -> URL {
     try requireLiveLibrary()
     let base = target.standardizedFileURL.resolvingSymlinksInPath()
+    guard !retiredImportRoot(target), !retiredImportRoot(base) else { throw fault(retiredImportNotice) }
     let source = dir(root).resolvingSymlinksInPath().path
     guard base.path != source, !base.path.hasPrefix(source + "/") else { throw fault("请选择照片来源之外的本机文件夹") }
     var parent = base
@@ -91,6 +86,7 @@ func prepareDestination(_ target: URL, root: String) throws -> URL {
 @discardableResult
 func transfer(_ shot: Shot, _ stars: Int, root: String, destination: URL) throws -> URL {
     guard shot.folder == root || shot.folder.hasPrefix(root + "/") else { throw fault("来源已切换") }
+    guard !retiredImportRoot(destination) else { throw fault(retiredImportNotice) }
     let staged = try StagedGroup(BatchInput(photo: shot, rating: stars), base: destination, nas: false)
     try staged.write(editRating: true) { _,_ in }
     _ = try staged.verify { _,_ in }

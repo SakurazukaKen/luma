@@ -121,7 +121,7 @@ func testRatingSync(_ args: [String]) throws {
         while browser.scanning != nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
         precondition(browser.sharedCheckpoint?.complete == true)
     }
-    let photos = assemble([["260105", "IMG0.jpg", "IMG1.jpg", "IMG2.jpg"]], root: root).map { $0.identified(nil) }
+    let photos = assemble([["2026/2026-01-05", "IMG0.jpg", "IMG1.jpg", "IMG2.jpg"]], root: root).map { $0.identified(nil) }
     let photo = photos[0]
     try a.db.index(photos, receipts: [:])
     try a.db.set(photo, 4)
