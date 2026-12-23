@@ -123,6 +123,8 @@ final class Browser: NSView {
     var pairedFailures = 0
     var pairedBackupChecked = false
     var pairedSync: StopFlag?
+    var watchingRatings = false
+    var pendingRatingCheck = false
     var checkingMount = false
     var resultSync: StopFlag? { didSet { needsDisplay = true } }
     var resultProgress = "" { didSet { needsDisplay = true } }
@@ -319,6 +321,11 @@ final class Browser: NSView {
             self?.needsDisplay = true
         }
         db.identities.localRatingsCommitted = { [weak self] edits in self?.sharedRatingsEdited(edits) }
+        #if LUMA2
+        db.identities.localPeopleCommitted = { [weak self] in
+            DispatchQueue.main.async { self?.scheduleRatingCheck() }
+        }
+        #endif
     }
     @objc private func refreshCandidateSearch() {
         guard Thread.isMainThread else {

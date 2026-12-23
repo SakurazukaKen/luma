@@ -104,7 +104,7 @@ function path(item, kind) {
 // The inspector owns a single visible pane. Temporary tools return to the
 // same page, without replacing its inputs or resetting its scroll position.
 const inspector = byId("inspector");
-const people = peopleEditor(closePane, expireSession, subject => showPane("white-panel",true,subject));
+const people = peopleEditor(closePane, expireSession, subject => showPane("white-panel",true,subject), () => ratings);
 const tabs = byId("photo-tools");
 const toolbar = byId("actions");
 const sceneDrafts = new Map();
@@ -400,6 +400,7 @@ function fetchPage(start, limit, signal, anchor) {
 }
 
 async function request(url, signal, options) {
+  const started = Date.now();
   const response = await fetch(url, options ? {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(options),
     cache: "no-store", signal
@@ -411,7 +412,10 @@ async function request(url, signal, options) {
   }
   if (!response.ok) throw new Error("NAS 暂时不可用");
   if (options && !signal?.aborted) offline = false;
-  if (url.startsWith("/api/photos?") && !signal?.aborted) offline = response.headers.has("X-Luma-Budget");
+  if (url.startsWith("/api/photos?") && !signal?.aborted) {
+    offline = response.headers.has("X-Luma-Budget");
+    ratings.calibrate(win, response, started);
+  }
   return response.json();
 }
 
@@ -607,7 +611,7 @@ async function loadPage(start = 0, selection = 0, anchor) {
     // fresh listing even when no server edits were made while disconnected.
     snapshot = offline ? undefined : result.version;
     page = anchor?.preserve ? reusePage(result.items) : result.items;
-    folders.queued(page, ratings.entries);
+    folders.queued(page, ratings.visible);
     collections = new Set(result.collections || []);
     count = result.count;
     byId("order").textContent = ranked() ? (semantic.pending ? "未分析" : "相似度降序") :
@@ -725,7 +729,7 @@ async function refresh() {
     }
     snapshot = result.version;
     folders.refresh(snapshot);
-    folders.queued(page, ratings.entries);
+    folders.queued(page, ratings.visible);
     const current = page.find(item => keyOf(item) === keyOf(items[index]));
     renderPage(index, single, current?.revision, true);
   } catch (error) {
@@ -884,7 +888,7 @@ const ratings = new RatingQueue((photo, rating, field, journal) => {
   if (journal) receipt = BigInt(journal);
   if (journal && snapshot && BigInt(journal) < BigInt(snapshot.journal)) {
     // The queued choice just left IndexedDB. Reveal the newer snapshot.
-    folders.queued(page, ratings.entries);
+    folders.queued(page, ratings.visible);
     if (!ranked() && !ratings.entries.length && !pending && (collection || dynamicSearch())) {
       return loadPage(offset, index, { revision: items[index]?.revision, preserve: true });
     }
@@ -899,7 +903,7 @@ const ratings = new RatingQueue((photo, rating, field, journal) => {
     for (const item of page) if (item.photo === photo) item.rating = rating;
     if (journal && !ratings.entries.length) folders.refresh({ ...snapshot, journal });
   }
-  folders.queued(page, ratings.entries);
+  folders.queued(page, ratings.visible);
   const membership = field ? collection === field || sceneFiltered() : starFiltered() || semantic && unrated;
   if (!pending && !ranked() && membership && rating && !ratings.entries.some(row => row.edit.photo)) {
     const anchor = refreshAnchor;
@@ -949,7 +953,7 @@ async function resolveChoices(observation, state) {
 }
 
 function resumeRatings() {
-  const observations = new Set(ratings.entries.map(row => row.observation).filter(Boolean));
+  const observations = new Set(ratings.visible.map(row => row.observation).filter(Boolean));
   for (const observation of observations) {
     const item = page.find(item => (item.observation ?? item.revision) === observation);
     if (item?.photo && !offline) schedule(() => resolveChoices(observation, item));
@@ -1814,6 +1818,20 @@ async function start() {
   await loadPage();
   if (document.body.hidden) return;
   stopWatching = watchGallery(win, notified, expireSession);
+  if (ratings.clock) {
+    const check = async () => {
+      if (document.hidden || document.body.hidden || exit.open) return;
+      resumeRatings();
+      try {
+        const state = await request("/api/photo-states", AbortSignal.timeout(10000), []);
+        if (state.version) notified(state.version, false);
+      } catch { /* Keep the cached page and pending edits. */ }
+    };
+    const interval = win.setInterval(check, 30000);
+    document.addEventListener("visibilitychange", check);
+    win.addEventListener("online", check);
+    win.addEventListener("pagehide", () => win.clearInterval(interval), { once: true });
+  }
   resumeRatings();
 }
 

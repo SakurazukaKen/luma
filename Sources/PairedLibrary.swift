@@ -33,6 +33,38 @@ extension Browser {
         DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay), execute: retry)
     }
 
+    // Only an invalidation travels over the long poll. Read all actual
+    // changes via the protected sync path, including after a wake or re-pair.
+    private func watchRatings(_ device: MacRatingDevice, root path: String, people: Bool) {
+        guard !watchingRatings, !singlePhoto, root == path, sharedCheckpoint?.revoked != true,
+              sharedCheckpoint?.ratingMode != .off, let library = db.identities.ratingLibrary else { return }
+        let peer = ratingPeer, url = db.url
+        let cursor = try? db.identities.ratingCursor()
+        watchingRatings = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let changed: Bool?
+            do {
+                guard try peer()?.pairingID == device.pairingID else { throw CancellationError() }
+                var request = ["library": library.uuidString.lowercased()]
+                request["cursor"] = cursor?.uuidString
+                if people { request["people"] = try SyncJournal(url).peopleCheckpoint().cursor ?? "" }
+                changed = try device.call("ratings.watch", request)["changed"] as? Bool
+            } catch DeviceFailure.unauthorized { changed = true }
+            catch { changed = nil }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.watchingRatings = false
+                guard self.root == path, let changed else { return }
+                if changed {
+                    if self.checkingProtection { self.pendingRatingCheck = true }
+                    else { self.pollPairedLibrary() }
+                } else {
+                    self.watchRatings(device, root: path, people: people)
+                }
+            }
+        }
+    }
+
     private func checkOriginals() {
         guard !checkingMount, sharedCheckpoint != nil, sharedCheckpoint?.revoked != true else { return }
         checkingMount = true
@@ -71,6 +103,7 @@ extension Browser {
         DispatchQueue.global(qos: .utility).async { [self] in
             var message = "", retry = false, denied = false
             var paired: MacRatingDevice?
+            var watch = false, watchPeople = false
             defer {
                 DispatchQueue.main.async { [self] in
                     checkingProtection = false
@@ -88,6 +121,12 @@ extension Browser {
                     else { pairedFailures = 0 }
                     if !message.isEmpty || refresh || sharedRatingMessage.contains("待重试") { sharedRatingMessage = message }
                     nextTask()
+                    if pendingRatingCheck && !denied && !retry {
+                        pendingRatingCheck = false
+                        pollPairedLibrary()
+                    } else if let paired, watch, !denied && !retry {
+                        watchRatings(paired, root: path, people: watchPeople)
+                    }
                 }
             }
             do {
@@ -146,6 +185,8 @@ extension Browser {
                 let deferred = try syncRatings(connection, snapshot: snapshot, flag: flag, mode: mode,
                                                protection: page, incremental: unchanged)
                 if !deferred.isEmpty { message = deferred.joined(separator: " · ") }
+                watch = mode == .automatic
+                watchPeople = !deferred.contains { $0.hasPrefix("人物标注") }
                 try flag.checkpoint()
                 if !unchanged { try shared.finishRatings(cursor: snapshot.state.cursor, mode: mode) }
                 let selection = SharedResultSelection(gemma: true, meshes: snapshot.state.resultSelection?.meshes == true)

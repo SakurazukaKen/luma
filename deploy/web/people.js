@@ -44,24 +44,24 @@ export function comparisonChoices(page) {
   return [...detected.values()];
 }
 
-// Keep unsaved observations in this tab only. No drafts, profile fields or
+// Keep unsaved observations in this tab only. No drafts, contact details or
 // comparison handles are put in the offline preview cache.
-export function peopleEditor(closePane, expireSession, showSubject) {
+export function peopleEditor(closePane, expireSession, showSubject, edits) {
   const drafts = new Map(), profiles = new Map(), writes = new Map(), selected = new Map();
   let active, disconnected;
   function show(item, offline) {
-    if (active?.revision === item?.revision && offline === disconnected) return;
+    if (active?.revision === item?.revision && (offline === disconnected || offline && edits?.().clock)) return;
     active?.close();
     active = undefined;
     disconnected = offline;
     if (!item) return;
-    if (offline) {
+    if (offline && !edits?.().clock) {
       document.getElementById("people-editor").hidden = true;
       document.getElementById("person-save").disabled = true;
       document.getElementById("people-status").textContent = "联网后可继续标注";
       return;
     }
-    active = openPeople(item, { drafts, profiles, writes, selected, closePane, expireSession, showSubject });
+    active = openPeople(item, { drafts, profiles, writes, selected, closePane, expireSession, showSubject, queue: edits?.() });
   }
   function dirty() {
     active?.remember();
@@ -70,7 +70,7 @@ export function peopleEditor(closePane, expireSession, showSubject) {
   return { show, dirty };
 }
 
-function openPeople(item, { drafts, profiles, writes, selected, closePane, expireSession, showSubject }) {
+function openPeople(item, { drafts, profiles, writes, selected, closePane, expireSession, showSubject, queue }) {
   const get = id => document.getElementById(id);
   const panel = get("people-panel"), editor = get("people-editor");
   const canvas = get("people-canvas"), status = get("people-status");
@@ -138,6 +138,7 @@ function openPeople(item, { drafts, profiles, writes, selected, closePane, expir
       error.status = response.status;
       throw error;
     }
+    if (!data && path === url) get("people-profile").hidden = response.headers.has("X-Luma-Budget");
     return response.json();
   }
   function warn(error) {
@@ -471,6 +472,7 @@ function openPeople(item, { drafts, profiles, writes, selected, closePane, expir
     const records = get("profile-records");
     records.replaceChildren();
     if (!profile) return;
+    if (get("people-profile").hidden) return;
     request(url + "?model=" + profile.id).then(result => {
       if (profile.id !== select.value || lifetime.signal.aborted) return;
       const appearances = result.records.slice().sort((a, b) =>
@@ -508,7 +510,9 @@ function openPeople(item, { drafts, profiles, writes, selected, closePane, expir
     try {
       // A new selection cancels reads, never the photographer's committed
       // write. A return to the same frame waits for that receipt.
-      const write = request(url, { ...value, id, version: uid(), base: prior?.version });
+      const edit = { ...value, id, version: uid(), base: prior?.version };
+      const write = queue?.clock ? queue.addMany([{ edit, annotation: item.revision, title: item.name }]) :
+        request(url, edit);
       writes.set(item.revision, write);
       try {
         await write;
@@ -521,7 +525,7 @@ function openPeople(item, { drafts, profiles, writes, selected, closePane, expir
         writes.delete(item.revision);
       }
       if (lifetime.signal.aborted) return;
-      const updated = await request(url);
+      const updated = queue?.clock ? queue.annotations(page) : await request(url);
       if (lifetime.signal.aborted) return;
       if (value.person) {
         page = updated;
@@ -532,7 +536,7 @@ function openPeople(item, { drafts, profiles, writes, selected, closePane, expir
         models(id);
         showProfile();
       }
-      status.textContent = value.person ? "此人已保存" : "档案已保存，绑定请保存此人";
+      status.textContent = queue?.clock ? "已保存到本机 · 待同步" : value.person ? "此人已保存" : "档案已保存，绑定请保存此人";
       disable(false);
     } catch (error) {
       if (lifetime.signal.aborted) return;
@@ -607,6 +611,10 @@ function openPeople(item, { drafts, profiles, writes, selected, closePane, expir
     await writes.get(item.revision)?.catch(() => {});
     if (lifetime.signal.aborted) return;
     page = await request(url);
+    if (queue?.clock) {
+      if (page.frame.split(".")[0] !== item.photo) throw new Error("画面已变化，请联网后核对。");
+      page = queue.annotations(page);
+    }
     if (lifetime.signal.aborted) return;
     const image = node("img", "");
     image.alt = item.name;
@@ -622,6 +630,6 @@ function openPeople(item, { drafts, profiles, writes, selected, closePane, expir
     choose(last?.frame === page.frame ? page.people.find(edit => edit.id === last.id) :
       subjects.length === 1 ? subjects[0] : undefined);
   }
-  load().catch(warn);
+  load().catch(error => warn(error instanceof TypeError ? new Error("标注未缓存，请联网后核对。") : error));
   return { close, remember, revision: item.revision };
 }

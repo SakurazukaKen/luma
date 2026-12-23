@@ -50,7 +50,8 @@ extension Ratings {
         let key = RatingChange.key(photo, field)
         let edit = RatingChange(id: UUID(), photo: photo, base: identities.version[key] ?? [],
                                 source: "Mac", before: identities.current[key] ?? RatingState(choices: [:]),
-                                after: RatingState(choices: ["Mac": present ? 1 : 0]), undoOf: nil, field: field)
+                                after: RatingState(choices: ["Mac": present ? 1 : 0]), undoOf: nil, field: field,
+                                at: RatingChange.now, offset: identities.clockOffset)
         try apply(edit)
         return edit
     }
