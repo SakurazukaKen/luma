@@ -3,6 +3,8 @@ import SwiftUI
 
 enum PathScope: Hashable {
     case nas, mac, folder(URL), all
+
+    static let smbNotice = "共享目录请在 NAS Web 的「任务 → 路径整理」中整理。Mac 只整理本地文件。"
 }
 
 // The scan can begin below an archive root. Never append a second year
@@ -33,7 +35,7 @@ private struct PathRoots {
         local = mac
     }
 
-    func read(_ scope: PathScope, options: VideoArchive, request: StopFlag) throws -> [PathSuggestion] {
+    func read(_ scope: PathScope, options: VideoArchive, request: StopFlag, isSMB: (String) -> Bool) throws -> [PathSuggestion] {
         let remote = Set([nas].compactMap { $0 })
         let managed = local.union(remote)
         let roots: Set<String>
@@ -45,6 +47,7 @@ private struct PathRoots {
         case .all: roots = managed
         case .folder(let url): roots = [url.path]
         }
+        guard !roots.contains(where: isSMB) else { throw fault(PathScope.smbNotice) }
         var items = [PathSuggestion]()
         for root in roots.sorted() {
             try request.checkpoint()
@@ -53,6 +56,10 @@ private struct PathRoots {
             let owner = managed.filter { root == $0 || root.hasPrefix($0 + "/") }.max { $0.count < $1.count } ?? root
             let archive = retiredTargets.contains(owner) ? target : owner
             let rows = try scan(root, videos: true, excluding: managed.subtracting([root]), pinned: true, progress: { _ in }, cancelled: { request.value })
+            guard !isSMB(archive), !rows.contains(where: { row in
+                guard let relative = row.first, !relative.isEmpty else { return false }
+                return isSMB(root + "/" + relative)
+            }) else { throw fault(PathScope.smbNotice) }
             let videos = options.groups(rows, root: root)
             let photos = assemble(rows, root: root).map { shot -> BatchInput in
                 var photo = shot
@@ -114,6 +121,8 @@ struct PathSuggestion: Identifiable {
     let files: [URL]
     var destination: URL?
     var rules: PathRules?
+    var resolvedDay: String?
+    var checkedVideoReceipt: TransferReceipt?
     var versions = [BrowseVersion.Member]()
     var anchor: PathAnchor?
     var category: Category
@@ -143,9 +152,13 @@ struct PathSuggestion: Identifiable {
             let marker = dir(shot.folder).appendingPathComponent(TransferReceipt.name(shot.stem), isDirectory: false)
             do {
                 if let receipt = try TransferReceipt.read(marker), let date = receipt.videoDay.flatMap(canonicalDate) {
-                    guard receipt.complete, let digest = receipt.sha256[shot.main],
-                          try streamHash(file(shot.path(shot.main)), traffic: { _, _ in try request.checkpoint() }) == digest
+                    guard receipt.complete, Set(receipt.files) == Set(shot.files), let digest = receipt.sha256[shot.main]
                     else { throw fault("视频与归档回执不符") }
+                    for url in files {
+                        guard try streamHash(url, traffic: { _, _ in try request.checkpoint() }) == receipt.sha256[url.lastPathComponent]
+                        else { throw fault("视频与归档回执不符") }
+                    }
+                    checkedVideoReceipt = receipt
                     var verified = shot
                     verified.sharedDigests = [shot.main: digest.base64EncodedString()]
                     dated = BatchInput(photo: verified, rating: 0, catalogDate: date, video: options)
@@ -164,6 +177,7 @@ struct PathSuggestion: Identifiable {
             category = .missing
             return
         }
+        resolvedDay = day
         destination = dir(archive + "/" + day.prefix(4) + "/" + day + (shot.isVideo ? "/video" : ""))
         if shot.folder == destination?.path { category = .standard }
         else if shot.isVideo && dir(shot.folder).lastPathComponent != "video" { category = .scattered }
@@ -179,6 +193,10 @@ struct PathSuggestion: Identifiable {
 
 final class PathPreview: ObservableObject {
     private weak var browser: Browser?
+    @Published var scope = PathScope.mac { didSet { if scope != oldValue { invalidate() } } }
+    @Published var zone = "" { didSet { if zone != oldValue { invalidate() } } }
+    @Published var fallback = "" { didSet { if fallback != oldValue { invalidate() } } }
+    @Published var selectedBatch: UUID?
     @Published private(set) var running = false
     @Published private(set) var notice = ""
     @Published private(set) var items = [PathSuggestion]()
@@ -198,11 +216,28 @@ final class PathPreview: ObservableObject {
     @Published private(set) var progress: PathProgress?
     @Published private(set) var history: [PathBatch]
     private let sameVolume: (dev_t, dev_t) -> Bool
-    init(_ browser: Browser, sameVolume: @escaping (dev_t, dev_t) -> Bool = (==)) {
+    private let isSMB: (String) -> Bool
+    init(_ browser: Browser, sameVolume: @escaping (dev_t, dev_t) -> Bool = (==),
+         isSMB: @escaping (String) -> Bool = BrowseDirectory.smbVolume) {
+        self.isSMB = isSMB
         self.sameVolume = sameVolume
         self.browser = browser
         history = PathBatch.history(in: browser.db.directory.appendingPathComponent("PathBatches"))
         progress = history.first.map { PathProgress($0) }
+    }
+
+    var nasWebURL: URL? {
+        guard let browser, browser.sharedCheckpoint?.revoked != true,
+              let peer = try? browser.ratingPeer(), let host = peer.smbHost, !host.isEmpty,
+              browser.sharedCheckpoint?.ratingService.map({ $0 == peer.serviceID }) ?? true,
+              host.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == ".") })
+        else { return nil }
+        return URL(string: "https://" + host + ":8443/")
+    }
+
+    func openNAS() {
+        guard let url = nasWebURL else { notice = "请先配对 NAS，再打开 NAS Web。"; return }
+        if !NSWorkspace.shared.open(url) { notice = "请在浏览器打开 " + url.absoluteString }
     }
 
     func resume(_ batch: PathBatch) {
@@ -227,7 +262,8 @@ final class PathPreview: ObservableObject {
         let folder = browser.db.directory.appendingPathComponent("PathBatches")
         let request = browser.holds.flag(.paths)
         flag = request
-        progress = PathProgress(batch, phase: undo ? "准备撤销" : "准备整理")
+        selectedBatch = batch.id
+        progress = PathProgress(batch, phase: undo ? "准备撤销" : "准备整理", undo: undo)
         executing = true
         running = true
         notice = ""
@@ -239,7 +275,7 @@ final class PathPreview: ObservableObject {
         DispatchQueue.global(qos: .utility).async { [self] in
             let index = PathIndex(browser)
             var record = batch
-            let result = Result { try record.run(in: folder, undo: undo, limit: limit, index: index, flag: request) { update in
+            let result = Result { try record.run(in: folder, undo: undo, limit: limit, index: index, flag: request, isSMB: isSMB) { update in
                 DispatchQueue.main.async { self.progress = update }
             } }
             let saved = PathBatch.history(in: folder)
@@ -247,7 +283,7 @@ final class PathPreview: ObservableObject {
             DispatchQueue.main.async { [self] in
                 index.finish()
                 history = saved
-                progress = PathProgress(record, phase: request.value ? "已暂停" : "整理记录")
+                progress?.phase = request.value ? "已暂停" : (undo ? "撤销记录" : "整理记录")
                 browser.needsDisplay = true
                 browser.transfers.busy = false
                 executing = false
@@ -270,8 +306,9 @@ final class PathPreview: ObservableObject {
         running = false
     }
 
-    func invalidate() {
-        cancel()
+    private func invalidate() {
+        guard !running else { return }
+        flag = nil
         items = []
         filter = nil
         notice = ""
@@ -279,7 +316,11 @@ final class PathPreview: ObservableObject {
 
     func start(_ scope: PathScope, options: VideoArchive = VideoArchive()) {
         guard let browser, !running else { return }
+        self.scope = scope
+        zone = options.timeZone?.identifier ?? ""
+        fallback = options.fallbackDay ?? ""
         let roots = PathRoots(browser)
+        let isSMB = self.isSMB
         let selectedCatalog = Lightroom.selectedCatalog()
         let request = browser.holds.flag(.paths)
         invalidate()
@@ -289,7 +330,7 @@ final class PathPreview: ObservableObject {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard (try? request.checkpoint()) != nil else { return }
             let catalog = PathCatalog(selectedCatalog)
-            let result = Result { try roots.read(scope, options: options, request: request) }
+            let result = Result { try roots.read(scope, options: options, request: request, isSMB: isSMB) }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.flag === request else { return }
                 self.flag = nil

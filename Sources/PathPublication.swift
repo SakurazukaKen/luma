@@ -82,8 +82,10 @@ extension PathMove {
     var sourceMarker: URL { dir(shot.folder).appendingPathComponent(TransferReceipt.name(shot.stem)) }
     var targetMarker: URL { destination.appendingPathComponent(TransferReceipt.name(input.destinationStem)) }
     private var destinationReceipt: TransferReceipt? {
-        if renameOnly == true && previous == nil { return nil }
-        let day = shot.isVideo ? destination.deletingLastPathComponent().lastPathComponent : nil
+        // An inode-preserving move supplies no new content proof. Older
+        // checkpoints must still recognize the receipt they already issued.
+        if renameOnly == true && (previous == nil || preservesReceipt == true) { return previous }
+        let day = shot.isVideo ? archiveDay : nil
         var receipt = TransferReceipt(files: targets.map(\.lastPathComponent), complete: true, attempt: token,
                                       aiExcluded: aiExcluded, videoDay: day)
         for (url, member) in zip(targets, originals) { receipt.sha256[url.lastPathComponent] = member.digest }

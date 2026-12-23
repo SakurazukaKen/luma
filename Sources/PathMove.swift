@@ -53,6 +53,14 @@ struct PathMove: Codable {
     var stamps: [FileStamp] { versions.map(\.stamp) }
     private(set) var originals = [BinMember]()
     var rules: PathRules?
+    private var resolvedDay: String?
+    private var checkedVideoReceipt: TransferReceipt?
+    var archiveDay: String {
+        if let resolvedDay { return resolvedDay }
+        // Checkpoints saved before the explicit date field.
+        let folder = rules == nil ? destination : destination.deletingLastPathComponent()
+        return (shot.isVideo ? folder.deletingLastPathComponent() : folder).lastPathComponent
+    }
     var renameOnly: Bool?
     var renamedVersions: [BrowseVersion.Member]?
     var copying: Bool
@@ -61,6 +69,7 @@ struct PathMove: Codable {
     var atOrigin: [BinMember] { restored ?? originals }
     var token = UUID()
     var previous: TransferReceipt?
+    var preservesReceipt: Bool?
     var reservation: CopyReservation?
     var copies = [BinMember]()
     var retired: BinEntry?
@@ -78,6 +87,8 @@ struct PathMove: Codable {
         copying = item.network || !sameVolume(item.versions[0].stamp.device, anchor.device)
         if item.network { network = NetworkCopies() }
         self.rules = item.rules
+        resolvedDay = item.resolvedDay
+        checkedVideoReceipt = item.checkedVideoReceipt
         self.input = input
         self.destination = destination
         self.anchor = anchor
@@ -96,15 +107,25 @@ struct PathMove: Codable {
               targets.allSatisfy({ shot.validTransferMember($0.lastPathComponent, stem: input.destinationStem) }),
               Set(targets).count == shot.files.count, !targets.contains(where: { $0.deletingLastPathComponent().path == shot.folder })
         else { throw fault("整理清单无效") }
-        if network == nil && retired == nil && BrowseDirectory.smbVolume(shot.folder) {
-            copying = true
-            network = NetworkCopies()
-        }
         guard originals.isEmpty else { return }
         guard stamps.allSatisfy({ $0.device == stamps[0].device }) else { throw fault("来源分属不同卷") }
         try checkMembers(in: dir(shot.folder), stem: shot.stem, expected: shot.files, source: true)
-        renameOnly = !copying && shot.sharedDigests == nil
         previous = try TransferReceipt.read(sourceMarker)
+        if checkedVideoReceipt != nil && previous != checkedVideoReceipt {
+            throw fault("视频归档回执已变化，请重新扫描")
+        }
+        // Preview checked every video member once. Bind that result to the
+        // exact versions below instead of reading the footage again.
+        renameOnly = !copying && (shot.sharedDigests == nil || checkedVideoReceipt != nil)
+        if renameOnly == true, shot.isVideo, previous != checkedVideoReceipt {
+            throw fault("未核对的视频回执，请重新扫描")
+        }
+        if renameOnly == true, !shot.isVideo, let previous {
+            guard Set(previous.files) == Set(targets.map(\.lastPathComponent)) else {
+                throw fault("归档需要更名，旧回执不能证明新文件名，请先核对")
+            }
+            preservesReceipt = true
+        }
         let group = try zip(shot.files, versions).map { name, version -> BinMember in
             let stamp = version.stamp
             let url = file(shot.path(name))
@@ -241,7 +262,7 @@ struct PathBatch: Codable, Identifiable {
         }.sorted { $0.date > $1.date }
     }
 
-    mutating func run(in folder: URL, undo: Bool, limit: Int64, index: PathIndex, flag: StopFlag, report: (PathProgress) -> Void = { _ in }) throws {
+    mutating func run(in folder: URL, undo: Bool, limit: Int64, index: PathIndex, flag: StopFlag, isSMB: (String) -> Bool = BrowseDirectory.smbVolume, report: (PathProgress) -> Void = { _ in }) throws {
         try requireLiveLibrary()
         try fm.createDirectory(at: folder.appendingPathComponent(id.uuidString), withIntermediateDirectories: true)
         let plan = folder.appendingPathComponent(id.uuidString + ".json")
@@ -249,7 +270,12 @@ struct PathBatch: Codable, Identifiable {
             guard let latest = Self.history(in: folder).first(where: { $0.id == id }) else { throw fault("整理记录不可读") }
             self = latest
         } else { try JSONEncoder().encode(self).write(to: plan, options: .withoutOverwriting) }
-        var status = PathProgress(self)
+        // Old checkpoints may already have prepared copies. Reject the entire
+        // batch before any receipt writes, cleanup, recovery or undo.
+        let folders = Set(moves.flatMap { [$0.shot.folder, $0.destination.path, $0.anchor.path] })
+        guard !folders.contains(where: isSMB) else { throw fault(PathScope.smbNotice) }
+        var status = PathProgress(self, undo: undo)
+        defer { report(status) }
         var lastReport = Date.distantPast
         func send(_ phase: String) {
             guard Date().timeIntervalSince(lastReport) >= 0.2 else { return }
@@ -275,11 +301,11 @@ struct PathBatch: Codable, Identifiable {
                 let record = checkpoint(folder, i)
                 let before = moves[i]
                 defer {
-                    status.count(before, -1)
-                    status.count(moves[i], 1)
+                    status.update(from: before, to: moves[i])
                     send(undo ? "正在撤销" : "正在整理")
                 }
                 do {
+                    moves[i].issue = nil
                     try index.check(moves[i], in: catalog, undo: reverse)
                     let initial = reverse ? !moves[i].reversing : moves[i].originals.isEmpty
                     if reverse {
@@ -318,8 +344,7 @@ struct PathBatch: Codable, Identifiable {
                 let record = checkpoint(folder, i)
                 let before = moves[i]
                 defer {
-                    status.count(before, -1)
-                    status.count(moves[i], 1)
+                    status.update(from: before, to: moves[i])
                     send(undo ? "正在撤销" : "正在整理")
                 }
                 do {

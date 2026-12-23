@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 func checkPathPreview(in root: URL, image: CGImage) throws {
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
@@ -155,7 +156,8 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
     expect(preview.items.first?.category == .conflict, "同名替换后原核验回执不可复用，需待核对")
     print("PASS · 复核视频内容后沿用已指定归档日，发现同名替换则标记冲突")
 
-    preview.start(.folder(copies))
+    preview.start(.folder(copies), options: VideoArchive(timeZone: TimeZone(identifier: "Asia/Shanghai"),
+                                                        fallbackDay: "2025-01-02"))
     try wait()
     let planned = item("correct.JPG")!
     let oldStamp = try FileStamp.read(planned.files[0])
@@ -170,14 +172,31 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
     guard firstBackup.complete else { throw fault("整理前的同名样本缺少备份回执") }
     client.mac.photos = [rated]
     preview.set(planned, selected: true)
+    // Replace the hosted preview just like the maintenance back button.
+    // Keep the queue on hold so the rename cannot win the race with removal.
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1050, height: 680),
+                          styleMask: [.borderless], backing: .buffered, defer: false)
+    var disappeared = false
+    let host = NSHostingView(rootView: AnyView(PathPlanView(preview: preview, close: {})
+        .onDisappear { disappeared = true }))
+    window.contentView = host
+    host.layoutSubtreeIfNeeded()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
     page.perform(.pause, queue: .paths)
     preview.execute()
+    host.rootView = AnyView(Text("系统维护"))
+    host.layoutSubtreeIfNeeded()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    expect(disappeared && preview.running, "退出真实整理预览后后台任务仍在队列中")
     client.closeWorkspace()
     client.toggleTasks()
     guard let other = client.workspace?.tool as? TaskWorkspace, other.paths === preview,
           other.paths.running, other.paths.progress?.total == 1 else { throw fault("关闭页面不应取消整理") }
     other.perform(.resume, queue: .paths)
     try wait()
+    expect(other.paths.scope == .folder(copies) && other.paths.zone == "Asia/Shanghai" &&
+           other.paths.fallback == "2025-01-02" && other.paths.selectedBatch == preview.history.first?.id,
+           "离开后再进入预览保留范围、视频时区、归档日和所选批次")
     other.update(force: true)
     expect(other.overview.queues[.paths]?.first?.state == .completed &&
            preview.history.first?.moves.first?.renameOnly == true &&
@@ -200,6 +219,10 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
     let savedSettings = LibrarySettings()
     let protectedFolder = try folder(local.appendingPathComponent("Private"))
     try photo(protectedFolder.appendingPathComponent("Limited.JPG"), "2025:06:03 14:12:00")
+    let limitedMarker = protectedFolder.appendingPathComponent(TransferReceipt.name("Limited"))
+    var priorPhoto = TransferReceipt(files: ["Limited.JPG"], complete: true, attempt: UUID())
+    priorPhoto.sha256["Limited.JPG"] = Data(repeating: 73, count: 32)
+    try JSONEncoder().encode(priorPhoto).write(to: limitedMarker)
     client.excluded.insert(protectedFolder.path)
     client.localAIExcluded.insert(protectedFolder.path)
     preview.start(.folder(protectedFolder))
@@ -212,6 +235,29 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
     expect(fm.fileExists(atPath: target.path + "/Limited.JPG") &&
            client.pathRules(target.path) == client.pathRules(protectedFolder.path) &&
            !client.pathRules(target.deletingLastPathComponent().path).active, "保护设置只跟随所选文件")
+    expect(preview.history.first?.moves.first?.output.date == "250603", "保护目录沿用原拍摄日作为日期索引")
+    guard let photoBatch = preview.history.first, let movedPhoto = photoBatch.moves.first,
+          try TransferReceipt.read(movedPhoto.targetMarker) == priorPhoto else {
+        throw fault("仅改路径不得给旧的照片回执签发新批次")
+    }
+    preview.undo(photoBatch)
+    try wait()
+    guard try TransferReceipt.read(limitedMarker) == priorPhoto else { throw fault("撤销后须原样恢复旧照片回执") }
+    let received = protectedFolder.appendingPathComponent("Received.MPG")
+    try Data("movie".utf8).write(to: received)
+    var recordedDay = TransferReceipt(files: ["Received.MPG"], complete: true, attempt: UUID(), videoDay: "2025-06-03")
+    recordedDay.sha256["Received.MPG"] = try streamHash(received)
+    let videoMarker = protectedFolder.appendingPathComponent(TransferReceipt.name("Received"))
+    try JSONEncoder().encode(recordedDay).write(to: videoMarker)
+    preview.start(.folder(protectedFolder))
+    try wait()
+    preview.filter = .scattered
+    preview.selectSafe()
+    preview.execute()
+    try wait()
+    guard let movedVideo = preview.history.first?.moves.first, movedVideo.shot.isVideo,
+          movedVideo.renameOnly == true, try TransferReceipt.read(movedVideo.targetMarker)?.videoDay == "2025-06-03"
+    else { throw fault("受保护视频应同卷改名并沿用核验过的拍摄日") }
     savedSettings.saveExclusions()
     prefs.set(savedSettings.aiExclusions, forKey: "aiExcludedFolders")
     print("PASS · 关闭任务页保留进度，同卷直接改名，AI 和批量迁移保护跟随原组")
@@ -233,6 +279,25 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
         guard !page.running else { throw fault("路径整理超时") }
     }
     try settle(preview)
+    let smb = PathPreview(client, isSMB: { path in
+        [nas.path, videos.path].contains { path == $0 || path.hasPrefix($0 + "/") }
+    })
+    for scope in [PathScope.nas, .all, .folder(old), .folder(videos)] {
+        smb.start(scope)
+        try settle(smb)
+        expect(smb.items.isEmpty && smb.notice.contains("NAS Web"), "实际 SMB 挂载和子目录只引导 NAS 后台执行")
+    }
+    smb.resume(smb.history.first!)
+    try settle(smb)
+    expect(smb.notice.contains("NAS Web") && fm.fileExists(atPath: videos.path + "/One.MPG") &&
+           !fm.fileExists(atPath: newDay.path + "/One.MPG"), "旧批次继续也不得在 SMB 上复制、回收原片")
+    let webPeer = StarPeer()
+    webPeer.smbHost = "192.0.2.8"
+    client.ratingPeer = { webPeer }
+    expect(smb.nasWebURL?.absoluteString == "https://192.0.2.8:8443/", "从已配对设备获得 NAS Web 地址")
+    webPeer.smbHost = "192.0.2.8@other.invalid"
+    expect(smb.nasWebURL == nil, "NAS Web 链接禁止嵌入凭据或第二主机")
+    client.ratingPeer = { nil }
     let reopened = PathPreview(client)
     guard let batch = reopened.history.first else { throw fault("未记录中断批次") }
     reopened.resume(batch)
@@ -244,7 +309,11 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
     else { throw fault("续跑执行安全组，跳过预览后已改动的组 · " + reopened.notice) }
     try Data("用户新字幕".utf8).write(to: newDay.appendingPathComponent("One.MPG.SRT"))
     reopened.undo(batch)
+    expect(reopened.progress?.processed == 0 && reopened.progress?.total == 2,
+           "撤销仅统计待恢复组，首组处理前进度为零")
     try settle(reopened)
+    expect(reopened.progress?.processed == 2 && reopened.progress?.undone == 1 && reopened.progress?.review == 1,
+           "撤销后区分已恢复与后续修改的待核对组")
     guard !reopened.notice.isEmpty, fm.fileExists(atPath: newDay.path + "/One.MPG"),
           try Data(contentsOf: newDay.appendingPathComponent("One.MPG.SRT")) == Data("用户新字幕".utf8),
           try Data(contentsOf: videos.appendingPathComponent("Two.MPG")) == Data("Two.MPG".utf8),

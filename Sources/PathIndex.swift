@@ -211,7 +211,7 @@ extension PathMove {
                         id: "video:" + targets[0].path, format: shot.format, date: "")
         }
         var new = assemble([[""] + names], root: destination.path)[0]
-        new.date = String(destination.lastPathComponent.dropFirst(2)).replacingOccurrences(of: "-", with: "")
+        new.date = String(archiveDay.dropFirst(2)).replacingOccurrences(of: "-", with: "")
         return new
     }
 
