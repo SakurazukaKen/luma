@@ -141,6 +141,7 @@ extension Browser {
 
     var incompleteSearch: String? {
         guard !query.isEmpty, !searching, list.isEmpty else { return nil }
+        if let issue = peopleFilter?.issue { return issue }
         if let issue = resultCounts.semanticIssue { return issue }
         if resultCounts.localSearch, resultCounts.coverage == resultCounts.eligible,
            sharedCheckpoint?.complete == true, !mac.incomplete, !macLoading { return nil }

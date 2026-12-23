@@ -226,6 +226,9 @@ merged = web("merge", groups=[A, C], version=v)
 for alias in ("小蓝", "蓝衣"):
     assert web(q=alias)["groups"] == [dict(keeper, count=3)]
 assert mac("search", groups=[C], version=merged["version"])["total"] == 3
+refs = mac("references", groups=[C, A], version=merged["version"])
+assert refs.get("groups") == [{"id": A, "name": "跨年"}] * 2, refs
+assert web("references", groups=[C, A], version=merged["version"]) == dict(state="invalid")
 assert mac("search", groups=[C, A], version=merged["version"]) == dict(state="stale")
 members = [m for row in sync()["rows"] for m in row["members"] if m["group"] == A]
 assert len(members) == 3 and all(C in m["redirects"] and "小蓝" in m["aliases"] for m in members)

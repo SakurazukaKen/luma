@@ -146,6 +146,9 @@ extension Browser {
         db.owner {
             if root == policy.root, pairedSync === flag {
                 faceExchange = (root, result.frames, result.review)
+                if !result.frames.isEmpty && sharedSync == nil {
+                    refreshFaceResults()
+                }
             }
         }
     }

@@ -276,7 +276,7 @@ func runNASPeopleTests() throws {
     try changed { try nas.search(groups: [device.first], mode: .all, version: "v1", flag: flag) }
     let paired = PeopleLibrary(url: url, root: device.root, checkpoint: state, photos: remote,
                                corrections: .init(), access: access, exclusions: [])
-    try checkOfflineTransfer(device, library: paired, snapshot: shared.snapshot(root: device.root)!)
+    try checkOfflineTransfer(device, local: local, library: paired, snapshot: shared.snapshot(root: device.root)!)
     device.response = { [unowned device] _ in
         var policy = try shared.protection()!
         policy.pending = true
@@ -292,7 +292,7 @@ func runNASPeopleTests() throws {
 
 // Reopen the client after the first receipt is lost. Only the authorized
 // NAS handles should appear in the outbox, even after consecutive edits.
-private func checkOfflineTransfer(_ device: PeopleDevice, library: PeopleLibrary, snapshot: SharedSnapshot) throws {
+private func checkOfflineTransfer(_ device: PeopleDevice, local: Shot, library: PeopleLibrary, snapshot: SharedSnapshot) throws {
     let flag = StopFlag()
     func directory() throws -> LocalPeople { try LocalPeople(library: library, flag: flag) }
     func exchange() throws {
@@ -406,6 +406,64 @@ private func checkOfflineTransfer(_ device: PeopleDevice, library: PeopleLibrary
     precondition(!hidden && ranked.rows.map(\.id) == [third!] && restoredFaces.total == 4)
     precondition(restoredFaces.rows.allSatisfy { $0.candidate == profile.id })
     print("PASS · 配对图库重开同步否决、忽略、恢复和模特关联，默认搜索及推荐遵守人工记录")
+
+    // The first shared rendering has a stamped local twin. Keep the
+    // inspected NAS copy until the mount disappears.
+    let viewer = Browser(try Ratings(library.url))
+    viewer.root = device.root
+    viewer.sharedCheckpoint = snapshot.state
+    viewer.online = true
+    viewer.unified = true
+    viewer.firstOpen = false
+    viewer.library = library.photos
+    viewer.recount()
+    viewer.rebuild()
+    viewer.search()
+    let editor = viewer.searchSession!
+    editor.people.start()
+    settle(editor.people)
+    guard let target = editor.people.groups.first(where: { $0.id == device.second }) else {
+        throw fault("配对图库缺少已同步组 · " + editor.people.issue)
+    }
+    editor.people.toggle(target)
+    editor.parse(applyNow: true)
+    settle(editor.people)
+    guard viewer.list.count == 4, let remoteIndex = viewer.list.firstIndex(where: { $0.sharedRevision == 1 }) else {
+        throw fault("应命中来自目标组的四张照片 · " + editor.people.issue)
+    }
+    viewer.select(remoteIndex)
+    viewer.checkedPhotos = [viewer.current!.cacheID]
+    viewer.zoom = true
+    viewer.offset = NSPoint(x: 4, y: 5)
+    func waitUntilReady() {
+        let deadline = Date().addingTimeInterval(5)
+        while viewer.searching && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    }
+    viewer.mac.photos = [local]
+    viewer.db.present = [local.id]
+    let sections = Dictionary(grouping: library.photos, by: \.date)
+    viewer.showSharedInventory(snapshot.state, photos: library.photos, groups: sections)
+    waitUntilReady()
+    viewer.sourceUnavailable("SMB 断开")
+    waitUntilReady()
+    guard viewer.current?.id == local.id, viewer.checkedPhotos == [local.cacheID],
+          viewer.zoom, viewer.offset == NSPoint(x: 4, y: 5), viewer.offlineCount == 3 else {
+        throw fault("人物搜索断开原片应切换到同画面副本并保留勾选与位置，实际 \(viewer.current?.main ?? "-")")
+    }
+    viewer.sharedSync = StopFlag()
+    guard viewer.list.isEmpty else { throw fault("权限核对时暂停人物命中") }
+    group[4] = device.second
+    visibilityVersion = "received"
+    try exchange()
+    viewer.sharedSync = nil
+    viewer.sharedSourceConnected()
+    viewer.showSharedInventory(snapshot.state, photos: library.photos, groups: sections)
+    waitUntilReady()
+    guard viewer.current?.id == local.id, viewer.list.count == 5, viewer.checkedPhotos == [local.cacheID],
+          viewer.zoom, viewer.offset == NSPoint(x: 4, y: 5) else {
+        throw fault("重连应新增一个人物命中且不扩大已有勾选 · " + viewer.searchSummary)
+    }
+    print("PASS · 配对人物检索按同画面切换可用副本，重连增加命中且保留勾选与位置")
 }
 
 private func checkSearchRequests(_ device: PeopleDevice, url: URL, state: LibraryCheckpoint, photos: [Shot]) throws {
@@ -466,5 +524,43 @@ private func checkSearchRequests(_ device: PeopleDevice, url: URL, state: Librar
     RunLoop.main.run(until: Date().addingTimeInterval(0.08))
     guard view.list.count == 81, view.query.isEmpty else { throw fault("Esc 后晚到的请求改变了已恢复的图库") }
     print("PASS · 配对图库的搜索草稿不发请求，迟到的人物请求不覆盖新条件和 Esc 后的图库")
+
+    var version = "before"
+    device.response = { [unowned device] fields in
+        let action = fields["action"] as? String
+        let ids = [device.first, device.second]
+        if action == "list" {
+            let rows = version == "before" ? [device.group(1), device.group(2)] : [device.group(1)]
+            let limit = fields["limit"] as! Int
+            return ["state":"ok", "version":version, "total":rows.count, "groups":Array(rows.prefix(limit))]
+        }
+        guard fields["groups"] as? [String] == ids else { throw fault("相册应保留原有两个人物引用") }
+        if action == "references" {
+            let row = ["id":device.first, "name":"新名称"]
+            return ["state":"ok", "version":version, "groups":[row, row]]
+        }
+        return ["state":"ok", "version":version, "matches":[device.member(1)], "total":1]
+    }
+    view.search()
+    let form = view.searchSession!
+    form.people.start()
+    settle(form.people)
+    form.people.groups.forEach(form.people.toggle)
+    form.parse(applyNow: true)
+    settle(form.people)
+    view.showSavedViews()
+    guard let albums = view.albums, var saved = albums.current else { throw fault("无法保存 NAS 人物相册") }
+    saved.name = "NAS 人物"
+    saved.photo = nil
+    try albums.store(saved, sharePoseTerms: false)
+    version = "after"
+    view.showSavedViews()
+    view.albums!.choose(view.albums!.saved.first { $0.name == "NAS 人物" }!)
+    let deadline = Date().addingTimeInterval(5)
+    while view.searching && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    guard view.list.isEmpty, view.searchSummary.contains("同框"), view.searchSummary.contains("修正") else {
+        throw fault("未下载人脸索引时也应识别 NAS 合并后的同框折叠 · " + view.searchSummary)
+    }
+    print("PASS · 首次人脸索引同步前，NAS 同框相册重开检查组引用")
 }
 #endif

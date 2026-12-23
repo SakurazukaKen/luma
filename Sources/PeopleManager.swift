@@ -9,6 +9,7 @@ private struct Portrait: View {
     let face: PeopleFace
     let size: CGFloat
     var selected = false
+    var excluded = false
     var square = false
     var number: Int?
     @State private var image: CGImage?
@@ -35,12 +36,12 @@ private struct Portrait: View {
         .frame(width: size, height: size).clipShape(edge)
         .overlay { edge.stroke(.white.opacity(0.08), lineWidth: 1) }
         .overlay {
-            if selected { edge.stroke(mint, lineWidth: 2).padding(-3) }
+            if selected { edge.stroke(excluded ? .red : mint, lineWidth: 2).padding(-3) }
         }
         .overlay(alignment: square ? .topLeading : .bottomTrailing) {
             if selected {
-                Image(systemName: "checkmark.circle.fill").font(.system(size: 21, weight: .semibold))
-                    .symbolRenderingMode(.palette).foregroundStyle(Color(nsColor: bg), mint)
+                Image(systemName: excluded ? "minus.circle.fill" : "checkmark.circle.fill").font(.system(size: 21, weight: .semibold))
+                    .symbolRenderingMode(.palette).foregroundStyle(Color(nsColor: bg), excluded ? .red : mint)
                     .background(Color(nsColor: panelColor), in: Circle()).padding(square ? 7 : 1)
             }
         }
@@ -103,12 +104,14 @@ private struct GroupTile: View {
             Button {
                 if session.showingIgnored { session.restore(group) } else { session.toggle(group) }
             } label: {
-                Portrait(session: session, face: group.cover, size: size, selected: selected, number: group.number)
+                Portrait(session: session, face: group.cover, size: size, selected: selected,
+                         excluded: session.selection.excluded.contains(group.id), number: group.number)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain).focused($focus)
-            .help(group.title + " · \(group.count) 张人脸")
+            .help(session.managing ? group.title + " · \(group.count) 张人脸" : group.name)
             .accessibilityLabel((session.showingIgnored ? "恢复" : "选择") + group.title)
+            .accessibilityValue(session.selection.excluded.contains(group.id) ? "排除" : selected ? "已选" : "未选")
             .accessibilityAddTraits(selected ? .isSelected : [])
             .overlay(alignment: .topTrailing) {
                 if session.managing && !session.showingIgnored {
@@ -176,15 +179,19 @@ private struct SelectedPeople: View {
             HStack(spacing: 8) {
                 ForEach(merging ? (session.mergeDraft?.selected ?? []) : session.selection.groups) { item in
                     Button {
-                        if merging { session.toggleMerge(item) } else { session.toggle(item) }
+                        if merging { session.toggleMerge(item) } else { session.removeFromSelection(item.id) }
                     } label: {
                         HStack(spacing: 6) {
                             Portrait(session: session, face: item.cover, size: 26)
-                            Text(item.title).lineLimit(1).frame(maxWidth: 102)
+                            if session.managing || merging {
+                                Text(item.title).lineLimit(1).frame(maxWidth: 102)
+                            } else if session.selection.excluded.contains(item.id) {
+                                Image(systemName: "minus.circle.fill").foregroundStyle(.red)
+                            }
                             Image(systemName: "xmark").font(.caption.bold()).foregroundStyle(quiet)
                         }.padding(.leading, 3).padding(.trailing, 10).padding(.vertical, 3)
                             .background(Color(nsColor: over), in: Capsule())
-                    }.buttonStyle(.plain).accessibilityLabel("移除" + item.title)
+                    }.buttonStyle(.plain).help(item.name).accessibilityLabel("移除" + item.title)
                 }
             }
         }.scrollIndicators(.hidden).frame(height: 36).disabled(session.busy)
@@ -430,6 +437,7 @@ struct PeopleSearchSection: View {
                     }
                 }.buttonStyle(.borderless).disabled(session.locked)
             }
+            GroupSearch(text: $session.query).disabled(session.locked)
             if !session.groups.isEmpty {
                 quickChoices
             } else if !session.busy && session.issue.isEmpty {
@@ -438,10 +446,9 @@ struct PeopleSearchSection: View {
             }
             DirectoryStatus(session: session).font(.callout)
             if !session.selection.groups.isEmpty {
-                SelectedPeople(session: session)
                 HStack {
-                    if session.selection.groups.count > 1 { ModePicker(session: session) }
-                    else { Text("相似人脸").foregroundStyle(.secondary) }
+                    if session.selection.included.count > 1 { ModePicker(session: session) }
+                    else { Text("点击头像依次包含、排除、取消").font(.caption).foregroundStyle(.secondary) }
                     Spacer()
                     Button("清空人物", action: session.clearSelection).buttonStyle(.borderless)
                 }.disabled(session.busy)
@@ -453,25 +460,19 @@ struct PeopleSearchSection: View {
 
     private var quickChoices: some View {
         GeometryReader { space in
-            let count = max(1, floor(space.size.width / 91))
+            let count = max(1, floor(space.size.width / 68))
             let width = floor(space.size.width / count)
             ScrollView(.horizontal) {
                 LazyHStack(spacing: 0) {
                     ForEach(session.groups) { group in
                         let selected = session.selection.groups.contains { $0.id == group.id }
-                        Button { session.toggle(group) } label: {
-                            VStack(spacing: 7) {
-                                Portrait(session: session, face: group.cover, size: 78, selected: selected, number: group.number)
-                                Text(group.title)
-                                    .lineLimit(1).frame(width: 80)
-                                    .foregroundStyle(selected ? mint : quiet).font(.callout)
-                            }.padding(.vertical, 5).frame(width: width)
-                        }.buttonStyle(.plain).help(group.title + " · \(group.count) 张人脸")
-                            .accessibilityLabel(group.title).accessibilityAddTraits(selected ? .isSelected : [])
+                        GroupTile(session: session, group: group, selected: selected, size: 58)
+                            .frame(width: width, height: 68)
+                            .onAppear { if group.id == session.groups.last?.id { session.more() } }
                     }
                 }.scrollTargetLayout()
             }.scrollIndicators(.hidden).scrollTargetBehavior(.viewAligned).disabled(session.busy)
-        }.frame(height: 111)
+        }.frame(height: 68)
     }
 }
 
@@ -638,7 +639,7 @@ struct PeopleManager: View {
             } else if session.managing {
                 Text("点头像多选合并。选中一组后，点「整理人脸」可新建组或迁移成员。").foregroundStyle(.secondary)
             } else {
-                Text("点头像选择人物。").foregroundStyle(.secondary)
+                Text("点头像依次包含、排除、取消。").foregroundStyle(.secondary)
             }
             Spacer()
             if session.blocked {
@@ -705,7 +706,7 @@ struct PeopleManager: View {
                         .buttonStyle(.borderedProminent).disabled(session.mergeBlock != nil)
                 }
             } else {
-                if session.selection.groups.count > 1 { ModePicker(session: session) }
+                if session.selection.included.count > 1 { ModePicker(session: session) }
                 Button("返回搜索", action: session.returnToSearch).buttonStyle(.borderedProminent)
             }
         }.controlSize(.large).disabled(session.busy)

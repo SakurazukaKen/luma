@@ -270,6 +270,24 @@ final class NASPeople: PeopleDirectory {
         return try PeopleDirectoryPage(version: page.version, total: page.total, rows: covers(page.members, flag: flag))
     }
 
+    private struct References: Decodable {
+        struct Reference: Decodable { let id, name: String }
+        let groups: [Reference]
+    }
+
+    // Before the first offline exchange there is no local redirect journal.
+    // Ask for names and group IDs only, under the same inventory and version.
+    func currentGroups(_ groups: [PeopleGroup], version: String, flag: StopFlag) throws -> [PeopleGroup] {
+        let page: References = try request(["action": "references", "groups": groups.map(\.id)],
+                                           version: version, flag: flag)
+        guard page.groups.count == groups.count else { throw SharedResultFailure.incompatible }
+        return try zip(groups, page.groups).map { old, latest in
+            guard UUID(uuidString: latest.id) != nil else { throw SharedResultFailure.incompatible }
+            let placeholder = PeopleFace(id: old.cover.id, frame: "", box: [], shot: nil)
+            return PeopleGroup(id: latest.id, name: latest.name, count: 0, cover: placeholder)
+        }
+    }
+
     private struct Matches: Decodable {
         let total: Int
         let matches: [Member]

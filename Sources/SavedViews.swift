@@ -52,12 +52,16 @@ struct SavedView: Codable, Identifiable {
     var hidden: Bool?
     var localRevision: Bool?
     var semantic: SemanticQuery?
+    #if LUMA2
+    var people: SavedPeople?
+    #endif
 
     // Legacy shared views only understand path order and a single collection.
     // Never publish a weakened condition set to a client that cannot apply it.
     var localOnly: Bool {
         if semantic != nil || localRevision == true || order != .ascending && order != .descending || search.albums != nil { return true }
         #if LUMA2
+        if people != nil { return true }
         if search.any && Set(search.include.map { SearchDraft.Row($0).field }).count > 1 { return true }
         if search.include.filter(\.isDate).count > 1 { return true }
         #endif
@@ -77,6 +81,13 @@ struct SavedView: Codable, Identifiable {
     }
 
     func validate() throws {
+        #if LUMA2
+        if let people {
+            guard (1...12).contains(people.ids.count), Set(people.ids).count == people.ids.count,
+                  people.anchors.count == people.ids.count, people.excluded.isSubset(of: people.ids)
+            else { throw fault("请重新选择人物") }
+        }
+        #endif
         if case .temporary = semantic { throw fault("临时参考图不能保存，请改用图库照片") }
         guard filter.supportsSavedView else {
             throw fault("备份、拷贝和 Lightroom 筛选仅限本机，请先切换到图库筛选")
@@ -164,6 +175,9 @@ extension Ratings {
                 try payloads(SavedView.self, "UPDATE saved_view SET remote=0 WHERE remote>0")
             }
             for row in page.rows {
+                #if LUMA2
+                guard row.view.people == nil else { throw fault("人物相册仅限本机") }
+                #endif
                 guard row.view.semantic == nil && row.view.localRevision == nil else {
                     throw fault("共享相册包含仅限本机的条件")
                 }
