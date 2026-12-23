@@ -153,16 +153,16 @@ extension Browser {
     }
 
     func clearCard(_ job: TransferJob) {
-        guard job.complete, job.route == .card, !job.cleared,
-            confirm("永久移除存储卡上的 \(job.items.count) 张照片？",
-                "\(job.source)\n将重新核验 Mac 副本并直接移除本次导入的卡内源文件。若未同步到 NAS，Mac 可能是唯一副本。此操作无法撤销。",
+        guard job.complete, job.route == .card, !job.cleared, job.photoGroupCount > 0,
+            confirm("永久移除存储卡上的 \(job.photoGroupCount) 张照片？",
+                "\(job.source)\n将重新核验 Mac 副本并仅移除本次导入的卡内照片组，保留视频、伴随文件及其他内容。若未同步到 NAS，Mac 可能是唯一副本。此操作无法撤销。",
                 "核验并清卡") else { return }
         maintain("手动清卡") {
             try job.removeCardSources()
             var done = job
             done.cleared = true
             try done.save()
-            return "已清理本次导入的 \(job.items.count) 张照片，其他文件保留。"
+            return "已清理本次导入的 \(job.photoGroupCount) 张照片，其他文件保留。"
         }
     }
 
@@ -194,7 +194,7 @@ extension Browser {
     func handoff(_ job: TransferJob) {
         guard let catalog = Lightroom.active else { alert("找不到 LrC 目录", "请先在「图库 → LrC 主照片评分核对」中指定目标目录"); return }
         let selected = job.items.filter {
-            !mac.previousOnly.contains($0.photo.id) && db.value($0.photo) > 0 && job.proofs[$0.photo.id] != nil
+            !$0.photo.isVideo && !mac.previousOnly.contains($0.photo.id) && db.value($0.photo) > 0 && job.proofs[$0.photo.id] != nil
         }
         #if LUMA2
         guard !selected.isEmpty else { toast("没有可导入的已评分照片"); return }

@@ -5,6 +5,7 @@ extension BatchInput {
 
     func destinationName(_ source: String) -> String {
         guard let outputStem else { return source }
+        if photo.isVideo { return outputStem + source.dropFirst(photo.stem.count) }
         return outputStem + "." + (source as NSString).pathExtension
     }
 
@@ -15,8 +16,18 @@ extension BatchInput {
         let target = folder.appendingPathComponent(primary, isDirectory: false)
         var st = stat()
         guard lstat(target.path, &st) == 0 else {
-            if errno == ENOENT { return self }
-            throw fault("无法检查目标 · " + target.path)
+            guard errno == ENOENT else { throw fault("无法检查目标 · " + target.path) }
+            // Two video formats with a shared stem need distinct markers,
+            // even when the primary file names do not collide.
+            if photo.isVideo, try fm.contentsOfDirectory(atPath: folder.path).contains(where: {
+                VideoArchive.formats.contains(ext($0)) && VideoArchive.stem($0) == photo.stem.lowercased()
+            }) {
+                var result = self
+                let digest = try streamHash(file(photo.path(primary)), traffic: traffic)
+                result.outputStem = Self.disambiguate(photo.stem, digest: digest)
+                return result
+            }
+            return self
         }
         let marker = folder.appendingPathComponent(TransferReceipt.name(photo.stem))
         let prior = try TransferReceipt.read(marker)

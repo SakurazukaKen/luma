@@ -36,6 +36,24 @@ func checkCard(_ source: String, _ id: String?, _ volumes: TransferVolumes = Tra
 }
 
 extension Browser {
+    func retryTransfer(_ task: TransferJob) {
+        var job = task
+        let count = job.videosNeedingDates.count
+        if count > 0 {
+            let panel = NSAlert()
+            panel.messageText = "核对 \(count) 段视频的归档日期"
+            panel.informativeText = "仅应用于待核对的开录日期。留空沿用上一次选择，原始元数据不变。"
+            let options = VideoArchiveOptions()
+            panel.accessoryView = options
+            panel.addButton(withTitle: "重试")
+            panel.addButton(withTitle: "取消")
+            guard panel.runModal() == .alertFirstButtonReturn else { return }
+            do { job.assignVideoDates(try options.selection()) }
+            catch { alert("归档日无效", error.localizedDescription); return }
+        }
+        enqueue(job)
+    }
+
     func watchCards() {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(cardMounted(_:)),
             name: NSWorkspace.didMountNotification, object: nil)
@@ -55,22 +73,52 @@ extension Browser {
         guard let id = cardIdentity(volume) else { return }
         let source = volume.path + "/DCIM"
         let a = NSAlert()
-        a.messageText = "从「\(volume.lastPathComponent)」导入照片？"
-        a.informativeText = "将 DCIM 中的照片按拍摄日期存入 \(target.path)。导入后保留卡内文件，清卡需手动操作。"
+        a.messageText = "从「\(volume.lastPathComponent)」导入照片和视频？"
+        a.informativeText = "将 DCIM 中的照片和视频按拍摄日期存入 \(target.path)。视频归入当天的 video 文件夹。清卡需手动操作，保留视频和伴随文件。"
+        let options = VideoArchiveOptions()
+        a.accessoryView = options
         a.addButton(withTitle: "导入到 Mac")
         a.addButton(withTitle: "稍后")
         guard a.runModal() == .alertFirstButtonReturn else { return }
+        let video: VideoArchive
+        do { video = try options.selection() }
+        catch { alert("归档日无效", error.localizedDescription); return }
         let destination = target.path
         toast("正在扫描存储卡…")
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                try checkCard(source, id)
-                let rows = try scan(source, progress: { _ in }, cancelled: { false })
-                let items = assemble(rows, root: source).map { BatchInput(photo: $0, rating: 0) }
-                guard !items.isEmpty else { throw fault("没有可导入的照片") }
-                let task = TransferJob(route: .card, source: source, destination: destination, items: items, cardID: id)
+                let task = try TransferJob.cardImport(source: source, destination: destination, cardID: id, video: video)
                 DispatchQueue.main.async { self.enqueue(task) }
             } catch { DispatchQueue.main.async { self.alert("无法读取存储卡", error.localizedDescription) } }
         }
+    }
+}
+
+// The two optional decisions apply only to this batch. Leaving them unset
+// keeps an uncertain date in review without substituting this Mac's timezone.
+final class VideoArchiveOptions: NSView {
+    private let zone = NSPopUpButton(frame: R(x: 163, y: 33, width: 266, height: 28))
+    private let fallback = NSTextField(frame: R(x: 165, y: 4, width: 261, height: 24))
+
+    init() {
+        super.init(frame: R(x: 0, y: 0, width: 432, height: 64))
+        zone.addItem(withTitle: "未指定 · 待核对")
+        zone.addItems(withTitles: ["UTC"] + TimeZone.knownTimeZoneIdentifiers.filter { $0 != "UTC" })
+        fallback.placeholderString = "指定归档日 YYYY-MM-DD · 可选"
+        for (label, field) in [("仅有 UTC 的视频时区", zone as NSView), ("视频时间缺失或异常", fallback)] {
+            let title = NSTextField(labelWithString: label)
+            title.frame = R(x: 3, y: field.frame.midY - 10, width: 160, height: 20)
+            addSubview(title)
+            addSubview(field)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func selection() throws -> VideoArchive {
+        let date = fallback.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard date.isEmpty || canonicalDate(date) == date else { throw fault("请按 YYYY-MM-DD 填写有效日期，或留空待核对。") }
+        return VideoArchive(timeZone: zone.titleOfSelectedItem.flatMap(TimeZone.init(identifier:)),
+                            fallbackDay: date.isEmpty ? nil : date)
     }
 }
