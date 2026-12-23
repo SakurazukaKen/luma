@@ -53,6 +53,33 @@ final class SyncJournal {
         }
     }
 
+    #if LUMA2
+    // Run on the paired worker. Classify one snapshot of accepted heads
+    // instead of opening and decoding a query per photo on the UI thread.
+    func historicalRatings(before start: Int64, flag: StopFlag) throws -> Set<UUID> {
+        var result = Set<UUID>()
+        let decoder = JSONDecoder()
+        try statement("""
+            SELECT c.id,r.initial,c.payload FROM rating_change c JOIN rating_receipt r ON r.id=c.id
+            WHERE c.active=1 AND r.accepted=1 AND instr(c.digest,char(31))=0
+            """) { q in
+            while true {
+                try flag.checkpoint()
+                let step = sqlite3_step(q)
+                if step == SQLITE_DONE { break }
+                try check(step == SQLITE_ROW)
+                if sqlite3_column_int(q, 1) == 0 {
+                    let data = Data(bytes: sqlite3_column_blob(q, 2), count: Int(sqlite3_column_bytes(q, 2)))
+                    let edit = try decoder.decode(RatingChange.self, from: data)
+                    guard let at = edit.at, Double(at) + Double(edit.offset ?? 0) < Double(start) else { continue }
+                }
+                if let id = UUID(uuidString: String(cString: sqlite3_column_text(q, 0))) { result.insert(id) }
+            }
+        }
+        return result
+    }
+    #endif
+
     func received(_ page: RatingPage) {
         if page.reset || page.events.contains(where: { missing.contains($0.edit.id) }) {
             position = 0

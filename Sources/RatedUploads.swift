@@ -91,7 +91,11 @@ extension Browser {
             candidates.append((BatchInput(photo: shot, rating: stars, catalogDate: mac.catalogData[shot.id]?.main(shot)?.date),
                                historical ? 2 : 1))
         }
-        manager.ratingDeadlines = manager.ratingDeadlines.filter { $0.value > now }
+        // Download planning still needs elapsed local deadlines after a
+        // long transfer. Only prune here if that planner is disabled.
+        if !LibrarySettings().receiveRated {
+            manager.ratingDeadlines = manager.ratingDeadlines.filter { $0.value > now }
+        }
         manager.uploadHeads = next
         if let earliest {
             let work = DispatchWorkItem { [weak self] in self?.pollPairedLibrary() }
