@@ -427,12 +427,16 @@ extension Browser {
                      preservingPeople: Bool = false) {
         selectingPhotos()
         #if LUMA2
-        if !preservingPeople { peopleFilter = nil }
-        if !singlePhoto && (!search.isEmpty || semantic != nil || peopleFilter != nil) {
+        if !preservingPeople {
+            resetSearchEditor()
+            peopleFilter = nil
+        }
+        checkedPhotos = []
+        if !singlePhoto && (!search.isEmpty || semantic != nil || peopleFilter != nil || beforeSearch != nil) {
             folderPath = ""
             day = nil
             sideY = 0
-            if !root.isEmpty && (sourceFolder != nil || sharedCheckpoint != nil) {
+            if !root.isEmpty && (sourceFolder != nil || sharedCheckpoint != nil || beforeSearch != nil) {
                 if scanning !== indexingFolders { stopSourceNavigation() }
                 unified = true
                 onMac = false
@@ -447,12 +451,12 @@ extension Browser {
     }
 
     func rebuild(_ keep: String? = nil, at fallback: Int = 0, resume: String? = nil, grouped: Bool = false,
-                 preserveView: Bool = false) {
+                 preserveView: Bool = false, afterSelection: (() -> Void)? = nil) {
         let requester = grouped ? searchSession : nil
         pendingSearch?.stop()
         let flag = StopFlag()
         pendingSearch = flag
-        let scope = SearchScope(self, preserveSelection: preserveView)
+        let scope = SearchScope(self, preserveSelection: preserveView || afterSelection != nil)
         #if LUMA2
         let acrossFolders = !query.isEmpty && !singlePhoto && day == nil && (unified || root.isEmpty)
         folderMatches = nil
@@ -490,7 +494,8 @@ extension Browser {
             stripX = 0
             direction = 1
             select(result.selected ?? fallback, reset: true)
-            if let requester, requester === searchSession, workspace == nil, inspectorMode == .search, !list.isEmpty {
+            afterSelection?()
+            if let requester, requester === searchSession, workspace == nil, !list.isEmpty {
                 showPhotoSets()
             }
             if let resume, result.selected == nil {

@@ -55,18 +55,14 @@ extension Browser {
             return
         }
         let managed = mac.managedPhotos
-        guard !managed.isEmpty else {
-            if !mac.previousOnly.isEmpty { toast(LocalIndex.readOnlyNotice); return }
-            toast("当前范围没有照片")
-            return
-        }
+        if managed.isEmpty && !mac.previousOnly.isEmpty { toast(LocalIndex.readOnlyNotice); return }
         func item(_ s: Shot) -> BackupItem {
             BackupItem(
                 photo: s, value: db.value(s), catalogDate: mac.catalogData[s.id]?.main(s)?.date,
                 bytes: mac.bytes[s.id] ?? 0)
         }
         let choices: [(String, MigrationScope)] = [
-            ("全量备份 · 接收目录", .all), ("补同步 · 全部已评分照片", .ratedBackup),
+            ("全量备份 · 接收目录（另含视频）", .all), ("补同步 · 全部已评分照片", .ratedBackup),
             ("已导入 LrC 的 0 星", .catalogZero), ("未导入 LrC 且未评分", .unmanagedZero),
             ("全部未评分", .unrated), ("当前照片", .current), ("当前筛选的全部照片", .all),
         ]
@@ -75,7 +71,7 @@ extension Browser {
         groups[1] = Candidates(photos: managed.filter { max(db.value($0), db.catalogStars[$0.id] ?? 0) > 0 })
         let a = NSAlert()
         a.messageText = "同步到 NAS"
-        a.informativeText = "按拍摄日期分文件夹，整组复制并校验。同内容复用，同名异片为整组追加后缀，归属不明时待核对。包含已排除文件夹。同步后可单独回收未评分的本机副本。补同步覆盖全部本机扫描目录。"
+        a.informativeText = "按拍摄日期分文件夹，整组复制并校验。同内容复用，同名异片为整组追加后缀，归属不明时待核对。包含已排除文件夹。同步后可单独回收未评分的本机副本。补同步覆盖全部本机扫描目录。全量备份另扫描接收目录中的视频，优先沿用已核验的归档日。"
         let view = NSView(frame: R(x: 0, y: 0, width: 550, height: 119))
         let title = NSTextField(labelWithString: "同步范围")
         title.frame = R(x: 0, y: 91, width: 90, height: 22)
@@ -107,12 +103,22 @@ extension Browser {
         hint.font = .systemFont(ofSize: 11)
         hint.frame = R(x: 3, y: 0, width: 427, height: 20)
         view.addSubview(hint)
-        a.accessoryView = view
+        let options = VideoArchiveOptions()
+        let accessory = NSView(frame: R(x: 0, y: 0, width: 550, height: 191))
+        view.frame.origin.y = 72
+        accessory.addSubview(view)
+        accessory.addSubview(options)
+        a.accessoryView = accessory
         a.addButton(withTitle: "开始同步")
         a.addButton(withTitle: "取消")
         guard a.runModal() == .alertFirstButtonReturn else { return }
         guard choices.indices.contains(picker.indexOfSelectedItem) else { toast("请选择同步范围"); return }
         let queue = groups[picker.indexOfSelectedItem].photos.map(item)
+        if picker.indexOfSelectedItem == 0 {
+            do { startBackup(queue, scope: .all, video: try options.selection()) }
+            catch { alert("归档日无效", error.localizedDescription) }
+            return
+        }
         guard !queue.isEmpty else {
             toast("这个范围内没有照片")
             return
@@ -120,7 +126,7 @@ extension Browser {
         startBackup(queue, scope: choices[picker.indexOfSelectedItem].1)
     }
 
-    func startBackup(_ queue: [BackupItem], scope: MigrationScope) {
+    func startBackup(_ queue: [BackupItem], scope: MigrationScope, video: VideoArchive? = nil) {
         guard !queue.contains(where: { mac.previousOnly.contains($0.photo.id) }) else {
             toast(LocalIndex.readOnlyNotice); return
         }
@@ -131,6 +137,22 @@ extension Browser {
             }
             let items = zip(photos, queue).map {
                 BatchInput(photo: $0, rating: db.value($0), catalogDate: $1.catalogDate, bytes: $1.bytes)
+            }
+            if let video {
+                let source = target.path, destination = root, catalog = mac.catalog
+                toast("正在扫描接收目录中的视频…")
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let result = Result {
+                        try TransferJob.fullBackup(source: source, destination: destination, photos: items,
+                                                   catalog: catalog, video: video)
+                    }
+                    DispatchQueue.main.async { [self] in
+                        guard source == target.path, destination == root else { toast("图库已切换，请重新选择"); return }
+                        do { enqueue(try result.get()) }
+                        catch { alert("无法备份", error.localizedDescription) }
+                    }
+                }
+                return
             }
             enqueue(TransferJob(route: .backup, source: target.path, destination: root,
                 items: items, catalog: mac.catalog, requireZero: scope.requiresZero,

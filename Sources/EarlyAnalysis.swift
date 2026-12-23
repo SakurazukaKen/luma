@@ -64,64 +64,60 @@ extension Browser {
         }
     }
 }
+
 private final class EarlySelection: ObservableObject {
     @Published var module = NASDispatch.Module.pose
-    @Published var chosen = Set<String>()
     @Published var scope = 0
 }
 
 private struct EarlyOptions: View {
     @ObservedObject var selection: EarlySelection
-    let photos: [Shot]
+    let current: Shot?
+    let selected: Int
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Picker("范围", selection: $selection.scope) {
-                Text("所选照片").tag(0)
-                Text("模块等待项").tag(1)
-                Text("全部等待项").tag(2)
-            }.pickerStyle(.segmented)
+                if let current { Text("当前照片 · \(current.main)").tag(0) }
+                if selected > 0 { Text("勾选的 \(selected) 组照片").tag(1) }
+                Text("指定模块的选片等待项").tag(2)
+                Text("全部选片等待项").tag(3)
+            }
             Picker("分析模块", selection: $selection.module) {
                 Text("SAM 白模").tag(NASDispatch.Module.pose)
                 Text("Gemma 2 · 560").tag(NASDispatch.Module.gemma)
                 Text("人脸识别").tag(NASDispatch.Module.face)
-            }.disabled(selection.scope == 2)
-            if selection.scope == 0 {
-                Text("已选择 \(selection.chosen.count) 组 · 最多 100 组")
-                List(photos, id: \.id) { photo in
-                    Toggle(isOn: Binding(get: { selection.chosen.contains(photo.id) }, set: { on in
-                        if on { selection.chosen.insert(photo.id) } else { selection.chosen.remove(photo.id) }
-                    })) {
-                        Text(photo.path(photo.main)).lineLimit(1).truncationMode(.middle)
-                    }.disabled(selection.chosen.count >= NASDispatch.limit && !selection.chosen.contains(photo.id))
-                }
-            } else {
-                Text("只处理当前正在等待选片结束的任务，后续新增的任务仍需等待。")
-            }
-            Spacer(minLength: 0)
-        }.frame(width: 410, height: 275)
+            }.disabled(selection.scope == 3)
+            Text(selection.scope >= 2 ? "只处理当前选片等待项，后续新增的任务仍需等待。" : "一次最多可选择 100 组照片。")
+                .font(.caption).foregroundStyle(.secondary)
+        }.frame(width: 360, height: 98)
     }
 }
 
 extension Browser {
     func showEarlyAnalysis() {
         let selection = EarlySelection()
-        if let current { selection.chosen.insert(current.id) } else { selection.scope = 1 }
-        let photos = list
+        let photo = current
+        let photos = checkedPhotos.isEmpty ? [] : list.filter { checkedPhotos.contains($0.cacheID) }
+        selection.scope = !photos.isEmpty ? 1 : photo != nil ? 0 : 2
         let panel = NSAlert()
         panel.messageText = "提前执行分析"
         panel.informativeText = "仅跳过选片等待。所选照片缺少 NAS 原片时先上传并核验，保留本机原片。暂停和 AI 排除仍生效。"
-        panel.accessoryView = NSHostingView(rootView: EarlyOptions(selection: selection, photos: photos))
+        let options = NSHostingView(rootView: EarlyOptions(selection: selection, current: photo, selected: photos.count))
+        options.setFrameSize(options.fittingSize)
+        panel.accessoryView = options
         panel.addButton(withTitle: "提前执行")
         panel.addButton(withTitle: "取消")
         panel.addButton(withTitle: "撤销提前执行")
         let result = panel.runModal()
         guard result == .alertFirstButtonReturn || result == .alertThirdButtonReturn else { return }
         let cancel = result == .alertThirdButtonReturn
-        if selection.scope == 0 {
-            runEarly(photos.filter { selection.chosen.contains($0.id) }, module: selection.module, cancel: cancel)
-        } else {
-            runWaitingEarly(selection.scope == 2 ? nil : selection.module, cancel: cancel)
+        switch selection.scope {
+        case 0: if let photo { runEarly([photo], module: selection.module, cancel: cancel) }
+        case 1: runEarly(photos, module: selection.module, cancel: cancel)
+        case 2: runWaitingEarly(selection.module, cancel: cancel)
+        case 3: runWaitingEarly(cancel: cancel)
+        default: break
         }
     }
 }

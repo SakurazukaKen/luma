@@ -26,13 +26,28 @@ func checkFolderTree(_ parent: URL, jpeg: Data) throws {
     view.onMac = true
     let window = NSWindow(contentRect: R(x: 0, y: 0, width: 1300, height: 940),
                           styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+    window.appearance = NSAppearance(named: .darkAqua)
     window.contentView = view
     view.loadMac(catalog: nil, roots: [root])
     waitForPhotos(view)
-    func click(_ folder: URL?) {
+    var drag: NSView?
+    func mouse(_ type: NSEvent.EventType, at p: NSPoint) {
+        let location = view.convert(p, to: nil)
+        let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        if type == .leftMouseDragged { drag?.mouseDragged(with: event) }
+        else {
+            drag = view.hitTest(location)
+            drag?.mouseDown(with: event)
+        }
+    }
+    func paint() {
         view.layoutSubtreeIfNeeded()
         let image = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
         view.cacheDisplay(in: view.bounds, to: image)
+    }
+    func click(_ folder: URL?) {
+        paint()
         for y in stride(from: 150, to: Int(view.bounds.height), by: 8) {
             let point = view.convert(NSPoint(x: 93, y: y), to: nil)
             func event(_ type: NSEvent.EventType) -> NSEvent {
@@ -58,6 +73,81 @@ func checkFolderTree(_ parent: URL, jpeg: Data) throws {
            "全部恢复全库，跨路径副本只出现一次")
     print("PASS · 按完整路径单选同名目录及子树，全库去重")
     expect(view.accessibilityLabel()?.contains("文件夹 · 全部 · 已评分 1 / 3") == true, "全库按照片身份展示真实已评分数和总数")
+    click(left)
+    view.select(1)
+    view.toggleZoom()
+    view.offset = NSPoint(x: 13, y: -17)
+    let original = view.current!.id
+    let photoWidth = view.width
+    paint()
+    let checkPhoto = NSPoint(x: view.sidebar + 15, y: view.media.maxY + 28)
+    mouse(.leftMouseDown, at: checkPhoto)
+    expect(view.accessibilityLabel()!.contains("已勾选 1"), "在单张模式勾选当前照片")
+    mouse(.leftMouseDown, at: NSPoint(x: 47, y: 306))
+    expect(view.searchSession != nil, "左栏打开全库搜索")
+
+    expect(view.width == photoWidth, "悬浮搜索不压缩照片区")
+    view.searchField.stringValue = "草稿"
+    view.closeInspector()
+    _ = view.performKeyEquivalent(with: key(3, "f", flags: .command))
+    expect(view.searchField.stringValue == "草稿" && view.list.count == 2, "收起搜索后原样打开，保留草稿和浏览范围")
+    print("PASS · 收起悬浮搜索保留草稿，不改变照片区宽度")
+    view.searchSession!.clear()
+    expect(view.list.count == 2 && view.searchField.stringValue.isEmpty,
+           "清空只修改草稿，不改变原目录及结果")
+    func key(_ code: UInt16, _ text: String, flags: NSEvent.ModifierFlags = []) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text,
+            isARepeat: false, keyCode: code)!
+    }
+    view.searchField.stringValue = "文件名：jpg，排除文件名：A.jpg，三星以上"
+    let enter = key(36, "\r")
+    window.firstResponder?.interpretKeyEvents([enter])
+    waitForPhotos(view)
+    expect(!view.accessibilityLabel()!.contains("已勾选 1"), "提交新查询重置批量勾选范围")
+    expect(view.grid && view.list.map(db.identity) == [db.identity(b)] && view.accessibilityLabel()!.contains("全部 · 命中 1"),
+           "回车提交一次即可在全库按关键词、排除、最低星级取交集")
+    view.search()
+    view.searchSession!.clear()
+    expect(view.list.map(db.identity) == [db.identity(b)] && view.query != "", "已提交搜索与新草稿独立")
+    view.searchSession!.discard()
+    let labels = view.accessibilityLabel()!
+    expect(labels.contains("排除 文件名 A.jpg") && labels.contains("3 星及以上"), "撤销还原已提交的左栏标签")
+    view.search()
+    func field() -> NSRect { view.convert(view.searchField.bounds, from: view.searchField) }
+    let initial = field()
+    mouse(.leftMouseDown, at: NSPoint(x: initial.midX, y: initial.minY - 20))
+    mouse(.leftMouseDragged, at: NSPoint(x: initial.midX + 38, y: initial.minY + 10))
+    expect(field().origin == NSPoint(x: initial.minX + 38, y: initial.minY + 30), "拖动标题栏移动搜索窗")
+    let star3 = NSPoint(x: field().midX, y: field().maxY + 24)
+    mouse(.leftMouseDown, at: star3)
+    expect(!view.accessibilityLabel()!.contains("3 星及以上") && view.list.count == 1, "再次点击同一颗星只移除草稿条件")
+    mouse(.leftMouseDown, at: star3)
+    expect(view.accessibilityLabel()!.contains("3 星及以上") && view.list.count == 1, "点击星级设置下限，不改变已提交结果")
+    paint()
+    mouse(.leftMouseDown, at: NSPoint(x: 182, y: 165))
+    expect(!view.accessibilityLabel()!.contains("文件名 jpg") && view.list.count == 1 &&
+           view.accessibilityLabel()!.contains("排除 文件名 A.jpg"), "逐项移除左栏标签不提交")
+    print("PASS · 搜索窗拖动、星级切换、整组提交与撤销草稿")
+    view.keyDown(with: key(53, "\u{1b}"))
+    waitForPhotos(view)
+    expect(view.current?.id == original && !view.grid && view.zoom && view.offset == NSPoint(x: 13, y: -17) &&
+           view.query.isEmpty && view.accessibilityLabel()!.contains(left.path), "Esc 回到搜索前目录、照片、视图和缩放")
+    expect(view.accessibilityLabel()!.contains("已勾选 1"), "Esc 恢复原有勾选")
+    paint()
+    mouse(.leftMouseDown, at: checkPhoto)
+    expect(!view.accessibilityLabel()!.contains("已勾选 1"), "恢复的勾选仍指向原来的照片")
+    print("PASS · Esc 恢复原目录、照片、缩放、平移及勾选")
+    view.search()
+    view.searchField.stringValue = "C.jpg"
+    window.firstResponder?.interpretKeyEvents([enter])
+    expect(view.current?.id == c.id && view.list.count == 1, "单个关键词提交后看到其他目录的命中")
+    view.search()
+    view.searchField.stringValue = "未提交"
+    view.searchSession!.discard()
+    view.search()
+    expect(view.searchField.stringValue == "C.jpg" && view.current?.id == c.id, "撤销关键词后可在原输入框继续编辑")
+    view.keyDown(with: key(53, "\u{1b}"))
     view.applySearch(PhotoSearch(include: [.filename("B")]))
     view.search()
     view.searchField.stringValue = "未提交"

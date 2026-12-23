@@ -41,6 +41,7 @@ final class Manager: ObservableObject {
         if job.id == active { return paused ? "已暂停" : "执行中" }
         if waiting.contains(where: { $0.id == job.id }) { return "等待中" }
         if job.cleared { return "已清卡" }
+        if let count = job.reviewFiles?.count, count > 0 { return "伴随文件待核对 · \(count)" }
         if job.ratingWithdrawn == true { return "已取消评分同步" }
         return job.complete ? "已校验" : "待重试"
     }
@@ -128,13 +129,13 @@ struct ManagerView: View {
                                         }
                                         #endif
                                         model.browser.pollProtection()
-                                    } else { model.browser.enqueue(job) }
+                                    } else { model.browser.retryTransfer(job) }
                                 }
                             }
-                            if job.route == .card && job.complete && !job.cleared {
+                            if job.route == .card && job.complete && !job.cleared && job.photoGroupCount > 0 {
                                 Button("手动清卡…") { model.browser.clearCard(job) }
                             }
-                            if job.route == .backup && !job.proofs.isEmpty {
+                            if job.route == .backup && !job.proofs.isEmpty && job.photoGroupCount > 0 {
                                 Button("回收未评分的 Mac 副本…") {
                                     model.browser.archive(model.browser.transferReview().releases.filter { $0.job == job.id })
                                 }
@@ -281,7 +282,14 @@ extension Browser {
         }
         #endif
         let volumes = m.volumes
-        DispatchQueue.global(qos: task.automatic == true ? .background : .userInitiated).async { [self] in
+        // Leave user-initiated QoS for preview and search. New ratings
+        // share the manual transfer class, ahead of historical copies.
+        #if LUMA2
+        let qos: DispatchQoS.QoSClass = task.historical == true ? .background : .utility
+        #else
+        let qos: DispatchQoS.QoSClass = .userInitiated
+        #endif
+        DispatchQueue.global(qos: qos).async { [self] in
             var run = task
             var problem = ""
             var ratings = [String: CatalogGroup]()
@@ -347,7 +355,7 @@ extension Browser {
                 _ = try run.log()
                 if task.route == .backup {
                     let receipts = run.items.compactMap { item -> BackupReceipt? in
-                        guard let group = try? run.verifiedMembers(item.photo), let folder = group.first?.destination.deletingLastPathComponent() else { return nil }
+                        guard !item.photo.isVideo, let group = try? run.verifiedMembers(item.photo), let folder = group.first?.destination.deletingLastPathComponent() else { return nil }
                         return BackupReceipt(item: BackupItem(photo: item.photo, value: item.rating, catalogDate: item.catalogDate,
                             bytes: item.bytes), folder: folder, existing: run.reused.contains(item.photo.id),
                             names: group.map { $0.destination.lastPathComponent })
@@ -367,7 +375,7 @@ extension Browser {
                 m.active = nil
                 m.paused = false
                 m.status = (result.complete ? "完成   " : "未全部完成   ") + result.summary
-                m.details = "复用 \(result.reused.count) 张，冲突或跳过 \(result.failures.count) 张。"
+                m.details = "复用 \(result.reused.count) 组，冲突或跳过 \(result.failures.count) 组。"
                     + (result.failures.values.first ?? "") + message
                 m.refresh()
                 #if LUMA2

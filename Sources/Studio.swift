@@ -14,12 +14,16 @@ extension Browser {
         get { inspectorMode == .info }
         set { inspectorMode = newValue ? .info : nil }
     }
+    var editingSearch: Bool {
+        #if LUMA2
+        searchPanel != nil
+        #else
+        inspectorMode == .search
+        #endif
+    }
     var showInfo: Bool { infoOpen && !grid && current != nil }
     var inspectorWidth: CGFloat {
         guard let inspectorMode, inspectorMode != .info || showInfo else { return 0 }
-        #if LUMA2
-        if inspectorMode == .search { return min(424, max(320, floor(bounds.width * 0.295))) }
-        #endif
         return bounds.width < 1200 ? 320 : 332
     }
     var inspector: R {
@@ -71,6 +75,9 @@ extension Browser {
     }
 
     func openInspector(_ mode: InspectorMode?) {
+        #if LUMA2
+        if mode == .search { showSearch(); return }
+        #endif
         closeWorkspace()
         requestedPerson = nil
         stopSlide()
@@ -78,7 +85,11 @@ extension Browser {
         if searchField.currentEditor() == nil || mode != .search { window?.makeFirstResponder(self) }
         inspectorView?.removeFromSuperview()
         inspectorView = nil
+        #if LUMA2
+        hideSearch()
+        #else
         searchSession = nil
+        #endif
         organizer = nil
         albums = nil
         peopleEditor?.stash()
@@ -87,11 +98,13 @@ extension Browser {
         inspectorMode = mode
         keepBothSidebars = false
         infoScroll = 0
+        #if !LUMA2
         if mode == .search {
             let session = SearchSession(self)
             searchSession = session
             hostInspector(SearchEditor(session: session))
         }
+        #endif
         if mode != .people { updateInspector() }
         reveal()
         needsLayout = true
@@ -99,6 +112,9 @@ extension Browser {
     }
 
     func closeInspector() {
+        #if LUMA2
+        if searchPanel != nil { hideSearch(); return }
+        #endif
         if inspectorMode == .tasks { toggleTasks(); return }
         if infoOpen { prefs.set(false, forKey: "photoInfo") }
         openInspector(nil)

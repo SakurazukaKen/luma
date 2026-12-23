@@ -14,6 +14,7 @@ struct TransferJob: Codable {
     var items: [BatchInput]
     var catalog: URL?
     var cardID: String?
+    var reviewFiles: [String]?
     var automatic: Bool?
     var historical: Bool?
     var ratingVersions: Set<UUID>?
@@ -73,13 +74,14 @@ struct TransferJob: Codable {
     var finished = false
     var cleared = false
     var date = Date()
+    var photoGroupCount: Int { items.filter { !$0.photo.isVideo }.count }
     var complete: Bool {
         finished && !items.isEmpty && failures.isEmpty && proofs.count == items.count &&
-            items.allSatisfy { photoProof(for: $0.photo) != nil }
+            items.allSatisfy { transferProof(for: $0.photo) != nil }
     }
     var url: URL { support.appendingPathComponent("Transfers/\(id).json") }
     var summary: String {
-        "\(route.rawValue)   ·   \(proofs.count)/\(items.count) 张   ·   \(date.formatted())"
+        "\(route.rawValue)   ·   \(proofs.count)/\(items.count) 组   ·   \(date.formatted())"
     }
     func save(in folder: URL? = nil) throws {
         let url = folder?.appendingPathComponent("\(id).json") ?? self.url
@@ -106,6 +108,9 @@ struct TransferJob: Codable {
             body += [s.path(s.main), dest, String(item.rating), outcome].map {
                 "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\""
             }.joined(separator: ",") + "\n"
+        }
+        for path in reviewFiles ?? [] {
+            body += "\"" + path.replacingOccurrences(of: "\"", with: "\"\"") + "\",,,伴随文件归属待核对 · 已留在原位\n"
         }
         try Data(body.utf8).write(to: log, options: .atomic)
         return log
@@ -237,7 +242,7 @@ final class TransferMeter {
         let detail = phase == nil ? "正在统计文件大小…"
             : "\(rates)    已写 \(size(bytes))    来源 \(size(volume))\n剩余（含校验）\(eta)    \(name)"
         progress?(currentID, nil, nil)
-        publish("\(phase ?? "扫描文件")    已写入或复用 \(written)/\(total) 张    已校验 \(verified)/\(total) 张",
+        publish("\(phase ?? "扫描文件")    已写入或复用 \(written)/\(total) 组    已校验 \(verified)/\(total) 组",
                 detail, Double(written + verified) / Double(max(1, total * 2)))
         read = 0
         write = 0
@@ -306,8 +311,7 @@ extension TransferJob {
             try meter.update()
             let s = items[i].photo
             if route != .backup && !(s.folder == source || s.folder.hasPrefix(source + "/")) { throw fault("来源已切换") }
-            guard s.photoName != nil, s.files.allSatisfy({ validMember($0, stem: s.stem) }),
-                  s.id == s.folder + "/" + s.stem.lowercased(), !isRecyclePath(s.folder),
+            guard s.validTransferGroup, !s.isVideo || (route != .download && automatic != true),
                   items[i].outputStem == nil else { throw fault("无效照片组") }
             // Reuse bytes, never a previous verification. Size and mtime
             // can both survive in-place corruption or a remounted volume.
@@ -357,10 +361,10 @@ extension TransferJob {
                     guard access.visible(s), receipt?.complete != false else {
                         throw ImportConflict(message: "来源已删除或尚未核验")
                     }
-                    stage.excludeAI = receipt?.aiExcluded == true || s.inheritedAIExclusion == true ||
+                    stage.excludeAI = s.isVideo || receipt?.aiExcluded == true || s.inheritedAIExclusion == true ||
                         access.exclusion(s.folder) != nil || access.exclusion(dir(s.folder).resolvingSymlinksInPath().path) != nil
                     #else
-                    if !access.folders.isEmpty {
+                    if !s.isVideo && !access.folders.isEmpty {
                         let agreed: Bool
                         if let previous = decisions[s.folder]?[destination] {
                             agreed = previous
@@ -399,7 +403,7 @@ extension TransferJob {
                         }) { try meter.update($0, $1) }
                     }
                     try meter.update()
-                    if previousProofs?[s.id] != result { try accepted(stage.input, stage.folder) }
+                    if !s.isVideo && previousProofs?[s.id] != result { try accepted(stage.input, stage.folder) }
                     previousProofs?[s.id] = nil
                     proofs[s.id] = result
                     if stage.existing {
@@ -407,7 +411,7 @@ extension TransferJob {
                         if stage.reuseOnly { localCopies?[s.id] = result.first?.destinationID }
                     }
                     meter.verified += 1
-                    if let report = meter.progress, let receipt = photoProof(for: s) {
+                    if let report = meter.progress, let receipt = transferProof(for: s) {
                         report(s.id, receipt.digest.base64EncodedString(), nil)
                     }
                 } catch let e as ImportConflict {
