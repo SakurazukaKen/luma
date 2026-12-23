@@ -25,6 +25,7 @@ def install(db):
         CREATE TABLE IF NOT EXISTS public.path_batches(
           id text PRIMARY KEY, created timestamptz DEFAULT now(), scope text, fallback text, zone text,
           state text NOT NULL, note text DEFAULT '', reverse boolean DEFAULT false);
+        ALTER TABLE public.path_batches ADD COLUMN IF NOT EXISTS version bigint NOT NULL DEFAULT 0;
         CREATE TABLE IF NOT EXISTS public.path_items(
           batch text REFERENCES public.path_batches ON DELETE CASCADE, n int, plan jsonb,
           state text DEFAULT 'preview', reason text, selected boolean DEFAULT false,
@@ -38,6 +39,11 @@ def install(db):
     """)
 
 
+def moving(db, key):
+    return bool(db.execute("SELECT 1 FROM public.path_items WHERE batch=%s AND state='moving' LIMIT 1",
+                           (key,)).fetchone())
+
+
 def status(db, requested, page, category):
     history = [dict(id=k, at=t, scope=s, state=a) for k,t,s,a in db.execute("""
         SELECT id,to_char(created AT TIME ZONE 'Asia/Shanghai','MM-DD HH24:MI'),scope,state
@@ -45,9 +51,9 @@ def status(db, requested, page, category):
     if not history:
         return dict(history=[], rows=[], state="idle")
     key = requested or history[0]["id"]
-    batch = db.execute("SELECT scope,state,note,reverse FROM public.path_batches WHERE id=%s", (key,)).fetchone()
+    batch = db.execute("SELECT scope,state,note,reverse,version FROM public.path_batches WHERE id=%s FOR SHARE", (key,)).fetchone()
     require(batch, "批次不存在")
-    scope, state, note, reverse = batch
+    scope, state, note, reverse, version = batch
     counts, selected = {}, 0
     for reason, count, chosen in db.execute("""
         SELECT reason,count(*),count(*) FILTER (WHERE selected) FROM public.path_items
@@ -64,7 +70,8 @@ def status(db, requested, page, category):
     """, (key, category, category, PAGE, page*PAGE)):
         rows.append(dict(n=n, reason=reason, selected=chosen, renames=item.get("renames"),
                          **{k:item[k] for k in ("src","dst","names","disks","rule")}))
-    return dict(id=key, state=state, scope=scope, note=note, counts=counts, total=total, selected=selected,
+    return dict(id=key, state=state, version=version, moving=moving(db, key), scope=scope, note=note,
+                counts=counts, total=total, selected=selected,
                 rows=rows, page=page, more=match > (page+1)*PAGE, reverse=reverse, history=history)
 
 
@@ -92,9 +99,12 @@ def request_action(db, data):
         db.execute("""INSERT INTO public.path_batches(id,scope,fallback,zone,state)
                       VALUES(%s,%s,%s,%s,'scan')""", (key,scope,fallback,zone))
     else:
-        row = db.execute("SELECT state FROM public.path_batches WHERE id=%s FOR UPDATE", (key,)).fetchone()
+        row = db.execute("SELECT state,reverse,version FROM public.path_batches WHERE id=%s FOR UPDATE", (key,)).fetchone()
         require(row and (not busy or busy[0]==key), "批次已更新，请刷新")
-        state, = row
+        state, reverse, version = row
+        if action in ("select", "all", "clear", "run"):
+            require(type(data.get("version")) is int and data["version"] == version,
+                    "选择已变化，请刷新后重新核对")
         if state == "preview" and action in ("select","all","clear"):
             n = data.get("n")
             require(action != "select" or type(n) is int and type(data.get("checked")) is bool, "请选择照片组")
@@ -102,6 +112,7 @@ def request_action(db, data):
                           AND (%s::int IS NULL OR n=%s)""",
                        (data["checked"] if action=="select" else action=="all", key,
                         n if action=="select" else None, n if action=="select" else None))
+            db.execute("UPDATE public.path_batches SET version=version+1 WHERE id=%s", (key,))
             return status(db, key, page, category)
         if action in ("run","undo") and state == ("preview" if action=="run" else "done"):
             require(data.get("confirmed") is True, "请先核对 Lightroom 引用及其他传输")
@@ -115,7 +126,10 @@ def request_action(db, data):
         elif action == "resume" and state in ("paused","blocked"):
             db.execute("UPDATE public.path_batches SET state='run',note='' WHERE id=%s",(key,))
         elif action == "stop" and state=="paused":
-            db.execute("UPDATE public.path_items SET state='skipped',reason='已停止' WHERE batch=%s AND state='waiting'",(key,))
+            require(not moving(db, key), "请先继续，核对中断的整理操作")
+            next_state, reason = ("moved", "已整理") if reverse else ("skipped", "已停止")
+            db.execute("UPDATE public.path_items SET state=%s,reason=%s WHERE batch=%s AND state='waiting'",
+                       (next_state, reason, key))
             db.execute("UPDATE public.path_batches SET state='done' WHERE id=%s",(key,))
         else:
             raise Review("当前批次状态已变化，请刷新")
@@ -163,7 +177,7 @@ def scan(db, key, scope, fallback, zone):
                   WHERE id=%s""",(key,))
 
 
-def preserve_policy(db, item, src, dst, undo):
+def preserve_policy(db, item, src, dst, undo, recover):
     rules = rule_set(db)
     label = item["rule"]
     require(policy(rules,src)==label, "来源保护设置已变化")
@@ -171,7 +185,14 @@ def preserve_policy(db, item, src, dst, undo):
     if label != target:
         require(not undo and label and not target and dst.endswith("/"+label), "目标保护设置已变化")
         entries = call(list=dst)
-        require(not entries["files"] and not entries["children"], "保护目录已被占用")
+        # A crash may have rolled back the new exclusion after some renames.
+        # Only ctime may differ. The disk worker rechecks both ends before continuing.
+        expected = {item.get("renames", {}).get(n, n): proof for n, proof in item["files"].items()} if recover else {}
+        require(not entries["children"] and not entries.get("other", True), "保护目录已被占用")
+        for name, actual in entries["files"].items():
+            proof = expected.get(name)
+            require(proof and actual and actual[0] == proof[0] and actual[1][:4] == proof[1][:4],
+                    "保护目录已被占用")
         if "保留本机副本" in label:
             db.execute("INSERT INTO public.nas_exclusions VALUES(%s,false) ON CONFLICT DO NOTHING",(dst,))
         if "不参与 AI 分析" in label:
@@ -189,7 +210,7 @@ def relocate(db, item, reverse, recover, stores):
     # Serialize policy edits and lease acquisition only for this group.
     protection.head(db, True)
     db.execute("LOCK TABLE public.nas_exclusions IN SHARE ROW EXCLUSIVE MODE")
-    preserve_policy(db, item, src, dst, reverse)
+    preserve_policy(db, item, src, dst, reverse, recover)
     if "revision" in item:
         old = db.execute("""SELECT stamps,files,photo,capture FROM public.nas_groups
                           WHERE location=%s AND state='ready' AND revision=%s FOR UPDATE""",
@@ -198,6 +219,17 @@ def relocate(db, item, reverse, recover, stores):
         stamps, files, photo, capture = old
         occupied = db.execute("SELECT state FROM public.nas_groups WHERE location=%s FOR UPDATE",(target,)).fetchone()
         require(not occupied or occupied[0]=="missing", "目标已登记")
+        # Even a missing inventory entry may still own unique analysis keys.
+        # Reserve the input tables through commit so a concurrent writer cannot
+        # create a conflict between this check and the post-rename re-key.
+        rated = db.execute("SELECT to_regclass('luma_ai.rated_inputs')").fetchone()[0]
+        tables = {table for _, table in stores}
+        if rated:
+            tables.add("luma_ai.rated_inputs")
+        for table in sorted(tables):
+            db.execute(f"LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE")
+            require(not db.execute(f"SELECT 1 FROM {table} WHERE location=%s", (target,)).fetchone(),
+                    "目标仍有分析输入，请先核对索引")
         require(not protection.removed(db,[source,target]), "涉及删除记录")
         if stores:
             require(not db.execute("""SELECT FROM luma_ai.jobs WHERE location=%s AND lease IS NOT NULL
@@ -210,8 +242,12 @@ def relocate(db, item, reverse, recover, stores):
     # fabricated stamp. Leave a durable intent until the union confirms it.
     current = {}
     for attempt in range(16):
-        with directory("/originals",dst) as fd:
-            current = {name:regular(fd,name) for name in updated}
+        try:
+            with directory("/originals",dst) as fd:
+                current = {name:regular(fd,name) for name in updated}
+        except Review as error:
+            # The disk operation succeeded. Never mark this intent as skipped.
+            raise RuntimeError("Shared mount changed after rename") from error
         if all(s and shared(updated[n][1],s) for n,s in current.items()):
             break
         time.sleep(0.1)
@@ -239,7 +275,7 @@ def relocate(db, item, reverse, recover, stores):
         if changed and profile in SEMANTIC_DELTAS:
             db.execute(f"""INSERT INTO {SEMANTIC_DELTAS[profile]}(location) VALUES(%s)
                            ON CONFLICT(location) DO UPDATE SET seq=DEFAULT""",(source,))
-    if db.execute("SELECT to_regclass('luma_ai.rated_inputs')").fetchone()[0]:
+    if rated:
         db.execute("""UPDATE luma_ai.rated_inputs SET location=%s,revision=%s WHERE location=%s AND revision=%s""",
                    (target,revision,source,item["revision"]))
     if stores:

@@ -3,7 +3,7 @@ const el = id => document.getElementById("paths-" + id);
 const panel = document.getElementById("paths");
 const labels = {expired:"预览已过期",idle:"尚无整理记录",scan:"扫描中",preview:"待选择",run:"整理中",pausing:"正在停止",
   stopped:"已停止扫描",paused:"已暂停",blocked:"等待核对",done:"已完成",failed:"扫描失败"};
-let id = "", page = 0, timer, busy = false;
+let id = "", version, page = 0, timer, busy = false;
 const count = n => n.toLocaleString("zh-CN");
 const label = item => item.reverse && item.state === "run" ? "撤销中" : labels[item.state];
 function options(select, rows, selected) {
@@ -16,6 +16,7 @@ function options(select, rows, selected) {
 
 function render(data) {
   id = data.id || "";
+  version = data.version;
   page = data.page || 0;
   const totals = data.counts || {}, scan = data.state === "scan", choosing = data.state === "preview";
   const active = ["scan","run","pausing"].includes(data.state);
@@ -44,7 +45,7 @@ function render(data) {
   el("pause").hidden = !scan && data.state!=="run";
   el("pause").textContent = scan ? "停止扫描" : "暂停";
   el("resume").hidden = !["paused","blocked"].includes(data.state);
-  el("stop").hidden = data.state!=="paused";
+  el("stop").hidden = data.state!=="paused" || data.moving;
   el("undo").hidden = !undo;
   el("run").hidden = !choosing;
   el("run").textContent = "整理所选 "+count(data.selected||0)+" 组";
@@ -91,7 +92,7 @@ async function load(action="status", extra={}) {
   try {
     const response=await fetch("/api/paths",{method:"POST",cache:"no-store",
       headers:{"Content-Type":"application/json","X-Luma-Site":"2"},
-      body:JSON.stringify({action,id,page,category:el("filter").value,confirmed,...extra})});
+      body:JSON.stringify({action,id,version,page,category:el("filter").value,confirmed,...extra})});
     if (response.status===401) throw Error("登录已过期，请重新登录。");
     if (!response.headers.get("Content-Type")?.includes("application/json")) throw Error("NAS 整理服务不可用，请重新连接。");
     const data = await response.json();
