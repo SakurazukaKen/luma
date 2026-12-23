@@ -233,7 +233,7 @@ handlers = {
     "mac": {"status": status, "protection.sync": protection.sync, "protection.check": protection.check,
             "protection.clear": protection.clear, "protection.ack": protection.ack,
             "protection.status": protection.status,
-            "semantic.sync": mirror.sync, "semantic.model": mirror.model,
+            "semantic.sync": mirror.sync,
             "semantic.publish": mirror.publish,
             "faces.read": dispatch_jobs.mac_faces,
             "faces.groups": face_groups.mac,
@@ -372,7 +372,7 @@ def inventory_pass(scan, interval):
         print(f"NAS scan failed ({type(error).__name__}), retrying in {interval}s", flush=True)
         state = "error"
     enqueue = "off"
-    if os.getenv("LUMA_AUTO_ENQUEUE") == "experimental":
+    if os.getenv("LUMA_GEMMA_AUTO_ENQUEUE") == "experimental":
         enqueue = "deferred"
         if state == "waiting":
             try:
@@ -407,8 +407,7 @@ async def listen(host, port, scan):
                                           ssl_handshake_timeout=5, limit=LIMIT) as server:
         print("Luma devices ready", server.sockets[0].getsockname()[1], flush=True)
         await asyncio.gather(server.serve_forever(), maintain_results(), maintain_rated(), maintain_faces(),
-                             maintain_inventory(scan),
-                             asyncio.to_thread(mirror.prepare_share))
+                             maintain_inventory(scan))
 
 
 def serve(host="0.0.0.0", port=7443, *, scan=partial(ingest.scan, Path("/originals"), require_mount=True)):

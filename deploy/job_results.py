@@ -7,7 +7,7 @@ from query_cpu import PROFILE, REVISION, VECTOR, GEMMA_PROFILE, VECTORS
 
 # Earlier Base installations use unversioned inputs and delta tables.
 # A new checkpoint never inherits their reviewed copies or tombstones.
-SEMANTIC_REVISIONS = {PROFILE: REVISION, GEMMA_PROFILE: "eg2_f9972ac2_560"}
+SEMANTIC_REVISIONS = {GEMMA_PROFILE: REVISION}
 SEMANTIC_TABLES = {p: f"luma_ai.inputs_{r}" for p, r in SEMANTIC_REVISIONS.items()}
 SEMANTIC_DELTAS = {p: f"luma_ai.delta_{r}" for p, r in SEMANTIC_REVISIONS.items()}
 SEMANTIC_INPUTS = SEMANTIC_TABLES[PROFILE]
@@ -22,7 +22,7 @@ POSE_PROFILES = (POSE_PROFILE, POSE_V2, *CUDA_POSES)
 POSE_FORMATS = ("jpg", "jpeg", "png")
 WORKER_FORMATS = (*POSE_FORMATS, "tif", "tiff")
 FACE_PROFILE = "face/SCRFD-10GF-LVFace-B-Glint360K-sRGB2560-960-v2"
-PROFILES = {"semantic": PROFILE, "gemma": GEMMA_PROFILE, "pose": POSE_PROFILE, "face": FACE_PROFILE}
+PROFILES = {"gemma": GEMMA_PROFILE, "pose": POSE_PROFILE, "face": FACE_PROFILE}
 # Trusted identifiers only. Never use a client-supplied string as a column.
 RESULT = {**dict.fromkeys(SEMANTIC_TABLES, "vector"), **dict.fromkeys(POSE_PROFILES, "pose"),
           FACE_PROFILE: "faces"}
@@ -145,7 +145,7 @@ def encode(payload):
             raise ValueError
         pose = validate_pose(payload["pose"], payload["profile"])
         return json.dumps(pose, allow_nan=False, separators=(",", ":"), sort_keys=True).encode()
-    if "pose" in payload or "faces" in payload:
+    if payload.keys() != {"profile", "lease", "vector"}:
         raise ValueError
     return decode_vector(payload.get("profile"), payload["vector"])
 

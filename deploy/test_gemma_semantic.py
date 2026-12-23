@@ -85,9 +85,11 @@ class Search(unittest.IsolatedAsyncioTestCase):
         import retrieval
 
         request = Mock(content_type="application/json", transport=None)
-        request.clone.return_value.json = AsyncMock(return_value=dict(profile="semantic/retired", pending=True))
-        with self.assertRaises(web.HTTPBadRequest):
-            await retrieval.search(request)
+        for extra in ({}, {"profile": LARGE}, {"profile": GEMMA.replace("-v1", "-v2")},
+                      {"profile": GEMMA, "dimensions": 1024}, {"profile": GEMMA, "version": "v2"}):
+            request.clone.return_value.json = AsyncMock(return_value=dict(extra, pending=True))
+            with self.subTest(extra=extra), self.assertRaises(web.HTTPBadRequest):
+                await retrieval.search(request)
 
 
 class Ranking(unittest.TestCase):
@@ -112,8 +114,10 @@ class Ranking(unittest.TestCase):
                 self.assertEqual(page(GEMMA, 0, 1), ([1], 3, 3))
                 self.assertEqual(page(GEMMA, 1, 1), ([2], 3, 3))
                 self.assertEqual(page(GEMMA, 2, 1), ([3], 3, 3))
-                self.assertEqual(page(LARGE, 1, 1), ([3], 2, 2))
-                self.assertEqual(page(LARGE), ([2], 1, 2))
+                with self.assertRaises(ValueError):
+                    page(LARGE, 1, 1)
+                with self.assertRaises(ValueError):
+                    page(LARGE)
                 self.assertEqual(page(GEMMA), ([], 0, 3))
                 with self.assertRaises(ValueError):
                     page(LARGE, 0, 2)

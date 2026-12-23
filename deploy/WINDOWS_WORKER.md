@@ -1,4 +1,4 @@
-# Windows 计算节点 · Large 256、Gemma 2、三维姿态与人脸候选
+# Windows 计算节点 · Gemma 2、三维姿态与人脸候选
 
 默认关闭。Windows 可直接连接内网 Luma Server，无需 Git、完整仓库、Mac、Caddy 或本地数据库。
 使用独立的 Windows 普通用户，不授予原片共享、数据库或评分权限，不映射 SMB。
@@ -13,14 +13,14 @@
 ```powershell
 $ErrorActionPreference = 'Stop'
 $zip = "D:\Luma2Node\windows-worker.zip"
-$kit = "D:\Luma2Node\worker-large256"
+$kit = "D:\Luma2Node\worker-gemma"
 $expected = Read-Host "ZIP SHA-256"
 if ($expected -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) { throw "ZIP checksum mismatch" }
 if (Test-Path -LiteralPath $kit) { throw "Use a new directory" }
 Expand-Archive -LiteralPath $zip -DestinationPath $kit
 $manifest = Get-Content -LiteralPath (Join-Path $kit 'manifest.json') -Encoding UTF8 -Raw | ConvertFrom-Json
 $entries = @($manifest.sha256.PSObject.Properties)
-if ($entries.Count -ne 14 -or @(Get-ChildItem -LiteralPath $kit -Force -File -Recurse).Count -ne ($entries.Count + 1)) { throw 'Unexpected file count' }
+if ($entries.Count -ne 12 -or @(Get-ChildItem -LiteralPath $kit -Force -File -Recurse).Count -ne ($entries.Count + 1)) { throw 'Unexpected file count' }
 foreach ($entry in $entries) {
     $file = Join-Path $kit $entry.Name
     if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $entry.Value) { throw 'File checksum mismatch' }
@@ -96,34 +96,20 @@ DPAPI，查询首个可见 CUDA 设备，不推理、不读写节点凭据、不
 
 ### 离线模型和推理预检
 
-若已有核验过的完整 Windows 运行库，可直接设置 `$python = 'D:\Luma2Node\runtime\python.exe'`，无需另装依赖。
-`--check-node` 报告的目标为 `semantic/Siglip2-787800c8-sRGB2560-v1`，1024 维。它仅验证运行环境和套件支持该配置。
-另备获准使用的 `google/siglip2-large-patch16-256`（Apache-2.0）修订 `787800c8990e6f058423089178e718139608408c`。
-在独立的本地目录 `D:\Luma2Node\model-large256`（Windows 默认路径）放置以下六文件，约 3.56 GB。
-保留原 `model` 目录的 Base 224 文件，不在原目录内解压或替换。
+按第 6 节准备本机 Gemma 运行环境和模型。执行命令行计算时，使用该环境的解释器和模型目录。
 
-- `model.safetensors`、`config.json`、`preprocessor_config.json`
-- `tokenizer.json`、`tokenizer_config.json`、`special_tokens_map.json`
-
-```powershell
-$model = 'D:\Luma2Node\model-large256'
-& $python -I -B .\deploy\windows_worker.py --check-model --model $model
-if ($LASTEXITCODE -ne 0) { throw 'Large 256 inference check failed' }
-```
-
-此命令不连接服务器、无需凭据。它按 `Semantic/encoder.py` 的 `MODELS[LARGE_256]` 核对六个 SHA-256，
-用合成图在 CUDA 上试编码并验证向量。检查 `ready` 为 true、`device` 为 `cuda`、`dimensions` 为 1024、
-`vectorBytes` 为 4096。仅做 CPU 排查时可显式追加 `--device cpu`，CPU 通过只代表 CPU 试运行成功。
+    $python = $gpu
+    $model = $weights
 
 ## 3. 独立配对
 
-请管理员在 NAS 核对 AI 排除文件夹并启用实验语义队列，确认同一 Large 256 配置，再生成独立的一次性计算节点配对码。
+请管理员在 NAS 核对 AI 排除文件夹并启用实验语义队列，确认同一 Gemma 2 · 560 配置，再生成独立的一次性计算节点配对码。
 配对时在提示下输入完整计算节点码，不写入命令行或日志。授权凭据由当前 Windows 用户的 DPAPI 保护。
 命令行默认使用 `%LOCALAPPDATA%\Luma2Large\state\worker.dpapi`，独立于桌面版的 `node.dpapi` 和旧版凭据。
 重开终端可直接用同一账户运行，无需重新配对。不要指定旧版凭据为 `--config`。
 
 ```powershell
-& $python -I .\deploy\device_client.py pair 192.168.1.10 RTX4080-Large256 --port 7443
+& $python -I .\deploy\device_client.py pair 192.168.1.10 RTX4080-Gemma --port 7443
 & $python -I .\deploy\device_client.py status
 & $python -I .\deploy\windows_worker.py --check
 ```
@@ -143,7 +129,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Large 256 inference check failed' }
 ```
 
 `--serve` 仅在当前终端持续运行，断网时等待恢复。省略它可在暂无任务时退出。
-只提交 1024 维小端 float32 单位向量。旧维度或异常向量会中止计算。
+只提交 768 维小端 float32 单位向量。旧维度或异常向量会中止计算。
 每次读取输入块和编码前会检查全屏 Direct3D 游戏。检测到游戏时交还当前任务并等待，默认每 15 秒重查。
 已开始的编码允许完成。游戏检测无法覆盖所有无边框窗口。与新版 Server 配合时，
 因游戏交还的任务占一次采样，保留剩余重试次数。按 Ctrl+C 交还任务则计一次中断。
@@ -155,7 +141,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Large 256 inference check failed' }
 
 两份 Windows ZIP 都随附 `Semantic/rtmpose.py`、`Semantic/sam_body.py` 和 `Semantic/sam_surface.py`。姿态默认关闭。
 在解压目录运行 `& $python -I -B .\deploy\windows_worker.py --help` 可离线查看选项，无需配对或模型。
-不传任务选项时仍使用 Large 256，原有语义运行库、模型目录和凭据均可保留。
+不传任务选项时仍使用 Gemma 2 · 560，原有语义运行库、模型目录和凭据均可保留。
 
 | 命令行选项 | 任务 | 独立模型目录所需文件 |
 | --- | --- | --- |
@@ -164,7 +150,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Large 256 inference check failed' }
 
 只在管理员已授权相应队列时选择其中一项。另备可信的 Windows CUDA 环境，含 pywin32、Pillow、NumPy、
 OpenCV（`cv2`）和支持 CUDA 的 ONNX Runtime（`onnxruntime`）及其运行依赖。
-`requirements-windows.txt` 和 Large 256 的离线预检不涵盖姿态专用依赖。
+`requirements-windows.txt` 和 Gemma 2 · 560 的离线预检不涵盖姿态专用依赖。
 模型和许可文件须另行取得并核对授权，文件摘要见上述脚本。运行姿态任务时用 `--model` 显式指定独立目录。
 不要覆盖现有运行库或把权重放进解压目录。
 
@@ -180,9 +166,9 @@ NAS 接收姿态后可在 `jobs.submit` 回执中返回非空 `cache`，请求�
 再次选择时，只有同一任务租约、文件、画面和焦距全部匹配，才能免下载解码选中人物。覆盖、退出、暂停、授权失效或超时将释放中间量。
 未命中时只按当前单人网格任务授权重新下载。节点不保存原片或网格，不将网格写入姿态或语义结果。
 
-## 6. 可选的 EmbeddingGemma 2 · 560
+## 6. EmbeddingGemma 2 · 560
 
-此任务使用单独的 768 维向量库和授权。保留 Large 256 与姿态环境。另建本机 Python 3.11 x64 虚拟环境，
+此任务使用单独的 768 维向量库和授权。保留姿态环境。另建本机 Python 3.11 x64 虚拟环境，
 用经核验的 CUDA 12.8 离线轮子和 `requirements-windows-gemma.txt` 安装。只在新环境中运行以下安装命令。
 模型根目录只放 `google/embeddinggemma-2` 修订 `f9972ac22e696a105c482202646979e33e4b5a1e`
 中 `Semantic/embedding_gemma.py` 的 `FILES` 列出的 14 个文件，保留其子目录层级。不要放入缓存或链接。
@@ -211,7 +197,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Check Gemma weights and runtime' }
 & $gpu -I -B .\deploy\windows_worker.py --gemma --experimental --model $weights --serve
 ```
 
-计算节点只在预热成功后领取 Gemma 任务。出错时不切换为 Large 或 CPU。
+计算节点只在预热成功后领取 Gemma 任务。出错时停止推理。
 
 ## 7. 人脸候选
 

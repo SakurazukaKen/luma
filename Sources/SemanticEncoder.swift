@@ -163,26 +163,14 @@ class OfflineEncoder {
 
 // Only bundled, reviewed recipes can select code or SQL namespaces.
 enum SemanticProfile: String, Codable, CaseIterable {
-    case original = "Siglip2-75de2d55-sRGB2560-v1"
-    case large = "Siglip2-3f9f96cb-sRGB2560-v1"
-    case large16 = "Siglip2-787800c8-sRGB2560-v1"
     case gemma560 = "EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1"
 
-    static let shared = SemanticProfile.large16
-    static let sharedID = "semantic/" + shared.rawValue
-
-    var title: String {
-        switch self {
-        case .original: return "Base 224 · 75de2d55"
-        case .large: return "Base 256 · 3f9f96cb"
-        case .large16: return "Large 256 · 787800c8"
-        case .gemma560: return "EmbeddingGemma 2 · 560 · f9972ac2"
-        }
-    }
-    var dimensions: Int { self == .large16 ? 1024 : 768 }
+    static let shared = SemanticProfile.gemma560
+    static let sharedID = shared.remoteID
+    var title: String { "EmbeddingGemma 2 · 560 · f9972ac2" }
+    var dimensions: Int { 768 }
     var byteCount: Int { dimensions * MemoryLayout<Float>.stride }
-    var other: SemanticProfile { self == .shared ? .original : .shared }
-    var supportsMirror: Bool { self == .shared || self == .gemma560 }
+    var supportsMirror: Bool { true }
     var remoteID: String { "semantic/" + rawValue }
 }
 

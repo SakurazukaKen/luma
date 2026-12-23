@@ -68,7 +68,7 @@ class Modules(Browser):
         self.assertEqual(queue("status"), {"state": "disabled"})
         self.assertEqual(jobs.auto_enqueue(), "uninitialized")
         self.assertEqual((await self.client.post("/api/search", headers={"Origin": self.origin},
-                                                  json=dict(pending=True))).status, 503)
+                                                  json=dict(profile=jobs.GEMMA_PROFILE, pending=True))).status, 503)
         self.assertEqual(pose_queue("status"), {"state": "disabled"})
         pose = pose_queue("enqueue", "--experimental")
         self.assertEqual(pose["waiting"], 1)
@@ -76,7 +76,7 @@ class Modules(Browser):
         self.assertEqual(queue("status"), {"state": "disabled"})
         self.assertEqual(jobs.auto_enqueue(), "uninitialized")
         self.assertEqual((await self.panel())["state"], "disabled")
-        pending = await self.client.post("/api/search", headers={"Origin": self.origin}, json=dict(pending=True))
+        pending = await self.client.post("/api/search", headers={"Origin": self.origin}, json=dict(profile=jobs.GEMMA_PROFILE, pending=True))
         self.assertEqual(pending.status, 503)
         for op in ("jobs.check", "jobs.claim"):
             self.assertEqual(worker.call(op, dict(profile=jobs.PROFILE))["state"], "disabled")
@@ -132,7 +132,8 @@ class Modules(Browser):
         await self.panel("configure", profile=profile, mode="paused", start=0, end=0, sample=1)
         semantic = queue("enqueue", "--experimental")["profile"]
         self.assertEqual(worker.call("jobs.claim", dict(profile=profile, backend="mac"))["state"], "paused")
-        self.assertEqual(semantic, LARGE)
+        self.assertEqual(semantic, jobs.GEMMA_PROFILE)
+        self.assertEqual(worker.call("jobs.claim", dict(profile=LARGE))["state"], "incompatible")
         self.assertEqual(worker.call("jobs.check", dict(profile=semantic))["state"], "ready")
         self.assertEqual(worker.call("jobs.claim", dict(profile=BASE))["state"], "incompatible")
         await self.panel("status", profile=BASE, status=400)
@@ -235,18 +236,18 @@ class Modules(Browser):
     async def check_semantic_search(self, revision):
         headers = {"Origin": self.origin}
         async def search(**fields):
-            return await self.client.post("/api/search", headers=headers, json=fields)
+            return await self.client.post("/api/search", headers=headers, json=dict(fields, profile=jobs.GEMMA_PROFILE))
 
         seen = []
         async def encode(reader, writer):
             size, = struct.unpack(">I", await reader.readexactly(4))
             seen.append(await reader.readexactly(size))
-            writer.write(b"semantic/Siglip2-787800c8-sRGB2560-v1\n" + struct.pack("<f", 1.) + bytes(4092))
+            writer.write(jobs.GEMMA_PROFILE.encode() + b"\n" + struct.pack("<f", 1.) + bytes(3068))
             await writer.drain()
             writer.close()
 
         pixels = bytes([255, 0, 0]) * (256 * 256)
-        async with await asyncio.start_unix_server(encode, os.environ["LUMA_ENCODER"]):
+        async with await asyncio.start_unix_server(encode, os.environ["LUMA_GEMMA_ENCODER"]):
             for query in (dict(query="red"), dict(screenshot=base64.b64encode(pixels).decode()),
                           dict(reference=str(revision))):
                 response = await search(**query)
@@ -264,12 +265,12 @@ class Modules(Browser):
         self.assertEqual(owner.call("semantic.sync", dict(sync, profile=profile))["state"], "incompatible")
         with self.assertRaisesRegex(DeviceError, "forbidden"):
             owner.call("jobs.claim", dict(profile=profile, backend="mac"))
-        vector = base64.b64encode(struct.pack("<f", 1.0) + bytes(4092)).decode()
+        vector = base64.b64encode(struct.pack("<f", 1.0) + bytes(3068)).decode()
         for _ in range(2):
             lease = worker.call("jobs.claim", dict(profile=jobs.PROFILE))
-            old = base64.b64encode(struct.pack("<f", 1.) + bytes(3068)).decode()
-            self.assertEqual(worker.call("jobs.submit", dict(lease, vector=old))["state"], "invalid")
-            self.assertEqual(worker.call("jobs.submit", dict(lease, vector=vector))["state"], "accepted")
+            old = base64.b64encode(struct.pack("<f", 1.) + bytes(4092)).decode()
+            self.assertEqual(worker.call("jobs.submit", dict(profile=lease["profile"], lease=lease["lease"], vector=old))["state"], "invalid")
+            self.assertEqual(worker.call("jobs.submit", dict(profile=lease["profile"], lease=lease["lease"], vector=vector))["state"], "accepted")
         await self.check_semantic_search(revision)
         self.assertEqual(owner.call("semantic.sync", dict(sync, profile=BASE))["state"], "incompatible")
         first = owner.call("semantic.sync", sync)
@@ -287,7 +288,7 @@ class Modules(Browser):
         delta = owner.call("semantic.sync", dict(sync, cursor=first["cursor"]))
         self.assertEqual(delta["rows"], [])
         self.assertFalse(delta["reset"])
-        self.assertEqual((await self.panel())["vectorBytes"], 8192)
+        self.assertEqual((await self.panel())["vectorBytes"], 6144)
         clear = await self.panel("clear", **scope)
         self.assertEqual(clear["held"], 1)
         self.assertNotEqual(clear["policy"], rebuilt["policy"])

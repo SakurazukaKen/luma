@@ -65,11 +65,11 @@ func checkDispatch(_ directory: URL) throws {
     let state = try library.receive(device, root: device.root)
     let shot = try library.snapshot(root: device.root)!.photos[0]
     let request = try NASDispatch(library: library, root: device.root, cursor: state.cursor,
-                                  photos: [shot], module: .semantic, exclusions: [], corrections: .init())
+                                  photos: [shot], module: .gemma, exclusions: [], corrections: .init())
     let review = try request.status(on: device)
     guard let (op, fields) = device.requests.last, op == "jobs.status",
           Set(fields.keys) == ["module", "token", "inventory", "revisions"],
-          fields["module"] as? String == "semantic", fields["revisions"] as? [String] == ["42"],
+          fields["module"] as? String == "gemma", fields["revisions"] as? [String] == ["42"],
           fields["inventory"] as? String == "catalog", fields["token"] as? String == "approved",
           review.tasks.first?.state == .active, review.tasks.first?.device == device.worker,
           review.tasks.first?.transferred == 128, review.nodes.first?.name == "Studio"
@@ -79,7 +79,7 @@ func checkDispatch(_ directory: URL) throws {
     print("PASS · selected shared revision, credential-bound status and worker progress")
 
     device.scenario = "missing"
-    for (module, profile, target) in [(NASDispatch.Module.semantic, device.large, nil),
+    for (module, profile, target) in [(NASDispatch.Module.gemma, "semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1", nil),
                                       (.gemma, "semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1", device.worker),
                                       (.face, "face/SCRFD-10GF-LVFace-B-Glint360K-sRGB2560-960-v2", device.worker),
                                       (.pose, "pose/YOLOX-tiny-RTMPose-m-SAM3DB-H-RGB2560-v4", device.worker)] {
@@ -93,7 +93,7 @@ func checkDispatch(_ directory: URL) throws {
               target == nil ? fields["target"] is NSNull : fields["target"] as? String == target,
               result.tasks.first?.state == .waiting, result.tasks.first?.target == target else { throw fault("Unexpected dispatch payload") }
     }
-    print("PASS · auto and specific targets, exact Large, Gemma, face and SAM v4 profiles")
+    print("PASS · auto and specific targets, exact Gemma, face and SAM v4 profiles")
 
     func rejectTarget(_ id: String) throws {
         let latest = try request.status(on: device)
@@ -180,16 +180,10 @@ func checkManualTIFF(_ directory: URL) throws {
         }
         device.extensions = ["jpg", "tif", "tiff"]
         let report = try order.status(on: device)
-        if module == .semantic {
-            guard (try? order.enqueue(on: device, reviewed: report, target: nil)) == nil else {
-                throw fault("Large must not offer TIFF")
-            }
-        } else {
-            let result = try order.enqueue(on: device, reviewed: report, target: device.worker)
-            guard result.tasks.first?.target == device.worker else { throw fault("TIFF-capable worker was ignored") }
-        }
+        let result = try order.enqueue(on: device, reviewed: report, target: device.worker)
+        guard result.tasks.first?.target == device.worker else { throw fault("TIFF-capable worker was ignored") }
     }
-    print("PASS · explicit TIFF capability required for SAM, Gemma and face, unavailable for Large")
+    print("PASS · explicit TIFF capability required for SAM, Gemma and face")
 }
 
 func checkDefaultQueue(_ directory: URL) throws {

@@ -188,24 +188,12 @@ let semantic, emptyIndex;
 function ranked() { return semantic && !semantic.strictOnly; }
 const description = byId("description");
 
-const semanticModel = byId("semantic-model");
-const modelTitle = profile => profile === semanticProfiles.gemma ? "Gemma 2" : "SigLIP 2 Large";
-semanticModel.onchange = () => {
-  ++parsing;
-  // Changing a model must never resubmit an earlier text, photo or screenshot.
-  if (ranked()) {
-    const conditions = semantic.conditions;
-    describe(conditions && (conditions.include.length || conditions.exclude.length) ?
-      { conditions, strictOnly: true } : undefined, true);
-  }
-  note.textContent = "";
-};
 function describe(value,keepDraft=false) {
   ++parsing;
   emptyIndex = false;
   refreshAnchor = undefined;
   filters.applied();
-  semantic = value && !value.strictOnly ? {...value,profile:semanticProfiles[semanticModel.value]} : value;
+  semantic = value && !value.strictOnly ? {...value,profile:semanticProfiles.gemma} : value;
   note.textContent = "";
   if (!value && !keepDraft) {
     description.value = "";
@@ -531,12 +519,9 @@ async function loadPage(start = 0, selection = 0, anchor) {
     const result = await fetchPage(start, pageSize, controller.signal, anchor);
     if (controller.signal.aborted) return;
     if (!result.online) throw new Error("NAS 离线或尚未完成扫描");
-    // A legacy server silently ignores the profile and returns unlabelled
-    // Large results. Only Large may accept the missing label.
-    if ((!anchor?.scope || anchor.keepSearch) && ranked() && (result.profile === undefined ? semantic.profile !== semanticProfiles.semantic :
-      result.profile !== semantic.profile)) {
+    if ((!anchor?.scope || anchor.keepSearch) && ranked() && result.profile !== semantic.profile) {
       byId("coverage").textContent = "";
-      return retry(message,modelTitle(semantic.profile)+" 搜索模型与服务端不匹配，请更新后重试。",()=>loadPage(start,selection,anchor));
+      return retry(message,"Gemma 2"+" 搜索模型与服务端不匹配，请更新后重试。",()=>loadPage(start,selection,anchor));
     }
     // A save may finish while a different collection is loading. Re-read that
     // listing, never a description, reference or pasted image.
@@ -576,7 +561,7 @@ async function loadPage(start = 0, selection = 0, anchor) {
       activeView?.order === "ascending" ? "路径升序" : "路径降序";
     if (ranked()) {
       emptyIndex = !semantic.pending && !count && result.coverage === 0 && result.eligible > 0;
-      byId("coverage").textContent = modelTitle(semantic.profile) + " · 覆盖 " + result.coverage + "/" + result.eligible +
+      byId("coverage").textContent = "Gemma 2" + " · 覆盖 " + result.coverage + "/" + result.eligible +
         " · 未分析 " + (result.eligible - result.coverage);
     }
     byId("total").textContent = count.toLocaleString() + " 组";

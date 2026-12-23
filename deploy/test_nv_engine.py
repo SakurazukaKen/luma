@@ -23,6 +23,7 @@ from nv_engine import NodeManager, isolated_encoder
 import windows_worker
 import device_client
 import encoder
+import embedding_gemma
 from test_windows_surface import GUIDE
 
 
@@ -34,7 +35,7 @@ TOKEN = "T" * 43
 PAIR = dict(host="192.168.10.33", port=7443, name="训练节点", code=f"luma1.worker.{PIN}.{SECRET}")
 PIXELS = b"synthetic test pixels"
 DIGEST = base64.b64encode(hashlib.sha256(PIXELS).digest()).decode()
-VECTOR = struct.pack("<f", 1) + bytes(4092)
+VECTOR = struct.pack("<f", 1) + bytes(3068)
 POSE = "pose/YOLOX-tiny-RTMPose-m-SAM3DB-H-RGB2560-v4"
 FACE = "face/SCRFD-10GF-LVFace-B-Glint360K-sRGB2560-960-v2"
 FACE_FILES = ("det_10g.onnx", "LVFace-B_Glint360K.onnx", "SCRFD-README.md", "LVFace-README.md")
@@ -84,12 +85,10 @@ class NodeService(unittest.TestCase):
             return SimpleNamespace(returncode=int(not report["ready"]), stdout=json.dumps(report).encode())
 
         self.stub(patch("subprocess.run", side_effect=probe))
-        self.model.mkdir()
-        # Known SHA-256 of "abc". Use the bundled verifier with a tiny model fixture.
+        self.model = self.root / "embeddinggemma-2-560" / "model"
+        if not self.model.exists():
+            self.install_gemma()
         self.weights = self.model / "model.safetensors"
-        self.weights.write_bytes(b"abc")
-        self.stub(patch.dict(encoder.MODELS["Siglip2-787800c8-sRGB2560-v1"], clear=True, **{
-            self.weights.name: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}))
 
     def wait_for(self, state, manager=None):
         deadline = time.monotonic() + 3
@@ -166,20 +165,21 @@ class NodeService(unittest.TestCase):
         self.vector = SimpleNamespace(astype=lambda fmt: SimpleNamespace(tobytes=lambda: VECTOR))
         self.inference = lambda batch: [self.vector]
         runtime = SimpleNamespace(Encoder=lambda *args: SimpleNamespace(images=self.inference), torch=torch)
-        self.stub(patch.dict(sys.modules, PIL=pil, vectors=runtime))
+        self.stub(patch.dict(sys.modules, PIL=pil))
+        self.stub(patch.object(embedding_gemma, "Encoder", runtime.Encoder))
 
-        self.large_children = []
-        self.large_fault = ""
-        self.large_started = Event()
+        self.gemma_children = []
+        self.gemma_fault = ""
+        self.gemma_started = Event()
         delegate = subprocess.Popen
 
         def launch(command, **options):
-            if command[-1] != "--large":
+            if command[-1] != "--gemma" or getattr(self, "custom_child", False):
                 return delegate(command, **options)
-            self.assertEqual(list(map(str, command[:3])), [sys.executable, "-I", "-B"])
+            self.assertEqual(list(map(str, command[:3])), [str(self.model.parent / ".venv/Scripts/python.exe"), "-I", "-B"])
             self.assertEqual(options["cwd"], self.model)
             self.assertNotIn("LUMA_DEVICE_TOKEN", options["env"])
-            self.assertTrue(all(child.poll() is not None for child in self.large_children))
+            self.assertTrue(all(child.poll() is not None for child in self.gemma_children))
             fixture = f"""
 import importlib.metadata, runpy, struct, sys, time
 from contextlib import nullcontext
@@ -188,11 +188,13 @@ from types import SimpleNamespace as NS
 sys.argv.pop(0)
 sys.path.insert(0, str(Path(sys.argv[0]).parents[1] / "Semantic"))
 import encoder
-encoder.MODELS[encoder.LARGE_256] = {encoder.MODELS[windows_worker.MODEL_ID]!r}
+import embedding_gemma
+embedding_gemma.FILES = {embedding_gemma.FILES!r}
+sys.version_info = (3, 11, 9, "final", 0)
 pins = Path(sys.argv[0]).with_name("requirements-windows.txt")
 versions = dict(line.split("==") for line in pins.read_text().splitlines() if "==" in line)
 encoder.version = versions.__getitem__
-fault = {self.large_fault!r}
+fault = {self.gemma_fault!r}
 pixels = NS(width=1, height=1, info={{}}, thumbnail=lambda *a: None, convert=lambda mode: b"actual")
 image = NS(open=lambda stream, **kw: nullcontext(pixels if stream.read() == {PIXELS!r} else None),
            MAX_IMAGE_PIXELS=1024, Resampling=NS(LANCZOS=1), new=lambda *args: b"warmup")
@@ -203,21 +205,21 @@ def images(batch):
     if fault == "batch" and batch != [b"warmup"]:
         assert batch == [b"actual"] * 4
         def row(index):
-            raw = bytes(4 * index) + struct.pack("<f", 1) + bytes(4092 - 4 * index)
+            raw = bytes(4 * index) + struct.pack("<f", 1) + bytes(3068 - 4 * index)
             return NS(astype=lambda fmt: NS(tobytes=lambda: raw))
         return [row(n) for n in range(4)]
     assert batch in ([b"warmup"], [b"actual"])
     if fault == "slow": time.sleep(15)
     if fault == "warmup" or (fault == "encode" and batch == [b"actual"]):
         raise RuntimeError(str(Path.cwd()))
-    data = struct.pack("<f", 1) + bytes(3068 if fault == "dimension" else 4092)
+    data = struct.pack("<f", 1) + bytes(4092 if fault == "dimension" else 3068)
     return [NS(astype=lambda fmt: NS(tobytes=lambda: data))]
-sys.modules["vectors"] = NS(Encoder=lambda *a: NS(images=images), torch=torch)
+embedding_gemma.Encoder = lambda *a: NS(images=images)
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
             child = SPAWN([sys.executable, "-I", "-B", "-c", fixture, *command[3:]], **options)
-            self.large_children.append(child)
-            self.large_started.set()
+            self.gemma_children.append(child)
+            self.gemma_started.set()
             return child
 
         self.stub(patch("subprocess.Popen", side_effect=launch))
@@ -306,20 +308,20 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             releases.append((body["lease"], body["reason"], body["pressure"]))
             return dict(state="retry")
 
-        self.paired(reply, configure=lambda: setattr(self, "large_fault", "batch"))
+        self.paired(reply, configure=lambda: setattr(self, "gemma_fault", "batch"))
         status = self.wait_for("paused")
         self.assertEqual((status["completed"], status["failed"]), (2, 0))
         self.assertEqual(submitted, [("0", 0, True), ("1", 1, True)])
         self.assertEqual(releases, [("2", "interrupted", "manual"), ("3", "interrupted", "manual")])
-        self.assertEqual(len(self.large_children), 1)
-        self.assertIsNotNone(self.large_children[0].poll())
+        self.assertEqual(len(self.gemma_children), 1)
+        self.assertIsNotNone(self.gemma_children[0].poll())
 
     def block(self, data=PIXELS, offset=0):
         return dict(state="ok", encoding="binary-v1", offset=offset, length=len(data), size=len(PIXELS),
                     data=data, digest=DIGEST, extension="jpg")
 
     def node(self):
-        manager = NodeManager(self.model, self.state)
+        manager = NodeManager(self.root / "embeddinggemma-2-560", self.state)
         self.addCleanup(manager.close)
         return manager
 
@@ -403,9 +405,9 @@ sys.stdin.buffer.read()
         self.assertIn("人脸", status["warning"])
         self.assertEqual(releases, [dict(profile=FACE, lease="private-lease", reason="interrupted",
                                          pressure="unavailable")])
-        self.assertEqual(reports[1], [windows_worker.PROFILE, windows_worker.GEMMA_PROFILE, POSE])
+        self.assertEqual(reports[1], [windows_worker.GEMMA_PROFILE, POSE])
 
-    def test_automatic_face_jobs_reuse_one_cuda_child_then_release_it_before_switching_to_large(self):
+    def test_automatic_face_jobs_reuse_one_cuda_child_then_release_it_before_switching_to_gemma(self):
         try:
             import numpy
             from PIL import Image
@@ -478,11 +480,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.stub(patch("subprocess.Popen", side_effect=launch))
         self.paired(reply)
         status = self.wait_for("waiting")
-        self.assertEqual((status["task"], status["completed"], status["failed"]), ("semantic", 3, 0))
+        self.assertEqual((status["task"], status["completed"], status["failed"]), ("gemma", 3, 0))
         self.assertEqual(len(children), 1)
-        self.assertEqual(len(reports[0]), 4)
+        self.assertEqual(len(reports[0]), 3)
         self.assertEqual(reports[0][-1]["backend"], "cuda")
-        self.assertEqual([c["extensions"] for c in reports[0]], [["jpg", "jpeg", "png"]] + [AUTO_FORMATS] * 3)
+        self.assertEqual([c["extensions"] for c in reports[0]], [AUTO_FORMATS] * 3)
         for index, body in enumerate(submitted[:2]):
             self.assertEqual(set(body), {"profile", "lease", "faces"})
             self.assertEqual((body["profile"], body["lease"]), (FACE, str(index)))
@@ -527,9 +529,9 @@ sys.stdin.buffer.read()
         self.assertNotEqual(*paths)
 
     def test_gemma_is_detected_offline_and_never_started_by_model_selection(self):
+        self.install_pose()
         self.checked()
-        self.assertFalse(self.manager.snapshot()["gemmaAvailable"])
-        gemma = self.install_gemma()
+        gemma = self.model.parent
         self.manager.action("check", {})
         status = self.wait_for("idle")
         self.assertEqual(status["task"], "auto")
@@ -543,6 +545,7 @@ sys.stdin.buffer.read()
         self.network.assert_not_called()
 
     def test_gemma_claims_first_then_warms_before_receiving_any_input(self):
+        self.custom_child = True
         import embedding_gemma
         root = self.install_gemma()
         spawn = subprocess.Popen
@@ -636,6 +639,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(self.manager.snapshot()["completed"], 1)
 
     def test_missing_gemma_after_discovery_returns_its_lease_and_withdraws_only_gemma(self):
+        self.install_pose()
         root = self.install_gemma()
         reports = []
 
@@ -655,8 +659,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
         self.paired(reply)
         status = self.wait_for("waiting")
-        self.assertEqual(reports, [[windows_worker.PROFILE, windows_worker.GEMMA_PROFILE], [windows_worker.PROFILE]])
-        self.assertTrue(status["running"] and status["largeAvailable"])
+        self.assertEqual(reports, [[windows_worker.GEMMA_PROFILE, POSE], [POSE]])
+        self.assertTrue(status["running"] and status["poseAvailable"])
         self.assertFalse(status["gemmaAvailable"])
         self.assertIn("Gemma", status["warning"])
         self.assertNotIn(str(self.root), str(status))
@@ -1058,7 +1062,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             reports.append(body)
             return dict(state="retry")
 
-        self.paired(reply, configure=configure or (lambda: setattr(self, "large_fault", fault)))
+        self.paired(reply, configure=configure or (lambda: setattr(self, "gemma_fault", fault)))
         return reports
 
     def test_pause_during_pose_startup_reaps_the_child_and_defers_without_input(self):
@@ -1150,7 +1154,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         launch.assert_not_called()
         self.network.assert_not_called()
 
-    def test_pose_remains_available_with_no_large_model_and_explicit_selection_is_rejected(self):
+    def test_pose_remains_available_with_no_gemma_model_and_explicit_selection_is_rejected(self):
         self.install_pose()
         launch = self.stub(patch("subprocess.Popen", side_effect=AssertionError))
         self.checked()
@@ -1158,7 +1162,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.manager.action("check", {})
         status = self.wait_for("idle")
         self.assertTrue(status["poseAvailable"] and status["ready"])
-        self.assertFalse(status["largeAvailable"] or status["paired"] or status["running"])
+        self.assertFalse(status["gemmaAvailable"] or status["paired"] or status["running"])
         self.assertEqual((status["task"], status["profile"], status["dimensions"]), ("auto", "", None))
         with self.assertRaises(ValueError):
             self.manager.action("select", {"task": "pose-v4"})
@@ -1220,7 +1224,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual((status["cuda"], status["capability"], status["vramMiB"], status["dpapi"]),
                          ("12.8", "8.9", 16375, "ok"))
         self.assertFalse(status["paired"])
-        self.assertTrue(status["largeAvailable"])
+        self.assertTrue(status["gemmaAvailable"])
         self.assertEqual((status["model"], status["profile"], status["dimensions"]), ("", "", None))
         self.assertNotIn("private", str(status))
         self.weights.write_bytes(b"")
@@ -1250,7 +1254,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         report = json.loads(output.getvalue())
         self.assertTrue(report["ready"])
         self.assertEqual((report["profile"], report["device"], report["dimensions"], report["vectorBytes"]),
-                         ("semantic/Siglip2-787800c8-sRGB2560-v1", "cuda", 1024, 4096))
+                         ("semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1", "cuda", 768, 3072))
         self.assertFalse(self.state.exists())
         self.network.assert_not_called()
 
@@ -1272,7 +1276,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertNotIn(str(alias), output.getvalue())
         self.network.assert_not_called()
 
-    def test_demand_processes_large_frames_and_counts_confirmed_outcomes_across_pause(self):
+    def test_demand_processes_gemma_frames_and_counts_confirmed_outcomes_across_pause(self):
         submissions, claims = [], []
         outcomes = iter(("accepted", "stale"))
 
@@ -1300,9 +1304,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual((status["completed"], status["failed"]), (1, 2))
         self.assertNotIn(DIGEST, str(status))
         self.assertEqual(len(submissions), 2)
-        self.assertEqual(submissions[0], dict(profile="semantic/Siglip2-787800c8-sRGB2560-v1", lease="1",
+        self.assertEqual(submissions[0], dict(profile="semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1", lease="1",
                                              vector=base64.b64encode(VECTOR).decode()))
-        self.assertEqual(claims[0], dict(profile="semantic/Siglip2-787800c8-sRGB2560-v1", extensions=["jpg", "jpeg", "png"],
+        self.assertEqual(claims[0], dict(profile="semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1", extensions=AUTO_FORMATS,
                                         backend="cuda", pressure="", batch=4, direct="smb-v1"))
         for action in ("check", "start", "pair"):
             with self.assertRaises(ValueError):
@@ -1322,7 +1326,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(reports, [dict(profile=windows_worker.PROFILE, lease="private-lease",
                                         reason="interrupted", pressure="unavailable")])
 
-    def test_windows_outage_fixture_matches_the_large_wire_format(self):
+    def test_windows_outage_fixture_matches_the_gemma_wire_format(self):
         try:
             from PIL import Image
         except ImportError:
@@ -1330,7 +1334,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         from outage_windows import encode_blue
         with io.BytesIO() as stream:
             Image.new("RGB", (48, 32), "blue").save(stream, format="JPEG")
-            self.assertEqual(encode_blue(stream.getvalue()), struct.pack("<2f", 0, 1) + bytes(4088))
+            self.assertEqual(encode_blue(stream.getvalue()), struct.pack("<2f", 0, 1) + bytes(3064))
 
     def test_cli_refuses_old_nonfinite_and_non_unit_vectors_before_submit(self):
         calls = []
@@ -1343,8 +1347,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
         self.device(reply)
         client = device_client.DeviceClient(PAIR["host"], PAIR["port"], PIN, TOKEN)
-        for invalid in [VECTOR[:3072], bytes(4096), struct.pack("<f", float("nan")) + bytes(4092),
-                        struct.pack(">f", 1) + bytes(4092), VECTOR + bytes(4)]:
+        for invalid in [VECTOR + bytes(1024), bytes(3072), struct.pack("<f", float("nan")) + bytes(3068),
+                        struct.pack(">f", 1) + bytes(3068), VECTOR + bytes(4)]:
             with self.subTest(length=len(invalid)):
                 calls.clear()
                 with self.assertRaises(windows_worker.EncoderStopped):
@@ -1404,7 +1408,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
         self.paired(reply)
         status = self.wait_for("waiting")
-        self.assertEqual([len(items) for items in reports], [4, 4, 3, 3])
+        self.assertEqual([len(items) for items in reports], [3, 3, 2, 2])
         self.assertEqual(reports[1][-1]["profile"], FACE)
         self.assertTrue(all(item["extensions"] == ["jpg", "jpeg", "png"] for item in reports[1]))
         self.assertEqual(claims, [dict(profile=POSE, extensions=["jpg", "jpeg", "png"],
@@ -1428,6 +1432,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.device(reply)
         ready = dict(state="ready", profile=windows_worker.PROFILE, surface=False)
         for n, answer in enumerate([dict(error="forbidden"), dict(state="incompatible"), dict(state="ready"),
+                                    dict(ready, profile="semantic/Siglip2-787800c8-sRGB2560-v1"),
                                     dict(ready, profile=POSE), dict(ready, surface=True), dict(ready, surface=0),
                                     dict(ready, lease="private"), dict(state="waiting", profile=POSE)]):
             with self.subTest(answer=answer):
@@ -1437,9 +1442,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertFalse(result["running"])
                 self.assertIn("更新", result["message"])
                 self.assertNotIn("private", str(result))
-                self.assertEqual(calls, ["jobs.demand"])
+                self.assertEqual(calls, ["jobs.demand"] * (2 if answer.get("state") == "incompatible" else 1))
 
-    def test_idle_releases_large_then_processes_new_demand_and_yields_to_game(self):
+    def test_idle_releases_gemma_then_processes_new_demand_and_yields_to_game(self):
         elapsed = 0
         demands, submissions, released = [], [], []
         done = Event()
@@ -1448,8 +1453,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             def wait(clock, seconds):
                 nonlocal elapsed
                 elapsed += seconds
-                if (self.large_children and self.large_children[-1].poll() is not None
-                        and len(released) < len(self.large_children)):
+                if (self.gemma_children and self.gemma_children[-1].poll() is not None
+                        and len(released) < len(self.gemma_children)):
                     released.append(elapsed)
                 if len(submissions) >= 2 and seconds:
                     self.game = True
@@ -1484,7 +1489,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.assertTrue(done.wait(2))
             self.assertFalse(self.wait_for("paused")["running"])
         self.assertEqual(len(submissions), 2)
-        self.assertEqual(len(self.large_children), 2)
+        self.assertEqual(len(self.gemma_children), 2)
         self.assertEqual(len(released), 2)
         self.assertTrue(0 < released[0] < 45 <= released[1])
         self.assertEqual(demands[-1]["pressure"], "game")
@@ -1562,17 +1567,17 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(starts, ["probe"])
         self.network.assert_not_called()
 
-    def test_local_pause_interrupts_isolated_large_warmup_before_receiving_input(self):
+    def test_local_pause_interrupts_isolated_gemma_warmup_before_receiving_input(self):
         self.stub(patch.dict(os.environ, LUMA_DEVICE_TOKEN=TOKEN))
         reports = self.warmup_lease(windows_worker.PROFILE, fault="slow")
-        self.assertTrue(self.large_started.wait(1))
+        self.assertTrue(self.gemma_started.wait(1))
         self.manager.action("pause", {})
         self.assertFalse(self.wait_for("paused")["running"])
         self.assertEqual(reports, [dict(profile=windows_worker.PROFILE, lease="private-lease",
                                         reason="interrupted", pressure="manual")])
-        self.assertIsNotNone(self.large_children[0].poll())
+        self.assertIsNotNone(self.gemma_children[0].poll())
 
-    def test_game_during_large_warmup_reports_all_profiles_paused_and_reaps_child(self):
+    def test_game_during_gemma_warmup_reports_all_profiles_paused_and_reaps_child(self):
         self.install_pose()
         demands = []
 
@@ -1588,14 +1593,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 return dict(state="paused")
             return dict(state="ready", profile=windows_worker.PROFILE, surface=False)
 
-        self.paired(reply, configure=lambda: setattr(self, "large_fault", "slow"))
-        self.assertTrue(self.large_started.wait(1))
+        self.paired(reply, configure=lambda: setattr(self, "gemma_fault", "slow"))
+        self.assertTrue(self.gemma_started.wait(1))
         self.game = True
         status = self.wait_for("game")
-        self.assertTrue(status["running"] and status["largeAvailable"])
+        self.assertTrue(status["running"] and status["gemmaAvailable"])
         self.assertEqual([item["pressure"] for item in demands], ["", "game"])
         self.assertEqual(len(demands[-1]["capabilities"]), 2)
-        self.assertIsNotNone(self.large_children[0].poll())
+        self.assertIsNotNone(self.gemma_children[0].poll())
 
     def test_second_pause_during_drain_cannot_break_saved_pause(self):
         entered, release = Event(), Event()
@@ -1626,7 +1631,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
         self.paired(reply)
         status = self.wait_for("waiting")
-        self.assertFalse(self.large_children)
+        self.assertFalse(self.gemma_children)
         self.assertEqual(status["task"], "auto")
 
     def test_pair_and_reopen_report_all_installed_profiles_without_warming_or_claiming(self):
@@ -1664,7 +1669,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(calls[0], ("pair", {"role": "worker", "name": PAIR["name"]}))
         common = dict(backend="cuda", extensions=["jpg", "jpeg", "png"])
         expected = dict(pressure="", capabilities=[
-            dict(common, profile="semantic/Siglip2-787800c8-sRGB2560-v1"),
             dict(common, profile="semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1", extensions=AUTO_FORMATS),
             dict(common, profile=POSE, surface=True, extensions=AUTO_FORMATS)])
         self.assertEqual([data for op, data in calls if op == "jobs.demand" and data["pressure"] == ""],
@@ -1694,7 +1698,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual((status["failed"], status["completed"]), (0, 0))
         self.assertEqual(returned, [dict(profile=windows_worker.PROFILE, lease="private-lease",
                                         reason="interrupted", pressure="game")])
-        self.assertIsNotNone(self.large_children[0].poll())
+        self.assertIsNotNone(self.gemma_children[0].poll())
         self.manager.action("pause", {})
         self.wait_for("paused")
         self.manager.action("start", {})
@@ -1782,7 +1786,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.manager.action("pause", {})
             self.assertFalse(self.wait_for("paused")["running"])
         self.assertEqual(checks, ["jobs.demand"] * 3)
-        self.assertFalse(self.large_children)
+        self.assertFalse(self.gemma_children)
 
     def test_resume_returns_lost_leases_before_new_work_and_counts_only_confirmed_failures(self):
         calls, releases = [], []
@@ -1809,11 +1813,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.manager.action("start", {})
             status = self.wait_for(state)
             self.assertEqual((status["completed"], status["failed"]), (0, failed))
-            self.assertEqual(len(self.large_children), min(index + 1, 3))
-            self.assertIsNotNone(self.large_children[-1].poll())
+            self.assertEqual(len(self.gemma_children), min(index + 1, 3))
+            self.assertIsNotNone(self.gemma_children[-1].poll())
             self.manager.action("pause", {})
             self.wait_for("paused")
-            self.assertIsNotNone(self.large_children[-1].poll())
+            self.assertIsNotNone(self.gemma_children[-1].poll())
         self.assertEqual(calls, ["jobs.demand", "jobs.claim", "jobs.input", "jobs.fail"] * 3
                          + ["jobs.demand", "jobs.claim"] * 2)
         self.assertEqual(releases, [dict(profile=windows_worker.PROFILE, lease=lease, reason="interrupted")
@@ -1834,7 +1838,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 return dict(state="retry")
             raise AssertionError(op)
 
-        self.paired(reply, configure=lambda: setattr(self, "large_fault", "encode"))
+        self.paired(reply, configure=lambda: setattr(self, "gemma_fault", "encode"))
         status = self.wait_for("error")
         self.assertEqual(failed, ["encode"])
         self.assertEqual(status["failed"], 1)
@@ -1861,7 +1865,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 return dict(state="stale")
             raise AssertionError(op)
 
-        self.paired(reply, configure=lambda: setattr(self, "large_fault", "encode"))
+        self.paired(reply, configure=lambda: setattr(self, "gemma_fault", "encode"))
         status = self.wait_for("error")
         self.assertFalse(status["ready"])
         self.assertFalse(status["running"])
@@ -1874,7 +1878,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(reasons, ["encode", "interrupted"])
         self.assertEqual(calls[-3:], ["jobs.fail", "jobs.demand", "jobs.claim"])
 
-    def test_all_failures_reap_the_large_process_and_its_cuda_context(self):
+    def test_all_failures_reap_the_gemma_process_and_its_cuda_context(self):
         returned = []
 
         def reply(op, body):
@@ -1894,13 +1898,13 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         for index, fault in enumerate(("encode", "warmup", "claim")):
             with self.subTest(fault=fault):
                 if index == 0:
-                    self.paired(reply, configure=lambda: setattr(self, "large_fault", fault))
+                    self.paired(reply, configure=lambda: setattr(self, "gemma_fault", fault))
                 else:
-                    self.large_fault = fault
+                    self.gemma_fault = fault
                     self.manager.action("check", {})
                 self.wait_for("error")
-                self.assertEqual(len(self.large_children), min(index + 1, 2))
-                self.assertIsNotNone(self.large_children[-1].poll())
+                self.assertEqual(len(self.gemma_children), min(index + 1, 2))
+                self.assertIsNotNone(self.gemma_children[-1].poll())
         self.assertEqual(returned, ["encode", "interrupted"])
 
     def test_cli_preserves_pause_output_and_releases_a_lost_lease_before_reclaiming(self):

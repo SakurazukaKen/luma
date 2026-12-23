@@ -15,7 +15,7 @@ KIT = HERE.parent
 # -I and the embeddable runtime omit the trusted kit directory.
 sys.path.insert(0, str(HERE))
 ICON = "Luma.ico"
-SHORTCUT = "Luma RTX Large 256.lnk"
+SHORTCUT = "Luma RTX.lnk"
 TITLES = {
     "idle": "待检查", "checking": "检查本机", "pairing": "正在配对",
     "starting": "正在启动", "working": "正在分析", "waiting": "等待任务",
@@ -34,7 +34,7 @@ def title(status):
     if status.get("task") == "auto":
         return "Luma RTX · " + ("自动待命" if state == "waiting" else label)
     task = {"pose-v4": "三维姿态 · 实验", "gemma": "EmbeddingGemma 2 · 560",
-            "face": "人脸候选 · CUDA"}.get(status.get("task"), "Large 256")
+            "face": "人脸候选 · CUDA"}.get(status.get("task"), "RTX")
     if status.get("task") == "pose-v4" and status.get("surfaceAvailable") is True:
         task += " · SAM 原生网格可用"
     return f"Luma {task} · {label}"
@@ -71,10 +71,10 @@ def status(snapshot, icon):
                   paired=snapshot["paired"] is True, ready=snapshot["ready"] is True,
                   running=snapshot["running"] is True, model=target["model"],
                   profile=target["profile"], dimensions=target["dimensions"])
-    if task in ("auto", "semantic", "gemma", "pose-v4", "face"):
+    if task in ("auto", "gemma", "pose-v4", "face"):
         report.update(task=task, poseAvailable=snapshot.get("poseAvailable") is True)
         for key in ("surfaceInstalled", "surfaceAvailable", "surfaceFailed",
-                    "largeAvailable", "gemmaAvailable", "faceAvailable"):
+                    "gemmaAvailable", "faceAvailable"):
             if key in snapshot:
                 report[key] = snapshot[key] is True
     return report

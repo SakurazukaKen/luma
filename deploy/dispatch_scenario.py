@@ -26,7 +26,7 @@ if (not os.environ.get("PGHOST", "").startswith("/") or
 root = tmp / "originals"
 os.environ.update(LUMA_JOB_ORIGINALS=str(root), LUMA_IO_PRESSURE=str(tmp / "io"))
 os.environ.pop("LUMA_SURFACE_SOCKET", None)
-LARGE, GEMMA, SAM = jobs.PROFILE, jobs.GEMMA_PROFILE, jobs.POSE_V4
+GEMMA, SAM = jobs.GEMMA_PROFILE, jobs.POSE_V4
 legacy = Path(sys.argv[2]).resolve(strict=True) if len(sys.argv) > 2 else None
 
 
@@ -47,7 +47,7 @@ with database() as db:
             jobs.install(db, profile)
         assert jobs.claim(db, worker, payload)["state"] == "waiting"
         scheduler.configure(db, jobs.GEMMA_PROFILE, dict(mode="eco", start=8, end=8, node=worker, sample=3))
-        row = db.execute("SELECT location,revision,photo,files FROM public.nas_groups WHERE location='c'").fetchone()
+        row = db.execute("SELECT location,revision,photo,files FROM public.nas_groups WHERE location='prior'").fetchone()
         jobs.prioritize_inputs(db, jobs.eligible_inputs(db, [row], jobs.exclusions(db)), jobs.GEMMA_PROFILE)
     try:
         result = jobs.claim(db, worker, payload)
@@ -66,7 +66,7 @@ def call(who, op, **payload):
     return reply["result"]
 
 
-def panel(action, module="semantic", **payload):
+def panel(action, module="gemma", **payload):
     return analysis_admin.panel(dict(action=action, module=module, **payload))
 
 
@@ -106,11 +106,11 @@ with database() as db:
         db.execute("INSERT INTO public.devices(name,role,digest) VALUES (%s,%s,%s)",
                    (who, "mac" if who == "owner" else "worker", devices.digest(who)))
 
-assert demand("apple", LARGE)["state"] == "disabled"
+assert demand("apple", GEMMA)["state"] == "disabled"
 assert devices.dispatch(dict(token="owner", op="jobs.demand", payload={})) == {"error":"forbidden"}
 assert devices.dispatch(dict(token="win", op="jobs.enqueue", payload={})) == {"error":"forbidden"}
 root.mkdir()
-for name in ("a", "b", "c"):
+for name in ("a", "b", "c", "d", "prior"):
     (root / (name + ".png")).write_bytes(pixel(ord(name)))
 (root / "raw.nef").write_bytes(b"synthetic RAW")
 (root / "pair.nef").write_bytes(b"paired RAW")
@@ -140,6 +140,8 @@ if legacy:
     assert call("win", "jobs.submit", **ticket,
                 vector=base64.b64encode(struct.pack("<f",1.) + bytes(3068)).decode())["state"] == "accepted"
     assert panel("status", "gemma")["completed"] == 1
+    with database() as db:
+        scheduler.configure(db, GEMMA, dict(mode="balanced", start=0, end=0, node=None, sample=None))
     print("PASS v40 upgrade preserves permission, active lease, profile choice, mode, hours and quota")
 else:
     with database() as db:
@@ -159,23 +161,23 @@ def inventory():
 auth, rev = inventory()
 apple = call("apple", "status")["id"]
 win = call("win", "status")["id"]
-all_models = LARGE, GEMMA, SAM
+all_models = GEMMA, SAM
 assert demand("win", *all_models) == {"state":"waiting"}
 assert demand("apple", *all_models, pressure="editing") == {"state":"paused"}
-assert panel("status")["total"] == 0
-assert claim("apple", LARGE, "editing") == {"state":"paused"}
+assert panel("status")["total"] == int(bool(legacy))
+assert claim("apple", GEMMA, "editing") == {"state":"paused"}
 assert demand("apple", *all_models) == {"state":"waiting"}
 review = panel("status", revisions=[rev["a"]])
 assert {n["id"] for n in review["nodes"] if n["online"] and n["compatible"]} == {apple, win}
-request = dict(profile=LARGE, policy=review["policy"], revisions=[rev["a"]])
+request = dict(profile=GEMMA, policy=review["policy"], revisions=[rev["a"]])
 assert panel("enqueue", **request)["waiting"] == 1
 for _ in range(3):
-    assert demand("win", *all_models) == dict(state="ready", profile=LARGE, surface=False)
+    assert demand("win", *all_models) == dict(state="ready", profile=GEMMA, surface=False)
 assert panel("status")["active"] == 0
-initial = claim("apple", LARGE)
+initial = claim("apple", GEMMA)
 assert initial["state"] == "leased"
 assert demand("win", *all_models) == {"state":"waiting"}
-assert claim("win", LARGE)["state"] == "waiting"
+assert claim("win", GEMMA)["state"] == "waiting"
 print("PASS capability reporting without enrollment, leases, input or duplicate work")
 
 
@@ -193,33 +195,29 @@ def dispatch(module, *keys, target):
                  revisions=revisions, target=target)
 
 
-review = mac("semantic", "a", "b", "copy")
+review = mac("gemma", "a", "b", "copy")
 assert review["state"] == "ok"
 assert [task["state"] for task in review["tasks"]] == ["active", "missing", "missing"]
 assert review["tasks"][0]["device"] == apple
-assert mac("semantic", "a", token="old") == dict(state="changed")
-assert mac("semantic", "a", inventory="old") == dict(state="inventory")
-assert mac("semantic", "private/same") == dict(state="stale")
-write = dict(profile=LARGE, policy=review["policy"], target=win)
-assert mac("semantic", "b", "private/same", **write) == dict(state="stale")
-assert mac("semantic", "b", **dict(write, policy="-1")) == dict(state="stale")
-assert mac("semantic", "b", **dict(write, target=call("owner", "status")["id"])) == dict(state="unavailable")
-assert mac("semantic", "b")["tasks"][0]["state"] == "missing"
-b = mac("semantic", "b", **write)
+assert mac("gemma", "a", token="old") == dict(state="changed")
+assert mac("gemma", "a", inventory="old") == dict(state="inventory")
+assert mac("gemma", "private/same") == dict(state="stale")
+write = dict(profile=GEMMA, policy=review["policy"], target=win)
+assert mac("gemma", "b", "private/same", **write) == dict(state="stale")
+assert mac("gemma", "b", **dict(write, policy="-1")) == dict(state="stale")
+assert mac("gemma", "b", **dict(write, target=call("owner", "status")["id"])) == dict(state="unavailable")
+assert mac("gemma", "b")["tasks"][0]["state"] == "missing"
+b = mac("gemma", "b", **write)
 assert b["tasks"][0]["target"] == win and b["tasks"][0]["state"] == "waiting"
 if legacy:
-    assert old_queue("blocked") == dict(state="blocked")
-    assert dispatch("gemma", "a", target=None)["tasks"][0]["state"] == "waiting"
-    prior = old_queue("automatic")
-    assert prior["state"] == "leased"
-    assert call("win", "jobs.submit", profile=GEMMA, lease=prior["lease"],
-                vector=base64.b64encode(struct.pack("<f",1.) + bytes(3068)).decode())["state"] == "accepted"
-    print("PASS v40 downgrade keeps automatic claims usable and cannot lease targeted work to a peer")
-assert mac("semantic", "a", **write)["tasks"][0] == review["tasks"][0]  # live, immutable
-c = dispatch("semantic", "c", target=apple)
+    # The old service may not find a retired schedule, and its Large data
+    # is never allowed to enter the current queue after restart.
+    assert call("win", "jobs.check", profile="semantic/Siglip2-787800c8-sRGB2560-v1")["state"] == "incompatible"
+assert mac("gemma", "a", **write)["tasks"][0] == review["tasks"][0]  # live, immutable
+c = dispatch("gemma", "c", target=apple)
 assert c["tasks"][0]["target"] == apple and c["tasks"][0]["state"] == "waiting"
-assert dispatch("semantic", "copy", target=win)["tasks"][0]["device"] == apple
-assert panel("status")["total"] == 3
+assert dispatch("gemma", "copy", target=win)["tasks"][0]["device"] == apple
+assert panel("status")["total"] == 3 + int(bool(legacy))
 print("PASS device-bound approved revisions, active lease preserved, explicit Web and Mac routes")
 
 
@@ -236,48 +234,48 @@ def configure(module, *, node=None, mode="balanced", **fields):
 
 
 assert vector("apple", initial) == "accepted"
-assert mac("semantic", "a", "copy")["tasks"][1]["state"] == "completed"
-assert configure("semantic", node=win)["node"] == win
-assert demand("apple", *all_models) == dict(state="ready", profile=LARGE, surface=False)
+assert mac("gemma", "a", "copy")["tasks"][1]["state"] == "completed"
+assert configure("gemma", node=win)["node"] == win
+assert demand("apple", *all_models) == dict(state="ready", profile=GEMMA, surface=False)
 for _ in range(3):
-    cold = claim("win", LARGE)
+    cold = claim("win", GEMMA)
     assert cold["state"] == "leased"
-    assert call("win", "jobs.fail", profile=LARGE, lease=cold["lease"],
+    assert call("win", "jobs.fail", profile=GEMMA, lease=cold["lease"],
                 reason="interrupted", pressure="unavailable")["state"] == "retry"
-    assert not any(n["online"] for n in mac("semantic", "b")["dispatchNodes"] if n["id"] == win)
-    assert claim("apple", LARGE, "editing")["state"] == "paused"
-    assert demand("win", *all_models)["profile"] == LARGE
-assert demand("apple", *all_models)["profile"] == LARGE
-named = claim("win", LARGE)
+    assert not any(n["online"] for n in mac("gemma", "b")["dispatchNodes"] if n["id"] == win)
+    assert claim("apple", GEMMA, "editing")["state"] == "paused"
+    assert demand("win", *all_models)["profile"] == GEMMA
+assert demand("apple", *all_models)["profile"] == GEMMA
+named = claim("win", GEMMA)
 assert named["state"] == "leased"
-assert claim("win", LARGE)["state"] == "waiting"
-assert mac("semantic", "b", **dict(write, target=apple))["tasks"][0]["device"] == win
-part = call("win", "jobs.input", profile=LARGE, lease=named["lease"], offset=0)
+assert claim("win", GEMMA)["state"] == "waiting"
+assert mac("gemma", "b", **dict(write, target=apple))["tasks"][0]["device"] == win
+part = call("win", "jobs.input", profile=GEMMA, lease=named["lease"], offset=0)
 assert base64.b64decode(part["data"]) == pixel(ord("b"))
 task, = panel("status", revisions=[rev["b"]])["tasks"]
 assert task["transferred"] == task["inputBytes"] == len(pixel(ord("b"))) and task["target"] == win
 assert vector("win", named) == "accepted"
 for _ in range(4):
-    lease = claim("apple", LARGE)
+    lease = claim("apple", GEMMA)
     assert lease["state"] == "leased"
-    assert call("apple", "jobs.fail", profile=LARGE, lease=lease["lease"],
+    assert call("apple", "jobs.fail", profile=GEMMA, lease=lease["lease"],
                 reason="interrupted", pressure="editing")["state"] == "retry"
     assert demand("apple", *all_models, pressure="editing") == dict(state="paused")
-    assert claim("win", LARGE) == dict(state="waiting")  # strict even while Apple is editing
-    task, = mac("semantic", "c")["tasks"]
+    assert claim("win", GEMMA) == dict(state="waiting")  # strict even while Apple is editing
+    task, = mac("gemma", "c")["tasks"]
     assert task["state"] == "waiting" and task["target"] == apple
     assert demand("apple", *all_models)["state"] == "ready"
-assert dispatch("semantic", "c", target=None)["tasks"][0]["target"] is None
-assert claim("apple", LARGE) == dict(state="waiting")  # profile preference applies again
-takeover = claim("win", LARGE)
+assert dispatch("gemma", "c", target=None)["tasks"][0]["target"] is None
+assert claim("apple", GEMMA) == dict(state="waiting")  # profile preference applies again
+takeover = claim("win", GEMMA)
 assert takeover["frame"] == lease["frame"] and takeover["lease"] != lease["lease"]
 assert vector("apple", lease) == "stale"
 assert vector("win", takeover) == "accepted"
-assert panel("status")["completed"] == 3
+assert panel("status")["completed"] == 3 + int(bool(legacy))
 print("PASS named jobs override profile preference, editing four times costs no failures, progress and handover")
 
 configure("gemma")
-assert dispatch("gemma", "b", target=None)["tasks"][0]["state"] == "waiting"
+assert dispatch("gemma", "d", target=None)["tasks"][0]["state"] == "waiting"
 assert dispatch("pose", "b", target=apple)["tasks"][0]["state"] == "waiting"
 assert demand("apple", *all_models) == dict(state="ready", profile=SAM, surface=False)
 assert demand("win", *all_models) == dict(state="ready", profile=GEMMA, surface=False)
@@ -287,7 +285,7 @@ assert demand("apple", *all_models, pressure="battery") == dict(state="paused")
 assert demand("win", *all_models, pressure="manual") == dict(state="paused")
 assert demand("win", pressure="manual") == dict(state="paused")
 assert not any(n["online"] for n in mac("pose", "b")["dispatchNodes"] if n["id"] == win)
-assert demand("win", LARGE, GEMMA)["profile"] == GEMMA
+assert demand("win", GEMMA)["profile"] == GEMMA
 assert not any(n["online"] for n in mac("pose", "b")["dispatchNodes"] if n["id"] == win)
 assert dispatch("pose", "a", target=win) == dict(state="unavailable")
 assert demand("apple", *all_models)["profile"] == SAM
@@ -306,7 +304,7 @@ assert sorted(value["state"] for value in rivals.values()) == ["leased", "paused
 winner, = [key for key, value in rivals.items() if value["state"] == "leased"]
 assert vector(winner, rivals[winner]) == "accepted"
 assert panel("status", "gemma")["schedule"]["sample"] == 0
-assert mac("gemma", "b")["tasks"][0]["device"] == (win if winner == "win" else apple)
+assert mac("gemma", "d")["tasks"][0]["device"] == (win if winner == "win" else apple)
 print("PASS v4 priority without Vision, withdrawn capability, battery, stop, disk, quota and two concurrent workers")
 
 sam = claim("apple", SAM)
@@ -324,10 +322,8 @@ assert claim("win", SAM)["state"] == "leased"
 assert dispatch("gemma", "raw", target=None) == dict(state="unsupported")
 assert mac("gemma", "raw")["tasks"][0]["state"] == "missing"
 assert dispatch("gemma", "pair", "page", target=None)["state"] == "ok"
-assert dispatch("semantic", "raw", target=None) == dict(state="unsupported")
-assert call("apple", "jobs.claim", profile=LARGE, backend="mac")["state"] == "waiting"
-assert dispatch("semantic", "raw", target=None)["state"] == "ok"
-print("PASS unpaired RAW rejected for Gemma and limited Large, unrestricted Large and paired JPEG/TIFF retained")
+assert call("apple", "jobs.claim", profile="semantic/Siglip2-787800c8-sRGB2560-v1", backend="mac")["state"] == "incompatible"
+print("PASS unpaired RAW rejected, Gemma paired JPEG/TIFF retained")
 with database() as db:
     protection.exclude(db, ".", False)
 assert mac("pose", "b") == dict(state="changed")

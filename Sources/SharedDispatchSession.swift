@@ -58,7 +58,7 @@ final class NASDispatchSession: ObservableObject {
     @Published private(set) var report: NASDispatch.Report?
     @Published private(set) var options = [Shot]()
     @Published private(set) var checked = [Shot]()
-    @Published private(set) var module = NASDispatch.Module.semantic
+    @Published private(set) var module = NASDispatch.Module.gemma
     @Published private(set) var target: String?
 
     init(_ browser: Browser, paired: @escaping () throws -> MacRatingDevice?) {
@@ -313,7 +313,7 @@ final class NASDispatchSession: ObservableObject {
               browser.inspectorMode == .tasks, browser.sharedCheckpoint == nil,
               browser.sharedSync == nil, browser.resultSync == nil, browser.scanning == nil,
               !browser.macLoading, !browser.clearingAnalysis, !browser.clearingPoseCache,
-              !browser.convertingPose, !browser.comparingModels, browser.copying == nil,
+              !browser.convertingPose, browser.copying == nil,
               !browser.transfers.busy else { return }
         let url = browser.db.url, root = browser.root, paired = paired, flag = StopFlag()
         timer?.cancel()

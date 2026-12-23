@@ -249,7 +249,7 @@ class Recovery(unittest.TestCase):
                          [{"Mac": 5}, {"Mac": 3}])
         self.build(worker, 2)
         self.assertEqual(worker.call("jobs.input", dict(self.lease, offset=0))["state"], "stale")
-        payload = dict(self.lease, vector=base64.b64encode(b"\0\0\x80?" + bytes(4092)).decode())
+        payload = dict(self.lease, vector=base64.b64encode(b"\0\0\x80?" + bytes(3068)).decode())
         self.assertEqual(worker.call("jobs.submit", payload)["state"], "stale")
         red, = [r for r in owner.call("library.sync")["groups"] if r["location"] == "allowed/red"]
         page = gallery.listing(0, 10, semantic=True, reference=int(red["revision"]))

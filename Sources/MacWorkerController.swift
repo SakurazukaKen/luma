@@ -6,7 +6,6 @@ import IOKit.ps
 extension MacWorkerCapability {
     var title: String {
         switch profile {
-        case SemanticProfile.shared.remoteID: return "Large 256"
         case SemanticProfile.gemma560.remoteID: return "EmbeddingGemma 2 · 560"
         case Self.faceProfile: return "SCRFD + LVFace · CPU"
         default: return surface ? "SAM v4 + MHR" : "SAM v4"

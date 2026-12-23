@@ -2,7 +2,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const semanticProfile = "semantic/Siglip2-787800c8-sRGB2560-v1";
+const retiredProfile = "semantic/Siglip2-787800c8-sRGB2560-v1";
 const gemmaProfile = "semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1";
 const { Window } = require("happy-dom");
 const { setImmediate: tick } = require("node:timers/promises");
@@ -1028,7 +1028,7 @@ test("a live semantic page updates only its visible revisions without resubmitti
     if (url !== "/api/search") return normal(url, options);
     searches.push(JSON.parse(options.body));
     return Response.json({ version: version(), items: [items[0], items[1]], count: 2,
-      online: true, coverage: 2, eligible: 2 });
+      online: true, profile: gemmaProfile, coverage: 2, eligible: 2 });
   };
   items[0].rating = { stars: 4, base: [crypto.randomUUID()] };
   items[1].rating = { stars: 4, base: [crypto.randomUUID()] };
@@ -4406,7 +4406,7 @@ test("undo returns to the original scope after opening a smart album", async t =
   assert.equal(get("#view-status").textContent, "");
 });
 
-test("Gemma and Large query separate profiles for descriptions, similar photos and missing coverage", async t => {
+test("Gemma is the only profile for descriptions, similar photos and missing coverage", async t => {
   const {get,window,items} = await openGallery(t);
   const send = global.fetch, searches = [];
   global.fetch = async (url,options) => {
@@ -4417,12 +4417,9 @@ test("Gemma and Large query separate profiles for descriptions, similar photos a
       ...(request.profile===gemmaProfile && {profile:gemmaProfile})});
   };
   get("#filter").click();
-  const select = get("#semantic-model");
-  assert.equal(select.value,"semantic");
-  assert.match(select.textContent,/Large.*1024/);
-  assert.match(select.textContent,/Gemma 2.*560.*768/);
-  select.value = "gemma";
-  select.dispatchEvent(new window.Event("change"));
+  assert.ok(!get("#semantic-model"));
+  assert.ok(!get("#quick-model"));
+  assert.ok(!get("#analysis-module option[value=semantic]"));
   assert.deepEqual(searches,[]);
   get("#description").value = "云海";
   get("#search").click();
@@ -4437,17 +4434,9 @@ test("Gemma and Large query separate profiles for descriptions, similar photos a
   await until(()=>searches.length===3 && get("#coverage").textContent);
   assert.ok(searches[2].pending);
   assert.ok(searches.every(r=>r.profile===gemmaProfile));
-  select.value = "semantic";
-  select.dispatchEvent(new window.Event("change"));
-  await tick();
-  assert.equal(searches.length,3,"switching models cannot replay any query");
-  get("#description").value = "海边";
-  get("#search").click();
-  await until(()=>searches.length===4 && get("#coverage").textContent.includes("Large"));
-  assert.equal(searches[3].profile,semanticProfile);
 });
 
-for (const [module,profile] of [["gemma",undefined],["gemma",semanticProfile],["semantic",gemmaProfile]]) {
+for (const [module,profile] of [["gemma",undefined],["gemma",retiredProfile],["gemma",gemmaProfile.replace("-v1", "-v2")]]) {
   test("ranked search refuses a stale or incompatible response · "+module+" "+profile, async t => {
     const {get,window,items} = await openGallery(t);
     const searches = [];
@@ -4455,8 +4444,6 @@ for (const [module,profile] of [["gemma",undefined],["gemma",semanticProfile],["
       searches.push(JSON.parse(options.body));
       return Response.json({items:[items[1]],count:1,coverage:1,eligible:3,profile,online:true});
     };
-    get("#semantic-model").value = module;
-    get("#semantic-model").dispatchEvent(new window.Event("change"));
     get("#description").value = "云海";
     get("#search").click();
     await until(()=>get("#message button") || get("#frames button"));
@@ -4475,7 +4462,7 @@ test("semantic queries stay in the POST body, display gaps, and clear back to th
     if (url !== "/api/search") return normal(url, options);
     assert.equal(options.method, "POST");
     sent.push(JSON.parse(options.body));
-    return Response.json({ items: [items[1]], count: 1, coverage: 1, eligible: 3, online: true });
+    return Response.json({ items: [items[1]], count: 1, coverage: 1, eligible: 3, online: true, profile: gemmaProfile });
   };
   get("#description").value = "红色画面";
   get("#search").click();
@@ -4599,7 +4586,7 @@ test("a metadata-only NAS reports incomplete transfers, progress and retries wit
   await until(() => get("#analysis-status").textContent.includes("未启用"));
   const dialog = () => get("#analysis-dialog").textContent;
   assert.match(dialog(), /已检查 16 组/);
-  assert.match(dialog(), /自动排队.*显式排队/);
+  assert.doesNotMatch(dialog(), /Large|SigLIP/);
   assert.match(dialog(), /上次成功.*就绪 10.*等待稳定 3.*传输中 2/);
   assert.ok(get("#analysis-controls").disabled);
   ingest.state = "offline";
@@ -4619,7 +4606,7 @@ test("the task inspector reports a scoped failure and retries only the visible p
     const input = JSON.parse(options.body);
     calls.push(input);
     if (input.action === "storage") return Response.json({ preview: 42, thumb: 100, backupBytes: null });
-    return Response.json({ state: "ok", profile: semanticProfile, total: 3, completed: 1,
+    return Response.json({ state: "ok", profile: gemmaProfile, total: 3, completed: 1,
       active: 0, held: 0, waiting: input.action === "retry" ? 2 : 1, samples: 1, secondsPerFrame: 2,
       focused: 0, vectorBytes: 4096, failed: [], failures: input.action === "retry" ? {} : { decode: 1 },
       nodes: [{ name: "机房 <b>", id: "123", backend: "cuda", extensions: ["jpg"], seen: 1,
@@ -4916,7 +4903,7 @@ test("review one failed NAS frame and retry its revision, then refresh the origi
     calls.push(request);
     if (request.action === "retry") retried = true;
     const failed = { revision: "21", location: "合照/<b>.jpg", frame: "abc", reason: "digest" };
-    return Response.json({ state: "ok", profile: semanticProfile, total: 3, completed: 1,
+    return Response.json({ state: "ok", profile: gemmaProfile, total: 3, completed: 1,
       active: 0, held: 0, waiting: retried ? 2 : 1, samples: 0, focused: 0, vectorBytes: 4096,
       failed: retried ? [] : [failed], failures: retried ? {} : { digest: 1 }, nodes: [],
       schedule: { mode: "balanced", start: 0, end: 0, node: null, paused: false } });
@@ -4931,7 +4918,7 @@ test("review one failed NAS frame and retry its revision, then refresh the origi
   assert.match(get("#analysis-failed img").src, /\/21\/preview$/);
   get("#analysis-failed button:last-of-type").click();
   await until(() => calls.length === 3);
-  assert.deepEqual(calls[1], { action: "retry", revisions: ["21"], profile: semanticProfile });
+  assert.deepEqual(calls[1], { module: "gemma", action: "retry", revisions: ["21"], profile: gemmaProfile });
   assert.equal(calls[2].folder, ".");
   await until(() => !get("#analysis-dialog").textContent.includes("合照/"));
 });
@@ -5082,7 +5069,7 @@ test("choosing a different enlarged frame supersedes a pending last-slot refill"
 
 test("a gaming GPU keeps its preference while another node shows input progress", async t => {
   const { get } = await openGallery(t);
-  global.fetch = async () => Response.json({ state: "ok", profile: semanticProfile, total: 1, completed: 0,
+  global.fetch = async () => Response.json({ state: "ok", profile: gemmaProfile, total: 1, completed: 0,
     active: 1, held: 0, waiting: 0, samples: 0, focused: 0, vectorBytes: 0, failed: [], failures: {},
     nodes: [{ name: "GPU", id: "123", online: true, compatible: true, pressure: "game", active: 0, completed: 0 },
             { name: "Mac", id: "456", online: true, compatible: true, active: 1, completed: 0,
@@ -5102,7 +5089,7 @@ test("pause and sample retain the preferred node across loss of heartbeat until 
   global.fetch = async (_, options) => {
     const data = JSON.parse(options.body);
     if (data.action === "configure") calls.push(data);
-    return Response.json({ state: "ok", profile: semanticProfile, total: 0, completed: 0,
+    return Response.json({ state: "ok", profile: gemmaProfile, total: 0, completed: 0,
       active: 0, held: 0, waiting: 0, samples: 0, focused: 0, vectorBytes: 0, failed: [], failures: {},
       nodes: [{ name: "Mac", id: "123", online, compatible: true }],
       schedule: { mode: data.mode || "balanced", start: 0, end: 0, node: "123" } });
@@ -5128,7 +5115,7 @@ test("pause and sample retain the preferred node across loss of heartbeat until 
 });
 
 function analysisStatus(fields = {}) {
-  return { state: "ok", profile: semanticProfile, policy: "4", total: 1, completed: 1, active: 0,
+  return { state: "ok", profile: gemmaProfile, policy: "4", total: 1, completed: 1, active: 0,
     held: 0, waiting: 0, samples: 0, focused: 0, vectorBytes: 4096, failed: [], failures: {}, nodes: [],
     schedule: { mode: "paused", start: 0, end: 0, paused: true, reason: "manual" }, ...fields };
 }
@@ -5377,7 +5364,7 @@ test("manual management starts on an enabled model and a slow status never traps
 
 function dispatchReport(tasks, fields={}) {
   return {
-    dispatchProfile:semanticProfile,
+    dispatchProfile:gemmaProfile,
     dispatchNodes:[
       {id:macNode,name:"书房 Mac",backend:"mac",online:true,compatible:true,surface:true,pressure:"",extensions:["jpg","png"]},
       {id:winNode,name:"工作站",backend:"cuda",online:true,compatible:true,surface:true,pressure:"",extensions:["jpg","png"]}
@@ -5440,7 +5427,7 @@ test("selected photos can be dispatched to one named worker without changing the
     calls.push(body);
     if (body.action==="dispatch") {
       sent = true;
-      return Response.json({state:"ok",profile:semanticProfile,policy:"4",
+      return Response.json({state:"ok",profile:gemmaProfile,policy:"4",
         ...dispatchReport([{revision:"3",state:"waiting",target:macNode}])});
     }
     const rows = dispatchReport([
@@ -5473,9 +5460,9 @@ test("selected photos can be dispatched to one named worker without changing the
   get("#analysis-enqueue").click();
   await until(()=>calls.length===3 && !get("#analysis-controls").disabled);
   assert.deepEqual(calls,[
-    {action:"status",revisions:["1","3"]},
-    {action:"dispatch",module:"semantic",profile:semanticProfile,policy:"4",revisions:["3"],target:macNode},
-    {action:"status",revisions:["1","3"]}
+    {action:"status",module:"gemma",revisions:["1","3"]},
+    {action:"dispatch",module:"gemma",profile:gemmaProfile,policy:"4",revisions:["3"],target:macNode},
+    {action:"status",module:"gemma",revisions:["1","3"]}
   ]);
   assert.match(rows()[1],/C.JPG.*等待.*指定.*书房 Mac/);
   assert.equal(get("#analysis-node").value,winNode);
@@ -5499,7 +5486,6 @@ test("Gemma automatic dispatch excludes unapproved copies, waits through node pr
     return Response.json(analysisStatus({profile:gemmaProfile,eligible:2,total:sent?2:1,waiting:sent?2:1,
       completed:0,missing:+!sent,nodes,schedule:{mode:"balanced",paused:false},...task}));
   };
-  get("#semantic-model").value = "gemma";
   get("#analysis-page").click();
   await until(()=>!get("#analysis-controls").disabled);
   const target = get("#analysis-target");
@@ -5557,7 +5543,7 @@ test("a partial, foreign or obsolete dispatch report never enables legacy enroll
   };
   window.confirm=()=>true;
   for (const invalid of [
-    {dispatchProfile:gemmaProfile}, {dispatchNodes:undefined}, {dispatchProfile:undefined},
+    {dispatchProfile:retiredProfile}, {dispatchNodes:undefined}, {dispatchProfile:undefined},
     {tasks:[]}, {tasks:[{revision:"2",state:"missing"}]}, {tasks:[...valid.tasks,...valid.tasks]}
   ]) {
     report={...valid,...invalid};
@@ -5669,7 +5655,7 @@ test("show authorized page coverage and enqueue only after confirmation, never t
   get("#analysis-enqueue").click();
   await until(() => get("#analysis-hint").textContent.includes("未入队 0"));
   assert.deepEqual(calls.filter(c => c.action !== "status"), [
-    { action: "enqueue", profile: semanticProfile, policy: "4", revisions: ["1", "2", "3"] }
+    { module: "gemma", action: "enqueue", profile: gemmaProfile, policy: "4", revisions: ["1", "2", "3"] }
   ]);
   assert.match(get("#analysis-status").textContent, /手动暂停/);
   assert.match(get("#analysis-progress").textContent, /等待 1.*优先 2/);
@@ -5737,7 +5723,7 @@ test("analysis rejects a changed live page, edited folder and offline actions un
   get("#analysis-enqueue").click();
   await until(() => changes.length);
   assert.deepEqual(changes, [
-    { action: "enqueue", profile: semanticProfile, policy: "4", revisions: ["2"] }
+    { module: "gemma", action: "enqueue", profile: gemmaProfile, policy: "4", revisions: ["2"] }
   ]);
 });
 
@@ -5821,7 +5807,7 @@ test("analysis module switch protects an approved pose action from disabled or l
   assert.match(get("#analysis-nodes").textContent, /机房.*244 B/);
   assert.equal(get("#analysis-scope").value, "page");
   semantic = "slow";
-  change("semantic");
+  change("gemma");
   await tick();
   assert.ok(get("#analysis-report").hidden);
   change("pose");
@@ -5852,7 +5838,7 @@ test("an older Server returning a semantic profile cannot authorize a pose mutat
   };
   get("#analysis").click();
   get("#analysis-manage").click();
-  await until(() => get("#analysis-version").textContent === semanticProfile);
+  await until(() => get("#analysis-version").textContent === gemmaProfile);
   get("#analysis-module").value = "pose";
   get("#analysis-module").dispatchEvent(new window.Event("change"));
   await until(() => get("#analysis-status").textContent.includes("版本不匹配"));
@@ -5894,7 +5880,7 @@ test("a pasted image becomes a 256 × 256 RGB query without an alpha channel", a
   assert.deepEqual([...rgb.subarray(-3)], [50, 90, 80]);
 });
 
-test("the Large 256 task inspector cannot control a Base 224 server", async t => {
+test("the Gemma task inspector cannot control a Base 224 server", async t => {
   const { get } = await openGallery(t);
   const actions = [];
   global.fetch = async (_, options) => {
@@ -5906,13 +5892,13 @@ test("the Large 256 task inspector cannot control a Base 224 server", async t =>
   get("#analysis-manage").click();
   await tick();
   assert.match(get("#analysis-status").textContent, /版本不匹配/);
-  assert.match(get("#analysis-dependency").textContent, /SigLIP 2 Large 256.*1024 维/);
+  assert.match(get("#analysis-dependency").textContent, /Gemma 2.*768 维/);
   assert.ok(get("#analysis-report").hidden);
   get("#analysis-save").click();
   assert.deepEqual(actions, ["status"]);
 });
 
-test("a screenshot cannot cross models while decoding or be replayed after a switch", async t => {
+test("a cancelled screenshot cannot be replayed and only Gemma receives a new query", async t => {
   const {get,window,items} = await openGallery(t);
   const encode = Promise.withResolvers(), searches = [];
   global.createImageBitmap = () => encode.promise;
@@ -5930,8 +5916,7 @@ test("a screenshot cannot cross models while decoding or be replayed after a swi
     get("#paste").dispatchEvent(event);
   };
   paste();
-  get("#semantic-model").value = "gemma";
-  get("#semantic-model").dispatchEvent(new window.Event("change"));
+  get("#reset-search").click();
   encode.resolve({close() {}});
   await tick();
   assert.equal(searches.length,0);
@@ -5949,8 +5934,6 @@ test("an empty Gemma index explains missing coverage and offers to inspect gaps 
     calls.push({url,body});
     return Response.json({items:body.pending?items:[],count:body.pending?3:0,coverage:0,eligible:3,online:true,profile:gemmaProfile});
   };
-  get("#semantic-model").value = "gemma";
-  get("#semantic-model").dispatchEvent(new window.Event("change"));
   get("#description").value = "湖边";
   get("#search").click();
   await until(()=>get("#coverage").textContent.includes("0/3"));
@@ -5974,12 +5957,10 @@ test("current photo Gemma indexing is opt-in and reports only that approved mode
   };
   get("#frames button:nth-child(2)").click();
   get("#filter").click();
-  get("#semantic-model").value = "gemma";
-  get("#semantic-model").dispatchEvent(new window.Event("change"));
   get("#analysis-current").click();
   await until(()=>!get("#analysis-enqueue").hidden);
   assert.equal(get("#analysis-module").value,"gemma");
-  assert.match(get("#analysis-dependency").textContent,/560.*768.*独立/);
+  assert.match(get("#analysis-dependency").textContent,/560.*768/);
   assert.match(get("#analysis-progress").textContent,/Gemma 2.*已覆盖 0 \/ 1/);
   let prompt;
   window.confirm = text => { prompt=text; return false; };
@@ -6002,7 +5983,7 @@ test("a picked Gemma range is invalidated by changes and cannot enqueue the page
     const message = JSON.parse(options.body);
     calls.push(message);
     const size = message.revisions?.length;
-    return Response.json(analysisStatus({profile:message.module==="gemma"?gemmaProfile:semanticProfile,
+    return Response.json(analysisStatus({profile:message.module==="gemma"?gemmaProfile:gemmaProfile,
       eligible:size,missing:size,total:0,completed:0}));
   };
   get("#pick").click();
@@ -6033,13 +6014,13 @@ test("Gemma rejects another model's task status and won't write even after a del
   global.fetch = async (_,options) => {
     const message = JSON.parse(options.body);
     calls.push(message);
-    return message.module==="gemma"?Response.json(analysisStatus({eligible:3,missing:2})):delayed.promise;
+    return calls.length === 1 ? delayed.promise : Response.json(analysisStatus({profile:retiredProfile,eligible:3,missing:2}));
   };
   get("#analysis-page").click();
   get("#analysis-module").value = "gemma";
   get("#analysis-module").dispatchEvent(new window.Event("change"));
   await tick();
-  delayed.resolve(Response.json(analysisStatus({eligible:3,missing:2})));
+  delayed.resolve(Response.json(analysisStatus({profile:retiredProfile,eligible:3,missing:2})));
   await tick();
   assert.match(get("#analysis-status").textContent,/Gemma 2.*版本不匹配/);
   assert.ok(get("#analysis-report").hidden);
@@ -6065,8 +6046,6 @@ test("whole sentence description bypasses tag and character parsing while preser
   await until(()=>calls.length===1 && get("#frames button"));
   assert.ok(calls[0].body.strictOnly);
   const sentence = "雨夜的街道、85mm、逆光仰拍、持剑的甘雨";
-  get("#semantic-model").value = "gemma";
-  get("#semantic-model").dispatchEvent(new window.Event("change"));
   assert.equal(get("#whole-description").checked,false);
   get("#whole-description").click();
   get("#description").value = sentence;
@@ -6078,18 +6057,12 @@ test("whole sentence description bypasses tag and character parsing while preser
   assert.deepEqual(calls[1].body.conditions,calls[0].body.conditions);
   assert.equal(get("#description").value,sentence);
   assert.equal(document.querySelectorAll("#conditions div").length,1);
-  get("#semantic-model").value = "semantic";
-  get("#semantic-model").dispatchEvent(new window.Event("change"));
-  await until(()=>calls.length===3 && get("#frames button"));
-  assert.deepEqual(calls[2].body.conditions,calls[0].body.conditions);
-  assert.ok(calls[2].body.strictOnly && !calls[2].body.query && !calls[2].body.profile);
-  assert.equal(get("#description").value,sentence);
   get("#whole-description").click();
   get("#description").value = "85mm、逆光";
   get("#search").click();
   assert.equal(get("#description").value,"逆光");
   assert.equal(document.querySelectorAll("#conditions div").length,2);
-  assert.equal(calls.length,3);
+  assert.equal(calls.length,2);
 });
 
 for (const kind of ["absent","duplicate"]) test("a missing or invalid SAM menu ("+kind+") cannot reduce a group to a single automatic selection", async t => {

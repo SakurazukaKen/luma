@@ -37,7 +37,7 @@ app="$work/Luma 2.app"
 plugin="$work/Luma2Bridge.lrplugin"
 res="$app/Contents/Resources"
 plist="$app/Contents/Info.plist"
-mkdir -p "$app/Contents/MacOS" "$res/"{Pose,Semantic,Benchmarks/Search,Benchmarks/Faces} "$plugin"
+mkdir -p "$app/Contents/MacOS" "$res/"{Pose,Semantic,Benchmarks/Faces} "$plugin"
 cp -X Info.plist "$plist"
 plutil -replace CFBundleIdentifier -string local.sakura.Luma2 "$plist"
 plutil -replace CFBundleName -string 'Luma 2' "$plist"
@@ -56,7 +56,6 @@ if [[ ${LUMA_POSE_MHR+x} ]]; then
     chmod 600 "$res/Pose/pose.html"
     python3 -I -S -B deploy/pack_pose.py --require-sam - < deploy/web/pose.html > "$res/Pose/pose.html"
 fi
-cp -X Benchmarks/Search/{semantic,vectors}.py "$res/Benchmarks/Search/"
 cp -X Benchmarks/Faces/detector.py "$res/Benchmarks/Faces/"
 # Include new runtime helpers beside encoder.py, never test fixtures or local environments.
 for file in Semantic/*.py; do

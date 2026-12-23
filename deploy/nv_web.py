@@ -152,7 +152,7 @@ class Handler(BaseHTTPRequestHandler):
                 state = self.server.manager.snapshot()
             report = {key: state[key] for key in PUBLIC if key in state}
             for key in ("surfaceInstalled", "surfaceAvailable", "surfaceFailed",
-                        "largeAvailable", "gemmaAvailable", "faceAvailable"):
+                        "gemmaAvailable", "faceAvailable"):
                 if key in state:
                     report[key] = state[key] is True
             body = json.dumps(report).encode()

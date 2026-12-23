@@ -33,6 +33,8 @@ func checkPublication(_ directory: URL) throws {
     let seed = """
         INSERT INTO image_eg2_560 VALUES('synthetic',X'\(hex)');
         INSERT INTO frame_eg2_560 VALUES('\(frame)','synthetic',X'00');
+        CREATE TABLE image(pixel TEXT PRIMARY KEY,vector BLOB NOT NULL);
+        CREATE TABLE frame(source TEXT PRIMARY KEY,pixel TEXT,info BLOB);
         INSERT INTO image VALUES('synthetic',zeroblob(3072));
         INSERT INTO frame VALUES('\(frame)','synthetic',X'00');
         """
@@ -70,7 +72,7 @@ func checkPublication(_ directory: URL) throws {
     let first = try transfer.run(selection, service: "paired", flag: StopFlag(), check: {}, call: device)
     guard acknowledged, first.vectors.accepted == 1, try index.mirrorState()?.complete == true,
           try index.reference(local, access: policy.access(local: [])).bytes == vector,
-          try SemanticIndex(directory: directory).mirrorState() == nil else { throw fault("本机与 NAS 结果应分开") }
+          try SemanticIndex(directory: directory).mirrorState()?.profile == profile else { throw fault("本机与 NAS 结果应分开") }
     let next = try transfer.run(selection, service: "paired", flag: StopFlag(), check: {}, call: device)
     guard next.vectors.present == 1 else { throw fault("只应补齐 NAS 缺少的画面") }
     print("PASS · paired Gemma 768 push/pull, no Base data or local path, no redundant upload")

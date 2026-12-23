@@ -9,7 +9,7 @@ const { Window } = require("happy-dom");
 const token = "a".repeat(43);
 const idle = { state: "idle", paired: false, ready: true, running: false, cuda: "12.8", capability: "8.9",
   vramMiB: 16375, dpapi: "ok", model: "", completed: 0, failed: 0, task: "auto",
-  profile: "", dimensions: null, largeAvailable: true,
+  profile: "", dimensions: null, gemmaAvailable: true,
   message: "本机检查通过，可以配对。", host: "", name: "", port: 7443 };
 
 async function open(t, status = idle, fragment = token) {
@@ -77,7 +77,7 @@ test("show only reported GPU, model and credential health; checking does not con
   assert.equal(get("model").textContent, "未加载");
   assert.equal(get("configuration").hidden, true);
   assert.equal(get("vector").hidden, true);
-  assert.match(get("capabilities").textContent, /Large 256/);
+  assert.match(get("capabilities").textContent, /Gemma 2/);
   get("check").click();
   await tick();
   assert.deepEqual(calls.at(-1).data, { action: "check" });
@@ -85,8 +85,8 @@ test("show only reported GPU, model and credential health; checking does not con
 
 const code = "luma1.worker." + "a".repeat(64) + "." + "z".repeat(43);
 const paired = { ...idle, paired: true, state: "paused", host: "192.168.1.10", name: "工作站 <i>01", message: "配对成功。" };
-const semantic = { ...paired, task: "semantic", poseAvailable: true, model: "SigLIP 2 Large 256",
-  profile: "semantic/Siglip2-787800c8-sRGB2560-v1", dimensions: 1024 };
+const semantic = { ...paired, task: "gemma", poseAvailable: true, model: "EmbeddingGemma 2 · 560",
+  profile: "semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1", dimensions: 768 };
 const pose = { ...paired, task: "pose-v4", poseAvailable: true, dimensions: null,
   model: "RTMPose-m + SAM 3D Body", profile: "pose/YOLOX-tiny-RTMPose-m-SAM3DB-H-RGB2560-v4" };
 
@@ -99,7 +99,7 @@ test("automatic standby lists installed profiles without requiring a model choic
   assert.equal(get("pause").hidden, false);
   assert.equal(window.document.querySelectorAll("[aria-pressed]").length, 0);
   assert.equal(get("model").textContent, "未加载");
-  assert.match(get("capabilities").textContent, /Large 256.*Gemma 2.*三维姿态/);
+  assert.match(get("capabilities").textContent, /Gemma 2.*三维姿态/);
   assert.match(get("surface-state").textContent, /按需核验/);
   node.gemmaAvailable = "true";
   await poll();

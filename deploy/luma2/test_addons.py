@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 BUILDER = "deploy/luma2/addons.py"
-RESOURCES = ("Semantic/encoder.py", "Benchmarks/Search/semantic.py", "Benchmarks/Search/vectors.py")
+RESOURCES = ("Semantic/encoder.py", "Semantic/embedding_gemma.py")
 GEMMA = "Semantic/embedding_gemma.py"
 WINDOWS_POSE = ("Semantic/rtmpose.py", "Semantic/sam_body.py", "Semantic/sam_surface.py")
 WINDOWS_FACE = "Benchmarks/Faces/detector.py"
@@ -87,6 +87,7 @@ def fixture(root, *, worker=False):
     (root / "deploy/web/private.js").write_text("private")
     (root / "deploy/test_server.py").write_text("private")
     (root / "deploy/photo.jpg").write_text("private")
+    (root / "Benchmarks/Search").mkdir(parents=True, exist_ok=True)
     (root / "Benchmarks/Search/model.safetensors").write_text("private")
     git(root, "add", "-f", ".")
     git(root, "commit", "-qm", "fixture")
@@ -397,7 +398,7 @@ class MacWorker(unittest.TestCase):
         shutil.copytree(resources, cwd)
         script = resources / RESOURCES[-1]
         saved = self.base / "saved.py"
-        for name in [*RESOURCES, "Semantic", "Benchmarks", "Benchmarks/Search", "."]:
+        for name in [*RESOURCES, "Semantic", "."]:
             with self.subTest(writable=name), writable(resources / name):
                 self.assertNotEqual(self.verify().returncode, 0)
         with writable(script.parent):

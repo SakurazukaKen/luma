@@ -114,7 +114,7 @@ def run(service, root):
     assert worker.call("jobs.input", raw)["state"] == "stale"
     print("PASS · only the current leased image, no sidecar or replacement")
 
-    vector = base64.b64encode(struct.pack("<f", 1.0) + bytes(4092)).decode()
+    vector = base64.b64encode(struct.pack("<f", 1.0) + bytes(3068)).decode()
     def result(job, **kwargs):
         return dict(dict(profile=profile, lease=job["lease"], vector=vector), **kwargs)
     assert worker.call("jobs.submit", result(job))["state"] == "stale"

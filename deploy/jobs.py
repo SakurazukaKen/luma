@@ -99,7 +99,7 @@ def stores(db):
 def install(db, profile=PROFILE):
     # Serialize schema upgrades with old workers still reporting capabilities.
     _, token = protection.head(db, writing=True)
-    # Pose uses the historical Large table as its empty schema template.
+    # Pose uses the versioned input table as its empty schema template.
     template = PROFILE if profile == POSE_PROFILE else profile
     inputs = INPUTS[template]
     revision = "face" if profile == FACE_PROFILE else SEMANTIC_REVISIONS[template]
@@ -512,12 +512,9 @@ def claim(db, device, payload, *, offer=None):
             or ("direct" in payload and payload["direct"] != "smb-v1")
             or (("batch" in payload or "direct" in payload) and requested not in scheduler.AUTOMATIC)):
         return dict(state="incompatible")
-    # Preserve legacy incompatible reports without mixing module capabilities.
-    profile = POSE_PROFILE if isinstance(requested, str) and requested.startswith("pose/") else PROFILE
-    if isinstance(requested, str) and requested.startswith("face/") and requested != FACE_PROFILE:
+    if not isinstance(requested, str) or requested not in RESULT:
         return dict(state="incompatible")
-    if requested in POSE_PROFILES or requested in (GEMMA_PROFILE, FACE_PROFILE):
-        profile = requested
+    profile = requested
     if not enabled(db, profile):
         return dict(state="waiting" if cleared_semantic_queue(db, profile) else "disabled")
     if (profile in POSE_PROFILES or profile == GEMMA_PROFILE) and payload.get("extensions") is None:
@@ -918,7 +915,7 @@ if __name__ == "__main__":
     commands.add_parser("retry")
     for name, command in commands.choices.items():
         modules = [key for key in PROFILES if name != "enqueue" or key != "face"]
-        command.add_argument("--module", choices=modules, default="semantic")
+        command.add_argument("--module", choices=modules, default="gemma")
     setup = commands.add_parser("init-pose", help="enable manual pose tasks without enrolling any photos")
     setup.add_argument("--experimental", action="store_true", required=True)
     gemma = commands.add_parser("init-gemma", help="enable Gemma sync and manual tasks without enrolling any photos")
@@ -937,8 +934,7 @@ if __name__ == "__main__":
             protection.head(db, writing=True)
             if not db.execute("SELECT to_regnamespace('luma_ai')").fetchone()[0]:
                 parser.error("Create schema luma_ai as documented in ARCHIVES.md first")
-            if profile == FACE_PROFILE:
-                scheduler.upgrade(db)  # Also works when run before the upgraded device service starts.
+            scheduler.upgrade(db)  # Also works before the upgraded device service starts.
             existing = approved(db, profile)
             if not existing:
                 has_jobs = db.execute("SELECT to_regclass('luma_ai.jobs')").fetchone()[0]
@@ -961,7 +957,7 @@ if __name__ == "__main__":
         with database() as db:
             protection.head(db, writing=True)
             if not approved(db, PROFILE) or not scheduler.scoped_reports(db):
-                parser.error("A current, approved Large queue is required")
+                parser.error("A current, approved Gemma queue is required")
             existing = approved(db, POSE_PROFILE)
             if not existing:
                 if db.execute("""

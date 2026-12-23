@@ -140,7 +140,7 @@ class Schedule(Browser):
         Path(os.environ["LUMA_IO_PRESSURE"]).write_text("some avg10=1.20 avg60=0.0\n")
         second = claim(pressure="foreground")
         self.assertGreater(second["delay"], job["delay"])
-        vector = base64.b64encode(struct.pack("<f", 1.0) + bytes(4092)).decode()
+        vector = base64.b64encode(struct.pack("<f", 1.0) + bytes(3068)).decode()
         def change(action, **fields):
             return self.panel(action, profile=profile, **fields)
         def submit(lease):
@@ -162,7 +162,7 @@ class Schedule(Browser):
         self.assertEqual(report["failed"][0]["revision"], item["revision"])
         self.assertEqual(report["samples"], 1)
         self.assertGreater(report["secondsPerFrame"], 0)
-        self.assertEqual(report["vectorBytes"], 4096)
+        self.assertEqual(report["vectorBytes"], 3072)
         node = next(n for n in report["nodes"] if n["name"] == "Mac")
         self.assertEqual(node["completed"], 1)
         self.assertEqual(node["samples"], 1)

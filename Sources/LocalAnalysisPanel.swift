@@ -23,8 +23,7 @@ struct LocalAnalysisPanel: View {
 
     private func run(_ action: LocalAnalysis.Action) {
         do {
-            guard !browser.transfers.busy, !browser.clearingAnalysis, browser.sharedSync == nil,
-                  !browser.comparingModels else { throw fault("请等待传输、同步、清理或版本比较结束") }
+            guard !browser.transfers.busy, !browser.clearingAnalysis, browser.sharedSync == nil else { throw fault("请等待传输、同步或清理结束") }
             let access = try browser.currentAnalysisAccess()
             let service = browser.semantic, url = browser.db.url
             let photos = entireLibrary ? browser.combined.photos : browser.list

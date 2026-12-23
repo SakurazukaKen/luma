@@ -269,7 +269,7 @@ def panel(data):
             return response
     if action == "enqueue" and "revisions" not in data:
         raise ValueError
-    module = data.get("module", "semantic")
+    module = data.get("module", "gemma")
     if not isinstance(module, str) or module not in jobs.PROFILES:
         raise ValueError
     profile = data.get("profile", jobs.PROFILES[module])

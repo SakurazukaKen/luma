@@ -275,10 +275,10 @@ def prepare(profile, folder, mesh):
     if profile == FACE_PROFILE and mesh == "0":
         return prepare_faces(folder)
     import encoder
-    if mesh != "0" or profile not in ("semantic/" + encoder.LARGE_256, "semantic/" + encoder.GEMMA_560):
+    if mesh != "0" or profile != "semantic/" + encoder.GEMMA_560:
         raise ValueError
     model = encoder.load(folder, device="mps", profile=profile.split("/")[1])
-    return prepare_embeddings(model, "gemma" if profile == "semantic/" + encoder.GEMMA_560 else "large")
+    return prepare_embeddings(model, "gemma")
 
 
 if __name__ == "__main__":

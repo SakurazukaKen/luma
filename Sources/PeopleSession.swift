@@ -182,7 +182,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         let flag = StopFlag()
         if sync {
             guard browser.resultSync == nil, browser.scanning == nil, !browser.macLoading,
-                  !browser.clearingPoseCache, !browser.convertingPose, !browser.comparingModels,
+                  !browser.clearingPoseCache, !browser.convertingPose,
                   browser.copying == nil, !browser.transfers.busy else {
                 issue = "请等待图库更新或传输完成，再刷新 NAS 人物。"
                 return

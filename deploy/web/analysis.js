@@ -2,7 +2,6 @@ import { comparisonChoices } from "./people.js";
 import { loadMannequin, showMannequin } from "./compare.js";
 
 export const semanticProfiles = Object.freeze({
-  semantic: "semantic/Siglip2-787800c8-sRGB2560-v1",
   gemma: "semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1"
 });
 const samProfile = "pose/YOLOX-tiny-RTMPose-m-SAM3DB-H-RGB2560-v4";
@@ -163,7 +162,7 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
   const dialog = get("dialog"), status = get("status"), scope = get("scope"), module = get("module");
   const pose = () => module.value === "pose";
   const face = () => module.value === "face";
-  const moduleName = () => face() ? "人脸识别" : pose() ? "人体姿态" : module.value === "gemma" ? "Gemma 2" : "SigLIP 2 Large";
+  const moduleName = () => face() ? "人脸识别" : pose() ? "人体姿态" : "Gemma 2";
   const resultName = () => face() ? "人脸识别结果" : pose() ? "姿态结果" : "语义向量";
   let profile, range, assigned, policy, enrollment, pending, dispatch;
   const win = document.defaultView;
@@ -400,11 +399,8 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
       error: "扫描失败，请检查 Server 日志"
     };
     const next = scan.state === "waiting" ? "下次扫描" : "重试时间";
-    const enqueue = { ...pause, off: "未启用", ok: "已核对", deferred: "等待下次扫描成功",
-      uninitialized: "请先核对 AI 排除并显式排队", offline: "原片离线", error: "失败，下次扫描后重试" };
     get("ingest").textContent = (states[scan.state] || "扫描状态未知") +
-      (scan.nextCheck ? " · " + next + " " + date(scan.nextCheck) : "") +
-      (scan.enqueue ? " · SigLIP 2 Large 语义自动排队（实验）" + (enqueue[scan.enqueue] || "状态未知") : "");
+      (scan.nextCheck ? " · " + next + " " + date(scan.nextCheck) : "");
     get("inventory").textContent = scan.lastSuccess ? "上次成功 " + date(scan.lastSuccess) +
       " · 就绪 " + scan.ready + " 组 · 等待稳定 " + scan.settling + " 组 · 传输中 " + scan.transferring + " 组" :
       "尚未完成首次扫描";
@@ -514,7 +510,7 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
   const stale = "照片或授权范围已变化，请刷新进度并重新核对。";
 
   function selection() {
-    const selected = module.value === "semantic" ? {} : { module: module.value };
+    const selected = { module: module.value };
     if (scope.value === "all") return { ...selected, folder: "." };
     if (scope.value === "folder") {
       const folder = get("folder").value;
@@ -576,9 +572,8 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
       } else {
         invalidate(data.state === "stale" ? stale : data.state === "offline" ? offline :
           data.state === "unavailable" ? "指定节点暂不可用或不支持此格式，请刷新后重新选择。" :
-          data.state === "unsupported" ? (module.value === "semantic" ?
-            "未派发。在线 Large 节点不支持所选格式，请改选照片或启用兼容节点。" :
-            "未派发。单独的 RAW 无法分析，请选 JPEG、PNG、单页 TIFF 或配有 JPG 的 RAW。") :
+          data.state === "unsupported" ?
+            "未派发。单独的 RAW 无法分析，请选 JPEG、PNG、单页 TIFF 或配有 JPG 的 RAW。" :
           moduleName() + "未启用或版本不匹配。请先在 NAS 核对 AI 排除并批准此模块。");
       }
     } catch (error) {
@@ -600,8 +595,7 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
     const formats = "Mac 和 Windows 节点支持 JPEG、PNG 和 RAW 配对的 JPG。TIFF 需由支持该格式的节点领取。";
     get("dependency").textContent = face() ? formats+"仅生成人脸候选，不自动认定模特。未检出人脸也计入完成。" :
       pose() ? formats+"未检出人体也计入任务完成。已从 Mac 同步的单 RAW 网格可在「照片转白模」查看。" :
-      module.value === "gemma" ? "Gemma 2 · 560 生成 768 维向量。与 Large 独立授权、排队和检索。"+formats :
-      "需核验画面并允许分析。兼容节点使用离线模型 SigLIP 2 Large 256（Apache-2.0）生成 1024 维向量。";
+      "EmbeddingGemma 2 · 560 生成 768 维向量。"+formats;
     const folder = scope.value === "folder";
     get("folder").hidden = get("apply").hidden = !folder;
     invalidate(folder ? "请填写相对目录后点「查看范围」" : "当前范围没有可核对的照片，请刷新进度。");
@@ -632,11 +626,11 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
   };
   byId("analysis").onclick = () => {
     if (!dialog.hidden) closePane();
-    else if (gallery().selected.length) open("selected", byId("semantic-model").value);
+    else if (gallery().selected.length) open("selected", "gemma");
     else open();
   };
-  get("page").onclick = () => open("page", byId("semantic-model").value);
-  get("current").onclick = () => open("current", byId("semantic-model").value);
+  get("page").onclick = () => open("page", "gemma");
+  get("current").onclick = () => open("current", "gemma");
   onLeave.set(dialog.id, () => { stopRated(); invalidate(""); });
   get("close").onclick = closePane;
   get("folder").oninput = () => invalidate("目录已编辑，请点「查看范围」重新核对。");

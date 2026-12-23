@@ -10,7 +10,8 @@ import uuid
 from PIL import Image
 
 import device_scenario
-from device_client import DeviceClient
+from device_client import DeviceClient, DeviceError
+from query_cpu import GEMMA_PROFILE
 from job_scenario import queue
 import ingest
 from web_scenario import Browser
@@ -21,7 +22,7 @@ class Search(Browser):
         headers = {"Origin": self.origin}
         path = "/api/search"
         async def search(**extra):
-            return await self.client.post(path, headers=headers, json=dict(query="红色画面", **extra))
+            return await self.client.post(path, headers=headers, json=dict(profile=GEMMA_PROFILE, query="红色画面", **extra))
         self.assertEqual((await search()).status, 401)
         await self.reset()
         await self.login()
@@ -30,7 +31,6 @@ class Search(Browser):
 
         root = Path(os.environ["WEB_ORIGINALS"])
         runtime = Path(os.environ["LUMA_TEST_RUNTIME"])
-        os.environ["LUMA_SHARE_ENCODER"] = str(runtime / "model")
         service = device_scenario.DeviceIsolation()
         service.setUp()
         self.addCleanup(service.doCleanups)
@@ -60,7 +60,7 @@ class Search(Browser):
         stop = await self.start("sandbox-exec", "-p", "(version 1)(allow default)(deny network* (remote ip))",
                                 str(runtime / ".venv/bin/python"), "-B", "query_cpu.py", str(runtime / "model"))
         async with asyncio.timeout(60):
-            while not Path(os.environ["LUMA_ENCODER"]).is_socket():
+            while not Path(os.environ["LUMA_GEMMA_ENCODER"]).is_socket():
                 await asyncio.sleep(.1)
         response = await search()
         self.assertEqual(response.headers["Cache-Control"], "no-store")
@@ -87,7 +87,7 @@ class Search(Browser):
         self.assertEqual((filtered["count"], filtered["coverage"], filtered["eligible"]), (1, 1, 1))
 
         async def similar(**options):
-            return await self.client.post(path, headers=headers, json=options)
+            return await self.client.post(path, headers=headers, json=dict(options, profile=GEMMA_PROFILE))
 
         reference = page["items"][1]["revision"]
         hit = await similar(reference=reference)
@@ -118,18 +118,8 @@ class Search(Browser):
         self.assertEqual((await self.client.get("/api/photos")).status, 200)
 
         reader = DeviceClient.pair(service.host, service.port, device_scenario.admin("invite", "mac"), "model")
-        config = reader.call("semantic.model", dict(profile=profile, name="config.json", offset=0))
-        self.assertEqual(base64.b64decode(config["data"]), (runtime / "model/config.json").read_bytes())
-        size = 3_526_204_360
-        for offset in (2**31, size - 31):
-            chunk = reader.call("semantic.model", dict(profile=profile, name="model.safetensors", offset=offset))
-            self.assertEqual((chunk["state"], chunk["size"]), ("ok", size))
-            with (runtime / "model/model.safetensors").open("rb") as weights:
-                weights.seek(offset)
-                self.assertEqual(base64.b64decode(chunk["data"]), weights.read(2 * 1024 * 1024))
-        for name in ["../encoder.py", "README.md", "model.safetensors/../encoder.py"]:
-            result = reader.call("semantic.model", dict(profile=profile, name=name, offset=0))
-            self.assertNotIn("data", result)
+        with self.assertRaisesRegex(DeviceError, "forbidden"):
+            reader.call("semantic.model", dict(profile=profile, name="config.json", offset=0))
         await self.stop_caddy()
         base = os.environ["PGHOST"]
         binary = os.path.join(base, "offline")

@@ -29,7 +29,7 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             guard let self, worker.status.running, let browser else { return }
-            if browser.convertingPose || browser.searching || browser.comparingModels {
+            if browser.convertingPose || browser.searching {
                 worker.activity.editing()
             }
         }

@@ -63,15 +63,17 @@ with database() as db:
     for role in ("worker", "mac"):
         db.execute("INSERT INTO public.devices(name,role,digest) VALUES (%s,%s,%s)", (role,role,devices.digest(role)))
 assert ingest.scan(root) and ingest.scan(root, settle=0)
-assert cli("enqueue", "--experimental")["waiting"] == 2
 assert panel("status")["state"] == "disabled"
 assert cli("init-gemma", "--experimental") == dict(state="initialized")
 assert cli("init-gemma", "--experimental") == dict(state="unchanged")
 assert cli("status", "--module", "gemma")["waiting"] == 0
-assert panel("status", "semantic")["waiting"] == 2
+try:
+    panel("status", "semantic")
+    raise AssertionError("retired module is reachable")
+except ValueError:
+    pass
 assert call("worker", "jobs.check", profile=GEMMA)["state"] == "ready"
 assert call("worker", "jobs.claim", profile=GEMMA, backend="cuda")["state"] == "waiting"
-assert jobs.auto_enqueue() == "ok"
 assert panel("status")["total"] == 0
 print("PASS independent opt-in does not enroll the gallery or change Large")
 
@@ -106,9 +108,31 @@ assert panel("status")["vectorBytes"] == 3072 and panel("status")["completed"] =
 delta = call("mac", "semantic.sync", **auth, cursor=prior["cursor"])
 assert not delta["reset"] and delta["rows"] == [dict(location="a", frame=lease["frame"], vector=b64(LAST))]
 large = call("mac", "semantic.sync", **dict(auth, profile=LARGE), cursor=delta["cursor"])
-assert large["reset"] and len(large["rows"]) == 2 and all("vector" not in r for r in large["rows"])
+assert large == dict(state="incompatible")
 assert not call("mac", "semantic.sync", **auth, cursor=delta["cursor"])["reset"]
-print("PASS a worker submission reaches only the correct mirror and keeps independent cursors")
+print("PASS the current mirror rejects a retired cursor request")
+
+# Simulate restoring a mixed pre-upgrade snapshot. Both copies used to be
+# covered by Large, only a has a current Gemma result.
+for restore in range(2):
+    with database() as db:
+        db.execute("""
+            CREATE TABLE luma_ai.inputs_787800c8 (LIKE luma_ai.inputs_eg2_f9972ac2_560 INCLUDING ALL);
+            CREATE TABLE luma_ai.delta_787800c8 (location text PRIMARY KEY, seq bigserial);
+            INSERT INTO luma_ai.inputs_787800c8 SELECT * FROM luma_ai.inputs_eg2_f9972ac2_560;
+        """)
+        db.execute("INSERT INTO luma_ai.schedules(profile,approved_epoch) VALUES (%s,0)", (LARGE,))
+        db.execute("INSERT INTO luma_ai.jobs(profile,frame,vector) VALUES (%s,%s,%s),(%s,'pending',NULL)",
+                   (LARGE, groups["b"]["files"][0]["sha256"], FIRST + bytes(1024), LARGE))
+    for _ in range(2):
+        assert cli("init-gemma", "--experimental") == dict(state="unchanged")
+        assert call("worker", "jobs.claim", profile=LARGE, backend="cuda")["state"] == "incompatible"
+        assert call("worker", "jobs.submit", profile=LARGE, lease=lease["lease"],
+                    vector=b64(FIRST + bytes(1024)))["state"] == "stale"
+        assert call("worker", "jobs.claim", profile=GEMMA, backend="cuda")["state"] == "waiting"
+        assert call("mac", "semantic.sync", **auth)["rows"] == delta["rows"]
+        assert panel("status")["completed"] == 1
+print("PASS repeated upgrade and restore leave only the Gemma result and no additional work")
 
 
 def publish(authorized, *rows):
@@ -127,7 +151,7 @@ for _ in range(2):
     mirror = call("mac", "semantic.sync", **auth)
     current = {r["location"]: r["vector"] for r in mirror["rows"]}
     assert current == {"a":b64(LAST), "b":b64(FIRST)}
-assert panel("status")["completed"] == 2 and panel("status", "semantic")["waiting"] == 2
+assert panel("status")["completed"] == 2
 assert call("worker", "jobs.claim", profile=GEMMA, backend="cuda")["state"] == "waiting"
 assert publish(auth, b)["accepted"] == 1
 assert call("mac", "semantic.sync", **auth, cursor=mirror["cursor"])["rows"] == []
@@ -148,7 +172,12 @@ async def check_web():
 
     hits = await search(profile=GEMMA, reference=rev)
     assert hits["profile"] == GEMMA and hits["coverage"] == 2 and hits["items"][0]["revision"] == rev
-    assert (await search(pending=True))["count"] == 2
+    for retired in ({"profile": LARGE}, {}, {"profile": GEMMA.replace("-v1", "-v2")}):
+        try:
+            await search(pending=True, **retired)
+            raise AssertionError("obsolete search was accepted")
+        except web.HTTPBadRequest:
+            pass
     assert (await search(profile=GEMMA, pending=True))["count"] == 0
     try:
         await search(profile=GEMMA, query="红发")
@@ -180,7 +209,7 @@ assert panel("clear", profile=GEMMA, revisions=[rev], policy="0")["held"] == 1
 assert publish(auth, a)["state"] == "changed"
 auth, _ = inventory()
 assert publish(auth, a)["skipped"] == 1
-assert panel("status")["completed"] == 1 and panel("status", "semantic")["waiting"] == 2
+assert panel("status")["completed"] == 1
 Image.new("RGB", (16, 16), "green").save(root / "b.png")
 assert publish(auth, b)["skipped"] == 1
 assert ingest.scan(root) and ingest.scan(root, settle=0)
