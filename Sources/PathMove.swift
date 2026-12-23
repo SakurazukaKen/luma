@@ -52,6 +52,7 @@ struct PathMove: Codable {
     let copying: Bool
     var token = UUID()
     var previous: TransferReceipt?
+    var reservation: CopyReservation?
     var copies = [BinMember]()
     var retired: BinEntry?
     var reversed: BinEntry?
@@ -225,6 +226,14 @@ struct PathBatch: Codable, Identifiable {
                     let initial = reverse ? !moves[i].reversing : moves[i].originals.isEmpty
                     if reverse {
                         if initial { try moves[i].checkUndo() }
+                        else if try moves[i].finishRestoredUndo() {
+                            try index.record(moves[i])
+                            moves[i].undone = true
+                            moves[i].reversing = false
+                            moves[i].issue = nil
+                            try moves[i].save(record)
+                            continue
+                        }
                         moves[i].reversing = true
                     } else { try moves[i].prepare(flag) }
                     if initial { try index.identify(moves[i], flag: flag) }
