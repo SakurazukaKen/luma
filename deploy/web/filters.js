@@ -178,30 +178,3 @@ export function filterEditor(get, removeApplied) {
   }
   return { show, read, applied, isApplied };
 }
-
-// Accept only an explicit paste. Do not resolve filenames, URLs or gallery
-// previews. A fixed-size pixel buffer carries no path or EXIF to the NAS.
-export async function screenshot(clipboard) {
-  const file = clipboard?.files[0];
-  if (!file || !["image/png", "image/jpeg"].includes(file.type) ||
-      file.size > 24 * 1024 * 1024 || clipboard.types?.includes("text/uri-list")) {
-    throw Error("请粘贴 PNG 或 JPG 截图（最大 24 MB）");
-  }
-  const image = await createImageBitmap(file);
-  const canvas = document.createElement("canvas");
-  canvas.width = canvas.height = 256;
-  try {
-    const ctx = canvas.getContext("2d", { alpha: false });
-    ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
-    const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    let rgb = "";
-    for (let i = 0; i < data.length; i += 4) {
-      rgb += String.fromCharCode(data[i], data[i + 1], data[i + 2]);
-    }
-    return btoa(rgb);
-  } finally {
-    image.close();
-    canvas.width = 0;
-  }
-}

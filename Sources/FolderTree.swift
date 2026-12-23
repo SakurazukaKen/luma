@@ -90,6 +90,13 @@ struct FolderMatches {
         }
     }
 
+    func localCopy(of hit: Shot, in path: String, scope: SearchScope) -> Shot? {
+        alternatives[hit.id]?.first { copy in
+            (path.isEmpty || copy.folder == path || copy.folder.hasPrefix(path + "/")) &&
+                copy.frameVersion == hit.frameVersion && scope.available(copy)
+        }
+    }
+
     func selection(_ path: String, scope: SearchScope) -> SearchScope.Results {
         guard !path.isEmpty else { return result }
         var subset = result
@@ -125,14 +132,19 @@ extension Browser {
         if !root.isEmpty && sharedCheckpoint == nil && indexedFolders == nil && !singlePhoto && (sourceFolder != nil || !online) {
             parts.append("仅已加载范围")
         }
-        if semanticQuery != nil && resultCounts.coverage < resultCounts.eligible {
+        if resultCounts.localSearch { parts.append("离线检索") }
+        if semanticQuery != nil && (resultCounts.localSearch || resultCounts.coverage < resultCounts.eligible) {
             parts.append(progress("语义索引", resultCounts.coverage, resultCounts.eligible))
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     var incompleteSearch: String? {
-        guard !query.isEmpty, !searching, list.isEmpty, let indexCoverage else { return nil }
+        guard !query.isEmpty, !searching, list.isEmpty else { return nil }
+        if let issue = resultCounts.semanticIssue { return issue }
+        if resultCounts.localSearch, resultCounts.coverage == resultCounts.eligible,
+           sharedCheckpoint?.complete == true, !mac.incomplete, !macLoading { return nil }
+        guard let indexCoverage else { return nil }
         return "暂无匹配结果 · 索引未完成 · " + indexCoverage
     }
 
@@ -144,7 +156,7 @@ extension Browser {
             }
             return value
         }
-        guard !searching, let folderMatches else { return "…" }
+        guard !searching, resultCounts.semanticIssue == nil, let folderMatches else { return "…" }
         let count = folderMatches.counts[path] ?? 0
         return count == 0 && indexCoverage != nil ? "…" : String(count)
     }

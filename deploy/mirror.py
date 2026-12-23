@@ -246,3 +246,90 @@ def publish(db, device, payload):
         reuse_copies(db, additions)
     return dict(state="ok", profile=GEMMA_PROFILE, token=payload["token"],
                 accepted=len(accepted), skipped=len(copies)-len(accepted))
+
+
+def search(db, device, payload):
+    """Score the strict revision set from a paired Mac, leaving identity
+    corrections and cross-page/cross-device deduplication to that Mac."""
+    import jobs
+    import numpy as np
+
+    if error := authorization(db, device, payload):
+        return dict(state=error)
+    if payload.keys() != {"profile", "dimensions", "token", "inventory", "vector", "revisions"}:
+        return dict(state="invalid")
+    revisions = payload["revisions"]
+    if (not isinstance(revisions, list) or not 1 <= len(revisions) <= 4096
+            or any(not isinstance(r, str) or not 1 <= len(r) <= 19 or not r.isascii()
+                   or not r.isdecimal() or r.startswith("0") or int(r) >= 2**63 for r in revisions)
+            or len(set(revisions)) != len(revisions)):
+        return dict(state="invalid")
+    try:
+        query = np.frombuffer(decode_vector(GEMMA_PROFILE, payload["vector"]), dtype="<f4")
+    except ValueError:
+        return dict(state="invalid")
+    blocked = jobs.exclusions(db)
+    seen, covered, hits = set(), set(), []
+    with db.cursor(name="semantic_hits", binary=True) as rows:
+        rows.execute(f"""
+            SELECT g.revision,g.location,g.photo,v.frame,v.vector
+            FROM public.nas_groups g LEFT JOIN ({jobs.visible(GEMMA_PROFILE)}) v
+              ON g.revision=v.revision AND g.location=v.location
+            WHERE g.state='ready' AND g.revision=ANY(%s::bigint[])
+        """, ([int(r) for r in revisions],))
+        for revision, location, photo, frame, raw in rows:
+            if not blocked.isdisjoint(jobs.parents(location)):
+                continue
+            seen.add(photo)
+            if raw is not None:
+                score = float(query @ np.frombuffer(raw, dtype="<f4"))
+                if not -1.002 <= score <= 1.002:
+                    return dict(state="invalid")
+                covered.add(photo)
+                hits.append(dict(photo=photo, frame=frame, revision=str(revision), score=score))
+    hits.sort(key=lambda item: item["score"], reverse=True)
+    return dict(state="ok", profile=GEMMA_PROFILE, token=payload["token"], dimensions=DIMENSIONS,
+                eligible=len(seen), coverage=len(covered), hits=hits)
+
+
+def encoder(db, device, payload):
+    return _encode(db, device, payload, False)
+
+
+def encode(db, device, payload):
+    return _encode(db, device, payload, True)
+
+
+def _encode(db, device, payload, submit):
+    """Probe without a query before the paired Mac discloses any text."""
+    import socket
+    import struct
+    import query_cpu
+
+    if error := authorization(db, device, payload):
+        return dict(state=error)
+    fields = {"profile", "dimensions", "token", "inventory"}
+    if submit:
+        fields.add("text")
+    text = payload.get("text", "")
+    if (payload.keys() != fields or not isinstance(text, str)
+            or submit and (not text.strip() or len(text.encode()) > 4096)):
+        return dict(state="invalid")
+    query = text.encode()
+    result = dict(state="ok", profile=GEMMA_PROFILE, dimensions=DIMENSIONS, token=payload["token"])
+    try:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(9)
+            client.connect(query_cpu.socket_path(GEMMA_PROFILE))
+            client.sendall(struct.pack(">I", len(query)) + query)
+            with client.makefile("rb") as reply:
+                if reply.readline(256) != GEMMA_PROFILE.encode() + b"\n":
+                    return dict(state="incompatible")
+                if submit:
+                    result["vector"] = base64.b64encode(reply.read(query_cpu.VECTOR.size)).decode()
+                    decode_vector(GEMMA_PROFILE, result["vector"])
+                if reply.read(1):
+                    return dict(state="incompatible")
+    except (OSError, ValueError):
+        return dict(state="disabled")
+    return result

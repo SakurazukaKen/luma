@@ -1,6 +1,5 @@
 """Read one protected snapshot. Keep descriptions and temporary images out of PostgreSQL."""
 import asyncio
-import base64
 from contextlib import nullcontext
 import json
 import os
@@ -272,10 +271,7 @@ async def search(request):
     if request.content_type != "application/json":
         raise web.HTTPUnsupportedMediaType()
     try:
-        # Only this authenticated POST can receive fixed-size RGB. Keep other
-        # routes at the original 8 KiB request limit. No multipart spooling.
-        # 256 KiB of base64, 8 KiB of search conditions and JSON framing.
-        data = await request.clone(client_max_size=272 * 1024).json()
+        data = await request.clone(client_max_size=8192).json()
         if not isinstance(data, dict):
             raise ValueError
         if "faceGroups" in data and not face_groups.valid_filter(data["faceGroups"]):
@@ -285,16 +281,7 @@ async def search(request):
         profile = data.get("profile", jobs.PROFILE if data.get("strictOnly") is True else None)
         if profile != jobs.GEMMA_PROFILE or not query_cpu.consistent_metadata(data):
             raise ValueError
-        if "screenshot" in data:
-            pixels = data.pop("screenshot")
-            if not isinstance(pixels, str):
-                raise ValueError
-            pixels = base64.b64decode(pixels, validate=True)
-            if len(pixels) != query_cpu.PIXELS:
-                raise ValueError
-        else:
-            pixels = None
-        if len(json.dumps(data, ensure_ascii=False).encode()) > 8192:
+        if "screenshot" in data or len(json.dumps(data, ensure_ascii=False).encode()) > 8192:
             raise ValueError
         offset, limit = data.get("offset", 0), data.get("limit", 72)
         if type(offset) != int or type(limit) != int or not (0 <= offset <= 2**31-1 and 1 <= limit <= 120):
@@ -321,10 +308,7 @@ async def search(request):
             if not isinstance(ref, str) or not re.fullmatch("[1-9][0-9]{0,18}", ref) or int(ref) >= 2**63:
                 raise ValueError
             reference = int(ref)
-            if pending or strict or text or pixels:
-                raise ValueError
-        elif pixels:
-            if text or pending or strict:
+            if pending or strict or text:
                 raise ValueError
         elif not (pending or strict) and not 0 < len(text) <= 4096:
             raise ValueError
@@ -335,7 +319,7 @@ async def search(request):
         if not (pending or strict or reference):
             if not await asyncio.to_thread(approved, profile):
                 raise unavailable(profile)
-            vector = await encode(pixels or text, profile)
+            vector = await encode(text, profile)
         # Don't occupy the shared thread pool while waiting for a cold load.
         async with (nullcontext() if strict else _queued):
             if not request.transport:

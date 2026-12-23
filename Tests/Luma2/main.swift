@@ -101,6 +101,7 @@ expect(browser.welcomesSelection && browser.current == nil && browser.taskCount 
        app.modalWindow == nil && browser.mac.requestedCatalog == nil, "在主窗口等待用户选择")
 print("PASS · 首次启动停留在主窗口，无弹窗或后台选片任务")
 try checkFolderTree(temporary, jpeg: jpeg)
+try testGemmaSearch(temporary, jpeg: jpeg)
 try checkSmartAlbums(in: temporary, image: image.cgImage!)
 try testBrowseRatings(in: temporary)
 testPreviewCacheID(in: temporary)

@@ -23,7 +23,8 @@
 | `R` | root:root 0700 | 私有 SSD 根，核实物理挂载后新建空文件 `.luma-mounted`，0444 |
 | `R/db`、`R/pg` | 70:70，分别 0700、0755 | 空数据库目录和 Unix 套接字目录 |
 | `R/data`、`R/cache`、`R/restore`、`R/devices` | 22626:22626 0700 | 持久资料、缓存、试恢复临时空间、仅 Server 可见的设备身份 |
-| `R/ca`、`R/run`、`R/previews`、`R/encoder` | 22627:22627 0700 | Caddy 数据、Web 套接字、预览、编码器套接字 |
+| `R/ca`、`R/run`、`R/previews` | 22627:22627 0700 | Caddy 数据、Web 套接字、预览 |
+| `R/encoder` | 22627:22626 02710 | 私有 Gemma 套接字，Gemma 可写，Web 和 Server 只读挂载 |
 | `R/surface` | 22627:22626 02710 | 单人原生网格请求的临时 Unix 套接字，Web 可写，Server 只读挂载 |
 | `R/public/root.crt` | root:root 0444 | 单独复制给 Web 的根证书 |
 | `R/releases/<提交号>` | root 管理，目录 0755、文件 0644 | 解压并核验的完整发行包，`R/current` 软链接指向此目录 |
@@ -50,7 +51,7 @@ mkdir -m 0700 "$R/surface" &&
 
 - 先在同平台准备 Linux x86_64、Python 3.11 环境。沿用 Web 的固定 Python 镜像与 `R/runtime/encoder/torch` 中的 `torch==2.11.0+cpu`。将 [依赖清单](Semantic/requirements-gemma560.txt) 中除 torch、torchvision 外的包及 `torchvision==0.26.0+cpu` 放在独立的 `R/runtime/gemma/packages`。不要替换 Gemma 的依赖。
 - `R/models/gemma-560` 只能放获准使用的 `google/embeddinggemma-2` 修订 `f9972ac22e696a105c482202646979e33e4b5a1e` 的 14 个文件。按 [模型清单](Semantic/embedding_gemma.py) 的 `FILES` 核对相对路径和 SHA-256，保留子目录，不用链接。模型和依赖只读，允许 22627 进入及读取。
-- 容器用 22627:22627，限制 2 CPU、5 GiB，不挂原片、数据库或设备凭据。仅套接字目录 `R/encoder` 可写，Gemma 使用 `/encoder/gemma.sock`。文本和临时截图查询需要对应服务。按已有向量搜相似和查看缺口无需编码服务。
+- 容器用 22627:22627，限制 2 CPU、5 GiB，不挂原片、数据库或设备凭据。仅套接字目录 `R/encoder` 可写，Gemma 使用 `/encoder/gemma.sock`。Web 文字查询和 Mac 无法编码时的文字回退使用此服务。升级时请核对 `R/encoder` 的所有者、组和 setgid 位，确保套接字继承 Server 组且权限为 0660。临时截图只在 Mac 编码。按已有向量搜相似和查看缺口无需编码服务。
 
 ### 渲染和启动
 
@@ -190,5 +191,5 @@ luma2_compose exec web python /webapp.py reset
 - Web 管理员为 `admin`，由 reset 交互设置独立密码。从可信 NAS 管理终端用 `luma2_compose exec -T caddy cat /data/caddy/pki/authorities/local/root.crt` 仅导出根证书。用 `openssl x509 -in root.crt -noout -fingerprint -sha256` 核对可信指纹后才在浏览设备安装证书，访问 `https://内网地址:8443/`。私钥保留在受保护的 CA 目录。出现证书警告时停止访问并核实挂载和证书。
 - 原生设备直连 7443。按需用 `luma2_compose exec server python /devices.py invite mac` 或 `invite worker` 生成对应角色的一次性配对码。私下交付，勿写入命令行或日志。用同一命令的 `list` 和 `revoke 设备UUID` 查看或撤销授权。
 - 通用 Compose 默认关闭自动扫描和 Gemma 全库自动排队。已评分任务按上文分别批准即可。先核对只读原片根与 AI 排除文件夹，手动执行 `luma2_compose exec -T server python /ingest.py scan`。外部新增文件需相隔至少 30 秒的两次一致观察才能就绪。首次批准分析前，管理员先在 luma 库执行 `CREATE SCHEMA luma_ai AUTHORIZATION luma;`。核准全库分析范围后才用 `luma2_compose exec server python /jobs.py enqueue --experimental` 排语义任务，姿势任务另加 `--module pose`。
-- 如需 Web 语义查询，在支持 `additional_contexts` 的 Linux x86_64 构建机保留 `../Semantic`，按上文校验模型，放入 `MODELS/gemma-560`，给 Web 用户只读权限。预建该用户独占的 `WEB_STATE/encoder`（0700），在上述函数的 `"$@"` 前追加 `-f gemma.yaml` 并重新检查配置、构建。通用 Compose 的初始化与状态命令将上文 `docker compose exec -T server python3 -B jobs.py` 换成 `luma2_compose exec -T server python -B /jobs.py`。
+- 如需 Web 语义查询，在支持 `additional_contexts` 的 Linux x86_64 构建机保留 `../Semantic`，按上文校验模型，放入 `MODELS/gemma-560`，给 Web 用户只读权限。预建 `WEB_STATE/encoder`，属主 WEB_UID，属组为专用的 LUMA_GID，权限 02710，在上述函数的 `"$@"` 前追加 `-f gemma.yaml` 并重新检查配置、构建。通用 Compose 的初始化与状态命令将上文 `docker compose exec -T server python3 -B jobs.py` 换成 `luma2_compose exec -T server python -B /jobs.py`。
 - 查备份和隔离试恢复用 `luma2_compose exec server python /archives.py status` 与 `luma2_compose exec restore python /restore.py status`。升级前先用 `luma2_compose exec archives python /archives.py pre-upgrade` 创建核心档。备份不含原片、设备密钥、密码或 Web CA，须另行保护。恢复时用隔离空库，核对保护记录后重新配对，切勿覆盖在用实例。

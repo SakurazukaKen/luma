@@ -201,6 +201,10 @@ struct RatingChoices {
 struct SearchCounts {
     var offline = 0, migratable = 0
     var coverage = 0, eligible = 0
+    #if LUMA2
+    var semanticIssue, encoding: String?
+    var localSearch = false
+    #endif
     var choices: RatingChoices?
 
     mutating func remove(_ shot: Shot, from scope: SearchScope) {
@@ -220,6 +224,7 @@ struct SearchScope {
     var sharedRoot: String?
     #if LUMA2
     private var faceCopies: Set<String>?
+    var gemma: GemmaSearch?
     #endif
     var people: PersonIndex?
     var colors: ColorIndex?
@@ -326,6 +331,7 @@ struct SearchScope {
             guard faceCopies?.contains(shot.cacheID) != false else { continue }
             #endif
             guard !catalogUnknown, allowedFolder, access?.visible(shot) != false,
+                  access == nil || shot.inheritedAIExclusion != true,
                   !filter.requiresCatalog || !unified || ratings.present.contains(shot.id),
                   filter == .all || filter.accepts(shot, ratings) else { continue }
             if search.hasCollections {
@@ -448,13 +454,40 @@ extension SearchScope {
         guard let (strict, _, choices) = select(source, keep: nil, flag: flag, resume: nil,
                                        access: access, merge: false, sorted: vector == nil && !merge, paths: &paths)
         else { throw fault("检索已取消") }
-        let selection = SemanticIndex.Selection(offsets: strict, access: access,
+        var selection = SemanticIndex.Selection(offsets: strict, access: access,
                                                 corrections: merge ? ratings.corrections : nil)
+        #if LUMA2
+        var localSearch = access.shared != nil && vector != nil && gemma == nil
+        if let gemma, let vector {
+            do { selection.remote = try gemma.scores(vector, in: source, strict: strict) }
+            catch DeviceFailure.unauthorized { throw DeviceFailure.unauthorized }
+            catch SharedResultFailure.changed { throw SharedResultFailure.changed }
+            catch { try flag.checkpoint(); localSearch = true }
+        }
+        #endif
         return try index.rank(source, query: vector, flag: flag, selection: selection) { hits in
-            guard var result = results(source, matches: hits.offsets, keep: keep, target: nil,
+            var offsets = hits.offsets
+            #if LUMA2
+            // Keep the winning score, but open an available original of the
+            // exact same version. Never escape the submitted strict scope.
+            var qualifying = Set<String>()
+            var winners = [String: Int]()
+            for (slot, offset) in offsets.enumerated() where merge {
+                winners[ratings.corrections.identity(source[offset])] = slot
+            }
+            for offset in strict where merge {
+                let shot = source[offset]
+                guard let slot = winners[ratings.corrections.identity(shot)],
+                      let frame = shot.frameVersion, frame == source[offsets[slot]].frameVersion else { continue }
+                qualifying.insert(shot.id)
+                if available(shot), !available(source[offsets[slot]]) { offsets[slot] = offset }
+            }
+            #endif
+            guard var result = results(source, matches: offsets, keep: keep, target: nil,
                                        flag: flag, choices: choices, evidenceFor: strict) else { throw fault("检索已取消") }
             #if LUMA2
-            result.qualifyingPaths = Set(strict.map { source[$0].id })
+            result.qualifyingPaths = qualifying
+            result.counts.localSearch = localSearch
             #endif
             result.counts.eligible = hits.eligible
             result.counts.coverage = hits.coverage
@@ -505,6 +538,15 @@ extension SearchScope {
 extension Browser {
     func updateAvailability() {
         let scope = SearchScope(self)
+        #if LUMA2
+        if !scope.connected, semanticQuery != nil, !searching, let folderMatches {
+            for i in list.indices where !scope.available(list[i]) {
+                guard let replacement = folderMatches.localCopy(of: list[i], in: folderPath, scope: scope) else { continue }
+                if checkedPhotos.remove(list[i].cacheID) != nil { checkedPhotos.insert(replacement.cacheID) }
+                list[i] = replacement
+            }
+        }
+        #endif
         resultCounts.offline = 0
         resultCounts.migratable = 0
         for shot in list {
@@ -567,11 +609,24 @@ extension Browser {
                 folderMatches = matches
                 result = matches.selection(folderPath, scope: scope)
             }
+            if !checkedPhotos.isEmpty {
+                // Follow only previously checked identities on the same
+                // frame, even when the available path changes on reconnect.
+                if preserveView, semanticQuery != nil {
+                    var frames = [String: String]()
+                    for shot in list where checkedPhotos.contains(shot.cacheID) {
+                        frames[db.identity(shot)] = shot.frameVersion
+                    }
+                    for shot in result.photos {
+                        if let frame = shot.frameVersion, frames[db.identity(shot)] == frame {
+                            checkedPhotos.insert(shot.cacheID)
+                        }
+                    }
+                }
+                checkedPhotos.formIntersection(result.photos.lazy.map(\.cacheID))
+            }
             #endif
             list = result.photos
-            #if LUMA2
-            if !checkedPhotos.isEmpty { checkedPhotos.formIntersection(list.lazy.map(\.cacheID)) }
-            #endif
             resultCounts = result.counts
             if scope.connected != (onMac || online) { updateAvailability() }
             searchEvidence = result.evidence
@@ -619,7 +674,7 @@ extension Browser {
         }
         // A new scope or a changed version must never expose the old photo
         // to commands. Same-scope refreshes can keep verified members live.
-        if preserveView, semanticQuery == nil, let active = current?.cacheID {
+        if preserveView, semanticQuery == nil || sharedSync == nil, let active = current?.cacheID {
             let valid = Set(source.map(\.cacheID))
             list.removeAll { !valid.contains($0.cacheID) }
             if let position = list.firstIndex(where: { $0.cacheID == active }) {
@@ -643,12 +698,20 @@ extension Browser {
             }
             let service = semantic, photos = scopePhotos, url = db.url, generation = analysisGeneration
             let policy = Result { try currentAnalysisAccess() }
-            service.queries.async {
+            #if LUMA2
+            let checkpoint = sharedCheckpoint, peer = ratingPeer, path = root, submission = submission
+            // A slow paired service must not own the serial local encoder.
+            let paired = checkpoint != nil && query != .personCandidates && query != .pending
+            let queue = paired ? DispatchQueue.global(qos: .userInitiated) : service.queries
+            #else
+            let queue = service.queries
+            #endif
+            queue.async {
                 do {
                     try flag.checkpoint()
                     let access = try policy.get()
                     if let runtime = service.settings?.runtime { try access.checkRuntime(runtime) }
-                    let result: SearchScope.Results
+                    var result: SearchScope.Results
                     if query == .personCandidates {
                         guard let settings = service.settings, !settings.paused else {
                             throw fault("请先启用并继续本机语义分析")
@@ -662,17 +725,25 @@ extension Browser {
                         guard let hits = local.run(source, keep: keep, flag: flag, access: access) else { return }
                         result = hits
                     } else {
-                        let index: SemanticIndex
-                        switch query {
-                        case .pending, .reference:
-                            // Both read stored vectors. An offline paired Mac may
-                            // have a complete mirror and no encoder installation.
-                            index = try service.settings == nil ? SemanticIndex(directory: service.directory) : service.activeIndex()
-                        default: index = try service.activeIndex()
+                        var local = try scope.withPeople(from: url, flag: flag)
+                        let index = try service.settings == nil ? SemanticIndex(directory: service.directory) : service.activeIndex()
+                        #if LUMA2
+                        local.gemma = GemmaSearch(state: checkpoint, peer: peer, root: path, access: access, flag: flag)
+                        let (vector, nasEncoded) = try submission.resolve(query, remote: local.gemma) {
+                            func encode() throws -> SemanticVector? {
+                                try flag.checkpoint()
+                                return try query.vector(in: photos, service: service, access: access, index: index)
+                            }
+                            return try paired ? service.queries.sync(execute: encode) : encode()
                         }
+                        #else
                         let vector = try query.vector(in: photos, service: service, access: access, index: index)
-                        result = try scope.withPeople(from: url, flag: flag).semanticResults(source, access: access,
+                        #endif
+                        result = try local.semanticResults(source, access: access,
                             index: index, vector: vector, keep: keep, flag: flag)
+                        #if LUMA2
+                        if nasEncoded { result.counts.encoding = "由 NAS 编码" }
+                        #endif
                     }
                     DispatchQueue.main.async { [self] in
                         guard pendingSearch === flag else { return }
@@ -687,7 +758,13 @@ extension Browser {
                 } catch {
                     DispatchQueue.main.async { [self] in
                         guard pendingSearch === flag else { return }
-                        publish(SearchScope.Results())
+                        var failed = SearchScope.Results()
+                        #if LUMA2
+                        if query != .pending, query != .personCandidates {
+                            failed.counts.semanticIssue = "语义搜索暂不可用 · 可改用普通文字或筛选条件"
+                        }
+                        #endif
+                        publish(failed)
                         toast(error.localizedDescription)
                     }
                 }
