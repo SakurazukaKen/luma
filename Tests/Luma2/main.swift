@@ -79,6 +79,7 @@ waitForPhotos()
 expect(browser.welcomesSelection && browser.current == nil && browser.taskCount == 0 &&
        app.modalWindow == nil && browser.mac.requestedCatalog == nil, "在主窗口等待用户选择")
 print("PASS · 首次启动停留在主窗口，无弹窗或后台选片任务")
+try checkFolderTree(temporary, jpeg: jpeg)
 try testBrowseRatings(in: temporary)
 testPreviewCacheID(in: temporary)
 
@@ -335,9 +336,11 @@ try Data("XMP".utf8).write(to: shoot.appendingPathComponent("P040.xmp"))
 let nested = shoot.appendingPathComponent("其他", isDirectory: true)
 try fm.createDirectory(at: nested, withIntermediateDirectories: false)
 try jpeg.write(to: nested.appendingPathComponent("子目录.jpg"))
-clickFolder(shoot)
+// Exercise the explicit single-level picker independently from subtree navigation.
+browsing.selectSourceFolder("260103")
+waitForPhotos(browsing)
 expect(browsing.sourceFolder?.photos.count == 42 && browsing.workspace == nil && !window.isVisible,
-       "直接点左栏日期打开当天首屏，仍在主窗口选片")
+       "按层浏览打开对应首屏，仍在主窗口选片")
 let switchAway = StopFlag()
 var openedFirst = false
 let stoppedHint = SourceFolder.firstScreen(root: archive.path, requested: "260103", directory: db.directory,
@@ -477,7 +480,7 @@ expect(browsing.current?.main == "A.jpg" && browsing.scopePhotos.count == 32 &&
        !window.isVisible && app.modalWindow == nil, "⌥← 返回第一页，不打开其他窗口")
 print("PASS · 直接翻页保留所在子目录和本层的照片组范围")
 clickFolder(second)
-expect(browsing.current?.main == "夜场.jpg" && browsing.currentSource?.folder.relative == "260102-外景/拍摄/夜场" &&
+expect(browsing.current?.main == "夜场.jpg" && browsing.current?.folder == evening.path && browsing.list.count == 1 &&
        browsing.workspace == nil, "日期没有直接照片时一键定位到拍摄子目录，保留带后缀的日期")
 browsing.applyExclusions([second.path])
 browsing.rate(5)
@@ -487,15 +490,27 @@ browsing.setFilter(.rated)
 expect(browsing.list.isEmpty, "来源已排除日期不参与评分筛选")
 browsing.applyExclusions([])
 print("PASS · 来源旧排除规则在深层场次继续生效")
+browsing.setFilter(.all)
 clickFolder(nested)
-expect(browsing.current?.main == "子目录.jpg" && browsing.currentSource?.folder.relative == "260103/其他" &&
+expect(browsing.current?.main == "子目录.jpg" && browsing.current?.folder == nested.path &&
        browsing.workspace == nil, "翻页后侧栏仍可切换到同一天的另一场次")
 clickFolder(shoot, wait: false)
 clickFolder(nested, wait: false)
 clickFolder(shoot)
-expect(browsing.current?.main == "A.jpg" && browsing.currentSource?.folder.relative == "260103" &&
-       browsing.workspace == nil, "连续切换时只有最后选中的日期能换图")
-print("PASS · 日期与下层场次可从同一侧栏连续切换")
+expect(browsing.list.count == 43 && browsing.list.contains { $0.main == "A.jpg" } &&
+       browsing.list.contains { $0.main == "子目录.jpg" } && browsing.workspace == nil,
+       "连续切换时只保留最后选中的目录及其全部子目录")
+let subtreeOrder = browsing.list.map(\.id)
+browsing.switchMode(true)
+drawBrowser()
+browsing.switchMode(false)
+drawBrowser()
+expect(browsing.list.map(\.id) == subtreeOrder, "网格与胶片栏切换时跨目录顺序不变")
+print("PASS · 左栏单选父目录跨层级连续浏览，排除隐藏文件及回收站")
+browsing.switchLibrary(false)
+waitForPhotos(browsing)
+browsing.selectSourceFolder("260103")
+waitForPhotos(browsing)
 try browsing.openSourcePage(0)
 waitForPhotos(browsing)
 sourceKey(124, flags: [])
@@ -675,7 +690,7 @@ expect(browsing.current?.main == "2026-05-01 人像.jpg" &&
        "六位、八位和横线日期按实际日期排序并保留后缀，非法日期归到其他目录")
 clickFolder(mixed.resolvingSymlinksInPath().appendingPathComponent("20260401", isDirectory: true))
 expect(browsing.current?.main == "20260401.jpg" &&
-       browsing.accessibilityLabel()?.contains("2026 年 04 月 01 日") == true, "八位日期在同一年内直接切换")
+       browsing.accessibilityLabel()?.contains("/20260401 · 已评分 0 / 1") == true, "八位日期仅按实际目录路径切换")
 print("PASS · 不同日期写法和同名后缀按年月日选片")
 
 let hintCheck = temporary.appendingPathComponent("缓存边界", isDirectory: true)

@@ -582,6 +582,7 @@ extension Browser {
 
     func showUnifiedLibrary() {
         #if LUMA2
+        folderPath = ""
         stopSourceNavigation()
         #endif
         stopSlide()

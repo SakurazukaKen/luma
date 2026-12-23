@@ -621,6 +621,10 @@ extension Browser {
     var searchSummary: String {
         if searching { return "正在筛选…" }
         #if LUMA2
+        if let incompleteSearch { return incompleteSearch }
+        if !query.isEmpty, let indexCoverage {
+            return "命中 \(list.count) · " + indexCoverage + " · 离线 \(offlineCount)"
+        }
         if let detail = peopleFilter?.detail, !detail.isEmpty {
             return "命中 \(list.count) · " + detail + " · 离线 \(offlineCount)"
         }

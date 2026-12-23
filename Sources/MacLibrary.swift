@@ -213,6 +213,12 @@ extension Browser {
         return unified ? combined.photos : onMac ? mac.photos : library
     }
     var selectionPhotos: [Shot] {
+        #if LUMA2
+        if !folderPath.isEmpty {
+            let prefix = folderPath + "/"
+            return scopePhotos.filter { $0.folder == folderPath || $0.folder.hasPrefix(prefix) }
+        }
+        #endif
         guard let day else { return scopePhotos }
         let photos = scopeDays[day] ?? []
         guard unified else { return photos }
@@ -242,6 +248,7 @@ extension Browser {
     var dayKey: String { unified && sharedCheckpoint == nil ? "allDay" : onMac ? "macDay" : "day." + hashName(root) }
     func switchLibrary(_ local: Bool, filter choice: Filter = .all) {
         #if LUMA2
+        folderPath = ""
         if local { stopSourceNavigation() }
         if !local && singlePhoto {
             guard copying == nil, sharedSync == nil, !transfers.busy else { toast("请等待传输或同步完成"); return }

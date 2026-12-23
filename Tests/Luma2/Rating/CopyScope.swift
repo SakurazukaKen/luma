@@ -59,6 +59,7 @@ func checkCopyScope(_ parent: URL, jpeg: Data) throws {
            "拷贝筛选保留当前来源日期和星级，包含仅在本地的照片")
     browser.applyExclusions([localFolder.path])
     browser.applySearch(PhotoSearch(include: [.filename("A.jpg")]))
+    waitForPhotos(browser)
     expect(browser.list.map(\.id) == [original.id], "另一份副本排除时，仍能按符合条件的来源副本找到本机已有的照片")
     print("PASS · Mac 位置筛选叠加星级、路径和排除范围，筛选后去重")
     browser.applyExclusions([])
@@ -118,7 +119,9 @@ func checkCopyScope(_ parent: URL, jpeg: Data) throws {
     for (i, frame) in controls.enumerated() {
         expect(!controls.dropFirst(i + 1).contains(where: frame.intersects), "最小窗口左栏的点击区域互不重叠")
     }
-    expect(resumed.folderRows.first?.0.maxY ?? .infinity <= 370, "位置、评分与相册之后直接列出日期，最小窗口可见更多场次")
+    expect(resumed.folderRows.first?.1.title == "全部" && resumed.folderRows.first?.0.maxY ?? .infinity <= 370 &&
+           resumed.folderRows.contains { $0.1.path == folder.path } && resumed.folderRows.contains { $0.1.path == localFolder.path },
+           "最小窗口在位置、评分与相册之后直接列出全部，同时可选来源和本机实际目录")
     resumed.hits.last { $0.0.contains(NSPoint(x: 60, y: 140)) }?.1()
     expect(resumed.filter == .unrated && resumed.day == "260101" && resumed.list.map(\.id) == [other.id],
            "点侧栏未评分保留当前日期、位置和对应数量")
@@ -135,14 +138,14 @@ func checkCopyScope(_ parent: URL, jpeg: Data) throws {
            resumed.filter == .all && resumed.locationFilter == .all,
            "空列表中清除筛选仍停留在当前日期")
     resumed.setLocationFilter(.localOnly)
-    guard let row = resumed.folderRows.first(where: { $0.1.path == session }) else {
+    guard let row = resumed.folderRows.first(where: { $0.1.path == localFolder.path }) else {
         throw TestError("本地日期选片时应保留其他日期")
     }
     let selectDate = NSPoint(x: row.0.maxX - 12, y: row.0.midY)
     resumed.hits.last { $0.0.contains(selectDate) }?.1()
     waitForPhotos(resumed)
-    expect(resumed.list.map(\.id) == [local.id] && resumed.currentSource?.folder.relative == session,
-           "从本地独有日期回到来源日期仍保留位置条件")
+    expect(resumed.list.map(\.id) == [local.id] && resumed.accessibilityLabel()?.contains(localFolder.path) == true,
+           "从本机独有日期切换到另一实际目录仍保留位置条件")
     resumed.browseAcrossDates()
     waitForPhotos(resumed)
     expect(Set(resumed.list.map(\.id)) == [local.id, other.id],
@@ -153,14 +156,14 @@ func checkCopyScope(_ parent: URL, jpeg: Data) throws {
         isARepeat: false, keyCode: 18)!
     resumed.toggleSidebar()
     expect(resumed.performKeyEquivalent(with: returnKey) && resumed.sidebar > 0 &&
-           resumed.currentSource?.folder.relative == session && resumed.list.map(\.id) == [local.id] &&
+           resumed.accessibilityLabel()?.contains(localFolder.path) == true && resumed.list.map(\.id) == [local.id] &&
            resumed.locationFilter == .localOnly && resumed.workspace == nil,
            "⌘1 从跨日期浏览返回拍摄日期，恢复侧栏、所选文件夹和位置条件")
     resumed.setLocationFilter(.all)
-    resumed.selectSourceFolder(session + "/晚场")
+    resumed.selectFolder(evening.path)
     waitForPhotos(resumed)
     expect(resumed.list.map(\.id) == [night.id], "切换场次不混入当天其他本机原片")
-    resumed.setDay("260102")
+    resumed.selectFolder(localFolder.path)
     expect(Set(resumed.list.map(\.id)) == [copy.id, local.id], "场次外的本机原片可从同日的本机日期进入")
     resumed.setLocationFilter(.localOnly)
     expect(resumed.list.map(\.id) == [local.id], "已知其他场次有副本时不误判仅在本机")
@@ -171,12 +174,12 @@ func checkCopyScope(_ parent: URL, jpeg: Data) throws {
            menu.item(withTitle: "仅在文件夹") != nil && menu.item(withTitle: "仅在 NAS") == nil &&
            menu.item(withTitle: "LrC 0 星") != nil, "筛选菜单显示当前位置且保留 LrC 筛选")
     menu.performActionForItem(at: menu.indexOfItem(withTitle: "全部位置"))
-    expect(resumed.list.count == 2 && resumed.day == "260102", "清除位置筛选不跳出所选日期")
+    expect(resumed.list.count == 2 && resumed.accessibilityLabel()?.contains(localFolder.path) == true, "清除位置筛选不跳出所选日期")
     let key = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
         timestamp: 0, windowNumber: 0, context: nil, characters: "2", charactersIgnoringModifiers: "2",
         isARepeat: false, keyCode: 19)!
     expect(resumed.performKeyEquivalent(with: key) && resumed.locationFilter == .onMac &&
-           !resumed.onMac && resumed.day == "260102" && resumed.searchSummary.contains("已拷到 Mac"),
+           !resumed.onMac && resumed.accessibilityLabel()?.contains(localFolder.path) == true && resumed.searchSummary.contains("已拷到 Mac"),
            "⌘2 启用 Mac 位置筛选且保留日期和当前图库")
     print("PASS · 位置筛选从统一菜单和快捷键进入，摘要说明当前条件")
 
@@ -205,7 +208,9 @@ func checkCopyScope(_ parent: URL, jpeg: Data) throws {
     expect(browser.locationFilter == .onMac && browser.filter == .all && browser.day == "260102" &&
            Set(browser.list.map(\.id)) == [copy.id, local.id, earlier.id], "能用旧拷贝条件恢复同一日期，转为本机位置筛选")
     browser.openView(SavedView(scope: .all, filter: .all, search: PhotoSearch()))
-    expect(browser.locationFilter == .all && browser.list.count == 4, "打开其他已存相册会清除上一次的位置限制")
+    expect(browser.locationFilter == .all && browser.list.count == 5 &&
+           Set(browser.list.map(db.identity)) == Set([local, original, remote, other, night].map(db.identity)),
+           "打开其他已存相册会清除上一次的位置限制，包含全库搜索时加载的晚场")
     print("PASS · 旧拷贝筛选兼容与已存相册切换")
 
     let unavailable = Browser(try Ratings(db.url))
