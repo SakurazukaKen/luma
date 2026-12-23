@@ -61,7 +61,9 @@ let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 8
     samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
 let jpeg = image.representation(using: .jpeg, properties: [:])!
 try testRatedUpload(temporary, image: image.cgImage!)
+try testRatedUpload(temporary, image: image.cgImage!, early: true)
 try checkVideos(in: temporary.appendingPathComponent("video-archive"))
+try checkPathPreview(in: temporary.appendingPathComponent("path-preview"), image: image.cgImage!)
 try checkImportPhotos(in: temporary.appendingPathComponent("archive"), image: image.cgImage!)
 try checkGroupTransfers(in: temporary.appendingPathComponent("transfers"))
 try testVisibleThumbnails(in: temporary, jpeg: jpeg)

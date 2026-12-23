@@ -23,6 +23,7 @@ final class Manager: ObservableObject {
     var groupErrors = [String: String]()
     let rated = RatedDownloads()
     var clock: () -> Date = Date.init
+    var earlyFrames = Set<String>()
     var uploadWakeup: DispatchWorkItem?
     var ratingDeadlines = [UUID: Date]()
     var uploadHeads = [String: (versions: Set<UUID>, ready: Date)]()
@@ -281,7 +282,14 @@ extension Browser {
         }
         #endif
         let volumes = m.volumes
-        DispatchQueue.global(qos: task.automatic == true ? .background : .userInitiated).async { [self] in
+        // Leave user-initiated QoS for preview and search. New ratings
+        // share the manual transfer class, ahead of historical copies.
+        #if LUMA2
+        let qos: DispatchQoS.QoSClass = task.historical == true ? .background : .utility
+        #else
+        let qos: DispatchQoS.QoSClass = .userInitiated
+        #endif
+        DispatchQueue.global(qos: qos).async { [self] in
             var run = task
             var problem = ""
             var ratings = [String: CatalogGroup]()
@@ -337,7 +345,7 @@ extension Browser {
             } catch { problem = error.localizedDescription }
             #if LUMA2
             if task.automatic == true, flag.value,
-               let item = task.items.first, DispatchQueue.main.sync(execute: { self.db.knownStars(item.photo) == 0 }) {
+               let item = task.items.first, DispatchQueue.main.sync(execute: { self.db.knownStars(item.photo) == 0 && !self.isEarlyUpload(item.photo) }) {
                 run.ratingWithdrawn = true
                 run.resumePending = false
             }

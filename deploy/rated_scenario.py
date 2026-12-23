@@ -194,6 +194,27 @@ with patch("time.time", return_value=time.time() - 300) as clock:
     assert demand(face)["state"] == "ready"
 print("PASS alternating Mac and Web activity holds all automatic models for exactly 120 seconds")
 
+with patch("time.time", return_value=time.time() - 165):
+    analysis_admin.selection_activity(dict(active=True))
+    token = call("owner", "protection.sync")["token"]
+    frames = [ratings.identity(groups[k]["files"]) for k in ("a", "b")]
+    expedite = dict(module="face", frames=frames, token=token)
+    blocked = ratings.identity(groups["blocked/other"]["files"])
+    assert call("owner", "jobs.early", **dict(expedite, frames=[blocked]))["state"] == "unavailable"
+    assert call("owner", "protection.check", token=token, early=True)["early"] == []
+    assert call("owner", "jobs.early", **expedite)["state"] == "ok"
+    assert demand(face)["state"] == "ready" and demand(gemma, sam)["state"] == "waiting"
+    assert call("owner", "jobs.early", **expedite, cancel=True)["state"] == "ok"
+    assert demand(face)["state"] == "waiting" and module("face")["waiting"] == 2
+    assert analysis_admin.panel(dict(action="early", module="gemma"))["state"] == "ok"
+    assert demand(gemma)["state"] == "ready" and demand(face, sam)["state"] == "waiting"
+    assert analysis_admin.panel(dict(action="early", module="all"))["state"] == "ok"
+    assert all(demand(m)["state"] == "ready" for m in (sam, face, gemma))
+    for name in ("pose", "gemma", "face"):
+        assert call("owner", "jobs.early", module=name, frames=frames, token=token, cancel=True)["state"] == "ok"
+    assert demand(gemma, face, sam)["state"] == "waiting"
+print("PASS multiple frames, one Web module, all waiting, withdrawal keeps the rating")
+
 # One Mac may decline each copy independently. The duplicate of a is still
 # eligible after its sibling is returned, and another worker never inherits it.
 mac = dict(capability(face), backend="mac")
@@ -246,6 +267,46 @@ settle()
 assert panel()["rated"] == 0
 print("PASS protected local-only rating, shared original dependency, replay and clear")
 
+# Request an unrated Mac-only frame. No file, write-only file, racing
+# gallery activity, explicit pause and incompatible nodes must stay distinct.
+with patch("time.time", return_value=time.time() - 300):
+    call("owner", "jobs.selection", active=True)
+    early = dict(module="pose", frames=[local], token=stamp["token"])
+    assert call("owner", "jobs.early", **early)["state"] == "ok"
+    assert call("owner", "protection.check", **stamp, early=True)["early"] == [local]
+    before = call("owner", "jobs.overview")["tasks"]
+    assert any(row["frame"] == local and row["queue"] == "pose" and row["state"] == "original" for row in before)
+    assert demand(sam)["state"] == "waiting"
+    automatic = rate("fresh", 3)
+    settle()
+    assert demand(sam, face, gemma)["state"] == "waiting"
+    marker = root / (".luma-transfer-" + hashlib.sha256(b"early").hexdigest()[:32])
+    marker.write_text(json.dumps(dict(complete=False)))
+    (root / "early.png").write_bytes(pixel(90))
+    assert ingest.scan(root) and ingest.scan(root, settle=0)
+    settle()
+    assert claim(sam)["state"] == "waiting"
+    marker.write_text(json.dumps(dict(complete=True, sha256={"early.png": local})))
+    assert ingest.scan(root)
+    settle()
+    pause = panel(paused=True, policy=panel()["policy"])
+    assert claim(sam)["state"] == "paused"
+    assert not panel(paused=False, policy=pause["policy"])["paused"]
+    (tmp / "io").write_text("some avg10=70.00 avg60=5.00")
+    assert claim(sam)["state"] == "paused"
+    (tmp / "io").unlink()
+    assert call("apple", "jobs.claim", profile=sam, backend="mac", extensions=["jpg"])["state"] == "waiting"
+    analysis_admin.selection_activity(dict(active=True))
+    lease = claim(sam)
+    assert lease["frame"] == local and lease["manual"]
+    assert call("owner", "protection.check", **stamp, early=True)["early"] == []
+    call("owner", "jobs.selection", active=True)
+    assert call("win", "jobs.input", profile=sam, lease=lease["lease"], offset=0)["state"] == "ok"
+    assert demand(sam, face, gemma)["state"] == "waiting"
+    fresh_clear = rate("fresh", 0, automatic)
+    settle()
+print("PASS early pose waits for verified readback and a suitable node, survives continued selection")
+
 # Transfer two full groups but publish readback for just one. The NAS
 # inventory, not file presence or Mac download progress, releases leases.
 pending = []
@@ -287,11 +348,20 @@ print("PASS independent readback, one lease per module, clear stops outstanding 
 historical = dict(one, id=str(uuid.uuid4()).upper(), photo=ratings.identity(groups["historical"]["files"]), initial=True)
 assert call("owner", "ratings.sync", edits=[historical])["receipts"][0]["status"] == "accepted"
 settle()
-fresh = rate("fresh", 1)
+fresh = rate("fresh", 1, fresh_clear)
 settle()
+urgent = dict(module="face", frames=[historical["photo"]], token=token)
+assert call("owner", "jobs.early", **urgent)["state"] == "ok"
+assert demand(gemma, sam, face)["profile"] == face
+assert call("apple", "jobs.claim", **dict(mac, pressure="foreground"))["state"] == "waiting"
+urgent_lease = claim(face)
+assert urgent_lease["manual"] and urgent_lease["frame"] == historical["photo"]
 for model in (gemma, sam, face):
     assert claim(model)["frame"] == ratings.identity(groups["fresh"]["files"])
 rate("historical", 0, historical["id"])
+assert call("win", "jobs.input", profile=face, lease=urgent_lease["lease"], offset=0)["state"] == "ok"
+assert call("owner", "jobs.early", **urgent, cancel=True)["state"] == "ok"
+assert call("win", "jobs.input", profile=face, lease=urgent_lease["lease"], offset=0)["state"] == "stale"
 rate("fresh", 0, fresh)
 settle()
 print("PASS new rating precedes the initial backlog for every module")

@@ -116,14 +116,14 @@ func photoFolderContents(_ path: String, pinned: Bool = false, videos: Bool = fa
     return (dirs.sorted(by: >), files)
 }
 
-func scan(_ root: String, videos: Bool = false, progress: (String) -> Void, cancelled: () -> Bool) throws -> Snapshot {
+func scan(_ root: String, videos: Bool = false, excluding: Set<String> = [], pinned: Bool = false, progress: (String) -> Void, cancelled: () -> Bool) throws -> Snapshot {
     var rows = Snapshot()
     func visit(_ rel: String) throws {
         if cancelled() { throw fault("已停止扫描") }
         let path = root + (rel.isEmpty ? "" : "/" + rel)
-        if isRecyclePath(path) { return }
+        if isRecyclePath(path) || excluding.contains(path) { return }
         progress(rel)
-        let (dirs, files) = try photoFolderContents(path, videos: videos, cancelled: cancelled)
+        let (dirs, files) = try photoFolderContents(path, pinned: pinned, videos: videos, cancelled: cancelled)
         if !files.isEmpty { rows.append([rel] + files) }
         for s in dirs { try visit(rel.isEmpty ? s : rel + "/" + s) }
     }

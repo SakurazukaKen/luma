@@ -51,7 +51,7 @@ let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
 let cacheBase = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent(
     applicationID, isDirectory: true)
 
-private let retiredTargets = ["Luma", "Luma 2"].map {
+let retiredTargets = ["Luma", "Luma 2"].map {
     fm.urls(for: .picturesDirectory, in: .userDomainMask)[0].appendingPathComponent($0, isDirectory: true).standardizedFileURL.path
 }
 
