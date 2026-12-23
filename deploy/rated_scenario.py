@@ -166,7 +166,10 @@ unit = struct.pack("<f", 1.) + bytes(jobs.VECTORS[gemma].size - 4)
 # library selector. Reading either panel and syncing data must not extend it.
 with patch("time.time", return_value=time.time() - 300) as clock:
     assert demand(face)["state"] == "ready"
-    assert call("owner", "jobs.selection", active=True)["remaining"] == 120
+    scope = call("owner", "ratings.sync")["library"]
+    assert call("owner", "jobs.selection", active=True, library=str(uuid.uuid4()))["state"] == "wrong-library"
+    assert call("owner", "jobs.selection")["remaining"] == 0
+    assert call("owner", "jobs.selection", active=True, library=scope)["remaining"] == 120
     assert claim(face)["state"] == demand(face)["state"] == "waiting"
     clock.return_value += 95
     assert analysis_admin.selection_activity({})["remaining"] == 25

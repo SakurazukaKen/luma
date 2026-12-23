@@ -75,7 +75,7 @@ docker compose exec -T server python3 -B jobs.py status --module face
 
 同一配对图库的 Mac 和 Web 选片时，NAS 暂停派发自动分析。最后一次操作满两分钟后恢复。任务页显示剩余秒数，查看进度、后台刷新、同步评分或核验原片都不会重置时间。远端节点完成当前张后交还批次余下的租约，本机节点在下一次可中断时让出资源。手动派单仍受显式暂停、原片核验、AI 排除和节点能力限制。
 
-每个 NAS 图库数据库保存自己的截止时间。Mac 通过 `jobs.selection`、Web 通过 `POST /api/selection` 发送 `{"active":true}`，不发送路径、照片身份、指针位置、搜索内容或客户端时间。空对象只读取倒计时。设备服务断开时，NAS 只能依据最近收到的操作延迟派单。仅 SMB 断开不影响上报。
+每个 NAS 图库数据库保存自己的截止时间。Mac 通过 `jobs.selection`、Web 通过 `POST /api/selection` 发送 `{"active":true}`，不发送路径、照片身份、指针位置、搜索内容或客户端时间。Mac 已同步评分后同时携带图库标识 `library`，服务拒绝其他图库的操作。空对象只读取倒计时。设备服务断开时，NAS 只能依据最近收到的操作延迟派单。仅 SMB 断开不影响上报。
 
 ### 批量领取和 SMB 直读
 

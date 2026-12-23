@@ -23,6 +23,11 @@ def selection_wait(db, *, claim=False):
 
 
 def selection(db, device, payload):
+    if device and "library" in payload:
+        import ratings
+        if payload["library"] != ratings.library(db):
+            return dict(state="wrong-library")
+        payload = {key: value for key, value in payload.items() if key != "library"}
     if not payload:
         return dict(state="ok", remaining=selection_wait(db))
     if payload.keys() != {"active"} or payload["active"] is not True:

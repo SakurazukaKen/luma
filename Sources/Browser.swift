@@ -642,6 +642,7 @@ final class Browser: NSView {
         guard !singlePhoto, !root.isEmpty, sharedCheckpoint?.revoked != true else { return }
         if sendingSelection { selectionChanged = true; return }
         let path = root, peer = ratingPeer, checkpoint = sharedCheckpoint
+        let library = db.identities.ratingLibrary?.uuidString.lowercased()
         let grant = macRatingGrant
         let network = networkFolder || LibrarySettings().share.map {
             let mount = "/Volumes/" + String($0.path.split(separator: "/").first ?? "")
@@ -661,7 +662,9 @@ final class Browser: NSView {
             guard let owner = try? peer(),
                   checkpoint == nil || (checkpoint?.root == path && checkpoint?.ratingService == owner.serviceID),
                   checkpoint != nil || network || grant?.pairing == owner.pairingID else { return }
-            _ = try? owner.call("jobs.selection", ["active": true])
+            var fields: [String: Any] = ["active": true]
+            fields["library"] = library
+            _ = try? owner.call("jobs.selection", fields)
         }
         #endif
     }
