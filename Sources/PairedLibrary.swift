@@ -203,6 +203,11 @@ extension Browser {
                 try flag.checkpoint()
                 if !unchanged { try shared.finishRatings(cursor: snapshot.state.cursor, mode: mode) }
                 if watch {
+                    do {
+                        try exchangeFaces(shared, device: connection, snapshot: snapshot, policy: policy, flag: flag)
+                    } catch DeviceFailure.unauthorized { throw DeviceFailure.unauthorized }
+                    catch is CancellationError { throw CancellationError() }
+                    catch { message += (message.isEmpty ? "" : " · ") + "人脸待同步 · " + error.localizedDescription }
                     reconciled = snapshot.state.cursor
                     for archive in RecycledCopies(directory: db.directory).records.compactMap(\.archivedRating) {
                         archives[archive.digest] = archive.version

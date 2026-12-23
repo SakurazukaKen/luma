@@ -316,6 +316,13 @@ mesh 表示 SAM 网格未补齐，仍可查看已保存的姿态和网格。只�
 ## 设备接口
 
 下表任务接口使用设备 TLS，仅授权 worker。配对的 mac 设备另用 `jobs.rated` 管理队列，用 `faces.read` 和 `faces.groups` 核对与管理 NAS 人物。
+
+配对 Mac 通过 `protection.check` 确认 `faceExchange=1` 后自动交换允许使用的人脸记录。设备请求均附当前保护令牌和完整清单游标。仅 Mac 端点可读写特征，Web 人物页使用的分组接口不返回特征。
+
+- `faces.publish` 只接收已核验入库的画面。检查画面版本、模型、像素摘要和双向唯一的人脸框。首次升级保留两端名称和封面，无法唯一关联的成员留待核对。
+- `faces.sync` 按整幅画面分页下发检测结果、稳定身份、名称、别名、封面和人工纠错。无变化时保留版本，返回空页。
+- `faces.apply` 按设备和操作 ID 确认离线操作。恢复连接后先核对权限和清单，收到操作回执及更新页后再清理本机待发记录。
+
 Gemma 2 · 560 的模型标识包含修订、视觉 token 数、预处理版本和协议版本。校验清单见 [embedding_gemma.py](../Semantic/embedding_gemma.py)。
 人体姿态的基础版本是 `pose/Vision-body1-sRGB2560-v1`。v1、v2 由 `backend="mac"` 的节点领取，
 v3 由 CUDA 节点领取。[v4](RTMPOSE.md)、Gemma 和人脸支持 Mac 与 Windows CUDA 节点。

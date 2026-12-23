@@ -118,8 +118,24 @@ def keys(digest, detections):
 
 def install(db):
     """Called under the policy upgrade lock. Enrollment is still explicit."""
-    if db.execute("SELECT to_regclass('luma_ai.face_state')").fetchone()[0]:
+    if db.execute("SELECT to_regclass('luma_ai.face_links')").fetchone()[0]:
         return
+    if not db.execute("SELECT to_regclass('luma_ai.face_state')").fetchone()[0]:
+        install_directory(db)
+    db.execute("""
+        ALTER TABLE luma_ai.face_clusters ADD COLUMN aliases text[] NOT NULL DEFAULT '{}',
+            ADD COLUMN previous_covers uuid[] NOT NULL DEFAULT '{}';
+        CREATE TABLE luma_ai.face_corrections(seq bigserial, member uuid, id uuid, action jsonb,
+            PRIMARY KEY(member,id));
+        CREATE TABLE luma_ai.face_edits(device uuid, id uuid, payload text, target uuid,
+            PRIMARY KEY(device,id));
+        CREATE TABLE luma_ai.face_links(device uuid, local_id text, cluster uuid,
+            PRIMARY KEY(device,local_id));
+    """)
+    install_trigger(db)
+
+
+def install_directory(db):
     db.execute(f"""
         CREATE TABLE luma_ai.face_state(
             singleton boolean PRIMARY KEY CHECK(singleton), generation uuid NOT NULL DEFAULT gen_random_uuid());
@@ -137,12 +153,16 @@ def install(db):
         INSERT INTO luma_ai.face_pending SELECT frame FROM luma_ai.jobs
             WHERE profile='{FACE_PROFILE}' AND faces IS NOT NULL;
 
+    """)
+
+
+def install_trigger(db):
+    db.execute(f"""
         -- Every erasure path, including purge, hold, scan and an old server
         -- clearing a result, must remove the index in the same transaction.
-        CREATE FUNCTION luma_ai.face_change() RETURNS trigger LANGUAGE plpgsql AS $$
+        CREATE OR REPLACE FUNCTION luma_ai.face_change() RETURNS trigger LANGUAGE plpgsql AS $$
         DECLARE
             affected uuid[];
-            rebuilding boolean := false;
         BEGIN
             IF TG_OP <> 'DELETE' AND NEW.profile = '{FACE_PROFILE}' AND NEW.faces IS NOT NULL THEN
                 INSERT INTO luma_ai.face_pending VALUES(NEW.frame) ON CONFLICT DO NOTHING;
@@ -151,8 +171,6 @@ def install(db):
             IF TG_OP <> 'DELETE' THEN
                 IF NEW.frame=OLD.frame AND NEW.profile=OLD.profile AND NEW.faces IS NOT NULL
                    AND OLD.faces IS NULL THEN RETURN NULL; END IF;
-                rebuilding := OLD.faces IS NOT NULL AND NEW.faces IS NULL AND NOT NEW.held
-                              AND NEW.profile=OLD.profile AND NEW.frame=OLD.frame;
             END IF;
             IF TG_OP = 'DELETE' OR NEW.profile <> OLD.profile OR NEW.frame <> OLD.frame OR NEW.faces IS NULL THEN
                 DELETE FROM luma_ai.face_pending WHERE frame=OLD.frame;
@@ -162,19 +180,16 @@ def install(db):
             UPDATE luma_ai.face_state SET generation=gen_random_uuid();
             UPDATE luma_ai.face_clusters c SET sample=NULL
                 FROM luma_ai.face_members m WHERE m.frame=OLD.frame AND c.id=m.cluster AND c.seed=m.id;
-            -- For an explicit rebuild only, save the user's exact associations
-            -- without boxes or vectors. Never remap by a new detector ordinal.
-            IF rebuilding THEN
-                UPDATE luma_ai.face_members m SET box=NULL,slot=NULL FROM luma_ai.face_clusters c
-                    WHERE m.frame=OLD.frame AND c.id=m.cluster AND c.managed AND m.tag IS NOT NULL;
-            END IF;
-            DELETE FROM luma_ai.face_members
-                WHERE frame=OLD.frame AND (NOT rebuilding OR slot IS NOT NULL);
+            -- Retain only an opaque tag for managed decisions. A hidden
+            -- assignment cannot supply a descriptor, preview or search hit.
+            UPDATE luma_ai.face_members m SET box=NULL,slot=NULL FROM luma_ai.face_clusters c
+                WHERE m.frame=OLD.frame AND c.id=m.cluster AND c.managed AND m.tag IS NOT NULL;
+            DELETE FROM luma_ai.face_members WHERE frame=OLD.frame AND slot IS NOT NULL;
             DELETE FROM luma_ai.face_clusters c WHERE c.id=ANY(affected)
                 AND NOT EXISTS(SELECT FROM luma_ai.face_members m WHERE m.cluster=c.id);
             RETURN NULL;
         END $$;
-        CREATE TRIGGER face_change AFTER INSERT OR DELETE OR UPDATE OF faces,profile,frame
+        CREATE OR REPLACE TRIGGER face_change AFTER INSERT OR DELETE OR UPDATE OF faces,profile,frame
             ON luma_ai.jobs FOR EACH ROW EXECUTE FUNCTION luma_ai.face_change()
     """)
 
@@ -232,7 +247,7 @@ def index(db, frame, result):
     db.execute("DELETE FROM luma_ai.face_pending WHERE frame=%s", (frame,))
     detections = result["detections"]
     prior = {tag: (identifier, group) for tag, identifier, group in db.execute("""
-        SELECT tag,id,cluster FROM luma_ai.face_members WHERE frame=%s AND slot IS NULL
+        SELECT tag,id,cluster FROM luma_ai.face_members WHERE frame=%s AND slot IS NULL AND tag IS NOT NULL
     """, (frame,))}
     pending = []
     for slot, tag in enumerate(keys(result["digest"], detections)):
@@ -242,12 +257,8 @@ def index(db, frame, result):
                        (slot, list(map(float, detections[slot]["box"])), identifier))
         else:
             pending.append((slot, tag))
-    if prior:
-        db.execute("DELETE FROM luma_ai.face_members WHERE frame=%s AND slot IS NULL", (frame,))
-        db.execute("""
-            DELETE FROM luma_ai.face_clusters c WHERE c.id=ANY(%s::uuid[])
-            AND NOT EXISTS(SELECT FROM luma_ai.face_members m WHERE m.cluster=c.id)
-        """, ([group for _, group in prior.values()],))
+    # Unmatched prior records stay hidden and await review. They also
+    # prevent a similar but non-unique detection from claiming the group.
     if not detections:
         return
     reseed(db)
@@ -368,7 +379,7 @@ def page(db, data, horizon, native):
             SELECT c.id,c.name,count(*) AS size,min(r.seq) AS first_seen,
                    coalesce(min(r.seq) FILTER(WHERE r.id=c.cover),min(r.seq)) AS chosen
             FROM luma_ai.face_clusters c JOIN records r ON r.cluster=c.id
-            WHERE strpos(lower(c.name),lower(%s))>0 GROUP BY c.id
+            WHERE strpos(lower(concat_ws(' ',c.name,array_to_string(c.aliases,' '))),lower(%s))>0 GROUP BY c.id
         ), slice AS (
             SELECT * FROM counts ORDER BY size DESC,first_seen LIMIT %s OFFSET %s
         )
@@ -401,6 +412,7 @@ def review_rows(db):
         LEFT JOIN (SELECT DISTINCT ON (frame) frame,location,revision
                    FROM ({allowed}) copies ORDER BY frame,revision) a ON a.frame=m.frame
         LEFT JOIN luma_ai.face_pending p ON p.frame=m.frame
+        WHERE EXISTS(SELECT FROM luma_ai.face_members live WHERE live.cluster=m.cluster AND live.slot IS NOT NULL)
     """, params
 
 
@@ -422,7 +434,7 @@ def similar(db, data, horizon, native):
                    coalesce(min(r.seq) FILTER (WHERE r.id=c.cover AND r.seq<=%s),min(r.seq)) AS chosen,
                    coalesce(min(r.seq) FILTER (WHERE r.id=c.seed AND r.seq<=%s),min(r.seq)) AS exemplar
             FROM luma_ai.face_clusters c JOIN records r ON r.cluster=c.id
-            WHERE c.id=%s OR strpos(lower(c.name),lower(%s))>0
+            WHERE c.id=%s OR strpos(lower(concat_ws(' ',c.name,array_to_string(c.aliases,' '))),lower(%s))>0
             GROUP BY c.id HAVING bool_and(r.ready) AND min(r.seq)<=%s
         ), conflicts AS (
             SELECT b.cluster FROM luma_ai.face_members a
@@ -716,7 +728,10 @@ def edit(db, data, horizon):
         db.execute("UPDATE luma_ai.face_clusters SET managed=true WHERE id=%s", (target,))
         return target
     if action == "rename":
-        db.execute("UPDATE luma_ai.face_clusters SET name=%s,managed=true WHERE id=%s",
+        db.execute("""UPDATE luma_ai.face_clusters SET
+                   aliases=CASE WHEN name<>'' AND NOT name=ANY(aliases) THEN array_append(aliases,name)
+                                ELSE aliases END,
+                   name=%s,managed=true WHERE id=%s""",
                    (data["name"].strip(), target))
         return target
 
@@ -778,3 +793,278 @@ def verify_gallery(db, revisions):
     if len(rows) != len(revisions):
         raise Refused("stale")
     verify(db, rows)
+
+
+def sync(db, device, payload):
+    """Paired Macs only. Return complete frames, never split a co-occurrence across pages."""
+    if payload.get("profile") != FACE_PROFILE:
+        return dict(state="incompatible")
+    if (not payload.keys() <= {"profile", "token", "inventory", "version", "after"}
+            or not all(isinstance(payload.get(k, ""), str) and len(payload.get(k, "")) <= 256
+                       for k in ("version", "after"))
+            or not valid(dict(action="list", token=payload.get("token"), inventory=payload.get("inventory")),
+                         native=True)):
+        return dict(state="invalid")
+    if error := dispatch_jobs.mac_authorization(db, device, payload):
+        return error
+    try:
+        after = payload.get("after")
+        version, horizon = snapshot(db, payload.get("version") if after else None)
+        rows = []
+        if after or payload.get("version") != version:
+            allowed, params = copies(db)
+            page = db.execute(f"""
+                SELECT DISTINCT ON (a.frame) a.frame,a.location,a.revision,j.faces
+                FROM ({allowed}) a JOIN luma_ai.jobs j ON j.frame=a.frame AND j.profile=%s
+                WHERE a.frame>%s AND NOT EXISTS(SELECT FROM luma_ai.face_pending p WHERE p.frame=a.frame)
+                ORDER BY a.frame,a.revision LIMIT 65
+            """, (*params, FACE_PROFILE, after or "")).fetchall()
+            size = 0
+            for frame, location, revision, raw in page:
+                size += len(raw)
+                if len(rows) == 64 or (rows and size > 2_000_000):
+                    break
+                verify(db, [(location, revision, frame)])
+                members = [dict(id=str(member_id), group=str(group), name=name, cover=cover, box=box,
+                                aliases=aliases, previousCover=previous, managed=managed, corrections=records or [])
+                           for member_id, group, name, cover, box, managed, aliases, previous, records in db.execute("""
+                    SELECT m.id,c.id,c.name,coalesce(m.id=c.cover,false),m.box,c.managed,c.aliases,m.id=ANY(c.previous_covers),
+                           (SELECT jsonb_agg(jsonb_build_object('id',e.id,'action',e.action) ORDER BY e.seq)
+                            FROM luma_ai.face_corrections e WHERE e.member=m.id)
+                    FROM luma_ai.face_members m JOIN luma_ai.face_clusters c ON m.cluster=c.id
+                    WHERE m.frame=%s AND m.slot IS NOT NULL AND m.seq<=%s
+                """, (frame, horizon))]
+                review, = db.execute("SELECT count(*) FROM luma_ai.face_members WHERE frame=%s AND slot IS NULL AND tag IS NOT NULL",
+                                     (frame,)).fetchone()
+                rows.append(dict(frame=frame, revision=str(revision), faces=validate_faces(json.loads(raw)),
+                                 members=members, review=review))
+            complete = len(rows) == len(page)
+        else:
+            complete = True
+        return dict(state="ok", profile=FACE_PROFILE, token=payload["token"], version=version,
+                    rows=rows, complete=complete)
+    except Refused as error:
+        return dict(state=error.state)
+
+
+def publication(payload):
+    if payload.keys() != {"token", "inventory", "profile", "row"} or not valid(
+            dict(action="list", token=payload["token"], inventory=payload["inventory"]), native=True):
+        raise ValueError
+    row = payload["row"]
+    if (not isinstance(row, dict) or row.keys() - {"corrections"} != {"frame", "faces", "revision", "choices"}
+            or not isinstance(row["frame"], str) or len(row["frame"]) not in (44, 89)
+            or not isinstance(row["revision"], str) or not re.fullmatch("[1-9][0-9]{0,18}", row["revision"])
+            or int(row["revision"]) >= 2**63):
+        raise ValueError
+    detections = validate_faces(row["faces"])["detections"]
+    corrections = row.get("corrections", [])
+    if not isinstance(corrections, list) or len(corrections) > 1024:
+        raise ValueError
+    for record in corrections:
+        if (not isinstance(record, dict) or record.keys() != {"id", "action", "box"}
+                or not isinstance(record["id"], str) or not HANDLE.fullmatch(record["id"])
+                or sum(face["box"] == record["box"] for face in detections) != 1
+                or not isinstance(record["action"], dict) or len(record["action"]) != 1):
+            raise ValueError
+        kind, value = next(iter(record["action"].items()))
+        if kind in ("split", "merge", "ignore") and value == {}:
+            continue
+        if not isinstance(value, dict) or value.keys() != {"_0"} or not isinstance(value["_0"], str):
+            raise ValueError
+        if kind == "rename" and 0 < len(value["_0"]) <= 80 and value["_0"].isprintable():
+            continue
+        if kind == "reject" and HANDLE.fullmatch(value["_0"].lower()):
+            continue
+        raise ValueError
+    choices = row["choices"]
+    if not isinstance(choices, list) or len(choices) > len(detections):
+        raise ValueError
+    seen = set()
+    for choice in choices:
+        if (not isinstance(choice, dict) or choice.keys() != {"box", "local", "name", "cover"}
+                or not isinstance(choice["local"], str) or not re.fullmatch("[0-9a-f]{32}", choice["local"])
+                or choice["local"] in seen or type(choice["cover"]) is not bool
+                or not isinstance(choice["name"], str) or len(choice["name"]) > 48
+                or not choice["name"].isprintable()
+                or sum(face["box"] == choice["box"] for face in detections) != 1):
+            raise ValueError
+        seen.add(choice["local"])
+    return row
+
+
+def overlaps(left, right):
+    def area(box):
+        return (box[2]-box[0]) * (box[3]-box[1])
+    common = max(0, min(left[2], right[2])-max(left[0], right[0])) * max(
+        0, min(left[3], right[3])-max(left[1], right[1]))
+    return common >= .75 * max(area(left), area(right))
+
+
+def import_choices(db, device, row, existing, new):
+    """Only a mutually unique box on the same rendering establishes a cross-device link."""
+    if not jobs.same_pixels(existing, row["faces"]):
+        return len(row["choices"]) or 1
+    members = db.execute("""
+        SELECT m.id,m.cluster,m.box,c.managed,c.name,c.cover,c.aliases,c.previous_covers
+        FROM luma_ai.face_members m JOIN luma_ai.face_clusters c ON c.id=m.cluster
+        WHERE m.frame=%s AND m.slot IS NOT NULL
+    """, (row["frame"],)).fetchall()
+    review = 0
+    changed = False
+    def match(box):
+        candidates = [m for m in members if overlaps(box, m[2])]
+        if len(candidates) == 1 and sum(overlaps(d["box"], candidates[0][2])
+                                         for d in row["faces"]["detections"]) == 1:
+            return candidates[0]
+
+    for record in row.get("corrections", []):
+        located = match(record["box"])
+        if not located:
+            review += 1
+            continue
+        if db.execute("""
+            INSERT INTO luma_ai.face_corrections(member,id,action) VALUES(%s,%s,%s::jsonb)
+            ON CONFLICT DO NOTHING
+        """, (located[0], record["id"], json.dumps(record["action"]))).rowcount:
+            db.execute("UPDATE luma_ai.face_clusters SET managed=true WHERE id=%s", (located[1],))
+            changed = True
+    for choice in row["choices"]:
+        located = match(choice["box"])
+        if not located:
+            review += 1
+            continue
+        member, group, _, managed, name, cover, aliases, old_covers = located
+        link = db.execute("SELECT cluster FROM luma_ai.face_links WHERE device=%s AND local_id=%s",
+                          (device, choice["local"])).fetchone()
+        if link and group != link[0]:
+            if managed or db.execute("SELECT 1 FROM luma_ai.face_members WHERE cluster=%s AND frame=%s",
+                                     (link[0], row["frame"])).fetchone():
+                review += 1
+                continue
+            prior = db.execute("""
+                SELECT managed,name,cover,aliases,previous_covers FROM luma_ai.face_clusters WHERE id=%s
+            """, link).fetchone()
+            if not prior:
+                review += 1
+                continue
+            managed, name, cover, aliases, old_covers = prior
+            target = link[0]
+        elif not link and ((new and (managed or db.execute(
+                "SELECT 1 FROM luma_ai.face_members WHERE cluster=%s AND id<>%s", (group, member)).fetchone()))
+                or db.execute("SELECT 1 FROM luma_ai.face_links WHERE device=%s AND cluster=%s",
+                              (device, group)).fetchone()):
+            # Two separately curated local groups must never collapse on similarity.
+            if managed and not new:
+                review += 1
+                continue
+            target, = db.execute("""
+                INSERT INTO luma_ai.face_clusters(cover) VALUES(%s) RETURNING id
+            """, (member,)).fetchone()
+            managed, name, cover, aliases, old_covers = False, "", member, [], []
+        else:
+            target = group
+        if target != group:
+            db.execute("UPDATE luma_ai.face_members SET cluster=%s WHERE id=%s", (target, member))
+            db.execute("UPDATE luma_ai.face_clusters SET sample=NULL WHERE id=%s AND seed=%s", (group, member))
+            db.execute("""DELETE FROM luma_ai.face_clusters WHERE id=%s AND NOT EXISTS (
+                          SELECT FROM luma_ai.face_members WHERE cluster=%s)""", (group, group))
+            changed = True
+        if not link:
+            db.execute("INSERT INTO luma_ai.face_links VALUES(%s,%s,%s)", (device, choice["local"], target))
+        label = choice["name"]
+        if label and label != name and label not in aliases:
+            if name:
+                aliases.append(label)
+            else:
+                name = label
+            changed = True
+        if choice["cover"] and cover != member and member not in old_covers:
+            if managed and cover:
+                old_covers.append(member)
+            else:
+                cover = member
+            changed = True
+        if changed or not managed:
+            db.execute("""UPDATE luma_ai.face_clusters SET managed=true,name=%s,cover=%s,
+                          aliases=%s,previous_covers=%s WHERE id=%s""",
+                       (name, cover, aliases, old_covers, target))
+            changed = True
+    if changed:
+        reseed(db)
+        db.execute("UPDATE luma_ai.face_state SET generation=gen_random_uuid()")
+    return review
+
+
+def publish(db, device, payload):
+    if payload.get("profile") != FACE_PROFILE:
+        return dict(state="incompatible")
+    try:
+        row = publication(payload)
+    except (TypeError, ValueError):
+        return dict(state="invalid")
+    epoch, _ = protection.head(db, writing=True)
+    if error := dispatch_jobs.mac_authorization(db, device, payload):
+        return error
+    try:
+        snapshot(db, write=True)
+        inputs = db.execute("""
+            SELECT location,revision,photo,files FROM public.nas_groups WHERE state='ready' AND revision=%s
+        """, (int(row["revision"]),)).fetchall()
+        allowed = jobs.eligible_inputs(db, inputs, jobs.exclusions(db))
+        if len(allowed) != 1 or allowed[0][3] != row["frame"]:
+            raise Refused("stale")
+        path, _, revision, frame = allowed[0]
+        verify(db, [(path, revision, frame)])
+        prior = db.execute("""
+            SELECT faces,held OR coalesce(expires>clock_timestamp(),false) FROM luma_ai.jobs
+            WHERE profile=%s AND frame=%s FOR UPDATE
+        """, (FACE_PROFILE, frame)).fetchone()
+        if prior and prior[1]:
+            raise Refused("held")
+        jobs.register_inputs(db, allowed, FACE_PROFILE)
+        new = not prior or prior[0] is None
+        if new:
+            db.execute("""
+                INSERT INTO luma_ai.jobs AS j(profile,frame,device,location,revision,epoch,faces)
+                VALUES(%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT(profile,frame) DO UPDATE SET device=excluded.device, location=excluded.location,
+                    revision=excluded.revision,epoch=excluded.epoch,faces=excluded.faces,lease=NULL,expires=NULL,
+                    attempts=0,reason=NULL,started=NULL,seconds=NULL,transferred=0,input_bytes=0
+            """, (FACE_PROFILE, frame, device, path, revision, epoch, json.dumps(row["faces"]).encode()))
+            index(db, frame, row["faces"])
+        existing = row["faces"] if new else validate_faces(json.loads(prior[0]))
+        review = import_choices(db, device, row, existing, new)
+        return dict(state="ok", review=review)
+    except Refused as error:
+        return dict(state=error.state)
+
+
+def apply(db, device, payload):
+    """Replay a durable Mac edit against live permissions with an atomic receipt."""
+    change = payload.get("change")
+    identifier = payload.get("id")
+    if (payload.keys() != {"token", "inventory", "id", "change"}
+            or not isinstance(identifier, str) or not HANDLE.fullmatch(identifier)
+            or not isinstance(change, dict) or change.get("action") not in ("rename", "cover", "split", "merge")
+            or "version" in change or "token" in change or "inventory" in change
+            or not valid(dict(change, token=payload["token"], inventory=payload["inventory"], version="pending"),
+                         native=True)):
+        return dict(state="invalid")
+    if error := dispatch_jobs.mac_authorization(db, device, payload):
+        return error
+    try:
+        version, horizon = snapshot(db, write=True)
+        text = json.dumps(change, sort_keys=True)
+        previous = db.execute("SELECT payload,target FROM luma_ai.face_edits WHERE device=%s AND id=%s",
+                              (device, identifier)).fetchone()
+        if previous:
+            if previous[0] != text:
+                return dict(state="invalid")
+            return dict(state="ok", group=str(previous[1]))
+        group = edit(db, change, horizon)
+        db.execute("INSERT INTO luma_ai.face_edits VALUES(%s,%s,%s,%s)", (device, identifier, text, group))
+        db.execute("UPDATE luma_ai.face_state SET generation=gen_random_uuid()")
+        return dict(state="ok", group=str(group))
+    except Refused as error:
+        return dict(state=error.state)

@@ -198,6 +198,10 @@ def reconcile(db, previous, blocked, clearing):
     rated_jobs.reconcile(db, blocked, clearing)
     if clearing:
         db.execute("DELETE FROM luma_ai.jobs")
+        # Full administrative erasure invalidates even opaque detector keys.
+        # Keep the decisions for review, without silently restoring old bindings.
+        if db.execute("SELECT to_regclass('luma_ai.face_links')").fetchone()[0]:
+            db.execute("UPDATE luma_ai.face_members SET tag=NULL WHERE slot IS NULL")
         surface_store.discard_stale(db, clear=True)
         for _, inputs in stores(db):
             db.execute(f"DELETE FROM {inputs}")
@@ -206,6 +210,26 @@ def reconcile(db, previous, blocked, clearing):
             if db.execute("SELECT to_regclass(%s)", (table,)).fetchone()[0]:
                 db.execute(f"DELETE FROM {table}")
         return
+    if db.execute("SELECT to_regclass('luma_ai.face_links')").fetchone()[0]:
+        # Unlike other derived results, a face descriptor must not survive
+        # soft deletion of the last permitted copy. Include identical ready
+        # copies that were never individually scheduled for detection.
+        removed = {frame for frame, in db.execute("""
+            DELETE FROM luma_ai.face_inputs i
+            WHERE (%s::text IS NOT NULL AND %s=ANY(i.parents))
+               OR EXISTS (SELECT FROM public.ai_deletions d WHERE d.location=i.location
+                  AND d.frame=i.frame AND d.revision=i.revision AND d.action<>'restore')
+            RETURNING i.frame
+        """, (blocked, folded(blocked) if blocked else None))}
+        if removed:
+            siblings = db.execute("""
+                SELECT location,revision,photo,files FROM public.nas_groups
+                WHERE state='ready' AND photo=ANY(%s::text[])
+            """, ([frame.split(".")[0] for frame in removed],)).fetchall()
+            matches = [item for item in eligible_inputs(db, siblings, exclusions(db)) if item[3] in removed]
+            if matches:
+                register_inputs(db, matches, FACE_PROFILE)
+            prune(db, FACE_PROFILE)
     if blocked:
         for profile, inputs in stores(db):
             db.execute(f"DELETE FROM {inputs} WHERE %s=ANY(parents)", (folded(blocked),))
