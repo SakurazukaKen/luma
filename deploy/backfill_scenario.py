@@ -94,6 +94,144 @@ def copy(number, complete=False):
 # Interrupt the second group in the same folder, after its image but before
 # the sidecar has passed readback. Earlier groups must already be eligible.
 os.environ["LUMA_GEMMA_AUTO_ENQUEUE"] = "experimental"
+if os.getenv("MODE") == "nodes":
+    apple, win = [call(who, "status")["id"] for who in ("apple", "win")]
+    with database() as db:
+        jobs.install(db, jobs.FACE_PROFILE)
+    auth, _ = inventory()
+    assert call("win", "jobs.demand", capabilities=[
+        dict(profile=p, backend="cuda", extensions=["png"]) for p in (GEMMA, jobs.FACE_PROFILE)
+    ])["state"] == "waiting"
+
+    def routing():
+        return call("owner", "jobs.overview")["routing"]
+
+    def nodes():
+        return {row["id"]: row for row in routing()["nodes"]}
+
+    report = nodes()
+    assert set(report) == {apple, win}
+    assert all(row["online"] and row["seen"] and not row["paused"] for row in report.values())
+    assert report[apple]["models"] == ["gemma"] and set(report[win]["models"]) == {"gemma", "face"}
+    assert routing()["preferred"] == {} and set(routing()["modules"]) == {"face", "gemma"}
+    frame = copy(0, True)
+    assert ingest.scan(root, automatic=True)
+    auth, _ = inventory()
+    lease = claim("apple")
+    assert lease["frame"] == frame
+    active, = call("owner", "jobs.overview")["tasks"]
+    assert active["device"] == apple and active["frame"] == frame and active["state"] == "active"
+
+    def finish(who, lease):
+        task = dict(profile=GEMMA, lease=lease["lease"])
+        assert call(who, "jobs.input", **task, offset=0)["digest"] == lease["frame"]
+        assert call(who, "jobs.submit", **task, vector=base64.b64encode(FIRST).decode())["state"] == "accepted"
+
+    finish("apple", lease)
+    report = nodes()
+    assert report[apple]["recent"] == 1 and report[apple]["seconds"] > 0 and report[win]["recent"] == 0
+    print("PASS separate worker inventory, current frame, model support and recent throughput")
+
+    def change(action, node, queue="gemma", expected="ok"):
+        response = call("owner", "jobs.control", policy=call("owner", "jobs.overview")["policy"],
+                        queue=queue, action=action, node=node)
+        assert response["state"] == expected, response
+
+    change("prefer", apple, "face", "invalid")
+    change("prefer", call("owner", "status")["id"], expected="invalid")
+    change("prefer", win, "face")
+    change("prefer", apple)
+    assert routing()["preferred"] == {"gemma": apple, "face": win}
+    frames = {copy(n, True) for n in (1, 2)}
+    assert ingest.scan(root, automatic=True)
+    auth, _ = inventory()
+    assert claim()["state"] == "waiting"
+    a = claim("apple")
+    b = claim()
+    assert {a["frame"], b["frame"]} == frames and claim()["state"] == "waiting"
+    finish("apple", a)
+    finish("win", b)
+    change("prefer", win)
+    assert routing()["preferred"]["gemma"] == win
+    print("PASS preferred node gets first lease, busy node yields another photo to compatible peer")
+
+    change("pause", win, "node")
+    with database() as db:
+        jobs.scheduler.upgrade(db)
+    assert nodes()[win]["paused"] and not nodes()[apple]["paused"]
+    assert claim()["state"] == "paused"
+    auth, groups = inventory()
+    scope = dict(token=auth["token"], inventory=auth["inventory"], module="gemma",
+                 revisions=[str(next(iter(groups.values()))["revision"])])
+    status = call("owner", "jobs.status", **scope)
+    assert next(n for n in status["dispatchNodes"] if n["id"] == win)["pressure"] == "manual"
+    assert call("owner", "jobs.enqueue", **scope, target=win, profile=GEMMA,
+                policy=status["policy"])["state"] == "unavailable"
+    assert call("win", "jobs.check", profile=GEMMA)["state"] == "paused"
+    assert call("apple", "jobs.check", profile=GEMMA)["state"] == "ready"
+    assert call("win", "jobs.demand", capabilities=[
+        dict(profile=p, backend="cuda", extensions=["png"]) for p in (GEMMA, jobs.FACE_PROFILE)
+    ])["state"] == "paused"
+    def add(number):
+        frame = copy(number, True)
+        assert ingest.scan(root, automatic=True)
+        inventory()
+        return frame
+
+    frame = add(3)
+    lease = claim("apple")
+    assert lease["frame"] == frame
+    finish("apple", lease)
+    change("resume", win, "node")
+    assert not nodes()[win]["paused"]
+    frame = add(4)
+    assert claim("apple")["state"] == "waiting"
+    lease = claim()
+    assert lease["frame"] == frame
+    change("pause", win, "node")
+    task = dict(profile=GEMMA, lease=lease["lease"])
+    assert call("win", "jobs.input", **task, offset=0)["digest"] == frame
+    assert call("win", "jobs.submit", **task, batch=True,
+                vector=base64.b64encode(FIRST).decode()) == dict(state="accepted", paused=True)
+    change("resume", win, "node")
+    print("PASS node hold survives restart, requests batch stop, leaves peer handling new work")
+
+    # Stop heartbeats and advance only the worker expiry threshold.
+    frame = add(5)
+    with patch.object(jobs.scheduler, "WORKER_TTL", 0):
+        old = nodes()[win]
+        assert not old["online"] and old["seen"] and routing()["preferred"]["gemma"] == win
+        lease = claim("apple")
+        assert lease["frame"] == frame
+    assert claim()["state"] == "waiting" and nodes()[win]["online"]
+    finish("apple", lease)
+    frame = add(6)
+    assert claim("apple")["state"] == "waiting"
+    assert claim(formats=("jpg",))["state"] == "waiting"
+    lease = claim("apple")
+    assert lease["frame"] == frame
+    finish("apple", lease)
+    change("prefer", None)
+    assert routing()["preferred"] == {"face": win}
+    assert len(call("owner", "semantic.sync", **inventory()[0], manifest=True)["rows"]) == 7
+    print("PASS offline takeover, reconnect, incompatible file format and return to automatic")
+    assert claim()["state"] == "waiting"
+    change("prefer", win)
+    pending = copy(7, False)
+    blocked = copy(9, True)
+    marker = root / (".luma-transfer-" + hashlib.sha256(b"0009").hexdigest()[:32])
+    marker.write_text(json.dumps(dict(json.loads(marker.read_text()), aiExcluded=True)))
+    assert ingest.scan(root, automatic=True)
+    inventory()
+    assert claim()["state"] == "waiting"
+    call("owner", "jobs.selection", active=True)
+    frame = add(8)
+    assert claim()["state"] == "waiting"
+    states = {t["frame"]: t["state"] for t in call("owner", "jobs.overview")["tasks"]}
+    assert states[frame] == "selection" and pending not in states and blocked not in states
+    print("PASS AI exclusion, pending original and browsing block the preferred node")
+    sys.exit()
+
 if os.getenv("MODE") == "tasks":
     def control(action, queue="gemma", **fields):
         status = call("owner", "jobs.overview")

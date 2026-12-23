@@ -45,6 +45,11 @@ final class DispatchDevice: MacRatingDevice {
             return ["online": true, "reset": true, "count": 3, "groups": [group, extra, blocked], "invalidate": [],
                     "complete": true, "cursor": "catalog", "excluded": [], "aiExcluded": ["private"]]
         case "jobs.control":
+            if fields["node"] != nil {
+                guard fields["policy"] as? String == "9", fields.count == 4,
+                      fields["node"] as? String == worker else { throw fault("错误的节点控制范围") }
+                return ["state": "ok", "changed": 1]
+            }
             guard fields["policy"] as? String == "9", fields["action"] as? String == "retry",
                   fields["queue"] as? String == "face",
                   fields["frames"] as? [String] == [Data(repeating: 7, count: 32).base64EncodedString()],
@@ -53,7 +58,10 @@ final class DispatchDevice: MacRatingDevice {
         case "jobs.overview":
             if let queuePage { return queuePage }
             let photo = Data(repeating: 7, count: 32).base64EncodedString()
-            return ["state": "ok", "policy": "9", "selectionWait": 0, "tasks": [
+            let node: [String: Any] = ["id": worker, "name": "Studio", "models": ["gemma"],
+                "online": true, "seen": 1777000100, "pressures": [], "paused": false, "recent": 6, "seconds": 2.5]
+            return ["state": "ok", "policy": "9", "selectionWait": 0,
+                    "routing": ["modules": ["gemma", "pose", "face"], "preferred": [:], "nodes": [node]], "tasks": [
                 ["queue": "pose", "frame": photo, "state": "completed"],
                 ["queue": "face", "frame": photo, "state": "failed", "reason": "decode"],
                 ["queue": "gemma", "frame": photo, "state": "active", "device": worker, "node": "Studio"]
@@ -317,6 +325,24 @@ func checkBrowsing(_ directory: URL) throws {
           summary.queues[.gemma]?.count == 1, summary.queues[.face]?.count == 1,
           summary.queues[.pose]?.count == 1, summary.queues[.semanticSync] == nil,
           summary.queues[.cluster] == nil else { throw fault("总览应按身份去重，模块工作和失败独立统计") }
+    page.showNodes()
+    guard page.showingNodes, let node = page.shared?.routing?.nodes.first, node.id == device.worker,
+          node.online, node.recent == 6, node.seconds == 2.5, node.models == [.gemma],
+          page.current(on: node).first?.frame == summary.queues[.gemma]?.first?.frame else {
+        throw fault("计算节点未展示对应照片、近期速度与可用模型")
+    }
+    page.prefer(node.id, for: .gemma)
+    try waitUntil { !page.sending }
+    page.setPaused(true, node: node)
+    try waitUntil { !page.sending }
+    let sent = device.requests.filter { $0.0 == "jobs.control" }.map { $0.1 }
+    guard sent.compactMap({ $0["queue"] as? String }) == ["gemma", "node"],
+          sent.compactMap({ $0["action"] as? String }) == ["prefer", "pause"],
+          sent.allSatisfy({ $0["node"] as? String == device.worker }) else {
+        throw fault("未单独设置优先节点和暂停该节点")
+    }
+    page.showOverview()
+    guard !page.showingNodes else { throw fault("未返回总览") }
     page.showPhotos(.gemma)
     guard let matrix = page.matrix, matrix.focus == .gemma, matrix.rows.count == 1,
           let row = matrix.rows.first, row.items[.pose]?.first?.state == .completed,
@@ -336,7 +362,7 @@ func checkBrowsing(_ directory: URL) throws {
     ]]
     page.perform(.retry, queue: .face, item: face)
     try waitUntil { page.inspected?.state == .node }
-    guard device.requests.contains(where: { $0.0 == "jobs.control" }) else { throw fault("单项重试未发送") }
+    guard device.requests.contains(where: { $0.0 == "jobs.control" && $0.1["action"] as? String == "retry" }) else { throw fault("单项重试未发送") }
     guard page.matrix?.rows.count == 1, let gemma = page.matrix?.rows.first?.items[.gemma]?.first,
           let until = gemma.selectionUntil, (85...90).contains(until.timeIntervalSinceNow) else {
         throw fault("刷新应保留已展开照片、过滤其他照片并更新选片倒计时")

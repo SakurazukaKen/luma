@@ -82,7 +82,7 @@ def eligible(db, data, session, device=None, *, leased=False):
         # A later v4 report can pause this device even if the worker
         # never sends its interruption packet. Inference can outlast the
         # normal idle heartbeat, so elapsed heartbeat time alone is fine.
-        node, = scheduler.nodes(db, jobs.POSE_V4, device)
+        node, = scheduler.nodes(db, jobs.POSE_V4, device, include_holds=False)
         if node["backend"] not in ("cuda", "mac") or node["pressure"] in scheduler.STOP:
             raise web.HTTPServiceUnavailable()
     if scheduler.read(db, jobs.POSE_PROFILE, dispatch=True, leased=leased)["paused"]:

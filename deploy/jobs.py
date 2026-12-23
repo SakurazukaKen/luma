@@ -550,7 +550,7 @@ def check(db, device, payload):
         return dict(state="incompatible")
     if not enabled(db, profile) or not scheduler.available(db):
         return dict(state="disabled")
-    return dict(state="paused" if scheduler.read(db, policy_profile(profile))["paused"] else "ready")
+    return dict(state="paused" if scheduler.read(db, policy_profile(profile), worker=device)["paused"] else "ready")
 
 
 def skipped_revisions(payload):
@@ -999,10 +999,12 @@ def submit(db, device, payload):
         if db.execute("""
             SELECT 1 FROM luma_ai.schedules s CROSS JOIN luma_ai.rated_queue q
             WHERE s.profile=%s AND (s.mode='paused' OR q.paused OR EXISTS (
+                SELECT 1 FROM luma_ai.task_pauses WHERE queue='node' AND frame=%s
+            ) OR EXISTS (
                 SELECT 1 FROM luma_ai.task_pauses p WHERE p.queue IN ('all',%s) AND
                 (p.frame='' OR EXISTS (SELECT 1 FROM luma_ai.jobs j WHERE j.device=%s
                     AND j.profile=%s AND j.frame=p.frame AND j.expires>clock_timestamp()))))
-        """, (policy_profile(profile), scheduler.task_queue(profile), device, profile)).fetchone() or (scheduler.selection_wait(db) and db.execute(f"""
+        """, (policy_profile(profile), device, scheduler.task_queue(profile), device, profile)).fetchone() or (scheduler.selection_wait(db) and db.execute(f"""
             SELECT 1 FROM luma_ai.jobs j WHERE j.lease=%s AND NOT {manual_request(profile)}
         """, (payload["lease"],)).fetchone()):
             reply["paused"] = True

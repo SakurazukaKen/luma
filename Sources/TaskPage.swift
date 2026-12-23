@@ -8,6 +8,18 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
     @Published private(set) var overview = TaskOverview([])
     @Published private(set) var connection = ""
     @Published private(set) var matrix: TaskMatrix?
+    @Published private(set) var showingNodes = false
+
+    func showNodes() {
+        showOverview()
+        showingNodes = true
+        refresh()
+    }
+
+    func current(on node: ComputeRouting.Node) -> [GalleryTask] {
+        remote.filter { $0.state == .active && $0.device == node.id }
+    }
+
     @Published private var expanded: String?
     var inspected: GalleryTask? {
         guard let expanded else { return nil }
@@ -22,12 +34,13 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
     func inspect(_ item: GalleryTask) { expanded = expanded == item.id ? nil : item.id }
 
     func showOverview() {
+        showingNodes = false
         expanded = nil
         matrix = nil
     }
 
     func handle(_ event: NSEvent) -> Bool {
-        guard event.keyCode == 53, matrix != nil else { return false }
+        guard event.keyCode == 53, matrix != nil || showingNodes else { return false }
         if expanded != nil { expanded = nil }
         else { showOverview() }
         return true
@@ -159,6 +172,7 @@ struct TaskPage: View {
             destination("传输记录与回收站", "clock") { page.browser?.transfers.show() }
             if page.browser?.singlePhoto == false {
                 destination("提前执行分析…", "forward.fill") { page.browser?.showEarlyAnalysis() }
+                destination("计算节点", "cpu") { page.showNodes() }
                 destination("NAS 分析与派单", "network") { page.browser?.showNASDispatch() }
             }
             Divider().padding(.vertical, 8)
@@ -256,11 +270,12 @@ struct TaskPage: View {
         } else {
             // Keep the overview mounted, including its exact scroll offset and filters.
             HStack(spacing: 0) { sidebar; Divider(); content }
-                .opacity(page.matrix == nil ? 1 : 0)
-                .allowsHitTesting(page.matrix == nil)
-                .accessibilityHidden(page.matrix != nil)
+                .opacity(page.matrix == nil && !page.showingNodes ? 1 : 0)
+                .allowsHitTesting(page.matrix == nil && !page.showingNodes)
+                .accessibilityHidden(page.matrix != nil || page.showingNodes)
                 .overlay {
-                    if let matrix = page.matrix { TaskMatrixView(page: page, matrix: matrix) }
+                    if page.showingNodes { ComputeNodes(page: page) }
+                    else if let matrix = page.matrix { TaskMatrixView(page: page, matrix: matrix) }
                 }
         }
     }

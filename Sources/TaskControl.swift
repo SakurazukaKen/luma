@@ -144,7 +144,24 @@ extension TaskWorkspace {
             guard let frame = item.frame, item.queue == queue else { return }
             fields["frames"] = [frame]
         }
-        let peer = browser.ratingPeer, request = fields
+        sendControl(fields, shared: shared, poll: action == .cancel || action == .clear)
+    }
+
+    func prefer(_ node: String?, for queue: TaskQueue) {
+        guard let shared, shared.routing?.modules.contains(queue) == true else { return }
+        sendControl(["action": "prefer", "queue": queue.rawValue, "node": node as Any? ?? NSNull(),
+                     "policy": shared.policy], shared: shared)
+    }
+
+    func setPaused(_ paused: Bool, node: ComputeRouting.Node) {
+        guard let shared else { return }
+        sendControl(["action": paused ? "pause" : "resume", "queue": "node", "node": node.id,
+                     "policy": shared.policy], shared: shared)
+    }
+
+    private func sendControl(_ request: [String: Any], shared: NASOverview.Snapshot, poll: Bool = false) {
+        guard let browser, !sending else { return }
+        let peer = browser.ratingPeer
         invalidateRead()
         sending = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -163,7 +180,7 @@ extension TaskWorkspace {
                 switch result {
                 case .success(let count):
                     self.feedback = "NAS 已确认 · 更新 \(count) 项"
-                    if action == .cancel || action == .clear { self.browser?.pollPairedLibrary() }
+                    if poll { self.browser?.pollPairedLibrary() }
                 case .failure(let error):
                     self.feedback = "NAS 未确认，请刷新后重试 · " + error.localizedDescription
                 }
