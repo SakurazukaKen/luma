@@ -104,7 +104,10 @@ struct ColorIndex {
 
 extension PhotoSearch {
     var strictColors: Bool {
-        candidates != true && usesPeople && (include + exclude).allSatisfy {
+        #if LUMA2
+        if any { return false }
+        #endif
+        return candidates != true && usesPeople && (include + exclude).allSatisfy {
             switch $0 {
             case .hair, .clothing, .iris, .background: return true
             default: return false

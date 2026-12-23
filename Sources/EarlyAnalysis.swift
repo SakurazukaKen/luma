@@ -98,7 +98,7 @@ extension Browser {
     func showEarlyAnalysis() {
         let selection = EarlySelection()
         let photo = current
-        let photos = checkedPhotos.isEmpty ? [] : list.filter { checkedPhotos.contains($0.cacheID) }
+        let photos = batchSelection
         selection.scope = !photos.isEmpty ? 1 : photo != nil ? 0 : 2
         let panel = NSAlert()
         panel.messageText = "提前执行分析"

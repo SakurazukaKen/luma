@@ -12,7 +12,7 @@ final class BatchSession: ObservableObject, WorkspaceTool {
 
     init(_ browser: Browser) {
         self.browser = browser
-        shots = browser.list
+        shots = browser.batchSelection
     }
 
     var selected: [BatchRow] { rows.filter { !$0.edits.isEmpty && !skipped.contains($0.shot.id) } }
@@ -24,8 +24,8 @@ final class BatchSession: ObservableObject, WorkspaceTool {
 
     private func scope() throws -> Browser {
         guard let browser, browser.workspace?.tool === self, browser.scanning == nil,
-              !browser.macLoading, !browser.searching, browser.list.count == shots.count,
-              zip(browser.list, shots).allSatisfy({ $0.id == $1.id && $0.cacheID == $1.cacheID })
+              !browser.macLoading, !browser.searching,
+              Set(browser.batchSelection.map(\.cacheID)) == Set(shots.map(\.cacheID))
         else { throw fault("筛选范围已变化，请重新打开批量修改") }
         return browser
     }
@@ -102,7 +102,11 @@ private struct BatchEditPanel: View {
             Button(action: session.preview) { Label("预览修改", systemImage: "list.bullet.rectangle") }
                 .keyboardShortcut(.defaultAction)
             Divider()
+            #if LUMA2
+            Text("仅修改已勾选的照片，每张照片只计算一次，冲突项会跳过。").foregroundStyle(.secondary)
+            #else
             Text("范围为当前筛选结果。每张照片只计算一次，冲突项会跳过。").foregroundStyle(.secondary)
+            #endif
             Text("取消勾选可跳过个别照片。修改条件后请重新预览。").foregroundStyle(.secondary)
             Spacer()
             if !session.warning.isEmpty { Text(session.warning).foregroundStyle(.orange) }
@@ -169,8 +173,27 @@ private struct BatchEditPanel: View {
 }
 
 extension Browser {
+    var batchSelection: [Shot] {
+        #if LUMA2
+        return checkedPhotos.isEmpty ? [] : list.filter { checkedPhotos.contains($0.cacheID) }
+        #else
+        return list
+        #endif
+    }
+
+    #if LUMA2
+    override func selectAll(_ sender: Any?) {
+        guard workspace == nil, !searching, !singlePhoto else { return }
+        checkedPhotos = Set(list.map(\.cacheID))
+        needsDisplay = true
+    }
+    #endif
+
     func batchEdit() {
         guard scanning == nil, !macLoading, !searching, !list.isEmpty else { toast("请等待筛选完成并选择照片"); return }
+        #if LUMA2
+        guard !batchSelection.isEmpty else { toast("请先勾选照片，或按 ⌘A 全选当前结果"); return }
+        #endif
         let session = BatchSession(self)
         openWorkspace("批量修改评分和标签", tool: session, BatchEditPanel(pipeline: pipe, session: session))
         session.preview()

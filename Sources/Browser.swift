@@ -246,6 +246,7 @@ final class Browser: NSView {
     var searchOrigin: NSPoint?
     var beforeSearch: SearchPosition?
     var checkedPhotos = Set<String>()
+    var activeAlbum: SavedView?
     #endif
     var organizer: Organizer?
     var albums: AlbumSession?
@@ -618,7 +619,7 @@ final class Browser: NSView {
                     if !onMac {
                         if let d = day, scopeDays[d] == nil { day = nil }
                         rebuild(last)
-                    } else if filter.usesBackupState || photoSearch.collection != nil { rebuild(current?.id) }
+                    } else if filter.usesBackupState || photoSearch.hasCollections { rebuild(current?.id) }
                     status = connected ? (path.hasPrefix("/Volumes/") ? "已连接" : "本机图库") : "离线 · 使用缓存"
                     needsDisplay = true
                 }

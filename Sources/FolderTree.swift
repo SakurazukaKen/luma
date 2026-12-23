@@ -112,18 +112,23 @@ struct FolderMatches {
 
 extension Browser {
     var indexCoverage: String? {
-        if let detail = peopleFilter?.detail, !detail.isEmpty { return detail }
-        if let state = sharedCheckpoint, !state.complete {
-            return "共享索引 \(library.count) / \(state.total)"
+        var parts = [String]()
+        func progress(_ title: String, _ count: Int, _ total: Int) -> String {
+            let percentage = total > 0 ? "（\(min(100, Int(100 * Double(count) / Double(total))))%）" : ""
+            return "\(title) \(count) / \(total)" + percentage
         }
-        if mac.incomplete || macLoading { return "本机索引未完成" }
+        if let detail = peopleFilter?.detail, !detail.isEmpty { parts.append(detail) }
+        if let state = sharedCheckpoint, !state.complete {
+            parts.append(progress("共享索引", library.count, state.total))
+        }
+        if mac.incomplete || macLoading { parts.append("本机索引未完成") }
         if !root.isEmpty && sharedCheckpoint == nil && indexedFolders == nil && !singlePhoto && (sourceFolder != nil || !online) {
-            return "仅已加载范围"
+            parts.append("仅已加载范围")
         }
         if semanticQuery != nil && resultCounts.coverage < resultCounts.eligible {
-            return "语义索引 \(resultCounts.coverage) / \(resultCounts.eligible)"
+            parts.append(progress("语义索引", resultCounts.coverage, resultCounts.eligible))
         }
-        return nil
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     var incompleteSearch: String? {

@@ -45,7 +45,7 @@ final class Organizer: ObservableObject {
         let edit = try browser.db.mark(shot, field, present)
         browser.history.append(UndoEntry(shot, edit))
         fields.insert(field)
-        if browser.photoSearch.collection != nil || browser.photoSearch.usesScene {
+        if browser.photoSearch.hasCollections || browser.photoSearch.usesScene {
             browser.rebuild(shot.id, at: browser.index)
         } else { update() }
         browser.needsDisplay = true

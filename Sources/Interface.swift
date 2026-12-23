@@ -572,12 +572,30 @@ extension Browser: NSViewToolTipOwner {
         }
         if let searchSession { rowY = drawSearchTags(searchSession, at: rowY) }
         #endif
-        row("收藏与相册", "heart.text.square", nil, inspectorMode == .organize || photoSearch.collection != nil) {
+        row("收藏与相册", "heart.text.square", nil, inspectorMode == .organize || photoSearch.hasCollections) {
             [unowned self] in showCollections()
         }
         row("智能相册与续选", "rectangle.stack.badge.play", nil, inspectorMode == .albums) {
             [unowned self] in showSavedViews()
         }
+        #if LUMA2
+        if !singlePhoto && !list.isEmpty {
+            let batch = nextRow()
+            button(R(x: 10, y: batch.minY, width: 92, height: 30), "checkmark.square", "全选 ⌘A") {
+                [unowned self] in selectAll(nil)
+            }
+            if checkedPhotos.isEmpty {
+                label("仅处理勾选项", R(x: 104, y: batch.minY, width: 92, height: 30), 11, dim, .medium, .right)
+            } else {
+                button(R(x: 104, y: batch.minY, width: 76, height: 30), "checklist", "\(checkedPhotos.count)", true) {
+                    [unowned self] in batchEdit()
+                }
+                button(R(x: 181, y: batch.minY, width: 23, height: 30), "xmark") {
+                    [unowned self] in checkedPhotos = []; needsDisplay = true
+                }
+            }
+        }
+        #endif
         if !db.legacy.unmatched.isEmpty {
             row("未匹配旧评分", "star.bubble", db.legacy.unmatched.count, false) {
                 [unowned self] in reviewLegacyRatings()
@@ -969,6 +987,10 @@ extension Browser {
     }
     func drawFooterHint(_ frame: R) {
         #if LUMA2
+        if !query.isEmpty {
+            label(searchSummary, frame, 11, indexCoverage == nil ? sub : gold, .medium)
+            return
+        }
         if let currentSource { drawSourceFooter(currentSource, in: frame); return }
         if (unified || onMac) && sourceFolder != nil {
             let back = R(x: frame.maxX - 148, y: frame.minY + 3, width: 148, height: 26)
