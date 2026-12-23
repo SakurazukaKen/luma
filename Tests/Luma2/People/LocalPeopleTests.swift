@@ -269,6 +269,123 @@ func testLocalPeople(in folder: URL) throws {
     precondition(browser.searchField.stringValue == "晨光" && draft.selection.groups.map(\.id) == [chosen.id])
     print("PASS · 管理页跨页多选、更换保留组、拒绝同框、按别名查找，退出保留选人草稿")
 
+    photos = [pair, other]
+    for i in 1..<240 {
+        let shot = try photo("portrait-\(i)")
+        try detect(shot, [face(0)])
+        photos.append(shot)
+    }
+    browser.library = photos
+    browser.recount()
+    browser.rebuild()
+    browser.showFaceManagement()
+    let organizer = browser.workspace!.tool as! PeopleSession
+    organizer.reload()
+    settle(organizer)
+    guard let original = organizer.groups.first, original.count == 240 else { throw fault("应有 240 张人脸") }
+    let destination = organizer.groups.first { $0.cover.frame == other.frameVersion }!
+    organizer.rename(destination, "迁移旧名")
+    settle(organizer)
+    organizer.rename(organizer.groups.first { $0.id == destination.id }!, "迁移目标")
+    settle(organizer)
+    organizer.open(original)
+    settle(organizer)
+    organizer.check(organizer.members[0])
+    let timeout = Date().addingTimeInterval(5)
+    while organizer.members.count < 240 && Date() < timeout {
+        window.contentView?.layoutSubtreeIfNeeded()
+        if let document = browser.hitTest(NSPoint(x: 300, y: 350))?.enclosingScrollView?.documentView {
+            document.scrollToVisible(NSRect(x: 2, y: document.bounds.maxY - 2, width: 1, height: 1))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        settle(organizer)
+    }
+    guard organizer.members.count == 240, organizer.checked == [organizer.members[0].id] else {
+        throw fault("组内连续滚动应保留首张选择并显示全部成员，实际 \(organizer.members.count)")
+    }
+    precondition(organizer.memberSize == 64)
+    organizer.memberSize = 58
+    precondition(organizer.wallSize == 72)
+    organizer.check(organizer.members[238], extending: true)
+    precondition(organizer.checked.count == 239)
+    organizer.invertFaces()
+    precondition(organizer.checked == [organizer.members[239].id])
+    organizer.clearFaces()
+    organizer.invertFaces()
+    precondition(organizer.remaining == 0 && !organizer.canSeparate)
+    organizer.clearFaces()
+    precondition(organizer.checked.isEmpty && organizer.remaining == 240)
+    print("PASS · 240 张人脸连续滚动、独立密度、Shift 连选、反选及清空")
+    func scrollOffset() -> CGFloat {
+        window.contentView?.layoutSubtreeIfNeeded()
+        return browser.hitTest(NSPoint(x: 300, y: 350))?.enclosingScrollView?.documentVisibleRect.minY ?? 0
+    }
+    precondition(scrollOffset() > 0)
+    let groupFaces = organizer.members
+    let moved = [groupFaces[0], groupFaces[150], groupFaces[239]]
+    for face in moved { organizer.check(face) }
+    precondition(organizer.movingCover && organizer.remaining == 237)
+    organizer.findTargets("")
+    settle(organizer)
+    let conflict = organizer.targets.first { $0.cover.frame == pair.frameVersion }!
+    precondition(organizer.moveBlock(conflict)?.contains("同框") == true)
+    organizer.move(to: conflict)
+    precondition(!organizer.busy && organizer.checked.count == 3)
+    organizer.findTargets("迁移旧名")
+    settle(organizer)
+    precondition(organizer.targets.map(\.id) == [destination.id])
+    organizer.move(to: organizer.targets[0])
+    settle(organizer)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    guard organizer.detail?.id == original.id, organizer.detail?.name == "Ava",
+          organizer.detail?.cover.id == groupFaces[1].id, organizer.checked.isEmpty,
+          organizer.memberTotal == 237, scrollOffset() > 0 else { throw fault("迁移后应留在本组，保留名称和滚动位置 " + organizer.issue) }
+    let reopenedPeople = try open()
+    let movedGroup = try reopenedPeople.list(q: "迁移旧名", offset: 0, limit: 1, version: nil, flag: flag)
+    let movedFaces = try reopenedPeople.members(group: destination.id, offset: 0, limit: 80, version: movedGroup.version, flag: flag)
+    precondition(movedGroup.rows[0].cover.id == destination.cover.id)
+    precondition(Set(movedFaces.rows.map(\.id)) == Set(moved.map(\.id) + [destination.cover.id]))
+    print("PASS · 同框禁迁、按别名迁移三张、保留目标封面与原组定位")
+    let detached = Array(organizer.members.suffix(2))
+    for face in detached { organizer.check(face) }
+    organizer.split(name: "晴天")
+    settle(organizer)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    guard organizer.detail?.id == original.id, organizer.memberTotal == 235, scrollOffset() > 0 else {
+        throw fault("拆分后应保留原组身份与滚动位置")
+    }
+    organizer.back()
+    settle(organizer)
+    organizer.query = "晴天"
+    settle(organizer)
+    guard let newGroup = organizer.groups.first, newGroup.count == 2, newGroup.id != original.id else {
+        throw fault("新组应能独立查找 " + organizer.issue)
+    }
+    organizer.query = "Ava"
+    settle(organizer)
+    organizer.memberSize = 120
+    organizer.open(organizer.groups[0])
+    settle(organizer)
+    let visiblePage = organizer.members
+    precondition(visiblePage.count < 100 && visiblePage[0].id == organizer.detail?.cover.id)
+    organizer.check(visiblePage[0])
+    organizer.check(visiblePage.last!, extending: true)
+    organizer.split()
+    settle(organizer)
+    guard organizer.detail?.cover.id == organizer.members.first?.id else {
+        throw fault("移出已加载的全部人脸后应立即显示下一页首张为封面")
+    }
+    print("PASS · 可不命名直接拆出已加载的全部人脸，原组下一页首张显示为封面")
+    browser.closeWorkspace()
+    precondition(browser.searchField.stringValue == "晨光" && draft.selection.groups.map(\.id) == [chosen.id])
+    let recomputed = try open()
+    let refreshed = try recomputed.list(q: "Ava", offset: 0, limit: 1, version: nil, flag: flag)
+    precondition(refreshed.rows.first?.id == original.id && refreshed.rows.first?.count == 235 - visiblePage.count)
+    let found = try recomputed.search(groups: [newGroup.id], mode: .all, version: refreshed.version, flag: flag)
+    precondition(found.cacheIDs == Set(detached.compactMap { $0.shot?.cacheID }))
+    print("PASS · 继续拆出两张，重开后同向量成员保持分离，新组独立搜索，搜索草稿不变")
+
+
     let last = try photo("last"), sibling = try photo("last", "duplicate")
     try detect(last, [face(6)])
     let lifecycle = AnalysisLifecycle(directory: root)

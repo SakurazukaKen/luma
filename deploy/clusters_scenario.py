@@ -169,6 +169,10 @@ assert page["groups"][0]["cover"].keys() == {"id", "revision", "box"}
 other = web(limit=1, offset=1, version=version)["groups"][0]
 B = other["id"]
 assert other["count"] == 2 and B != A
+# The blocked frame belongs to a non-cover face on both sides.
+targets = mac(version=version, moveFrom=A)
+assert next(g for g in targets["groups"] if g["id"] == B)["sharedFrames"] == [digest(pixel(4))]
+assert web(version=version, moveFrom=A) == dict(state="invalid")
 assert web(version=version, offset=2)["groups"] == []
 assert web("search", version=version, groups=[A, B])["total"] == 1
 assert web("search", version=version, groups=[A, B], mode="any")["total"] == 4
@@ -529,3 +533,36 @@ for _ in range(2):
     received = [m for row in sync()["rows"] for m in row["members"] if m["group"] == kept]
     assert {m["id"] for m in received} == expected and [m["id"] for m in received if m["cover"]] == [cover]
 print("PASS repeated Mac rename, cover and merge yield identical members and aliases in Web and Mac")
+
+# The offline client may display the remaining members in a different order.
+# Preserve its chosen substitute and keep the destination cover unchanged.
+source = web("members", group=kept, version=web()["version"])["members"]
+others = [m["id"] for m in source if m["id"] != cover]
+moving = [cover, *others[:2]]
+destination = web("members", group=left, version=web()["version"])["group"]
+transfer = dict(id=str(uuid.uuid4()), change=dict(action="move", group=kept, target=left,
+                                                members=moving, replacement=others[-1]))
+for _ in range(2):
+    assert call("owner", "faces.apply", **auth, **transfer)["group"] == left
+    original = web(q="保留")["groups"][0]
+    assert original["id"] == kept and original["count"] == 2 and original["cover"]["id"] == others[-1]
+    target = web("members", group=left, version=web()["version"])
+    assert target["group"]["cover"] == destination["cover"]
+    assert {m["id"] for m in target["members"]} == {destination["cover"]["id"], *moving}
+    synced = [m for row in sync()["rows"] for m in row["members"] if m["group"] == left]
+    assert {m["id"] for m in synced} == {destination["cover"]["id"], *moving}
+assert offline(dict(action="move", group=kept, target=left, members=others[2:]))["state"] == "invalid"
+assert offline(dict(action="move", group=left, target=another["group"],
+                    members=[destination["cover"]["id"]]))["state"] == "invalid"
+print("PASS moving three faces preserves both covers across Web and Mac, rejects empty and same-frame targets")
+
+new_id = str(uuid.uuid4())
+separate = dict(id=str(uuid.uuid4()), change=dict(action="split", group=left, members=moving[1:],
+                                                 newGroup=new_id, name="另一个人"))
+for _ in range(2):
+    assert call("owner", "faces.apply", **auth, **separate)["group"] == new_id
+    assert web(q="另一个人")["groups"][0]["id"] == new_id
+    synced = [m for row in sync()["rows"] for m in row["members"] if m["group"] == new_id]
+    assert {m["id"] for m in synced} == set(moving[1:])
+    assert web("search", version=web()["version"], groups=[new_id])["total"] == 2
+print("PASS named offline split keeps the same searchable identity across exchange and replay")

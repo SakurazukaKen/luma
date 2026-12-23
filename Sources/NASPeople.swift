@@ -72,6 +72,7 @@ final class NASPeople: PeopleDirectory {
         let id, name: String
         let count: Int
         let cover: Member
+        let sharedFrames: Set<String>?
     }
 
     private struct Groups: Decodable {
@@ -92,7 +93,7 @@ final class NASPeople: PeopleDirectory {
         try check(flag)
         switch response["state"] as? String {
         case "changed", "stale", "inventory": throw PeopleDirectoryError.changed
-        case "invalid" where fields["action"] as? String == "merge": throw PeopleDirectoryError.conflict
+        case "invalid" where ["merge", "move"].contains(fields["action"] as? String ?? ""): throw PeopleDirectoryError.conflict
         case "invalid": throw fault("人物分组操作无效，请检查选择和组名。")
         case "unavailable": throw fault("NAS 人物分组尚不可用。")
         default: try SharedResultFailure.requireOK(response)
@@ -225,15 +226,23 @@ final class NASPeople: PeopleDirectory {
         try groupPage(target: group, q: q, offset: offset, limit: limit, version: version, flag: flag)
     }
 
-    private func groupPage(target: String?, q: String, offset: Int, limit: Int, version: String?,
+    func targets(from origin: String, q: String, offset: Int, limit: Int,
+                 version: String, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup> {
+        try groupPage(target: nil, movingFrom: origin, q: q, offset: offset, limit: limit, version: version, flag: flag)
+    }
+
+    private func groupPage(target: String?, movingFrom: String? = nil, q: String, offset: Int, limit: Int, version: String?,
                            flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup> {
         var fields: [String: Any] = ["action": target == nil ? "list" : "similar", "q": q, "offset": offset, "limit": limit]
         fields["group"] = target
+        fields["moveFrom"] = movingFrom
         let page: Groups = try request(fields, version: version, flag: flag)
         try validatePage(page.groups.map(\.id), total: page.total, offset: offset, limit: limit)
         guard page.groups.allSatisfy({ $0.count > 0 && $0.id != target }) else { throw SharedResultFailure.incompatible }
         let faces = try covers(page.groups.map(\.cover), flag: flag)
-        let rows = zip(page.groups, faces).map { PeopleGroup(id: $0.id, name: $0.name, count: $0.count, cover: $1) }
+        let rows = zip(page.groups, faces).map {
+            PeopleGroup(id: $0.id, name: $0.name, count: $0.count, cover: $1, frames: $0.sharedFrames ?? [])
+        }
         return PeopleDirectoryPage(version: page.version, total: page.total, rows: rows)
     }
 
@@ -283,7 +292,7 @@ final class NASPeople: PeopleDirectory {
     }
 
     func change(_ edit: PeopleChange, version: String, flag: StopFlag) throws -> (version: String, group: String) {
-        let fields: [String: Any]
+        var fields: [String: Any]
         let target: String?
         switch edit {
         case let .rename(group, name):
@@ -294,12 +303,19 @@ final class NASPeople: PeopleDirectory {
         case let .cover(group, member):
             target = group
             fields = ["action": "cover", "group": group, "member": member]
-        case let .split(group, members):
+        case let .split(group, members, destination):
             guard (1...1000).contains(members.count), Set(members).count == members.count else {
                 throw fault("请选择 1 到 1,000 张不同的人脸。")
             }
-            target = nil
-            fields = ["action": "split", "group": group, "members": members]
+            switch destination {
+            case .existing(let destination):
+                target = destination
+                fields = ["action": "move", "group": group, "members": members, "target": destination]
+            case .new(let name):
+                target = nil
+                fields = ["action": "split", "group": group, "members": members]
+                if !name.isEmpty { fields["name"] = name }
+            }
         case let .deny(groups):
             guard groups.count == 2, groups[0] != groups[1] else { throw PeopleDirectoryError.changed }
             target = groups.first
