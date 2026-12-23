@@ -188,7 +188,7 @@ extension Browser {
         loadedSource?.folder.order = nil
         online = false
         status = "目录已变化或离线"
-        if !onMac { rebuild(current?.id, at: index, preserveView: semanticQuery != nil) }
+        if !onMac { rebuild(current?.id, at: index, preserveView: semanticQuery != nil || peopleFilter != nil) }
         toast(message)
     }
 

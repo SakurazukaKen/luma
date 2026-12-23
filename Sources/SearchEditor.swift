@@ -437,7 +437,8 @@ final class SearchSession: ObservableObject {
             }))
         }
         for group in people.selection.groups {
-            items.append(("人物 " + group.title, { [weak self] in self?.people.removeFromSelection(group.id) }))
+            let title = (people.selection.excluded.contains(group.id) ? "排除人物 " : "人物 ") + group.title
+            items.append((title, { [weak self] in self?.people.removeFromSelection(group.id) }))
         }
         if pending { items.append(("未分析", { [weak self] in self?.pending = false })) }
         if let reference { items.append((reference.title, { [weak self] in self?.reference = nil })) }
@@ -451,7 +452,8 @@ final class SearchSession: ObservableObject {
         let semantic: SemanticQuery? = pending ? .pending : reference ?? (!semanticText || text.isEmpty ? nil : .similar(text))
         let saved = browser.peopleFilter?.selection ?? PeopleSelection()
         return order != (browser.searchOrder ?? .timeDescending) || search != browser.photoSearch || semantic != browser.semanticQuery ||
-            saved.groups.map(\.id) != people.selection.groups.map(\.id) || saved.mode != people.selection.mode
+            saved.groups.map(\.id) != people.selection.groups.map(\.id) || saved.mode != people.selection.mode ||
+            saved.excluded != people.selection.excluded
     }
 
     func exit() { browser?.exitSearch() }

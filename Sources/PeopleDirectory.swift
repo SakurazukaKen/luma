@@ -76,7 +76,7 @@ enum PeopleChange {
     case merge(groups: [String]) // target first
 }
 
-enum PeopleMode: String { case all, any }
+enum PeopleMode: String, Codable { case all, any }
 
 struct PeopleMatches {
     // Identifiers of the original PeopleLibrary.photos copies that passed the

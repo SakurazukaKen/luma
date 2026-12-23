@@ -539,7 +539,7 @@ extension Browser {
     func updateAvailability() {
         let scope = SearchScope(self)
         #if LUMA2
-        if !scope.connected, semanticQuery != nil, !searching, let folderMatches {
+        if !scope.connected, semanticQuery != nil || peopleFilter != nil, !searching, let folderMatches {
             for i in list.indices where !scope.available(list[i]) {
                 guard let replacement = folderMatches.localCopy(of: list[i], in: folderPath, scope: scope) else { continue }
                 if checkedPhotos.remove(list[i].cacheID) != nil { checkedPhotos.insert(replacement.cacheID) }
@@ -577,7 +577,11 @@ extension Browser {
         }
         #endif
         semanticQuery = semantic
+        #if LUMA2
+        if search.isEmpty && semantic == nil && peopleFilter == nil { searchOrder = nil }
+        #else
         if search.isEmpty && semantic == nil { searchOrder = nil }
+        #endif
         photoSearch = search
         rebuild(grouped: grouped)
     }
@@ -588,6 +592,16 @@ extension Browser {
         pendingSearch?.stop()
         let flag = StopFlag()
         pendingSearch = flag
+        #if LUMA2
+        if let peopleFilter, peopleFilter.needsRefresh, sharedSync == nil, !clearingAnalysis {
+            if !preserveView { list = []; resultCounts = SearchCounts(); folderMatches = nil }
+            refreshPeople(peopleFilter, flag: flag) { [weak self] in
+                self?.rebuild(keep, at: fallback, resume: resume, grouped: grouped,
+                              preserveView: preserveView, afterSelection: afterSelection)
+            }
+            return
+        }
+        #endif
         let scope = SearchScope(self, preserveSelection: preserveView || afterSelection != nil)
         #if LUMA2
         let acrossFolders = !query.isEmpty && !singlePhoto && day == nil && (unified || root.isEmpty)
@@ -600,8 +614,13 @@ extension Browser {
         func publish(_ result: SearchScope.Results) {
             guard pendingSearch === flag else { return }
             pendingSearch = nil
-            let active = preserveView ? current ?? anchor : nil
             #if LUMA2
+            let suspended = peopleFilter?.matches == nil ? nil : peopleFilter?.suspended
+            if suspended != nil { peopleFilter?.suspended = nil }
+            let active = preserveView ? current ?? anchor ?? suspended?.photo : nil
+            if let suspended, preserveView {
+                checkedPhotos = Set(suspended.checked.map(\.cacheID))
+            }
             var result = result
             includeSourceOrder(&result, keep: keep)
             if acrossFolders {
@@ -612,9 +631,9 @@ extension Browser {
             if !checkedPhotos.isEmpty {
                 // Follow only previously checked identities on the same
                 // frame, even when the available path changes on reconnect.
-                if preserveView, semanticQuery != nil {
+                if preserveView, semanticQuery != nil || peopleFilter != nil {
                     var frames = [String: String]()
-                    for shot in list where checkedPhotos.contains(shot.cacheID) {
+                    for shot in suspended?.checked ?? list where checkedPhotos.contains(shot.cacheID) {
                         frames[db.identity(shot)] = shot.frameVersion
                     }
                     for shot in result.photos {
@@ -625,6 +644,8 @@ extension Browser {
                 }
                 checkedPhotos.formIntersection(result.photos.lazy.map(\.cacheID))
             }
+            #else
+            let active = preserveView ? current ?? anchor : nil
             #endif
             list = result.photos
             resultCounts = result.counts
@@ -640,6 +661,14 @@ extension Browser {
             if let active, let selected = position(of: active) {
                 // Navigation during the refresh wins over the original anchor.
                 index = selected
+                #if LUMA2
+                if let suspended {
+                    zoom = suspended.zoom
+                    offset = suspended.offset
+                    gridY = suspended.gridY
+                    stripX = suspended.stripX
+                }
+                #endif
                 updateInspector()
                 needsDisplay = true
                 return
