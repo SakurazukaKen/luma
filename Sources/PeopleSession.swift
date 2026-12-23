@@ -52,6 +52,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     private var loaded: PeopleCache.Entry?
     private(set) var inventory: StopFlag?
     private var active: StopFlag?
+    private weak var resolving: StopFlag?
     private var version: String?
     private var started = false
     private var resetting = false
@@ -108,7 +109,10 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         let saved = browser.peopleFilter
         source = saved?.source ?? (browser.sharedCheckpoint == nil ? .local : .nas)
         if let saved {
-            if saved.matches != nil { version = saved.version }
+            if saved.matches != nil {
+                version = saved.version
+                selection = saved.selection
+            }
             blocked = true // Do not widen a previous query while validating it.
         }
         let paired = browser.ratingPeer
@@ -404,6 +408,11 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         blocked = false
     }
 
+    func removeFromSelection(_ id: String) {
+        selection.groups.removeAll { $0.id == id }
+        if selection.groups.isEmpty { clearSelection() }
+    }
+
     func clearSelection() {
         selection = PeopleSelection()
         blocked = false
@@ -455,7 +464,12 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         checked = []
     }
 
+    func cancelSearch() {
+        if let resolving, active === resolving { cancel() }
+    }
+
     func resolve(_ done: @escaping (PeopleFilter?) -> Void) {
+        cancelSearch()
         guard !blocked else { issue = "请重新选择人物或清除人物筛选。"; return }
         if selection.groups.isEmpty { done(nil); return }
         guard let version, !busy else { return }
@@ -469,6 +483,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             }
             done(PeopleFilter(source: state.source, version: version, selection: selection, matches: matches))
         }
+        resolving = active
     }
 
     func check(_ face: PeopleFace) {

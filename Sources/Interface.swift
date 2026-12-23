@@ -112,6 +112,29 @@ func picture(_ im: NSImage, _ area: R, _ fill: Bool = false, _ scale: CGFloat? =
         hints: [.interpolation: NSImageInterpolation.medium])
 }
 
+// The same five controls rate a photo and set the search minimum.
+struct RatingStars {
+    let center: NSPoint
+    let height: CGFloat
+    let value: Int
+
+    func buttons(_ each: (R, Int) -> Void) {
+        for i in 1...5 {
+            let frame = R(x: center.x + CGFloat(i - 3) * 30 - 15, y: center.y - height / 2,
+                          width: 30, height: height)
+            each(frame, i == value ? 0 : i)
+        }
+    }
+
+    func draw(hover: NSPoint? = nil) {
+        buttons { rect, next in
+            let on = next <= value
+            let color = hover.map(rect.contains) == true ? ink : on ? gold : dim
+            icon(on ? "star.fill" : "star", rect, 18, color, .regular)
+        }
+    }
+}
+
 extension Browser: NSViewToolTipOwner {
     var photoPoseButton: NSRect { R(x: bounds.width - 140, y: 13, width: 124, height: 32) }
 
@@ -387,10 +410,15 @@ extension Browser: NSViewToolTipOwner {
         }
         #endif
         label(title, R(x: left + 208, y: 5, width: titleWidth, height: 26), 14, ink, .semibold)
+        #if LUMA2
+        if editingSearch {
+            label("Esc  返回选片", searchFrame, 12, sub, .medium, .right)
+        }
+        #endif
         label(toolbarSummary, R(x: left + 208, y: 29, width: space, height: 18), 11, dim, .medium)
         button(
-            R(x: filterButton.minX - 38, y: 13, width: 34, height: 32), "slider.horizontal.3", "", inspectorMode == .search || !query.isEmpty
-        ) { [unowned self] in if inspectorMode == .search { closeInspector() } else { search() } }
+            R(x: filterButton.minX - 38, y: 13, width: 34, height: 32), "slider.horizontal.3", "", editingSearch || !query.isEmpty
+        ) { [unowned self] in if editingSearch { closeInspector() } else { search() } }
         button(
             filterButton, "line.3.horizontal.decrease.circle",
             compactFilter ? "" : filter == .all ? (locationFilter == .all ? "筛选" : locationTitle(locationFilter)) : filter.title,
@@ -483,6 +511,11 @@ extension Browser: NSViewToolTipOwner {
                 .right, mono: true)
             hit(r, action)
         }
+        #if LUMA2
+        let showFilters = searchSession == nil
+        #else
+        let showFilters = true
+        #endif
         #if LUMA_PREVIEW
         row("当前图库", "photo.stack", combined.count, true) { [unowned self] in showUnifiedLibrary() }
         row("内置示例", "photo", nil, root == LibrarySettings.demo) { [unowned self] in openDemo() }
@@ -494,7 +527,7 @@ extension Browser: NSViewToolTipOwner {
             [unowned self] in switchLibrary(false)
         }
         #endif
-        if !singlePhoto {
+        if !singlePhoto && showFilters {
             let position = nextRow()
             let choosePosition = { [unowned self] in
                 _ = self.filterOptions(locationsOnly: true).popUp(positioning: nil,
@@ -522,7 +555,7 @@ extension Browser: NSViewToolTipOwner {
             groups.append((.lrZero, "star.slash", lrZeroCount))
             groups.append((.unmanaged, "folder", mac.photos.count - mac.catalogIDs.count))
         }
-        for item in groups {
+        for item in groups where showFilters {
             let count = searching || (item.0.requiresCatalog && mac.catalog == nil) ? nil : item.2
             row(item.0.title, item.1, count, filter == item.0) { [unowned self] in
                 query = ""
@@ -530,9 +563,13 @@ extension Browser: NSViewToolTipOwner {
             }
         }
         #if LUMA2
-        row("人物", "person.2", peopleFilter?.selection.groups.count, peopleFilter != nil) {
-            [unowned self] in showPeopleDirectory()
-        }
+        let entry = nextRow()
+        button(R(x: 10, y: entry.minY, width: 118, height: 31), "magnifyingglass", "全库搜索",
+               searchPanel != nil || !query.isEmpty) { [unowned self] in search() }
+        label("⌘F", R(x: 94, y: entry.minY, width: 28, height: 31), 11, dim, .medium, .right)
+        button(R(x: 132, y: entry.minY, width: 72, height: 31), "person.2", "人物",
+               peopleFilter != nil) { [unowned self] in showPeopleDirectory() }
+        if let searchSession { rowY = drawSearchTags(searchSession, at: rowY) }
         #endif
         row("收藏与相册", "heart.text.square", nil, inspectorMode == .organize || photoSearch.collection != nil) {
             [unowned self] in showCollections()
@@ -774,6 +811,17 @@ extension Browser {
             }
         }
     }
+    #if LUMA2
+    private func drawCheck(_ shot: Shot, in rect: R) {
+        let checked = checkedPhotos.contains(shot.cacheID)
+        box(rect.insetBy(dx: 2, dy: 2), bg.withAlphaComponent(0.85), 6)
+        icon(checked ? "checkmark.square.fill" : "square", rect, 16, checked ? accent : sub)
+        hit(rect) { [unowned self] in
+            if !checkedPhotos.insert(shot.cacheID).inserted { checkedPhotos.remove(shot.cacheID) }
+        }
+    }
+    #endif
+
     func drawGrid(_ visible: [Int]) {
         withClip(media) {
             for i in visible {
@@ -786,6 +834,10 @@ extension Browser {
                 hit(r.insetBy(dx: -4, dy: -6).intersection(media)) { [unowned self] in
                     select(i)
                 }
+                #if LUMA2
+                let check = R(x: r.minX + 4, y: r.minY + 4, width: 26, height: 26)
+                if media.contains(check) { drawCheck(s, in: check) }
+                #endif
             }
         }
         if gridMax > 0 {
@@ -810,31 +862,33 @@ extension Browser {
         box(R(x: x, y: y, width: width, height: 56), panelColor)
         box(R(x: x, y: y, width: width, height: 1), line)
         let previous = R(x: mid - 126, y: y + 11, width: 34, height: 34)
-        let fileArea = R(x: x, y: y, width: min(305, previous.minX - x - 4), height: 56)
-        let len = fileArea.width - 20
+        #if LUMA2
+        let fileX = x + 24
+        drawCheck(s, in: R(x: x + 5, y: y + 15, width: 26, height: 26))
+        #else
+        let fileX = x
+        #endif
+        let fileArea = R(x: fileX + 8, y: y, width: min(297, previous.minX - fileX - 12), height: 56)
+        let len = fileArea.width - 12
         let warning = db.conflict(s) != nil ? "评分冲突 · " : s.unidentified == true ? "身份待确认 · " : ""
         let prefix = warning + (searchEvidence[s.id] == nil ? "" : "候选 · ")
-        label(prefix + s.stem, R(x: x + 19, y: y + 6, width: len, height: 24), 14, ink, .semibold,
+        label(prefix + s.stem, R(x: fileX + 19, y: y + 6, width: len, height: 24), 14, ink, .semibold,
               lineBreak: prefix.isEmpty ? .byTruncatingMiddle : .byTruncatingTail)
         #if LUMA_PREVIEW
         label("原片只读 · " + s.format + " · " + s.date,
-              R(x: x + 19, y: y + 29, width: len, height: 20), 11, gold, .medium)
+              R(x: fileX + 19, y: y + 29, width: len, height: 20), 11, gold, .medium)
         #else
         label(
             [copyStatus(s), s.format, s.date].compactMap { $0 }.joined(separator: " · ")
                 + (onMac ? (mac.catalog == nil ? "   ·   导入状态未知" : db.catalogStars[s.id] == nil ? "   ·   本机" : "   ·   LrC") : ""),
-            R(x: x + 19, y: y + 29, width: len, height: 20), 11, sub, .medium)
+            R(x: fileX + 19, y: y + 29, width: len, height: 20), 11, sub, .medium)
         #endif
         hit(fileArea) { [unowned self] in revealFile() }
         let stacked = width < 720
-        let rating = db.value(s)
-        for i in 1...5 {
-            let r = R(x: mid + CGFloat(i - 3) * 30 - 15, y: y + (stacked ? 2 : 9),
-                      width: 30, height: stacked ? 34 : 38)
-            let on = rating >= i
-            icon(on ? "star.fill" : "star", r, 18, r.contains(hover) ? ink : on ? gold : dim, .regular)
-            hit(r) { [unowned self] in rate(rating == i ? 0 : i) }
-        }
+        let stars = RatingStars(center: NSPoint(x: mid, y: y + (stacked ? 19 : 28)),
+                                height: stacked ? 34 : 38, value: db.value(s))
+        stars.draw(hover: hover)
+        stars.buttons { r, rating in hit(r) { [unowned self] in rate(rating) } }
         button(previous, "chevron.left") { [unowned self] in
             select(index - 1)
         }

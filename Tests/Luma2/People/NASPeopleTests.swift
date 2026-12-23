@@ -1,9 +1,10 @@
 #if LUMA2
-import Foundation
+import AppKit
 
 // The paired device boundary mirrors face_groups.py. Use a real isolated
 // shared index and synthetic digests, without any pairing or mounted volume.
-private final class PeopleDevice: LibraryDevice {
+private final class PeopleDevice: MacRatingDevice {
+    let pairingID = "fixture"
     typealias JSON = [String: Any]
     let serviceID = "people-test"
     let root = "/Volumes/people-fixture"
@@ -29,6 +30,7 @@ private final class PeopleDevice: LibraryDevice {
     }
 
     func call(_ operation: String, _ fields: JSON) throws -> JSON {
+        if operation == "jobs.selection" { return ["accepted": true] }
         operations.append(operation)
         switch operation {
         case "protection.sync":
@@ -176,6 +178,8 @@ func runNASPeopleTests() throws {
     guard empty.total == 0, empty.represented == 0, empty.cacheIDs.isEmpty else { throw fault("空结果不能展示全部照片") }
     print("PASS · 跨页同框、任一、真实副本与空结果")
 
+    try checkSearchRequests(device, url: url, state: state, photos: remote)
+
     let id = device.member(1)["id"] as! String
     let edits: [(PeopleChange, String, [String: Any], String)] = [
         (.rename(group: device.first, name: "  同场  "), "rename", ["group": device.first, "name": "同场"], device.first),
@@ -239,5 +243,65 @@ func runNASPeopleTests() throws {
     try changed { try nas.change(edits[0].0, version: "v1", flag: flag) }
     guard device.queries.count == afterRevocation else { throw fault("授权变更后不可发出编辑请求") }
     print("PASS · 分页版本漂移与请求途中授权变化整批失效")
+}
+
+private func checkSearchRequests(_ device: PeopleDevice, url: URL, state: LibraryCheckpoint, photos: [Shot]) throws {
+    let view = Browser(try Ratings(url))
+    view.root = state.root
+    view.ratingPeer = { device }
+    view.sharedCheckpoint = state
+    view.library = photos
+    view.unified = true
+    view.recount()
+    view.rebuild()
+    let window = NSWindow(contentRect: view.bounds, styleMask: [.titled], backing: .buffered, defer: false)
+    window.contentView = view
+    let received = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+    device.response = { [unowned device] fields in
+        if fields["action"] as? String == "list" {
+            return ["state": "ok", "version": "v1", "total": 1, "groups": [device.group(1)]]
+        }
+        guard fields["action"] as? String == "search", fields["groups"] as? [String] == [device.first]
+        else { throw fault("提交的分组有误") }
+        received.signal()
+        guard release.wait(timeout: .now() + 4) == .success else { throw fault("未释放测试请求") }
+        return ["state": "ok", "version": "v1", "total": 1, "matches": [device.member(1)]]
+    }
+    view.search()
+    let draft = view.searchSession!
+    draft.people.start()
+    settle(draft.people)
+    guard let group = draft.people.groups.first else { throw fault(draft.people.issue) }
+    draft.people.toggle(group)
+    view.searchField.stringValue = "未提交"
+    draft.minimumStars = 3
+    RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+    guard received.wait(timeout: .now()) == .timedOut, view.list.count == 81,
+          view.accessibilityLabel()!.contains("人物 同场") else { throw fault("编辑人物、文字和星级时不检索") }
+    draft.minimumStars = 0
+    view.searchField.stringValue = ""
+    draft.parse(applyNow: true)
+    guard received.wait(timeout: .now() + 3) == .success else { throw fault("提交人物未检索") }
+    draft.clear()
+    draft.draft.rows.append(.init(.filename("81.jpg")))
+    draft.parse(applyNow: true)
+    release.signal()
+    settle(draft.people)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+    guard view.list.map(\.main) == ["81.jpg"] else { throw fault("晚到的人物请求覆盖了新条件") }
+    view.search()
+    draft.clear()
+    draft.people.toggle(group)
+    draft.parse(applyNow: true)
+    guard received.wait(timeout: .now() + 3) == .success else { throw fault("再次提交人物未检索") }
+    let esc = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+        windowNumber: window.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+        isARepeat: false, keyCode: 53)!
+    window.firstResponder?.interpretKeyEvents([esc])
+    release.signal()
+    settle(draft.people)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+    guard view.list.count == 81, view.query.isEmpty else { throw fault("Esc 后晚到的请求改变了已恢复的图库") }
+    print("PASS · 配对图库的搜索草稿不发请求，迟到的人物请求不覆盖新条件和 Esc 后的图库")
 }
 #endif

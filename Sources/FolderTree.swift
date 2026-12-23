@@ -177,6 +177,7 @@ extension Browser {
         if !root.isEmpty { unified = true; onMac = false }
         if !path.isEmpty { previousFolderPath = path }
         folderPath = path
+        checkedPhotos = []
         if indexedFolders == nil { indexFolders() }
         // An in-flight global query will project into the latest folder at
         // publication. Changing the path must not start another encoding.
