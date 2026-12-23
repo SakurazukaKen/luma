@@ -40,7 +40,7 @@ import poses
 COOKIE = "__Host-luma"
 SOCKETS = web.AppKey("sockets", WeakSet)
 ASSETS = Path(__file__).with_name("web")
-STATIC = ("luma.css", "analysis.js", "gallery.js", "live.js", "compare.js", "conditions.js", "filters.js", "batch.js", "ratings.js", "gestures.js", "people.js", "views.js",
+STATIC = ("luma.css", "paths.js", "analysis.js", "gallery.js", "live.js", "compare.js", "conditions.js", "filters.js", "batch.js", "ratings.js", "gestures.js", "people.js", "views.js",
           "face-groups.js", "face-groups.css", "scene.js", "settings.js", "pose.html", "pose.css", "pose-female.js", "pose-model.js", "pose.js", "pose-export.js")
 PASSWORDS = PasswordHasher()
 LOGIN_PAGE = (ASSETS / "login.html").read_text(encoding="utf-8")
@@ -492,6 +492,10 @@ def serve():
         from surface import Relay
         app[comparison.SURFACE] = Relay(Path(path))
         app.on_shutdown.append(app[comparison.SURFACE].close)
+    if os.getenv("LUMA_PATHS"):
+        import path_tasks
+        app.cleanup_ctx.append(path_tasks.lifecycle)
+        app.router.add_post("/api/paths", path_tasks.api)
     app.on_shutdown.append(close_sockets)
     app.add_routes([web.get("/", index), web.post("/login", login), web.post("/logout", logout),
                     web.get("/Luma-CA.crt", download_certificate),

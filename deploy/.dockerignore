@@ -20,6 +20,9 @@
 !poses.py
 !views.py
 !webapp.py
+!path_disk.py
+!path_plan.py
+!path_tasks.py
 !gallery.py
 !comparison.py
 !surface.py

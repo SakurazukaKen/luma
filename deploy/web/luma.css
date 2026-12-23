@@ -675,3 +675,32 @@ body:has(nav[hidden]) #comparison span { display: none }
   #toolbar #stars button:not(#clear) { min-width: 24px }
   #toolbar #view-mode button, #toolbar #photo-tools button { min-width: 32px; padding-inline: 3px }
 }
+
+#analysis-toolbar { flex-wrap: wrap; gap: 5px }
+#paths { width:min(910px,96vw); max-height:94dvh; padding:20px; color:var(--ink); background:var(--surface); border:1px solid var(--line); border-radius:14px }
+#paths[open] { display:flex; flex-direction:column; gap:12px }
+#paths::backdrop { background:rgb(0 0 0 / 65%) }
+#paths h2, #paths p { margin:0 }
+#paths h2 { font-size:17px; flex:auto }
+#paths :is(small, p, summary) { color:var(--muted) }
+#paths :is(input,select) { max-width:100% }
+#paths :is(progress,#paths-list) { width:100%; accent-color:var(--accent) }
+#paths .path-line { display:flex; flex-wrap:wrap; align-items:center; gap:8px }
+#paths-history { max-width:min(340px,70vw) }
+#paths-scope, #paths-confirm-label { flex:1 1 230px }
+#paths-filter { margin-right:auto }
+#paths-status { font-weight:600 }
+#paths-list { overflow:auto; min-height:0; overscroll-behavior:contain; background:var(--canvas); border-radius:9px }
+#paths-list>label { display:grid; grid-template-columns:22px 1fr minmax(90px,26%); gap:8px; padding:12px; border-bottom:1px solid var(--line); overflow-wrap:anywhere }
+#paths-list>label:has(:checked) { background:var(--active) }
+#paths-list small { display:block; margin-top:3px }
+#paths-list label>span:last-child { text-align:right }
+#paths #paths-warn { color:var(--amber) }
+#paths-warn:empty { display:none }
+#paths[aria-busy] :is(button:not(#paths-close), input, select) { pointer-events:none; opacity:.65 }
+@media (max-width:660px) {
+  #paths { padding:12px; gap:6px }
+  #paths-list>label { grid-template-columns:18px 1fr; padding:9px }
+  #paths-list label>span:last-child { grid-column:2; text-align:left }
+  #paths-history { order:3; flex-basis:100% }
+}

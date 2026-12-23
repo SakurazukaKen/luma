@@ -21,6 +21,7 @@ GEMMA = ("Semantic/embedding_gemma.py", "Semantic/requirements-gemma560.txt")
 SERVER = """
     .dockerignore Dockerfile Dockerfile.archives Dockerfile.restore Dockerfile.web Dockerfile.gemma
     compose.yaml standalone.yaml web.yaml surface.yaml gemma.yaml Caddyfile env.example init.sh restore.sh
+    path_disk.py path_plan.py path_tasks.py
     ai_paths.py analysis_admin.py archives.py comparison.py device_client.py devices.py gallery.py ingest.py renditions.py
     job_input.py job_results.py jobs.py dispatch_jobs.py face_groups.py face_history.py rated_jobs.py mirror.py people.py poses.py protection.py query_cpu.py ratings.py
     restore.py retrieval.py scheduler.py server.py surface.py surface_store.py views.py webapp.py
@@ -29,7 +30,7 @@ SERVER = """
 WEB = """
     index.html login.html certificate.html luma.png pose.html luma.css pose.css analysis.js batch.js compare.js conditions.js filters.js
     gallery.js gestures.js live.js offline.js people.js pose-export.js pose-female.js pose-model.js pose.js
-    ratings.js scene.js settings.js views.js face-groups.js face-groups.css
+    paths.js ratings.js scene.js settings.js views.js face-groups.js face-groups.css
 """.split()
 
 

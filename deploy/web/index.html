@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="/static/luma.css">
 <link rel="stylesheet" href="/static/face-groups.css">
 <script type="module" src="/static/gallery.js"></script>
+<script type="module" src="/static/paths.js"></script>
 </head>
 <body>
 <header id="library">
@@ -298,6 +299,7 @@
 <section id="analysis-dialog" aria-labelledby="analysis-title" hidden>
   <div id="analysis-toolbar">
     <h3 id="analysis-title">共享任务</h3>
+    <button id="paths-open" aria-haspopup="dialog">路径整理</button>
     <button id="analysis-refresh">刷新进度</button><button id="analysis-close" aria-label="收起任务">×</button>
   </div>
   <nav class="switch" aria-label="任务视图">
@@ -632,6 +634,41 @@
   <p id="exit-error" role="alert"></p>
   <label id="skip-row" hidden><input type="checkbox" id="skip-check"> 放弃本次同步并退出，保留本地数据供下次登录重试</label>
   <div><button id="cancel-exit">取消</button><button id="leave" data-action="/logout">确认退出</button></div>
+</dialog>
+<dialog id="paths" aria-labelledby="paths-title">
+  <div class="path-line">
+    <h2 id="paths-title">NAS 路径整理</h2>
+    <select id="paths-history" aria-label="整理记录"></select>
+    <button id="paths-close">关闭</button>
+  </div>
+  <p>按拍摄日归档，文件保留在各自的物理盘。扫描只生成建议。提交后 NAS 独立执行，可关闭页面。</p>
+  <div class="path-line">
+    <input id="paths-scope" aria-label="NAS 相对目录" placeholder="全部 NAS 图库，或填写相对目录">
+    <button id="paths-scan" class="primary">扫描预览</button>
+  </div>
+  <details><summary>日期选项</summary>
+    <div class="path-line">
+      <label>缺少时间时指定归档日 <input id="paths-day" type="date"></label>
+      <label>UTC 视频拍摄时区 <input id="paths-zone" placeholder="例如 Asia/Shanghai"></label>
+    </div>
+  </details>
+  <div id="paths-status" role="status"></div>
+  <progress id="paths-progress" hidden></progress>
+  <div class="path-line" id="paths-tools" hidden>
+    <select id="paths-filter" aria-label="查看分类"></select>
+    <button id="paths-all">选择全部可整理项</button><button id="paths-clear">清空选择</button>
+    <button id="paths-prev">上一页</button><span id="paths-page"></span><button id="paths-next">下一页</button>
+  </div>
+  <div id="paths-list"></div>
+  <p id="paths-warn" role="alert"></p>
+  <div class="path-line">
+    <label id="paths-confirm-label"><input id="paths-confirm" type="checkbox">已确认所选文件没有 Lightroom 目录引用，也没有其他整理或传输正在进行</label>
+    <button id="paths-run" class="primary" hidden>整理所选项</button>
+    <button id="paths-pause" hidden>暂停</button>
+    <button id="paths-resume" hidden>继续</button>
+    <button id="paths-stop" hidden>结束本批</button>
+    <button id="paths-undo" hidden>撤销本批</button>
+  </div>
 </dialog>
 </body>
 </html>

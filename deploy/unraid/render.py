@@ -10,7 +10,7 @@ import tempfile
 PYTHON = "python@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254"
 CORE = "luma/core:15-alpine-v1"
 CONTAINERS = dict(web="Web", server="Server", db="Database", caddy="HTTPS",
-                  archives="Backup", restore="Restore", gemma="Gemma")
+                  archives="Backup", restore="Restore", gemma="Gemma", paths="Paths")
 
 
 def yaml(mapping, indent=""):
@@ -29,7 +29,7 @@ def yaml(mapping, indent=""):
 
 
 def service(role, uid, memory, cpus=1):
-    image = PYTHON if role in ("web", "gemma") else CORE
+    image = PYTHON if role in ("web", "gemma", "paths") else CORE
     tmpfs = ["/tmp:rw,size=128m,mode=1777,nosuid,nodev,noexec"]
     # The core image inherits VOLUME from postgres:15-alpine.
     if image == CORE and role != "db":
@@ -162,6 +162,32 @@ def compose(args):
             item.update(networks=["lan"], ports=[f"{args.ip}:{port}:{port}/tcp"], dns=["127.0.0.1"])
         else:
             item.update(network_mode="none")
+    disks = getattr(args, "path_disks", None)
+    if disks:
+        import re
+        if (not args.originals.startswith("/mnt/user/") or len(set(disks)) != len(disks)
+                or any(not re.fullmatch(r"disk[1-9][0-9]*|cache", name) for name in disks)):
+            raise ValueError("Use a user share and distinct Unraid physical disks")
+        channel = args.ssd + "/paths"
+        services["web"]["volumes"].append(bind(channel, "/paths"))
+        services["web"]["environment"]["LUMA_PATHS"] = "1"
+        rename = service("paths", 99, "384m")
+        rename.update(user="99:100", network_mode="none", command=["python", "-IB", "/path_disk.py"],
+                      healthcheck=dict(test=["CMD", "python", "-IB", "-c",
+                          "import socket; socket.socket(socket.AF_UNIX).connect('/paths/rename.sock')"],
+                          interval="10s", timeout="5s", retries=3))
+        rename["environment"]["LUMA_DISKS"] = ",".join(disks)
+        rename["volumes"] = [bind(args.ssd + "/current/deploy/path_disk.py", "/path_disk.py"),
+                             bind(channel, "/paths", write=True)] + [
+            bind("/mnt/" + name + "/" + args.originals[len("/mnt/user/"):], "/disks/" + name, write=True)
+            for name in disks]
+        services["paths"] = rename
+    if getattr(args, "full_runtime", False):
+        server = services["server"]
+        server["image"] = PYTHON
+        server["tmpfs"] = server["tmpfs"][:1]
+        server["environment"]["PYTHONPATH"] = "/libs/packages:/libs/torch"
+        server["volumes"].append(bind(args.ssd + "/runtime/web", "/libs"))
     lan = {"driver": "bridge", "driver_opts": {
         "com.docker.network.bridge.enable_icc": "false",
         "com.docker.network.bridge.enable_ip_masquerade": "false",
@@ -229,6 +255,8 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--autostart", action="store_true", help="Let Compose Manager start Luma with the array")
     parser.add_argument("--gemma", action="store_true", help="Add the offline Gemma 2 · 560 CPU query service")
+    parser.add_argument("--path-disks", nargs="+", help="Enable local rename on the listed physical photo roots")
+    parser.add_argument("--full-runtime", action="store_true", help="Reuse the pinned Web image and RAW/HEIF libraries")
     parser.add_argument("--ip", required=True)
     parser.add_argument("--ssd", required=True)
     parser.add_argument("--originals", required=True)
