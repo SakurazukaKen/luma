@@ -92,6 +92,8 @@ extension Browser {
               !checkingProtection, sharedSync == nil, resultSync == nil, scanning == nil,
               ratingExchange == nil, copying == nil, !clearingAnalysis, !clearingPoseCache else { return }
         let path = root, peer = ratingPeer, grant = macRatingGrant, flag = StopFlag()
+        let priority = !folderPath.isEmpty ? folderPath : current?.folder ??
+            prefs.string(forKey: lastKey).map { ($0 as NSString).deletingLastPathComponent }
         let network = networkFolder || LibrarySettings().share.map {
             let mount = "/Volumes/" + String($0.path.split(separator: "/").first ?? "")
             return root == mount || root.hasPrefix(mount + "/")
@@ -173,7 +175,7 @@ extension Browser {
                     else { throw CancellationError() }
                 }
                 let mode: SharedRatingMode = (state?.ratingMode ?? grant?.mode) == .off ? .off : .automatic
-                var unchanged = false
+                var unchanged = false, supportsThumbnails = false
                 if let state, state.complete, state.ratingMode == mode,
                    mode == .off || state.ratingsReconciled == true,
                    let saved, !saved.pending, let page = saved.page,
@@ -182,6 +184,7 @@ extension Browser {
                     var check = page.stamp
                     check["checkInventory"] = state.cursor
                     let response = try connection.call("protection.check", check)
+                    supportsThumbnails = response["thumbnails"] as? Int == 1
                     unchanged = response["current"] as? Bool == true && response["inventoryCurrent"] as? Bool == true
                 }
                 if !unchanged {
@@ -191,8 +194,24 @@ extension Browser {
                         sharedSync = flag
                         stopSemanticAnalysis()
                     }
-                    while try !shared.receive(connection, root: path, flag: flag, firstRatingMode: mode).complete {
+                    var nextUpdate = Date.distantPast
+                    while true {
+                        let page = try shared.receive(connection, root: path, flag: flag, firstRatingMode: mode,
+                                                      priorityFolder: priority)
+                        if page.complete { break }
                         try flag.checkpoint()
+                        // Make the first screen searchable while later pages
+                        // are in flight. Batch subsequent tree rebuilds.
+                        if state?.lastSync == nil, Date() >= nextUpdate,
+                           let partial = try shared.snapshot(root: path) {
+                            let photos = RecycledCopies(directory: db.directory).visible(partial.photos)
+                            let groups = Dictionary(grouping: photos, by: \.date)
+                            db.owner {
+                                guard root == path, sharedSync === flag, !flag.value else { return }
+                                showSharedInventory(partial.state, photos: photos, groups: groups)
+                            }
+                            nextUpdate = Date().addingTimeInterval(3)
+                        }
                     }
                 }
                 guard let snapshot = try shared.snapshot(root: path), let policy = try shared.protection(),
@@ -237,8 +256,19 @@ extension Browser {
                     catch { message += (message.isEmpty ? "" : " · ") + "人脸待同步 · " + error.localizedDescription }
                 }
                 let selection = SharedResultSelection(gemma: true, meshes: snapshot.state.resultSelection?.meshes == true)
-                try exchangeResults(shared, device: connection, snapshot: snapshot, selection: selection,
-                                    flag: flag, following: true, verifyLegacy: false)
+                do {
+                    try exchangeResults(shared, device: connection, snapshot: snapshot, selection: selection,
+                                        flag: flag, following: true, verifyLegacy: false)
+                } catch DeviceFailure.unauthorized { throw DeviceFailure.unauthorized }
+                catch is CancellationError { throw CancellationError() }
+                catch SharedResultFailure.changed { throw SharedResultFailure.changed }
+                catch { message += (message.isEmpty ? "" : " · ") + "语义索引待重试 · " + error.localizedDescription }
+                if supportsThumbnails || snapshot.state.thumbnails == true {
+                    db.owner {
+                        guard root == path, pairedSync === flag, !flag.value else { return }
+                        offlineThumbnails.resume(self, snapshot: snapshot, token: page.token, peer: device)
+                    }
+                }
             } catch DeviceFailure.unauthorized {
                 denied = true
                 if let paired {

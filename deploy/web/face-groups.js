@@ -36,13 +36,16 @@ const messages = {
   offline: "NAS 离线，暂时无法查看人物",
   disabled: "人脸分析已停用",
   invalid: "无法应用，请检查所选人物或同框冲突",
+  frame: "所选组中有同框的不同人脸，不能合并",
+  denied: "所选组合已被否决，不能合并",
+  models: "所选组已确认是不同模特，不能合并",
   unavailable: "暂时无法读取人物，请稍后重试",
   stale: "人物分组已更新，请重新选择"
 };
 
 export class FaceFilterError extends Error {
-  constructor(state) {
-    super(messages[state] || messages.stale);
+  constructor(state, reason) {
+    super(messages[reason] || messages[state] || messages.stale);
     this.state = state;
   }
 }
@@ -68,7 +71,7 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
   const win = document.defaultView;
   const query = get("face-query"), more = get("face-more");
   const mergeStart = get("face-merge-start"), keep = get("face-keep");
-  let merging;
+  let merging, ignored = false;
   let quick = false, timer, writing, cancelEdit, detailId, detail, trigger;
   const marked = new Set(), menu = get("face-menu");
   const confirm = get("face-verify"), cover = get("face-cover"), split = get("face-split");
@@ -138,17 +141,20 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
   }
   function selection() {
     clearQuestion();
-    mergeStart.hidden = quick || !!merging;
+    get("face-ignored").hidden = quick || !!merging || !!detailId;
+    get("face-ignored").textContent = ignored ? "全部人物" : "已忽略";
+    mergeStart.hidden = quick || !!merging || ignored;
     mergeStart.disabled = !version || !!detailId && !detail;
     get("merge-actions").hidden = !merging;
     get("member-actions").hidden = !detailId;
-    get("group-actions").hidden = !!detailId || !!merging;
+    get("group-actions").hidden = !!detailId || !!merging || ignored;
     get("face-chosen").hidden = !!detailId;
     if (detailId) {
       const count = marked.size;
       get("member-tip").textContent = count ? "已选 " + count + " 张" : "选择一张作为封面，或勾选多张拆分";
       get("member-clear").hidden = !count;
       cover.disabled = count !== 1 || marked.has(detail?.cover.id);
+      get("face-ignore-members").disabled = !count;
       split.disabled = !count || count >= detail?.count;
       for (const [id, button] of buttons) button.setAttribute("aria-pressed", String(marked.has(id)));
       return;
@@ -216,7 +222,7 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
       if (!defer) accept();
       return false;
     }
-    if (detailId || merging || writing) throw Error("请返回全部人物后再搜索");
+    if (detailId || merging || writing || ignored) throw Error("请返回全部人物后再搜索");
     if (current?.error && !chosen.size) throw current.error;
     const before = conditions.include.length;
     if (start.value && end.value && start.value > end.value) throw Error("结束日期不能早于起始日期");
@@ -269,14 +275,14 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
     try {
       const result = await request("/api/face-groups", controller.signal, { ...change, version });
       if (controller.signal.aborted) return;
-      if (result.state !== "ok") throw new FaceFilterError(result.state);
+      if (result.state !== "ok") throw new FaceFilterError(result.state, result.reason);
       if (!key(result.version) || !key(result.group) ||
           change.action === "merge" && result.group !== change.groups[0]) throw Error("Unexpected face edit response");
       invalidate();
       resetSelection();
       version = result.version;
       note.textContent = success;
-      showDetails(change.action === "rename" ? undefined : result.group);
+      showDetails(["rename", "deny", "ignore", "restore"].includes(change.action) ? undefined : result.group);
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error.state === "invalid") {
@@ -396,7 +402,7 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
       const { target } = merging;
       if (target) {
         keep.append(portrait(target.cover), make("span", "", "保留 " + (target.name || "未命名")),
-          make("small", "", target.count + " 张"), make("small", "", "按相似度排序"));
+          make("small", "", target.count + " 张"), make("small", "", "可能是同一个人 · 按相似度排序"));
       } else keep.textContent = "请选择要保留名字和封面的人物";
     }
     panel.classList.toggle("members", !!id);
@@ -417,6 +423,15 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
       merging.target = merging.pickerQuery = undefined;
       merging.others.clear();
     }
+    note.textContent = "";
+    showDetails();
+  };
+  get("face-ignore-members").onclick = () =>
+    save({action:"ignore", group:detailId, members:[...marked]}, "已忽略所选人脸");
+  get("face-ignored").onclick = () => {
+    ignored = !ignored;
+    chosen.clear();
+    query.value = "";
     note.textContent = "";
     showDetails();
   };
@@ -463,7 +478,9 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
     edit.onclick = () => { hideMenu(); rename(group, name); };
     const merge = make("button", "", "合并人脸");
     merge.onclick = () => beginMerge(group);
-    menu.append(inspect, edit, merge);
+    const ignore = make("button", "face-ignore", "忽略整组");
+    ignore.onclick = () => save({action:"ignore", group:group.id}, "已忽略整组");
+    menu.append(inspect, edit, merge, ignore);
     menu.hidden = false;
     const rect = button.getBoundingClientRect();
     menu.style.left = Math.max(6, Math.min(rect.left, win.innerWidth - menu.offsetWidth - 8)) + "px";
@@ -478,11 +495,25 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
     button.append(portrait(group.cover));
     buttons.set(group.id, button);
     button.onclick = () => merging && !merging.target ? beginMerge(group) : toggle(group);
+    if (ignored) {
+      const restore = make("button", "face-restore", "恢复 " + group.count + " 张");
+      button.setAttribute("aria-label", "恢复" + label);
+      button.onclick = restore.onclick = () => save({action:"restore", group:group.id}, "已恢复人脸");
+      tile.append(button, make("span", "face-name", label), restore);
+      return tile;
+    }
     const manageGroup = !quick && !merging;
     const name = make(manageGroup ? "button" : "span", "face-name", group.name || (manageGroup ? "添加名字" : "未命名"));
     name.title = group.name;
     tile.append(button, name);
     if (!quick) tile.append(make("small", "", group.count + " 张"));
+    if (merging?.target) {
+      const merge = make("button", "face-quick-merge", "合并");
+      merge.onclick = () => askMerge(merging.target, [group]);
+      const deny = make("button", "face-deny", "不是同一个人");
+      deny.onclick = () => save({action:"deny", groups:[merging.target.id, group.id]}, "已标记为不同的人");
+      tile.append(merge, deny);
+    }
     if (manageGroup) {
       name.setAttribute("aria-label", group.name ? "修改" + label + "的名字" : "为" + label + " 添加名字");
       name.onclick = () => rename(group, name);
@@ -519,13 +550,13 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
     const offset = buttons.size, limit = quick ? 8 : 48;
     const data = detailId ? { action: "members", group: detailId, version, offset, limit } :
       { ...(merging?.target ? { action: "similar", group: merging.target.id } : { action: "list" }),
-        offset, limit, ...(q && { q }), ...(version && { version }) };
+        offset, limit, ...(ignored && {ignored}), ...(q && { q }), ...(version && { version }) };
     more.hidden = true;
     status.textContent = "正在读取人物…";
     try {
       const result = await request("/api/face-groups", controller.signal, data);
       if (controller.signal.aborted) return;
-      if (result.state !== "ok") throw new FaceFilterError(result.state);
+      if (result.state !== "ok") throw new FaceFilterError(result.state, result.reason);
       const { total } = result;
       const groups = detailId ? result.members : result.groups;
       if (detailId && (version !== result.version || !isGroup(result.group) || detailId !== result.group.id ||
@@ -629,6 +660,7 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
     buttons.clear();
     grid.replaceChildren();
     quick = compact;
+    ignored = false;
     panel.hidden = false;
     place();
     document.querySelector("main").inert = !quick;

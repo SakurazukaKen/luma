@@ -1,5 +1,9 @@
 import Foundation
 do {
+    if CommandLine.arguments.count == 3 {
+        try checkOfflineLibrary(dir(CommandLine.arguments[2]), phase: CommandLine.arguments[1])
+        exit(0)
+    }
     try checkSemanticProfiles(fm.temporaryDirectory.appendingPathComponent(UUID().uuidString))
     try checkFirstResultSync(fm.temporaryDirectory.appendingPathComponent(UUID().uuidString))
     try checkFirstResultAction(fm.temporaryDirectory.appendingPathComponent(UUID().uuidString))

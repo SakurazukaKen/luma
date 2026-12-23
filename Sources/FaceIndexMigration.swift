@@ -31,7 +31,7 @@ enum FaceIndexMigration {
         // and purge commit together, so subsequent opens need no frame scan.
         if !counting, try scalar(db, """
             SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='face_frame'
-                AND name IN ('face_v2_insert','face_v2_update')
+                AND name IN ('face_v2_insert','face_v2_update') AND instr(sql, quote('\(version)'))>0
             """) == 2 { return (0, 0) }
         try execute("BEGIN IMMEDIATE")
         do {
@@ -43,10 +43,12 @@ enum FaceIndexMigration {
                     CASE WHEN json_valid(CAST(payload AS TEXT))
                          THEN json_extract(CAST(payload AS TEXT), '$.model') END IS NOT '\(version)';
                 """)
-            // Reject an older process before REPLACE gets to delete a v2 row.
+            // Replace stale guards in the same transaction as the purge.
+            // A running older client cannot REPLACE a newer model's row.
             for event in ["INSERT", "UPDATE"] {
                 try execute("""
-                    CREATE TRIGGER IF NOT EXISTS face_v2_\(event.lowercased())
+                    DROP TRIGGER IF EXISTS face_v2_\(event.lowercased());
+                    CREATE TRIGGER face_v2_\(event.lowercased())
                     BEFORE \(event) ON face_frame
                     WHEN json_extract(CAST(NEW.payload AS TEXT), '$.model') IS NOT '\(version)'
                     BEGIN SELECT RAISE(ABORT,'Incompatible face model'); END;

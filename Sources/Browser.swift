@@ -77,6 +77,9 @@ final class Browser: NSView {
     var hasNAS: Bool { sharedCheckpoint != nil || networkFolder }
     let folderProgress = FolderProgress()
     let visibleThumbnails = VisibleThumbnails()
+    let offlineThumbnails = OfflineThumbnails()
+    var thumbnailGeneration: UUID?
+    var localThumbnails: StopFlag?
     var sourceFolder: SourceFolder? {
         didSet {
             if let sourceFolder {
@@ -161,6 +164,12 @@ final class Browser: NSView {
             sharedExcluded = sharedCheckpoint.map { $0.folders($0.excluded) } ?? []
             sharedAIExcluded = sharedCheckpoint.map { $0.folders($0.aiExcluded) } ?? []
             #if LUMA2
+            if sharedCheckpoint == nil || sharedCheckpoint?.revoked == true {
+                offlineThumbnails.cancel()
+                localThumbnails?.stop()
+                localThumbnails = nil
+                thumbnailGeneration = nil
+            }
             if oldValue?.cursor != sharedCheckpoint?.cursor ||
                 oldValue?.ratingService != sharedCheckpoint?.ratingService ||
                 oldValue?.aiExcluded != sharedCheckpoint?.aiExcluded {
@@ -389,6 +398,29 @@ final class Browser: NSView {
         if !onMac && !searching { updateAvailability() }
         needsDisplay = true
     }
+    func showSharedInventory(_ state: LibraryCheckpoint, photos visible: [Shot], groups: [String: [Shot]]) {
+        scannedSource = state.complete ? state.root : nil
+        sharedCheckpoint = state
+        #if LUMA2
+        if !onMac { unified = true }
+        sourceFolder = nil
+        #endif
+        library = visible
+        byDate = groups
+        dates = groups.keys.sorted(by: >)
+        refreshBackupStates()
+        recount()
+        if sharedSync == nil { scheduleSemanticAnalysis() }
+        let restoring = firstOpen
+        let last = restoring ? prefs.string(forKey: lastKey) : current?.id
+        if firstOpen && !onMac { day = prefs.string(forKey: dayKey) }
+        firstOpen = false
+        if !onMac {
+            if let day, scopeDays[day] == nil { self.day = nil }
+            rebuild(last, at: index, preserveView: !restoring)
+        } else { rebuild(current?.id, at: index, preserveView: true) }
+    }
+
     func load(_ refresh: Bool = false, report: Bool = false, checkShared: Bool = true,
               folder: String? = nil, picker: Bool = false, refreshFolderPreviews: Bool = false,
               afterMount: Bool = false) {
@@ -427,30 +459,18 @@ final class Browser: NSView {
                         scanning = nil
                         job = ""
                         do { try db.index([], receipts: receipts) } catch { alert("无法打开身份索引", error.localizedDescription); return }
-                        online = false
-                        scannedSource = snapshot.state.complete ? path : nil
-                        sharedCheckpoint = snapshot.state
                         #if LUMA2
-                        if firstOpen && !onMac { unified = true }
-                        sourceFolder = nil
+                        // A completed page is not a disconnect. Keep the
+                        // mounted selection until the asynchronous check.
+                        if firstOpen || snapshot.state.revoked == true { online = false }
+                        #else
+                        online = false
                         #endif
-                        library = visible
-                        byDate = groups
-                        dates = groups.keys.sorted(by: >)
-                        refreshBackupStates()
-                        recount()
-                        scheduleSemanticAnalysis()
-                        let restoring = firstOpen
-                        let last = restoring ? prefs.string(forKey: lastKey) : current?.id
-                        if firstOpen && !onMac { day = prefs.string(forKey: dayKey) }
-                        firstOpen = false
-                        if !onMac {
-                            if let day, scopeDays[day] == nil { self.day = nil }
-                            rebuild(last, at: index, preserveView: !restoring)
-                        } else { rebuild(current?.id, at: index, preserveView: true) }
-                        status = "原片离线"
+                        showSharedInventory(snapshot.state, photos: visible, groups: groups)
+                        status = online ? "来源已连接" : "原片离线"
                         #if LUMA2
                         reconcileCopies()
+                        cacheLocalThumbnails()
                         #endif
                         if checkShared { pollProtection() }
                         needsDisplay = true
@@ -460,11 +480,16 @@ final class Browser: NSView {
                     if snapshot.state.revoked == true { return }
                     #endif
                     // Never block cold browsing on an unresponsive SMB mount.
-                    if access(path, R_OK) == 0 {
-                        DispatchQueue.main.async { [self] in
-                            guard sharedCheckpoint?.cursor == snapshot.state.cursor, root == path,
-                                  scanning == nil, !flag.value else { return }
-                            sharedSourceConnected()
+                    let mounted = access(path, R_OK) == 0
+                    DispatchQueue.main.async { [self] in
+                        guard sharedCheckpoint?.cursor == snapshot.state.cursor, root == path,
+                              scanning == nil, !flag.value else { return }
+                        if mounted { sharedSourceConnected() }
+                        else if online {
+                            online = false
+                            status = "原片离线"
+                            if !searching { updateAvailability() }
+                            needsDisplay = true
                         }
                     }
                     return

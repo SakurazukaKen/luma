@@ -125,12 +125,74 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     }
 
     var mergeBlock: String? {
-        for (index, first) in selection.groups.enumerated() {
-            for other in selection.groups.dropFirst(index + 1) {
+        let selected = mergeDraft.map { [$0.target].compactMap { $0 } + $0.selected } ?? selection.groups
+        for (index, first) in selected.enumerated() {
+            for other in selected.dropFirst(index + 1) {
                 if let reason = first.mergeBlock(with: other) { return reason }
             }
         }
         return nil
+    }
+
+    @Published private(set) var showingIgnored = false
+    @Published private(set) var candidateName = ""
+
+    func profiles() -> [PeopleEdit] {
+        do { return try browser?.db.profiles() ?? [] }
+        catch { issue = error.localizedDescription; return [] }
+    }
+
+    func link(_ group: PeopleGroup, to choice: ProfileChoice) {
+        guard managing, !showingIgnored else { return }
+        edit(.link(group: group.id, profile: choice), message: "已关联模特档案，组员仅作为候选") { state, _ in
+            state.afterRegrouping()
+        }
+    }
+
+    func showIgnored(_ value: Bool) {
+        guard managing, !busy, value != showingIgnored else { return }
+        showingIgnored = value
+        notice = ""
+        clearSelection()
+        if query.isEmpty { list() } else { query = "" }
+    }
+
+    func ignore(_ face: PeopleFace) {
+        guard managing, let detail else { return }
+        edit(.visibility(group: detail.id, members: [face.id], ignored: true), message: "已忽略此人脸") { state, _ in
+            state.afterRegrouping()
+        }
+    }
+
+    func ignore(_ group: PeopleGroup) {
+        guard managing, !showingIgnored else { return }
+        edit(.visibility(group: group.id, members: nil, ignored: true), message: "已忽略整组") { state, _ in
+            state.afterRegrouping()
+        }
+    }
+
+    func restore(_ group: PeopleGroup) {
+        guard managing, showingIgnored else { return }
+        edit(.visibility(group: group.id, members: nil, ignored: false), message: "已恢复人脸") { state, _ in
+            state.afterRegrouping()
+        }
+    }
+
+    func denySuggestion(_ group: PeopleGroup) {
+        guard managing, let draft = mergeDraft, let target = draft.target,
+              draft.groups.contains(where: { $0.id == group.id }) else { return }
+        edit(.deny(groups: [target.id, group.id]), message: "已标记为不同的人") { state, _ in
+            state.mergeDraft?.selected.removeAll { $0.id == group.id }
+            state.clearSelection()
+            state.refreshWall = true
+            state.mergePage()
+        }
+    }
+
+    func mergeSuggestion(_ group: PeopleGroup) {
+        guard managing, let draft = mergeDraft, let target = draft.target,
+              draft.groups.contains(where: { $0.id == group.id }) else { return }
+        performMerge(MergeDraft(target: target, selected: [group]))
     }
 
     func denySelected() {
@@ -287,6 +349,8 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                     self.loaded = (service, portraits)
                     if source == .local { self.cache.remember((service, portraits), for: generation) }
                     then(self, response)
+                case .failure(let conflict as PeopleConflict):
+                    self.issue = conflict.localizedDescription
                 case .failure(PeopleDirectoryError.conflict) where self.mergeDraft != nil || self.managing:
                     self.issue = PeopleDirectoryError.conflict.localizedDescription
                 case .failure(let error):
@@ -349,8 +413,11 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         if offset == 0 { groups = []; total = 0 }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let message = source == .nas ? "正在读取 NAS 人物…" : "正在整理本机人脸…"
-        request(message, listing: true, delay: delay, refresh: refresh) { [version] directory, flag in
-            try directory.list(q: q, offset: offset, limit: 48, version: version, flag: flag)
+        request(message, listing: true, delay: delay, refresh: refresh) { [version, showingIgnored] directory, flag in
+            if showingIgnored {
+                return try directory.ignored(q: q, offset: offset, limit: 48, version: version, flag: flag)
+            }
+            return try directory.list(q: q, offset: offset, limit: 48, version: version, flag: flag)
         } then: { state, page in
             guard state.version == nil || state.version == page.version else { state.invalidate(); return }
             if state.blocked, let saved = state.browser?.peopleFilter, saved.source == state.source,
@@ -400,6 +467,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         cancel()
         mergeDraft = nil
         issue = ""
+        if refreshWall && detail == nil { refreshWall = false; list() }
     }
 
     private func mergePage(offset: Int = 0, delay: TimeInterval = 0) {
@@ -499,7 +567,15 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
 
     func open(_ group: PeopleGroup, offset: Int = 0, replacingCover: Bool = false) {
         guard let version else { return }
-        if offset == 0 { detail = group; members = []; memberTotal = group.count; clearFaces() }
+        if offset == 0 {
+            detail = group
+            members = []
+            memberTotal = group.count
+            clearFaces()
+            candidateName = group.profile.flatMap { id in
+                profiles().first { $0.id == id }?.profile?.cn
+            } ?? ""
+        }
         request("正在读取人脸…") { directory, flag in
             try directory.members(group: group.id, offset: offset, limit: 48, version: version, flag: flag)
         } then: { state, page in
@@ -721,6 +797,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     }
 
     func merge() {
+        if managing, let reason = mergeBlock { issue = reason; return }
         if let draft = mergeDraft { performMerge(draft) }
     }
 
