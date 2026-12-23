@@ -19,6 +19,7 @@ extension Browser {
         pairedRetry = nil
         pairedFailures = 0
         pollPairedLibrary()
+        resumeTransfers()
     }
 
     private func retryPairedLibrary() {
@@ -47,7 +48,7 @@ extension Browser {
                 self.status = readable ? "来源已连接" : "原片离线"
                 if !self.searching { self.updateAvailability() }
                 self.needsDisplay = true
-                if readable { self.nextTask() }
+                if readable { self.resumeTransfers() }
             }
         }
     }

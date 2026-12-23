@@ -353,6 +353,9 @@ final class Browser: NSView {
         online = true
         scheduleSemanticAnalysis()
         status = "来源已连接"
+        #if LUMA2
+        resumeTransfers()
+        #endif
         // Mounting changes availability, not the current search or its anchor.
         if !onMac && !searching { updateAvailability() }
         needsDisplay = true
