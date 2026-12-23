@@ -191,9 +191,14 @@ extension Browser: NSViewToolTipOwner {
         } else {
             let y = media.midY
             icon("photo.on.rectangle.angled", R(x: x, y: y - 58, width: width, height: 42), 32, dim)
+            #if LUMA2
+            let noMatch = incompleteSearch ?? (scopePhotos.isEmpty ? "没有可用的照片" : "当前范围没有符合条件的照片")
+            #else
+            let noMatch = scopePhotos.isEmpty ? "没有可用的照片" : "当前范围没有符合条件的照片"
+            #endif
             label(
                 searching ? "正在筛选…" : (onMac ? macLoading : scanning != nil)
-                    ? "正在读取照片目录" : mac.catalog == nil && filter.requiresCatalog ? "LrC 导入状态未知" : scopePhotos.isEmpty ? "没有可用的照片" : "当前范围没有符合条件的照片",
+                    ? "正在读取照片目录" : mac.catalog == nil && filter.requiresCatalog ? "LrC 导入状态未知" : noMatch,
                 R(x: x, y: y, width: width, height: 30), 17, ink, .medium, .center)
             #if LUMA2
             let fallback = onMac ? (mac.warnings.first ?? "本机照片") : (job.isEmpty ? librarySubtitle : job)
@@ -306,7 +311,7 @@ extension Browser: NSViewToolTipOwner {
         }
         icon(offline ? "externaldrive.badge.wifi" : "photo.on.rectangle.angled", row(-132, 66), 46, accent, .regular)
         label(offline ? sourceTitle + " 未连接" : "从一张照片开始", row(-47, 36), 25, ink, .semibold, .center)
-        label(offline ? root : "也可以选择文件夹，按拍摄日期浏览和选片。", row(-4, 24), 14, sub, .regular, .center)
+        label(offline ? root : "也可以打开文件夹，浏览全部照片或单选任意子目录。", row(-4, 24), 14, sub, .regular, .center)
         let open = R(x: media.midX - 116, y: middle + 43, width: 232, height: 42)
         box(open, open.contains(hover) ? NSColor(rgb: 0xa8f4df) : accent, 10)
         icon(offline ? "network" : "folder", R(x: open.minX + 13, y: open.minY, width: 27, height: 42), 15, bg)
@@ -537,9 +542,10 @@ extension Browser: NSViewToolTipOwner {
         let start = rowY + 11
         box(R(x: 18, y: start, width: w - 36, height: 1), line)
         #if LUMA2
-        label("拍摄日期", R(x: 20, y: start + 7, width: 84, height: 24), 11, dim, .semibold)
-        label("已评分 / 总数", R(x: 104, y: start + 7, width: w - 124, height: 24), 11, sub, .medium, .right)
-        var visibleDates = [String]()
+        label(indexCoverage == nil ? "文件夹" : "文件夹 · 部分索引",
+              R(x: 20, y: start + 7, width: 102, height: 24), 11, indexCoverage == nil ? dim : gold, .semibold)
+        label(query.isEmpty ? "已评分 / 总数" : "命中", R(x: 104, y: start + 7, width: w - 124, height: 24), 11, sub, .medium, .right)
+
         #else
         label(unified ? "全部拍摄日期" : onMac ? "本机拍摄日期" : "来源拍摄日期", R(x: 20, y: start + 7, width: 160, height: 24), 11, dim, .semibold)
         #endif
@@ -565,10 +571,17 @@ extension Browser: NSViewToolTipOwner {
             label("评分 " + sharedRatingStatus, rating, 11, combined.sharedConflicts.isEmpty ? sub : gold)
             hit(rating) { [unowned self] in showSharedRatingSync() }
         }
-        var dates = [String: [DateRow]]()
         #if LUMA2
-        if showsSourceSidebar { dates = sourceSidebar.sections }
-        #endif
+        let length = drawFolderTree(clip)
+        if showsSourceSidebar {
+            let visible = Set(folderRows.map { $0.1.path })
+            requestDateProgress(sourceSidebar.sections.values.joined().compactMap { row in
+                let path = row.path.isEmpty ? root : root + "/" + row.path
+                return visible.contains(path) ? row.datePath : nil
+            })
+        }
+        #else
+        var dates = [String: [DateRow]]()
         if dates.isEmpty {
             for d in scopeDates {
                 dates[year(d), default: []].append(DateRow(path: d, title: displayDate(d), count: scopeDays[d]?.count))
@@ -602,30 +615,10 @@ extension Browser: NSViewToolTipOwner {
                     defer { y += 31 }
                     if !clip.intersects(r) { continue }
                     folderRows.append((r.intersection(clip), item))
-                    var marked = markedDates.contains(d)
-                    var on = day == d
-                    #if LUMA2
-                    if item.folder {
-                        if let path = item.datePath { visibleDates.append(path) }
-                        let path = d.isEmpty ? root : root + "/" + d
-                        marked = exclusion(path) != nil || effectiveExclusions.contains { $0.hasPrefix(path + "/") }
-                        on = currentSource?.folder.relative == d
-                    }
-                    #endif
+                    let marked = markedDates.contains(d)
+                    let on = day == d
                     if on || r.contains(hover) { box(r, on ? active : over, 6) }
                     if marked { icon("minus.circle", R(x: 15, y: y, width: 20, height: 30), 12, gold) }
-                    #if LUMA2
-                    let pending = item.folder && item.datePath == nil ? "" : "… / …"
-                    let progress = dateProgress(for: item)?.label ?? pending
-                    let countWidth = ceil((progress as NSString).size(withAttributes: [
-                        .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-                    ]).width) + 2
-                    let x = (marked ? 37 : 23) + CGFloat(min(3, item.depth)) * 10
-                    label(item.title, R(x: x, y: y, width: w - 26 - x - countWidth, height: 30), 13,
-                          on ? accent : sub, on ? .semibold : .regular)
-                    label(progress, R(x: w - 20 - countWidth, y: y, width: countWidth, height: 30), 11,
-                          on ? accent : sub, .medium, .right, mono: true)
-                    #else
                     let x = 40 + CGFloat(min(3, item.depth)) * 13
                     let end = item.count == nil ? w - 17 : w - 65
                     label(item.title, R(x: x, y: y, width: end - x, height: 30), 13, on ? accent : sub,
@@ -634,18 +627,12 @@ extension Browser: NSViewToolTipOwner {
                         label(number(count), R(x: w - 62, y: y, width: 42, height: 30), 11,
                               on ? accent : dim, .regular, .right, mono: true)
                     }
-                    #endif
                     hit(r.intersection(clip)) { [unowned self] in
-                        #if LUMA2
-                        if item.folder { selectSourceFolder(d); return }
-                        #endif
                         setDay(d)
                     }
                 }
             }
         }
-        #if LUMA2
-        requestDateProgress(visibleDates)
         #endif
         if maxSide > 0 {
             let thumb = max(25, clip.height * clip.height / length)
@@ -924,9 +911,10 @@ extension Browser {
         if let currentSource { drawSourceFooter(currentSource, in: frame); return }
         if (unified || onMac) && sourceFolder != nil {
             let back = R(x: frame.maxX - 148, y: frame.minY + 3, width: 148, height: 26)
-            label(SourceSelection.scope, R(x: frame.minX, y: frame.minY, width: frame.width - 153, height: frame.height),
-                  11, sub, .medium)
-            button(back, "arrow.uturn.backward", "返回拍摄日期  ⌘1") { [unowned self] in returnToDates() }
+            label(indexCoverage ?? (folderPath.isEmpty ? "全部" : folderPath),
+                  R(x: frame.minX, y: frame.minY, width: frame.width - 153, height: frame.height),
+                  11, sub, .medium, lineBreak: .byTruncatingHead)
+            button(back, "arrow.uturn.backward", "返回文件夹  ⌘1") { [unowned self] in returnToDates() }
             return
         }
         #endif

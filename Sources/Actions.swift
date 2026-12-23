@@ -9,6 +9,8 @@ extension Browser {
                 return
             }
             switchLibrary(false)
+        } else if unified && indexedFolders != nil {
+            if folderPath.isEmpty && !previousFolderPath.isEmpty { selectFolder(previousFolderPath) }
         } else if sourceFolder != nil {
             let returning = unified || onMac
             switchLibrary(false)
@@ -24,8 +26,7 @@ extension Browser {
 
     func browseAcrossDates() {
         guard !singlePhoto, !welcomesSelection else { toast("按 ⌘O 打开图库文件夹"); return }
-        if root.isEmpty && onMac { setDay(nil) }
-        else { showUnifiedLibrary() }
+        browseAllFolders()
     }
     #endif
     func refresh() {
@@ -53,6 +54,13 @@ extension Browser {
             return
         }
         if sharedCheckpoint != nil { sharedDialog(); return }
+        #if LUMA2
+        if unified && sourceFolder != nil {
+            pipe.reset(root)
+            indexFolders()
+            return
+        }
+        #endif
         load(true, refreshFolderPreviews: true)
     }
     func revealFile() {

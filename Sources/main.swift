@@ -196,8 +196,8 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add(library, "配对测试服务…", "k", 90)
         #else
         #if LUMA2
-        add(library, "返回拍摄日期", "1", 18)
-        add(library, "跨日期浏览", "", 94)
+        add(library, "返回文件夹", "1", 18)
+        add(library, "浏览全部文件夹", "", 94)
         #else
         add(library, "照片来源", "1", 18)
         #endif
