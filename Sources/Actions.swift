@@ -105,6 +105,7 @@ extension Browser {
     @objc func applyFilter(_ sender: NSMenuItem) { if let f = Filter(rawValue: sender.tag) { setFilter(f) } }
     @objc func changeDestination(_ sender: NSButton) {
         if let url = folderPanel("选择 Mac 上接收照片的文件夹") {
+            guard !retiredImportRoot(url) else { alert("请选择其他接收目录", retiredImportNotice); return }
             target = url
             prefs.set(url.path, forKey: "target")
             sender.title = url.path

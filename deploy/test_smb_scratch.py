@@ -88,8 +88,8 @@ class Scratch(unittest.TestCase):
     def test_cleanup_requires_the_measured_files_and_no_unknown_entries(self):
         scratch, nonce = self.prepare()
         with smb_scratch.reserve(str(scratch), self.share, nonce, "outage-core") as run:
-            day = run.path / "260105"
-            day.mkdir()
+            day = run.path / "2026/2026-01-05"
+            day.mkdir(parents=True)
             (run.path / "red.jpg").write_bytes(b"red")
             (day / "blue.jpg").write_bytes(b"blue")
             xmp = day / "blue.xmp"
@@ -131,8 +131,8 @@ class Scratch(unittest.TestCase):
         a = ".luma-transfer-ca978112ca1bbdcafac231b39a23dc4d"
         b = ".luma-transfer-3e23e8160039594a33894f6564e1b134"
         with smb_scratch.reserve(str(scratch), self.share, nonce, "roundtrip") as run:
-            day = run.path / "260105"
-            day.mkdir()
+            day = run.path / "2026/2026-01-05"
+            day.mkdir(parents=True)
             for name, data in originals.items():
                 (day / name).write_bytes(data)
             for name, files in [(a, ["A.JPG", "A.xmp"]), (b, ["B.JPG"])]:

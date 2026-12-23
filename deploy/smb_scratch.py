@@ -130,7 +130,8 @@ def reserve(path, share, nonce, name):
 
 OUTAGE = "outage-core"
 ROUNDTRIP = "roundtrip"
-DAY = "260105"
+YEAR = "2026"
+DAY = "2026-01-05"
 RECEIPT = ".luma-transfer-" + hashlib.sha256(b"blue").hexdigest()[:32]
 GROUPS = {".luma-transfer-" + hashlib.sha256(stem).hexdigest()[:32]: names
           for stem, names in [(b"a", ("A.JPG", "A.xmp")), (b"b", ("B.JPG",))]}
@@ -146,18 +147,18 @@ def identity(fd, name):
     return (name, info.st_dev, info.st_ino, digest)
 
 
-def inventory(run, day):
+def inventory(run, year, day):
     run.check()
     drill = run.path.name
-    expected = [(day, DAY_FILES[drill]),
-                (run.fd, (*ROOT_FILES[drill], DAY)), (run.scratch, (OWNER, drill))]
+    expected = [(day, DAY_FILES[drill]), (year, (DAY,)),
+                (run.fd, (*ROOT_FILES[drill], YEAR)), (run.scratch, (OWNER, drill))]
     result = {}
     for fd, names in expected:
         if set(os.listdir(fd)) != set(names):
             raise OSError("Unexpected SMB scratch contents")
         for name in names:
             item = identity(fd, name)
-            if (item[-1] is None) != (name in (DAY, drill)):
+            if (item[-1] is None) != (name in (DAY, YEAR, drill)):
                 raise OSError("SMB scratch entry changed type")
             result[name] = item
     return result
@@ -170,15 +171,15 @@ def proof(entries):
 def outage_proof(run):
     if run.path.name != OUTAGE:
         raise OSError("Expected the outage drill")
-    with owned_directory(run.fd, DAY) as day:
-        return proof(inventory(run, day))
+    with owned_directory(run.fd, YEAR) as year, owned_directory(year, DAY) as day:
+        return proof(inventory(run, year, day))
 
 
 def roundtrip_proof(run, originals):
     if run.path.name != ROUNDTRIP or set(originals) != {"A.JPG", "A.xmp", "B.JPG"}:
         raise OSError("Expected both roundtrip groups")
-    with owned_directory(run.fd, DAY) as day:
-        entries = inventory(run, day)
+    with owned_directory(run.fd, YEAR) as year, owned_directory(year, DAY) as day:
+        entries = inventory(run, year, day)
         measured = {name: entries[name][-1] for name in DAY_FILES[ROUNDTRIP]}
         for name, data in originals.items():
             if measured[name] != hashlib.sha256(data).hexdigest():
@@ -202,7 +203,7 @@ def cleanup(path, share, nonce, digest, drill):
     def remove(fd, name):
         if identity(fd, name) != entries[name]:
             raise OSError("SMB scratch entry changed")
-        if name in (DAY, drill):
+        if name in (DAY, YEAR, drill):
             os.rmdir(name, dir_fd=fd)
         else:
             os.unlink(name, dir_fd=fd)
@@ -210,13 +211,15 @@ def cleanup(path, share, nonce, digest, drill):
     with verified(path, share, nonce, remove_empty=True) as scratch:
         with owned_directory(scratch, drill) as fd:
             run = Reservation(Path(path) / drill, fd, scratch, nonce)
-            with owned_directory(fd, DAY) as day:
-                entries = inventory(run, day)
-                if proof(entries) != digest:
-                    raise OSError("SMB test results changed since verification")
-                for name in DAY_FILES[drill]:
-                    remove(day, name)
-            remove(fd, DAY)
+            with owned_directory(fd, YEAR) as year:
+                with owned_directory(year, DAY) as day:
+                    entries = inventory(run, year, day)
+                    if proof(entries) != digest:
+                        raise OSError("SMB test results changed since verification")
+                    for name in DAY_FILES[drill]:
+                        remove(day, name)
+                remove(year, DAY)
+            remove(fd, YEAR)
             for name in ROOT_FILES[drill]:
                 remove(fd, name)
         remove(scratch, drill)
