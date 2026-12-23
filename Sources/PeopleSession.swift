@@ -116,6 +116,10 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             switch source {
             case .local: return try LocalPeople(library: library, flag: flag)
             case .nas:
+                if library.checkpoint != nil {
+                    let directory = try LocalPeople(library: library, flag: flag)
+                    if directory.paired { return directory }
+                }
                 guard let device = try paired() else { throw fault("请在设备设置中配对这台 Mac。") }
                 return try NASPeople(library: library, device: device, flag: flag, refresh: refresh)
             }
@@ -299,6 +303,9 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                saved.matches != nil, saved.version == page.version {
                 state.selection = saved.selection
                 state.blocked = false
+            }
+            if let count = (state.loaded?.directory as? LocalPeople)?.pendingReview, count > 0 {
+                state.notice = "有 \(count) 张照片的人脸无法唯一对应，待核对"
             }
             state.version = page.version
             state.total = page.total

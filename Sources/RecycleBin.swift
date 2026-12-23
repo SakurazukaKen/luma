@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 
 func safeParentPath(_ path: String) -> String {
-    path.hasPrefix("/var/folders/") ? "/private" + path : path
+    path.hasPrefix("/var/folders/") || path.hasPrefix("/tmp/") ? "/private" + path : path
 }
 
 // Pin the containing directory. Neither an ancestor link nor a substituted leaf
@@ -81,6 +81,11 @@ struct BinEntry: Codable, Equatable {
     let members: [BinMember]
     let retained: [BinMember]
     var purgedAt: Date?
+    struct ArchivedRating: Codable, Equatable {
+        let digest: String
+        let version: Set<UUID>
+    }
+    var archivedRating: ArchivedRating?
     var title: String {
         (retained.isEmpty ? "删除照片" : "归档 · 仅 Mac") + "   " + (members.first?.original.lastPathComponent ?? "")
             + "   ·   \(members.count) 个文件"

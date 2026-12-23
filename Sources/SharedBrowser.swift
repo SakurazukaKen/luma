@@ -93,7 +93,7 @@ extension Browser {
             guard sharedCheckpoint?.ratingsReconciled == true,
                   edits.contains(where: { $0.field == nil || combined.shares($0.photo) }) else { return }
         }
-        if sharedRatingMode == .automatic { ratedUploadsEdited(edits) }
+        if sharedRatingMode == .automatic { ratedOriginalsEdited(edits) }
         #else
         guard sharedCheckpoint?.ratingsReconciled == true, sharedRatingMode != .off,
               edits.contains(where: { combined.shares($0.photo) }) else { return }

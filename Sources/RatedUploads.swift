@@ -21,7 +21,7 @@ extension Browser {
         return result
     }
 
-    func ratedUploadsEdited(_ edits: [RatingChange]) {
+    func ratedOriginalsEdited(_ edits: [RatingChange]) {
         let manager = transfers
         let deadline = manager.clock().addingTimeInterval(10)
         // A verified browse edit is later promoted with the same operation
@@ -30,7 +30,7 @@ extension Browser {
             manager.ratingDeadlines[edit.id] = deadline
         }
         if let id = manager.active, let job = manager.jobs.first(where: { $0.id == id }),
-           job.route == .backup, job.automatic == true, let item = job.items.first,
+           job.automatic == true, let item = job.items.first,
            db.knownStars(item.photo) == 0 { copying?.stop() }
     }
 
@@ -48,8 +48,8 @@ extension Browser {
         let manager = transfers
         manager.uploadWakeup?.cancel()
         let now = manager.clock()
-        for var job in manager.jobs where job.route == .backup && job.automatic == true &&
-                job.destination == root && job.resumePending == true && manager.active != job.id {
+        for var job in manager.jobs where job.automatic == true && job.resumePending == true &&
+                manager.active != job.id && (job.route == .backup ? job.destination : job.source) == root {
             guard let item = job.items.first, db.knownStars(item.photo) == 0 else { continue }
             job.resumePending = false
             job.ratingWithdrawn = true

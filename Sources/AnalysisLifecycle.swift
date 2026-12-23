@@ -55,10 +55,17 @@ struct RecycledCopies {
         }
     }
 
-    func visible(_ photos: [Shot]) -> [Shot] {
+    func visible(_ photos: [Shot], replacements: [String: BinMember] = [:]) -> [Shot] {
         guard !hidden.isEmpty else { return photos }
         return photos.filter { shot in
             guard let name = shot.photoName, let records = hidden[shot.path(name)] else { return true }
+            #if LUMA2
+            // A local listing may lack evidence until the next identity scan.
+            // A verified, different replacement must not inherit a deletion.
+            if let receipt = replacements[shot.id], receipt.original.path == shot.path(name),
+               shot.browseVersion?.primary.stamp == receipt.stamp,
+               records.allSatisfy({ $0.0.stamp != receipt.stamp }) { return true }
+            #endif
             guard let proof = shot.evidence else { return false }
             return !records.contains { record, frame in
                 guard record.digest.base64EncodedString() == proof.digest else { return false }
@@ -161,6 +168,12 @@ struct AnalysisLifecycle {
         let clear = expired.union(excluded).union(replaced).subtracting(allowed)
         try index.remove(frames: clear, missing: missing)
         #if LUMA2
+        // The last permitted face descriptor expires on soft deletion,
+        // including while the original remains recoverable in the bin.
+        let withdrawn = Set(removed.values.joined()).subtracting(allowed).subtracting(clear)
+        if !withdrawn.isEmpty {
+            try index.remove(.face, sources: withdrawn.intersection(index.faceSources(flag: StopFlag())))
+        }
         // Manual read-only copies need not appear in origin. The last indexed
         // copy of a shared frame cannot revoke another copy's local mesh.
         try SAMPhotoCache.remove(in: directory, copies: missing.union(excludedCopies), replaced: origins.replaced)
