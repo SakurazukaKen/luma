@@ -4662,13 +4662,13 @@ test("use the current revision as a reference, keeping strict filters", async t 
   });
 });
 
-test("temporary screenshot accepts only image pixels, never a dragged path or copied URL", async t => {
+test("Web never sends a pasted local file path", async t => {
   const { get, window } = await openGallery(t);
   const requests = [];
   global.fetch = async url => { requests.push(url); return Response.json({}); };
   const paste = new window.Event("paste", { cancelable: true });
   paste.clipboardData = { files: [], getData: () => "file:///private/excluded.png" };
-  get("#paste").dispatchEvent(paste);
+  get("#description").dispatchEvent(paste);
   await tick();
   assert.match(get("#condition-note").textContent, /截图/);
   assert.deepEqual(requests, []);
@@ -6036,26 +6036,6 @@ test("weak joint visibility cannot hide a verified SAM mesh or offer an estimate
   assert.ok(pixels.at(-1));
 });
 
-test("a pasted image becomes a 256 × 256 RGB query without an alpha channel", async t => {
-  const { window } = await openGallery(t);
-  const { screenshot } = await import("./web/filters.js");
-  const bitmap = { close() {} };
-  global.createImageBitmap = async () => bitmap;
-  t.after(() => delete global.createImageBitmap);
-  t.mock.method(window.HTMLCanvasElement.prototype, "getContext", () => ({
-    drawImage() {},
-    getImageData(x, y, width, height) {
-      const data = new Uint8ClampedArray(width * height * 4);
-      data.set([50, 90, 80, 255], data.length - 4);
-      return { data };
-    },
-  }));
-  const payload = await screenshot({ files: [{ type: "image/png", size: 1024 }] });
-  const rgb = Buffer.from(payload, "base64");
-  assert.equal(rgb.length, 256 * 256 * 3);
-  assert.deepEqual([...rgb.subarray(-3)], [50, 90, 80]);
-});
-
 test("the Gemma task inspector cannot control a Base 224 server", async t => {
   const { get } = await openGallery(t);
   const actions = [];
@@ -6074,10 +6054,10 @@ test("the Gemma task inspector cannot control a Base 224 server", async t => {
   assert.deepEqual(actions, ["status"]);
 });
 
-test("a cancelled screenshot cannot be replayed and only Gemma receives a new query", async t => {
+test("Web never sends a pasted image, even after submitting the next description", async t => {
   const {get,window,items} = await openGallery(t);
-  const encode = Promise.withResolvers(), searches = [];
-  global.createImageBitmap = () => encode.promise;
+  const searches = [];
+  global.createImageBitmap = async () => ({close() {}});
   t.after(()=>delete global.createImageBitmap);
   t.mock.method(window.HTMLCanvasElement.prototype,"getContext",()=>({
     drawImage() {}, getImageData() { return {data:new Uint8ClampedArray(4*256*256)}; }
@@ -6086,20 +6066,18 @@ test("a cancelled screenshot cannot be replayed and only Gemma receives a new qu
     searches.push(JSON.parse(options.body));
     return Response.json({items,count:3,coverage:3,eligible:3,online:true,profile:gemmaProfile});
   };
-  const paste = () => {
-    const event = new window.Event("paste");
-    Object.defineProperty(event,"clipboardData",{value:{files:[{type:"image/png",size:1024}]}});
-    get("#paste").dispatchEvent(event);
-  };
-  paste();
-  get("#reset-search").click();
-  encode.resolve({close() {}});
+  const event = new window.Event("paste");
+  Object.defineProperty(event,"clipboardData",{value:{files:[{type:"image/png",size:1024}]}});
+  get("#description").dispatchEvent(event);
   await tick();
   assert.equal(searches.length,0);
-  paste();
+  assert.match(get("#condition-note").textContent,/Mac/);
+  get("#description").value = "雨夜";
+  get("#search").click();
   await until(()=>searches.length===1);
   assert.equal(searches[0].profile,gemmaProfile);
-  assert.equal(Buffer.from(searches[0].screenshot,"base64").length,256*256*3);
+  assert.equal(searches[0].query,"雨夜");
+  assert.equal(searches[0].screenshot,undefined);
 });
 
 test("an empty Gemma index explains missing coverage and offers to inspect gaps without adding tasks", async t => {

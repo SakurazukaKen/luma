@@ -434,7 +434,6 @@ fieldset { min-width: 0; padding: 0; border: 0 }
 #conditions input:has(+ input:not([hidden])) { grid-column: 1 }
 #conditions input + input { grid-column: 2 / -1 !important }
 #add-condition { color: var(--accent); background: var(--active); width: 100%; margin-bottom: 5px }
-#paste { width: 100%; margin-top: 8px }
 #semantic .row:last-child { margin-top: 10px }
 
 /* Subject observations belong to one saved region. Scene controls stay photo-wide. */

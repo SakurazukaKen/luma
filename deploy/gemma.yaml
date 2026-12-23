@@ -28,6 +28,13 @@ services:
         source: ${WEB_STATE:?set WEB_STATE}/encoder
         target: /encoder
         bind: {create_host_path: false}
+  server:
+    volumes:
+      - type: bind
+        source: ${WEB_STATE:?set WEB_STATE}/encoder
+        target: /encoder
+        read_only: true
+        bind: {create_host_path: false}
   web:
     volumes:
       - type: bind

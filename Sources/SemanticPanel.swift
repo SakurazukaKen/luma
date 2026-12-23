@@ -191,7 +191,9 @@ extension Browser {
         let page = SemanticWorkspace { [weak self] _ in
             guard let self else { return }
             if self.semanticQuery != nil {
+                #if !LUMA2
                 if self.semantic.settings == nil { self.semanticQuery = nil }
+                #endif
                 self.rebuild(self.current?.id)
             }
             self.searchSession?.update()

@@ -219,6 +219,23 @@ assert call("worker", "jobs.claim", profile=GEMMA, backend="cuda")["state"] == "
 print("PASS Gemma metadata-only reconciliation and retry of a missing vector")
 
 
+# The Mac sends only eligible inventory revisions, even when a local rating
+# or person correction has not reached this database yet.
+query = dict(auth, dimensions=768, vector=b64(FIRST), revisions=[rev, str(groups["b"]["revision"])])
+ranked = call("mac", "semantic.search", **query)
+assert ranked == dict(state="ok", profile=GEMMA, token=auth["token"], dimensions=768, eligible=2, coverage=2,
+                      hits=[dict(photo=b["frame"], frame=b["frame"], revision=query["revisions"][1], score=1.),
+                            dict(photo=a["frame"], frame=a["frame"], revision=rev, score=0.)]), ranked
+assert call("mac", "semantic.search", **dict(query, revisions=[rev]))["hits"] == ranked["hits"][1:]
+for wrong in (dict(dimensions=1024), dict(version="old"), dict(profile=GEMMA.replace("-v1", "-v0"))):
+    assert call("mac", "semantic.search", **dict(query, **wrong))["state"] == "incompatible"
+for wrong in (dict(vector=b64(FIRST[:-4])), dict(screenshot="anything"), dict(text="雨夜")):
+    assert call("mac", "semantic.search", **dict(query, **wrong))["state"] == "invalid"
+assert call("mac", "semantic.search", **dict(query, token="old"))["state"] == "changed"
+assert devices.dispatch(dict(token="worker", op="semantic.search", payload=query)) == {"error": "forbidden"}
+print("PASS paired vector search, strict revision set, exact scores, coverage and recipe fences")
+
+
 async def check_web():
     import struct
     from aiohttp import web
@@ -239,22 +256,35 @@ async def check_web():
     except web.HTTPServiceUnavailable as error:
         assert "Gemma" in error.text
 
+    metadata = dict(auth, dimensions=768)
+    assert call("mac", "semantic.encoder", **metadata)["state"] == "disabled"
     sent = []
     async def respond(reader, writer):
         n, = struct.unpack(">I", await reader.readexactly(4))
-        sent.append(await reader.readexactly(n))
-        writer.write(GEMMA.encode() + b"\n" + FIRST)
+        if n:
+            sent.append(await reader.readexactly(n))
+        writer.write(GEMMA.encode() + b"\n" + (FIRST if n else b""))
         await writer.drain()
         writer.close()
 
     text = "夕阳下回头的女生" * 32
     rgb = bytes(256 * 256 * 3)
     async with await asyncio.start_unix_server(respond, os.environ["LUMA_GEMMA_ENCODER"]):
-        for query in [dict(query=text), dict(screenshot=b64(rgb))]:
-            page = await search(profile=GEMMA, **query)
-            assert page["items"][0]["revision"] == str(groups["b"]["revision"]) and page["coverage"] == 2
-    assert sent == [text.encode(), rgb]
-    print("PASS Gemma text, image and reference queries, coverage and missing weights")
+        info = await asyncio.to_thread(call, "mac", "semantic.encoder", **metadata)
+        assert info == dict(state="ok", profile=GEMMA, token=auth["token"], dimensions=768)
+        assert call("mac", "semantic.encode", **metadata, screenshot="no")["state"] == "invalid"
+        result = await asyncio.to_thread(call, "mac", "semantic.encode", **metadata, text="雨夜")
+        assert result == dict(info, vector=b64(FIRST)) and sent == ["雨夜".encode()]
+        sent.clear()
+        page = await search(profile=GEMMA, query=text)
+        assert page["items"][0]["revision"] == str(groups["b"]["revision"]) and page["coverage"] == 2
+        try:
+            await search(profile=GEMMA, screenshot=b64(rgb))
+            raise AssertionError("temporary pixels were accepted")
+        except web.HTTPBadRequest:
+            pass
+    assert sent == [text.encode()]
+    print("PASS paired text fallback, Web reference queries, rejected pixels and missing weights")
 
 
 asyncio.run(check_web())
