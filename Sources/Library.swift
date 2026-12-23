@@ -69,7 +69,7 @@ func assemble(_ rows: Snapshot, root: String) -> [Shot] {
 }
 
 // readdir supplies the file type on macOS SMB. Avoid stat calls per image.
-func photoFolderContents(_ path: String, pinned: Bool = false, cancelled: () -> Bool) throws
+func photoFolderContents(_ path: String, pinned: Bool = false, videos: Bool = false, cancelled: () -> Bool) throws
     -> (folders: [String], files: [String]) {
     let d: UnsafeMutablePointer<DIR>
     if pinned {
@@ -106,7 +106,8 @@ func photoFolderContents(_ path: String, pinned: Bool = false, cancelled: () -> 
         if kind == DT_DIR && name.lowercased() != "#recycle" { dirs.append(name) }
         if kind == DT_REG {
             let e = ext(name)
-            if rawTypes.contains(e) || otherTypes.contains(e) || ["xmp", "acr"].contains(e) {
+            if rawTypes.contains(e) || otherTypes.contains(e) || ["xmp", "acr"].contains(e) ||
+                (videos && (VideoArchive.formats.contains(e) || VideoArchive.companions.contains(e))) {
                 files.append(name)
             }
         }
@@ -115,14 +116,14 @@ func photoFolderContents(_ path: String, pinned: Bool = false, cancelled: () -> 
     return (dirs.sorted(by: >), files)
 }
 
-func scan(_ root: String, progress: (String) -> Void, cancelled: () -> Bool) throws -> Snapshot {
+func scan(_ root: String, videos: Bool = false, progress: (String) -> Void, cancelled: () -> Bool) throws -> Snapshot {
     var rows = Snapshot()
     func visit(_ rel: String) throws {
         if cancelled() { throw fault("已停止扫描") }
         let path = root + (rel.isEmpty ? "" : "/" + rel)
         if isRecyclePath(path) { return }
         progress(rel)
-        let (dirs, files) = try photoFolderContents(path, cancelled: cancelled)
+        let (dirs, files) = try photoFolderContents(path, videos: videos, cancelled: cancelled)
         if !files.isEmpty { rows.append([rel] + files) }
         for s in dirs { try visit(rel.isEmpty ? s : rel + "/" + s) }
     }

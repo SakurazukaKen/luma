@@ -66,10 +66,16 @@ extension Browser {
         if peopleFilter?.source == .local { invalidatePeople() }
     }
 
+    func showFaceManagement() {
+        let session = PeopleSession(self, managing: true)
+        openWorkspace("全部人脸管理", tool: session, PeopleManager(session: session))
+        session.start()
+    }
+
     func showPeopleDirectory() {
         let draft = searchPanel != nil ? searchSession?.people : nil
         let session = draft ?? PeopleSession(self)
-        openWorkspace("人物", tool: session, PeopleManager(session: session, choosing: draft != nil))
+        openWorkspace("人物", tool: session, PeopleManager(session: session))
         session.start()
     }
 

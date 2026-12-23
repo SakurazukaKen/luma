@@ -73,7 +73,17 @@ func testLocalPeople(in folder: URL) throws {
     precondition(names.rows.first?.cover.id == star.id && names.rows.first?.count == 1)
     let splitMembers = try again.members(group: split.group, offset: 0, limit: 1, version: names.version, flag: flag)
     precondition(splitMembers.rows.map(\.id) == [pairMember.id])
-    let merged = try again.change(.merge(groups: [group, split.group]), version: names.version, flag: flag)
+    let named = try again.change(.rename(group: split.group, name: "小蓝"), version: names.version, flag: flag)
+    let merged = try again.change(.merge(groups: [group, split.group]), version: named.version, flag: flag)
+    let restoredDirectory = try open()
+    let alias = try restoredDirectory.list(q: "小蓝", offset: 0, limit: 80, version: nil, flag: flag)
+    guard alias.rows.map(\.name) == ["Ava"] else { throw fault("重开后旧名应找到保留组") }
+    let redirected = try restoredDirectory.search(groups: [split.group], mode: .all, version: alias.version, flag: flag)
+    precondition(redirected.total == 2)
+    do {
+        _ = try restoredDirectory.search(groups: [split.group, group], mode: .all, version: alias.version, flag: flag)
+        preconditionFailure("同框条件折叠时不得放宽查询")
+    } catch PeopleDirectoryError.changed {}
     let final = try open().list(q: "Ava", offset: 0, limit: 1, version: merged.version, flag: flag)
     precondition(final.rows.first?.count == 2 && final.rows.first?.cover.id == star.id)
     print("PASS · 封面、改名、拆分及合并可恢复，保留同框约束并拒绝跨窗口过期写入")
@@ -171,6 +181,93 @@ func testLocalPeople(in folder: URL) throws {
           restored.rows.first(where: { $0.name == "保留" })?.cover.id == fixed.cover.id
     else { throw fault("重开后已改名的同框人脸仍须参与反向比较") }
     print("PASS · 同框人脸改名后重开不触发另一张脸的误归组")
+
+    // Open the real management workspace over an unfinished search.
+    photos = [pair]
+    for i in 30..<236 {
+        let shot = try photo("wall-\(i)")
+        try detect(shot, [face(i)])
+        photos.append(shot)
+    }
+    for (index, name) in [(1, "明确甲"), (2, "明确乙")] {
+        let profile = try db.saveProfile(ModelProfile(cn: name))
+        let candidate = try db.faceReview([photos[index]], access: access).groups[0].anchor
+        try db.confirmFace(candidate, model: profile.id, access: access)
+    }
+    let browser = Browser(db)
+    browser.root = root.path
+    browser.library = photos
+    browser.recount()
+    browser.rebuild()
+    let window = NSWindow(contentRect: R(x: 0, y: 0, width: 1040, height: 680),
+                          styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+    window.contentView = browser
+    browser.search()
+    browser.searchField.stringValue = "晨光"
+    let draft = browser.searchSession!.people
+    draft.start()
+    settle(draft)
+    guard let chosen = draft.groups.first else { throw fault("应能预选搜索人物 " + draft.issue) }
+    draft.toggle(chosen)
+    browser.showFaceManagement()
+    guard let wall = browser.workspace?.tool as? PeopleSession else { throw fault("缺少管理页") }
+    settle(wall)
+    guard wall.wallSize == 72, wall.selection.groups.isEmpty, wall.total == 208 else { throw fault("全部人脸管理应独立加载") }
+    wall.wallSize = 56
+    let firstGroup = wall.groups[0]
+    wall.toggle(firstGroup)
+    // Scroll the real AppKit workspace. Observe the next choices exposed
+    // by the client, never the shape or count of SwiftUI child views.
+    let limit = Date().addingTimeInterval(8)
+    while wall.groups.count < wall.total && Date() < limit {
+        window.contentView?.layoutSubtreeIfNeeded()
+        if let document = browser.hitTest(NSPoint(x: 500, y: 350))?.enclosingScrollView?.documentView {
+            document.scrollToVisible(NSRect(x: 2, y: document.bounds.maxY - 2, width: 1, height: 1))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        settle(wall)
+    }
+    guard wall.groups.count == 208 else { throw fault("连续滚动后应可选择末组，当前 \(wall.groups.count)") }
+    let secondGroup = wall.groups.last!
+    wall.toggle(secondGroup)
+    precondition(wall.keeper?.id == firstGroup.id)
+    wall.keep(secondGroup)
+    precondition(wall.keeper?.id == secondGroup.id)
+    wall.clearSelection()
+    let pairGroups = wall.groups.filter { $0.cover.frame == pair.frameVersion }
+    precondition(pairGroups.count == 2)
+    pairGroups.forEach(wall.toggle)
+    precondition(wall.mergeBlock?.contains("同框") == true)
+    wall.clearSelection()
+    let confirmed = wall.groups.filter { $0.cover.frame == photos[1].frameVersion || $0.cover.frame == photos[2].frameVersion }
+    confirmed.forEach(wall.toggle)
+    precondition(wall.mergeBlock?.contains("不同模特") == true)
+    wall.clearSelection()
+    let eligible = wall.groups.filter { $0.cover.frame != pair.frameVersion && $0.models.isEmpty }
+    let old = eligible.first!, keptGroup = eligible.last!
+    wall.rename(old, "暖阳")
+    settle(wall)
+    wall.toggle(wall.groups.first { $0.id == old.id }!)
+    wall.toggle(keptGroup)
+    wall.keep(keptGroup)
+    wall.mergeSelected()
+    settle(wall)
+    wall.query = "暖阳"
+    settle(wall)
+    guard wall.groups.map(\.id) == [keptGroup.id], wall.groups[0].count == 2,
+          wall.groups[0].cover.id == keptGroup.cover.id else { throw fault("管理页应保留更换后的目标和别名 " + wall.issue) }
+    wall.query = ""
+    settle(wall)
+    let denied = Array(wall.groups.filter { $0.cover.frame != pair.frameVersion && $0.models.isEmpty }.prefix(2))
+    denied.forEach(wall.toggle)
+    wall.denySelected()
+    settle(wall)
+    let ids = Set(denied.map(\.id))
+    wall.groups.filter { ids.contains($0.id) }.forEach(wall.toggle)
+    precondition(wall.mergeBlock?.contains("否决") == true)
+    browser.closeWorkspace()
+    precondition(browser.searchField.stringValue == "晨光" && draft.selection.groups.map(\.id) == [chosen.id])
+    print("PASS · 管理页跨页多选、更换保留组、拒绝同框、按别名查找，退出保留选人草稿")
 
     let last = try photo("last"), sibling = try photo("last", "duplicate")
     try detect(last, [face(6)])

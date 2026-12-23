@@ -564,11 +564,12 @@ extension Browser: NSViewToolTipOwner {
         }
         #if LUMA2
         let entry = nextRow()
-        button(R(x: 10, y: entry.minY, width: 118, height: 31), "magnifyingglass", "全库搜索",
-               searchPanel != nil || !query.isEmpty) { [unowned self] in search() }
-        label("⌘F", R(x: 94, y: entry.minY, width: 28, height: 31), 11, dim, .medium, .right)
-        button(R(x: 132, y: entry.minY, width: 72, height: 31), "person.2", "人物",
-               peopleFilter != nil) { [unowned self] in showPeopleDirectory() }
+        button(R(x: 10, y: entry.minY, width: 84, height: 31), "magnifyingglass", "搜索",
+               editingSearch || !query.isEmpty) { [unowned self] in search() }
+        label("⌘F", R(x: 68, y: entry.minY, width: 22, height: 31), 11, dim, .medium, .right)
+        button(R(x: 96, y: entry.minY, width: 108, height: 31), "person.2", "全部人脸管理") {
+            [unowned self] in showFaceManagement()
+        }
         if let searchSession { rowY = drawSearchTags(searchSession, at: rowY) }
         #endif
         row("收藏与相册", "heart.text.square", nil, inspectorMode == .organize || photoSearch.collection != nil) {

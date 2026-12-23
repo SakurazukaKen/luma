@@ -52,7 +52,7 @@ PAGES = {"list", "members", "search", "similar"}
 FIELDS = {
     "list": set(), "members": {"group"}, "search": {"groups"}, "similar": {"group"},
     "cover": {"group", "member"}, "rename": {"group", "name"},
-    "merge": {"groups"}, "split": {"group", "members"},
+    "merge": {"groups"}, "deny": {"groups"}, "split": {"group", "members"},
 }
 HANDLE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
@@ -97,6 +97,8 @@ def valid(data, *, native=False):
                     and all(isinstance(v, str) and HANDLE.fullmatch(v) for v in values)
                     and len(values) == len(set(values))):
                 return False
+    if action == "deny" and len(data["groups"]) != 2:
+        return False
     offset, limit = data.get("offset", 0), data.get("limit", 48)
     return (type(offset) is int and 0 <= offset < 2**31 and type(limit) is int and 1 <= limit <= 80
             and data.get("mode", "all") in ("all", "any"))
@@ -118,6 +120,12 @@ def keys(digest, detections):
 
 def install(db):
     """Called under the policy upgrade lock. Enrollment is still explicit."""
+    if not db.execute("SELECT to_regclass('luma_ai.face_redirects')").fetchone()[0]:
+        db.execute("""
+            CREATE TABLE luma_ai.face_redirects(source uuid PRIMARY KEY, target uuid NOT NULL);
+            CREATE INDEX face_redirect_target ON luma_ai.face_redirects(target);
+            CREATE TABLE luma_ai.face_denials(source uuid, other uuid, PRIMARY KEY(source,other));
+        """)
     if db.execute("SELECT to_regclass('luma_ai.face_links')").fetchone()[0]:
         return
     if not db.execute("SELECT to_regclass('luma_ai.face_state')").fetchone()[0]:
@@ -440,6 +448,7 @@ def similar(db, data, horizon, native):
             SELECT b.cluster FROM luma_ai.face_members a
             JOIN luma_ai.face_members b ON b.frame=a.frame AND b.cluster<>a.cluster
             WHERE a.cluster=%s
+            UNION SELECT other FROM luma_ai.face_denials WHERE source=%s
         )
         SELECT c.id,c.name,t.size,r.id,r.box,r.location,r.revision,r.frame,
                CASE WHEN e.id=c.seed THEN c.sample END,e.slot,j.faces
@@ -450,7 +459,7 @@ def similar(db, data, horizon, native):
         WHERE NOT EXISTS (SELECT FROM conflicts f WHERE f.cluster=t.id)
         ORDER BY t.first_seen
     """, (*params, horizon, horizon, horizon, target, data.get("q", "").strip(),
-          horizon, target, FACE_PROFILE))
+          horizon, target, target, FACE_PROFILE))
     cards = {}
 
     def exemplars():
@@ -645,8 +654,17 @@ def require_groups(db, groups, horizon):
         raise Refused("stale")
 
 
+def resolve_groups(db, groups):
+    redirects = dict(db.execute("""
+        SELECT source::text,target::text FROM luma_ai.face_redirects WHERE source=ANY(%s::uuid[])
+    """, (groups,)).fetchall())
+    return [redirects.get(group, group) for group in groups]
+
+
 def matching_frames(db, data, horizon):
-    groups = data["groups"]
+    groups = list(dict.fromkeys(resolve_groups(db, data["groups"])))
+    if data.get("mode") != "any" and len(groups) != len(data["groups"]):
+        raise Refused("stale")
     require_groups(db, groups, horizon)
     # UNIQUE(frame,cluster) makes a count of selected groups an exact
     # co-occurrence test. Never combine different renderings of one RAW.
@@ -701,12 +719,43 @@ def request(db, data, *, native=False):
         return dict(state=error.state)
 
 
+def conflicting_models(db, groups):
+    """Use confirmed subject boxes only. A proposal is not a confirmation."""
+    db.execute("SELECT pg_advisory_xact_lock(260069)")
+    confirmed = set()
+    for box, model, person in db.execute("""
+        SELECT m.box,e.model,e.edit->'person' FROM luma_ai.face_members m
+        JOIN public.people_events e ON e.frame=m.frame AND e.active AND e.model IS NOT NULL
+        WHERE m.cluster=ANY(%s::uuid[]) AND e.edit->'person'->>'role' IN ('primary','secondary')
+    """, (groups,)):
+        # Same ownership threshold as FaceReview.locate. When an annotation
+        # covers multiple faces, err on the side of keeping groups separate.
+        x, y, u, v = box
+        a, b, c, d = person["box"]
+        overlap = max(0, min(u, c) - max(x, a)) * max(0, min(v, d) - max(y, b))
+        if overlap >= .65 * (u - x) * (v - y):
+            confirmed.add(str(model))
+    if len(confirmed) > 1:
+        return True
+    if not confirmed:
+        return False
+    return bool(db.execute("""
+        SELECT 1 FROM luma_ai.face_members m JOIN luma_ai.face_corrections c ON c.member=m.id
+        WHERE m.cluster=ANY(%s::uuid[]) AND lower(c.action->'reject'->>'_0')=ANY(%s) LIMIT 1
+    """, (groups, list(confirmed))).fetchone())
+
+
 def edit(db, data, horizon):
     """All existence, scope and same-frame checks precede the first write."""
     action = data["action"]
-    groups = data["groups"] if action == "merge" else [data["group"]]
+    groups = data["groups"] if action in ("merge", "deny") else [data["group"]]
     target = groups[0]
     require_groups(db, groups, horizon)
+    if action == "deny":
+        db.execute("INSERT INTO luma_ai.face_denials VALUES (%s,%s),(%s,%s) ON CONFLICT DO NOTHING",
+                   (*groups, *reversed(groups)))
+        db.execute("UPDATE luma_ai.face_clusters SET managed=true WHERE id=ANY(%s::uuid[])", (groups,))
+        return target
     if action == "merge":
         # Don't move a hidden/revoked member, or silently resolve a collision
         # by dropping a detection. Include arrivals since the displayed page.
@@ -720,12 +769,37 @@ def edit(db, data, horizon):
         """, (groups, *params)).fetchone()
         if unavailable:
             raise Refused("stale")
-        if conflict:
+        if conflict or conflicting_models(db, groups) or db.execute("""
+            SELECT 1 FROM luma_ai.face_denials WHERE source=ANY(%s::uuid[]) AND other=ANY(%s::uuid[])
+        """, (groups, groups)).fetchone():
             raise Refused("invalid")
+        db.execute("""
+            WITH moved AS (
+                DELETE FROM luma_ai.face_denials WHERE source=ANY(%s::uuid[]) OR other=ANY(%s::uuid[])
+                RETURNING source,other
+            )
+            INSERT INTO luma_ai.face_denials
+            SELECT CASE WHEN source=ANY(%s::uuid[]) THEN %s ELSE source END,
+                   CASE WHEN other=ANY(%s::uuid[]) THEN %s ELSE other END FROM moved
+            ON CONFLICT DO NOTHING
+        """, (groups[1:], groups[1:], groups[1:], target, groups[1:], target))
         pin_covers(db, [target], horizon)
+        db.execute("""
+            UPDATE luma_ai.face_clusters SET managed=true,
+                aliases=ARRAY(SELECT DISTINCT item FROM luma_ai.face_clusters c,
+                              unnest(c.aliases || ARRAY[c.name]) item
+                              WHERE c.id=ANY(%s::uuid[]) AND item<>'' AND item<>face_clusters.name),
+                previous_covers=ARRAY(SELECT DISTINCT item FROM luma_ai.face_clusters c,
+                              unnest(c.previous_covers || ARRAY[c.cover]) item
+                              WHERE c.id=ANY(%s::uuid[]) AND item IS NOT NULL AND item<>face_clusters.cover)
+            WHERE id=%s
+        """, (groups, groups, target))
+        for table, column in (("face_redirects", "target"), ("face_links", "cluster")):
+            db.execute(f"UPDATE luma_ai.{table} SET {column}=%s WHERE {column}=ANY(%s::uuid[])",
+                       (target, groups[1:]))
+        db.execute("INSERT INTO luma_ai.face_redirects SELECT unnest(%s::uuid[]),%s", (groups[1:], target))
         db.execute("UPDATE luma_ai.face_members SET cluster=%s WHERE cluster=ANY(%s::uuid[])", (target, groups[1:]))
         db.execute("DELETE FROM luma_ai.face_clusters WHERE id=ANY(%s::uuid[])", (groups[1:],))
-        db.execute("UPDATE luma_ai.face_clusters SET managed=true WHERE id=%s", (target,))
         return target
     if action == "rename":
         db.execute("""UPDATE luma_ai.face_clusters SET
@@ -826,11 +900,14 @@ def sync(db, device, payload):
                     break
                 verify(db, [(location, revision, frame)])
                 members = [dict(id=str(member_id), group=str(group), name=name, cover=cover, box=box,
-                                aliases=aliases, previousCover=previous, managed=managed, corrections=records or [])
-                           for member_id, group, name, cover, box, managed, aliases, previous, records in db.execute("""
+                                aliases=aliases, previousCover=previous, managed=managed, corrections=records or [],
+                                redirects=redirects, denied=denied)
+                           for member_id, group, name, cover, box, managed, aliases, previous, records, redirects, denied in db.execute("""
                     SELECT m.id,c.id,c.name,coalesce(m.id=c.cover,false),m.box,c.managed,c.aliases,m.id=ANY(c.previous_covers),
                            (SELECT jsonb_agg(jsonb_build_object('id',e.id,'action',e.action) ORDER BY e.seq)
-                            FROM luma_ai.face_corrections e WHERE e.member=m.id)
+                            FROM luma_ai.face_corrections e WHERE e.member=m.id),
+                           ARRAY(SELECT source::text FROM luma_ai.face_redirects WHERE target=c.id),
+                           ARRAY(SELECT other::text FROM luma_ai.face_denials WHERE source=c.id)
                     FROM luma_ai.face_members m JOIN luma_ai.face_clusters c ON m.cluster=c.id
                     WHERE m.frame=%s AND m.slot IS NOT NULL AND m.seq<=%s
                 """, (frame, horizon))]
@@ -1046,7 +1123,7 @@ def apply(db, device, payload):
     identifier = payload.get("id")
     if (payload.keys() != {"token", "inventory", "id", "change"}
             or not isinstance(identifier, str) or not HANDLE.fullmatch(identifier)
-            or not isinstance(change, dict) or change.get("action") not in ("rename", "cover", "split", "merge")
+            or not isinstance(change, dict) or change.get("action") not in ("rename", "cover", "split", "merge", "deny")
             or "version" in change or "token" in change or "inventory" in change
             or not valid(dict(change, token=payload["token"], inventory=payload["inventory"], version="pending"),
                          native=True)):

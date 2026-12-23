@@ -215,7 +215,16 @@ assert web("members", version=detached["version"], group=C)["total"] == 1
 # Two equal representatives must not recruit one another or a new ambiguous arrival.
 assert mac()["total"] == 4
 v = mac()["version"]
+v = mac("rename", version=v, group=C, name="蓝衣")["version"]
+v = web("rename", version=v, group=C, name="小蓝")["version"]
+keeper = web(q="跨年")["groups"][0]
 merged = web("merge", groups=[A, C], version=v)
+for alias in ("小蓝", "蓝衣"):
+    assert web(q=alias)["groups"] == [dict(keeper, count=3)]
+assert mac("search", groups=[C], version=merged["version"])["total"] == 3
+assert mac("search", groups=[C, A], version=merged["version"]) == dict(state="stale")
+members = [m for row in sync()["rows"] for m in row["members"] if m["group"] == A]
+assert len(members) == 3 and all(C in m["redirects"] and "小蓝" in m["aliases"] for m in members)
 assert merged["group"] == A and merged["version"] != v
 assert mac("members", group=C, version=merged["version"]) == dict(state="stale")
 assert mac("members", group=A, version=merged["version"])["total"] == 3
@@ -474,3 +483,49 @@ for _ in range(2):
     restored = next(row for row in sync()["rows"] if row["revision"] == rev["copy"])
     assert restored["members"][0]["corrections"] == [dict(id=record["id"], action=record["action"])]
 print("PASS legacy manual correction travels with its uniquely matched member without duplicating on retry")
+
+# The Mac outbox and Web edits obey the same hard constraints, even for
+# conflicts between two sources in a larger selection.
+def offline(change):
+    return call("owner", "faces.apply", **auth, id=str(uuid.uuid4()), change=change)
+
+
+left, right = fixed["id"], before["id"]
+assert offline(dict(action="deny", groups=[left, right]))["group"] == left
+assert web("merge", groups=[right, left], version=web()["version"]) == dict(state="invalid")
+assert all(right in m["denied"] for row in sync()["rows"] for m in row["members"] if m["group"] == left)
+assert right not in [item["id"] for item in mac("similar", group=left, version=web()["version"])["groups"]]
+print("PASS paired rejection blocks a reverse Web merge and survives directory sync")
+
+# Independently confirmed identities have priority over a group edit.
+another = next(m for row in sync()["rows"] if row["revision"] == rev["rivals"]
+               for m in row["members"] if m["group"] != left)
+for title, location, box in (("甲", "copy", unseen["box"]), ("乙", "rivals", another["box"])):
+    profile = dict(id=str(uuid.uuid4()).upper(), version=str(uuid.uuid4()).upper(),
+                   profile=dict(cn=title, aliases="", homepage="", notes=""))
+    subject = dict(id=str(uuid.uuid4()).upper(), version=str(uuid.uuid4()).upper(),
+                   person=dict(frame=digest(pixel(images[location])), box=box, model=profile["id"],
+                               role="primary", session="", look="", representative=False))
+    assert call("owner", "people.sync", edits=[profile, subject])["receipts"] == ["accepted", "accepted"]
+assert offline(dict(action="merge", groups=[right, another["group"]])) == dict(state="invalid")
+print("PASS distinct confirmed subjects prevent an offline merge on the service")
+
+# Change the target from the default first selection. Verify the same
+# identities on the Web and in the next Mac exchange, including replay.
+kept = anchor["id"]
+absorbed = next(item for item in mac()["groups"] if item["cover"]["revision"] == rev["empty"])
+cover = next(member for member in old_members if member != anchor["cover"]["id"])
+assert offline(dict(action="rename", group=kept, name="保留"))["group"] == kept
+assert offline(dict(action="cover", group=kept, member=cover))["group"] == kept
+assert offline(dict(action="rename", group=absorbed["id"], name="曾用名"))["group"] == absorbed["id"]
+operation = dict(id=str(uuid.uuid4()), change=dict(action="merge", groups=[kept, absorbed["id"]]))
+for _ in range(2):
+    assert call("owner", "faces.apply", **auth, **operation)["group"] == kept
+    visible = web(q="曾用名")
+    assert visible["total"] == 1 and visible["groups"][0]["id"] == kept
+    assert visible["groups"][0]["name"] == "保留" and visible["groups"][0]["cover"]["id"] == cover
+    expected = old_members | {absorbed["cover"]["id"]}
+    assert {m["id"] for m in web("members", group=kept, version=visible["version"])["members"]} == expected
+    received = [m for row in sync()["rows"] for m in row["members"] if m["group"] == kept]
+    assert {m["id"] for m in received} == expected and [m["id"] for m in received if m["cover"]] == [cover]
+print("PASS repeated Mac rename, cover and merge yield identical members and aliases in Web and Mac")
