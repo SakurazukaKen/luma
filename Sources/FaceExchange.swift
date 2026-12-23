@@ -40,6 +40,9 @@ struct FaceExchange: Codable {
             let ids = selected.compactMap { members[$0] }
             guard known(group), !ids.isEmpty else { return }
             fields = ["action":"split", "group":group, "members":ids]
+        case let .deny(groups):
+            guard groups.count == 2, groups.allSatisfy(known) else { return }
+            fields = ["action":"deny", "groups":groups]
         case let .merge(groups):
             let selected = groups.filter(known)
             guard selected.first == target, selected.count > 1 else { return }
@@ -65,6 +68,7 @@ struct FaceExchange: Codable {
     struct Member: Decodable {
         let id, group, name: String
         let aliases: [String]
+        let redirects, denied: [String]?
         let corrections: [Correction]?
         let cover, previousCover: Bool
         let box: [Double]

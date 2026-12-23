@@ -20,9 +20,28 @@ struct PeopleFace: Identifiable {
 }
 
 struct PeopleGroup: Identifiable {
-    let id, name: String
-    let count: Int
-    let cover: PeopleFace
+    var id, name: String
+    var count: Int
+    var cover: PeopleFace
+    var frames = Set<String>()
+    var models = Set<UUID>()
+    var rejected = Set<UUID>()
+    var denied = Set<String>()
+
+    func mergeBlock(with other: PeopleGroup) -> String? {
+        if cover.frame == other.cover.frame || !frames.isDisjoint(with: other.frames) {
+            return "两组中有同框的不同人脸，不能合并。"
+        }
+        if denied.contains(other.id) || other.denied.contains(id) ||
+            !rejected.isDisjoint(with: other.models) || !models.isDisjoint(with: other.rejected) {
+            return "这两组已被否决为同一个人，不能合并。"
+        }
+        if !models.isEmpty, !other.models.isEmpty, models != other.models {
+            return "两组已确认是不同模特，不能合并。"
+        }
+        return nil
+    }
+
     var number: Int? // Display position only, never used as an identity.
 }
 
@@ -36,6 +55,7 @@ enum PeopleChange {
     case rename(group: String, name: String)
     case cover(group: String, member: String)
     case split(group: String, members: [String])
+    case deny(groups: [String])
     case merge(groups: [String]) // target first
 }
 

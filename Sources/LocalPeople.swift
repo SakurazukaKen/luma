@@ -40,6 +40,32 @@ final class LocalPeople: PeopleDirectory {
 
     private struct Choices: Codable {
         var exchange: FaceExchange?
+        var aliases: [String: Set<String>]?
+        var redirects: [String: String]?
+        var denied: [String: Set<String>]?
+
+        mutating func deny(_ a: String, _ b: String) {
+            if denied == nil { denied = [:] }
+            denied?[a, default: []].insert(b)
+            denied?[b, default: []].insert(a)
+        }
+
+        mutating func absorb(_ old: String, into target: String) {
+            guard old != target else { return }
+            if aliases == nil { aliases = [:] }
+            if redirects == nil { redirects = [:] }
+            var names = aliases?[old] ?? []
+            names.formUnion(exchange?.aliases[old] ?? [])
+            if let name = self.names[old], !name.isEmpty { names.insert(name) }
+            aliases?[target, default: []].formUnion(names)
+            for (id, value) in redirects ?? [:] where value == old { redirects?[id] = target }
+            redirects?[old] = target
+            for other in denied?[old] ?? [] {
+                denied?[other]?.remove(old)
+                deny(target, other)
+            }
+            denied?[old] = nil
+        }
         var groups = [String: String]()
         var covers = [String: String]()
         var names = [String: String]()
@@ -308,6 +334,7 @@ final class LocalPeople: PeopleDirectory {
         guard text.isEmpty || PhotoCollection.validText(text, limit: 48) else { throw fault("请填写 48 字以内的组名") }
         var matches = text.isEmpty ? order : order.filter { id in
             choices.names[id]?.localizedCaseInsensitiveContains(text) == true ||
+            choices.aliases?[id]?.contains(where: { $0.localizedCaseInsensitiveContains(text) }) == true ||
             choices.exchange?.aliases[id]?.contains(where: { $0.localizedCaseInsensitiveContains(text) }) == true
         }
         if let target {
@@ -318,7 +345,7 @@ final class LocalPeople: PeopleDirectory {
             var ranked = [(id: String, score: Float)]()
             for id in matches where id != target {
                 try flag.checkpoint()
-                guard let other = groups[id], kept.canMerge(other) else { continue }
+                guard choices.denied?[target]?.contains(id) != true, let other = groups[id], kept.canMerge(other) else { continue }
                 ranked.append((id, reference.similarity(other.members[0].detection)))
             }
             ranked.sort { $0.score == $1.score ? $0.id < $1.id : $0.score > $1.score }
@@ -329,7 +356,9 @@ final class LocalPeople: PeopleDirectory {
             try flag.checkpoint()
             let members = groups[id]!.members
             let cover = choices.covers[id].flatMap { key in members.first { $0.face.id == key } } ?? members[0]
-            return try PeopleGroup(id: id, name: choices.names[id] ?? "", count: members.count, cover: preview(cover, trash))
+            return try PeopleGroup(id: id, name: choices.names[id] ?? "", count: members.count, cover: preview(cover, trash),
+                                   frames: groups[id]!.frames, models: groups[id]!.models, rejected: groups[id]!.rejected,
+                                   denied: choices.denied?[id] ?? [])
         }
         try check(version, flag)
         return PeopleDirectoryPage(version: self.version, total: matches.count, rows: rows)
@@ -357,7 +386,10 @@ final class LocalPeople: PeopleDirectory {
 
     func search(groups ids: [String], mode: PeopleMode, version: String, flag: StopFlag) throws -> PeopleMatches {
         try check(version, flag)
-        let selected = try selected(ids)
+        var uniqueGroups = Set<String>()
+        let resolved = ids.map { choices.redirects?[$0] ?? $0 }.filter { uniqueGroups.insert($0).inserted }
+        guard mode != .all || resolved.count == ids.count else { throw PeopleDirectoryError.changed }
+        let selected = try selected(resolved)
         var frames = selected[0].frames
         for group in selected.dropFirst() {
             if mode == .all { frames.formIntersection(group.frames) } else { frames.formUnion(group.frames) }
@@ -384,6 +416,10 @@ final class LocalPeople: PeopleDirectory {
             guard PhotoCollection.validText(name, limit: 48) else { throw fault("请填写 1–48 字的组名") }
             target = group
             changes[group] = try selected([group])[0]
+            if let previous = saved.names[group], !previous.isEmpty, previous != name {
+                if saved.aliases == nil { saved.aliases = [:] }
+                saved.aliases?[group, default: []].insert(previous)
+            }
             saved.names[group] = name
         case let .cover(group, member):
             let current = try selected([group])[0]
@@ -406,7 +442,16 @@ final class LocalPeople: PeopleDirectory {
                 saved.covers[target] = cover
                 saved.covers[group] = nil
             }
+        case let .deny(ids):
+            guard ids.count == 2 else { throw PeopleDirectoryError.changed }
+            let sources = try selected(ids)
+            target = ids[0]
+            changes = Dictionary(uniqueKeysWithValues: zip(ids, sources))
+            saved.deny(ids[0], ids[1])
         case let .merge(ids):
+            guard ids.allSatisfy({ saved.denied?[$0]?.isDisjoint(with: ids) != false }) else {
+                throw PeopleDirectoryError.conflict
+            }
             guard ids.count > 1 else { throw fault("请至少选择两组人脸") }
             let sources = try selected(ids)
             target = ids[0]
@@ -422,6 +467,7 @@ final class LocalPeople: PeopleDirectory {
             if !sources[0].members.contains(where: { $0.face.id == saved.covers[target] }) {
                 saved.covers[target] = sources[0].members.first?.face.id
             }
+            for id in removed { saved.absorb(id, into: target) }
             changes[target] = merged
         }
 
@@ -652,8 +698,16 @@ extension LocalPeople {
             let key = hashName(FaceDetection.version + hashName(annotation + String(describing: member.box)) + row.frame)
             let group = member.group
             if let old = saved.groups[key], journal.members[key] == nil, old != group {
+                saved.absorb(old, into: group)
                 journal.localIDs[group] = hashName(old)
                 for (id, prior) in saved.groups where prior == old { saved.groups[id] = group }
+            }
+            for id in member.redirects ?? [] where saved.redirects?[id] != group {
+                saved.absorb(id, into: group)
+            }
+            if let denied = member.denied {
+                if saved.denied == nil { saved.denied = [:] }
+                saved.denied?[group] = Set(denied)
             }
             saved.groups[key] = group
             saved.names[group] = member.name

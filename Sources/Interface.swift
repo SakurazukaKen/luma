@@ -524,8 +524,8 @@ extension Browser: NSViewToolTipOwner {
             }
         }
         #if LUMA2
-        row("人物", "person.2", peopleFilter?.selection.groups.count, peopleFilter != nil) {
-            [unowned self] in showPeopleDirectory()
+        row("全部人脸管理", "person.2", nil, false) {
+            [unowned self] in showFaceManagement()
         }
         #endif
         row("收藏与相册", "heart.text.square", nil, inspectorMode == .organize || photoSearch.collection != nil) {

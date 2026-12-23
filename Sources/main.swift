@@ -180,7 +180,7 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add(library, "摄影相似检索…", "", 86)
         add(library, "姿势参考库…", "", 87)
         #if LUMA2
-        add(library, "人物", "", 163)
+        add(library, "全部人脸管理", "", 163)
         #endif
         add(library, "模特档案…", "", 160)
         add(library, "角色资料库…", "", 73)
@@ -284,7 +284,7 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case 43: b.sharedDialog()
         case 44: b.showSharedRatingSync()
         #if LUMA2
-        case 163: b.showPeopleDirectory()
+        case 163: b.showFaceManagement()
         case 161: b.showSharedResults()
         #endif
         case 86: b.showPhotographySearch()

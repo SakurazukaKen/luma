@@ -295,7 +295,7 @@ test("merge keeps the destination first across pages and searches, then offers a
   assert.equal(all("#face-chosen .face-chip").length, 2);
   click("#merge-apply");
   assert.ok(!get("#face-verify").hidden);
-  assert.match(get("#face-question").textContent, /<云>.*封面.*其他组名.*人工标注不变/);
+  assert.match(get("#face-question").textContent, /<云>.*封面.*其他组名.*别名.*人工标注不变/);
   assert.match(get("#face-question img").src, /\/1\/thumb/);
   click("#face-cancel");
   assert.equal(all("#face-chosen .face-chip").length, 2);
