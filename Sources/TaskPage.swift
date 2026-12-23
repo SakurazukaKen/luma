@@ -13,7 +13,12 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
     private var timer: Timer?
     private var localTimer: Timer?
 
-    init(_ browser: Browser) { self.browser = browser }
+    let paths: PathPreview
+
+    init(_ browser: Browser) {
+        self.browser = browser
+        paths = PathPreview(browser)
+    }
 
     func update(force: Bool = false) {
         guard let browser else { return }
@@ -60,6 +65,7 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
     }
 
     func stop() {
+        paths.cancel()
         timer?.invalidate()
         localTimer?.invalidate()
         flag?.stop()
@@ -73,6 +79,7 @@ struct TaskPage: View {
     @State private var category: TaskCategory?
     @State private var showIdle = false
     @State private var issues = false
+    @State private var showPaths = false
     private var overview: TaskOverview { page.overview }
     private var scope: [TaskQueue] {
         TaskQueue.allCases.filter { category == nil || $0.category == category }
@@ -154,7 +161,7 @@ struct TaskPage: View {
                 Text(group.rawValue).font(.title3.bold()).padding(.top, 6)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 318), spacing: 14)], spacing: 14) {
                     ForEach(visible, id: \.self) { queue in
-                        QueueCard(queue: queue, items: overview.queues[queue] ?? [], browser: page.browser)
+                        QueueCard(queue: queue, items: overview.queues[queue] ?? [], browser: page.browser) { showPaths = true }
                     }
                 }
             }
@@ -186,7 +193,9 @@ struct TaskPage: View {
     }
 
     var body: some View {
-        if let session = page.dispatch {
+        if showPaths {
+            PathPlanView(preview: page.paths) { showPaths = false }
+        } else if let session = page.dispatch {
             NASDispatchPanel(session: session, rated: session.rated) { page.browser?.closeNASDispatch() }
                 .frame(maxWidth: 680)
         } else {
@@ -199,6 +208,8 @@ private struct QueueCard: View {
     let queue: TaskQueue
     let items: [GalleryTask]
     weak var browser: Browser?
+
+    let openPaths: () -> Void
 
     private var prominent: GalleryTask? {
         items.first { $0.state.issue } ?? items.first { $0.state == .active } ??
@@ -215,7 +226,9 @@ private struct QueueCard: View {
     }
 
     @ViewBuilder private var controls: some View {
-        if queue.category == .files, let browser, let active = browser.transfers.active,
+        if queue == .paths {
+            Button("整理预览", action: openPaths)
+        } else if queue.category == .files, let browser, let active = browser.transfers.active,
            items.contains(where: { $0.id.hasPrefix(active.uuidString) }) {
             Button(browser.transfers.paused ? "继续" : "暂停") {
                 browser.copying?.togglePause()
