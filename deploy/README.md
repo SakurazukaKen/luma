@@ -80,7 +80,7 @@ docker compose exec server python /devices.py revoke <设备UUID>
 无法远程擦除离线副本。配对中断、凭据未能保存或更换设备时，检查列表并撤销旧记录。
 
 - Mac 在「设置 → 设备」输入内网主机、端口（默认 7443）、名称和完整 Mac 码，点「立即配对」。
-  可点「检查授权」。配对写入本机钥匙串，忘记凭据只清除本机副本。离线启动不访问设备服务。
+  可点「检查授权」。Luma 2 图形端的两种配对分别保存在[当前用户的独立目录](luma2/README.md#数据边界)，普通版和独立 Mac 命令行节点使用钥匙串。忘记凭据只清除本机副本。
 - 计算节点复制 `device_client.py`，使用 Python 3.9+。Windows 在节点独立环境安装
   `pywin32`，用当前用户 DPAPI 保存凭据。执行
   `python device_client.py pair 192.168.1.10 工作站 --port 7443`（改为实际地址）
@@ -196,7 +196,7 @@ docker compose exec -T server python /ingest.py list --after 123
 
 ## Mac 离线快照
 
-在「设置 → 设备」配对并配置与 ORIGINALS 相同的 SMB 根目录后，在「图库 → 共享图库」同步。
+在「设置 → 设备」配对并确认与 ORIGINALS 对应的原片根目录后，Luma 2 自动同步，重连时自动续传。「图库 → 共享图库」可立即核对。未挂载 SMB 时仍可通过设备服务交换评分与索引，原片传输等待文件连接。
 按 Mac 的主照片 SHA-256 对应身份。索引请求发送游标和保护记录版本，不接收 Mac 绝对路径或缓存配置。
 首次同步前自动备份评分库。客户端每页在单个 SQLite 事务里更新索引、排除范围、进度和游标。
 未到末页不更新上次成功时间。共享索引不保存评分副本，重建时保留本机评分历史。
@@ -319,8 +319,8 @@ Web 和 Server 挂载同一只读 ORIGINALS。页面和胶片带复用长边最�
   Mac 可先用 ⌘F 设置与、或、排除及范围。Web 可在当前条件上追加文件名或相对路径，选择星级或配对状态。
   每次打开按最新索引重新求值。Mac 选「全部照片」可涵盖本机与 NAS，Web 只能查看 NAS。
   绝对路径、备份和 Lightroom 状态不参与共享，布局与快捷键留在设备上。
-- Mac 离线可保存和使用记录，下次同步共享图库时通过设备接口交换增量。Web 读写共享记录需要联网。
-  保存时条件文字和相册名称会共享，请勿包含私人信息。仅本机照片的身份留在 Mac。
+- Mac 离线可保存和使用记录。Luma 2 按保存面板提示共享兼容条件。人脸组、语义和非路径排序等仅存本机。Web 读写共享记录需要联网。
+  共享记录包含条件文字和相册名称，请勿包含私人信息。仅本机照片的身份留在 Mac。
   升级后先运行一次 NAS 入库扫描，补齐现有照片的拍摄参数索引。未知参数不会命中严格条件。
 
 ### 触控选片
@@ -442,7 +442,7 @@ Mac 2.5.0（36）的[私有白模构建](luma2/POSE.md)同时提供原始素体�
 - `PoseModel.render(points, view)` 输出从左上开始的 RGBA 字节。view 必填 width、height 像素，可选 figure、hair、yaw、pitch 弧度（正数分别从人物左侧、上方看）、zoom 倍率、panX、panY 画面宽高比例（右下为正）、ground 开关和 background（dark、light 或默认 transparent）。可合并 `PoseModel.presets.front` 等预设。`PoseModel.camera(view).project(point)` 返回 [像素横坐标, 像素纵坐标, 深度米数]，`unproject` 反向换算。
 - `PoseViewer.show(points, {sources, evidence})` 更新独立窗口动作，第二个参数可省略。按关节名传入 sources（original、inferred 或 demo）和 evidence（visibility、confidence 和 depth）。`PoseViewer.body`、`PoseViewer.view` 和 `PoseViewer.snapshot` 返回副本。snapshot.initial 保留初始白模，body、manual（手调关节名数组）、sources 和 evidence 跟随镜像互换左右，mirrored 表示镜像状态。动作改变时在 document 发送 posechange。离线像素、手势、访问测试之外，仍需用 Mac、桌面浏览器和 iPad 实机验收。
 
-Mac 版 Luma 2.5.0（41）的[照片转白模](RTMPOSE.md#mac-单图)窗口只注册 `posePhotoSAM`，通过内存消息接收核验过的原片画面、选人信息和 SAM 网格。Swift 端在独立的[本机 SQLite 缓存](RTMPOSE.md#本机白模缓存)中保存识别结果和已生成的人物网格。网格默认仅留本机，可[主动同步至 NAS](../README.md#同步本机-ai-结果)。重开仍核验原片和授权。窗口可沿用已确认角色的脸型和发型，不注册姿势库、搭配或导出接口，`PoseViewer.body` 和 `PoseViewer.snapshot` 始终为 `null`。
+Mac 版 Luma 2.5.0（41）的[照片转白模](RTMPOSE.md#mac-单图)窗口只注册 `posePhotoSAM`，通过内存消息接收核验过的原片画面、选人信息和 SAM 网格。Swift 端在独立的[本机 SQLite 缓存](RTMPOSE.md#本机白模缓存)中保存识别结果和已生成的人物网格。网格默认仅留本机，可[核验旧白模缓存并同步至 NAS](../README.md#同步本机-ai-结果)。重开仍核验原片和授权。窗口可沿用已确认角色的脸型和发型，不注册姿势库、搭配或导出接口，`PoseViewer.body` 和 `PoseViewer.snapshot` 始终为 `null`。
 
 Mac 已标注主体的[实拍对照](../docs/subject-pose.md#实拍白模对照83手动启用实验)只使用当前核验的内存消息。换人核验期间及无法定位时，`PoseViewer.body` 和 `PoseViewer.snapshot` 均为 `null`。聚焦窗口用选中主体的可信投影和白模投影计算，原片与估计摄影机共用缩放和裁切偏移。对照像素、取景框和人物序号不进姿势库或导出。
 
@@ -674,7 +674,7 @@ Unraid 独立复核两张 JPG、一份 XMP 和两份传输记录，五项 SHA-25
 
 ## 共享评分
 
-Luma 2 的「同步本机评分…」使用同一个 Mac 配对和已核对的保护版本。只读 `ratings.match` 接收 `protection` 和 1–256 个不重复主片摘要 `photos`，只返回已核验的匹配摘要，不读取原片或改变图库清单游标。`ratings.sync` 的可选 `scope: "stars"` 只接受和返回评分字段，并回显范围。Mac 单独保存这个游标，先拉完历史再提交本机修改。旧服务无法确认范围时停止，升级服务后重试。计算节点无权调用这两项接口。
+Luma 2 自动补发旧评分时使用已有 Mac 配对和已核对的保护版本。只读 `ratings.match` 接收 `protection` 和 1–256 个不重复主片摘要 `photos`，只返回已核验的匹配摘要，不读取原片或改变图库清单游标。`ratings.sync` 的可选 `scope: "stars"` 只接受和返回评分字段，并回显范围。Mac 单独保存这个游标，先拉完历史再提交本机修改。旧服务无法确认范围时停止，升级服务后重试。计算节点无权调用这两项接口。
 
 Mac 在共享图库完成身份和排除规则核对后，通过同一条设备 TLS 接口调用 `ratings.sync`。
 断线后可以续传。Luma 2 自动同步时，已核验的本机独有照片可以先提交评分。
@@ -691,14 +691,14 @@ NAS 相对位置、主照片摘要和全部活动评分版本。仅匹配且仍�
 Web 会话。Worker 不可调用。Web 层需限定 NAS 可见范围，按需返回本次操作收据和当前照片，
 不要把设备增量流原样发给浏览器。用 `ratings.identity(files)` 选择与 Mac 相同的主照片摘要，
 `ratings.current(db, photos, field="rating")` 按照片返回所有活动操作。相同值的多个活动版本
-共同表示一个结果，提交下一次评分时 base 需包含这些 ID。不同值保留各分支，等待用户确认。
+共同表示一个结果，下一次评分的 `base` 需包含这些 ID。并发评分先按已知先后关系，再按校正后的操作时间合并。缺少可靠时间或相差不超过一秒时，不同选择留待核对。
 
 - 请求的 cursor 是最后成功应用的事件 UUID。省略或失效时从头重放。edits 可省略，每次最多 100 条。
 - 每条操作包含 UUID id、photo（主照片 SHA-256 的 Base64）、field（rating、favorite、tag:名称 或 album:名称）、
   base（同一照片同字段的版本 UUID 数组）、source、initial、before、after。Web 新评分用
   `"source":"Web","initial":false`。状态如 `{"choices":{"Web":4}}`，0 是主动清除，空 choices 表示未评分。
   除 rating 外各字段均以 1 表示加入，0 表示移除，独立记录版本。
-  撤销另附 undoOf，并用原操作的 before 作为 after。重试须复用同一个操作 ID 和内容。
+  新操作记录 `at`（毫秒），可附 `offset` 和设备标识 `device`。请求的 `sentAt` 用于校正时间。撤销另附 undoOf，并用原操作的 before 作为 after。重试保留原操作标识、时间与内容。
 - receipts 按请求顺序给出 id 和 status。accepted 表示已登记，仍需核对冲突。stale 表示撤销未生效，或补交旧版回执时出现了更新的评分记录，已保留现有选择。
   missing 需补齐父操作后重发，unavailable 需先复核照片，invalid 和 collision 需检查请求。
   events 每页最多 100 条，含 edit、actor 和 accepted 标志。分页使用返回的 cursor，直到 complete 为真。
