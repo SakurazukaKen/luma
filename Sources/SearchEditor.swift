@@ -109,7 +109,13 @@ struct SearchDraft {
             case .camera: return .camera(first)
             case .lens: return .lens(first)
             case .day:
+                #if LUMA2
+                let a = Capture.dateLimit(first, upper: false), b = Capture.dateLimit(last, upper: true)
+                guard first.isEmpty || a != nil, last.isEmpty || b != nil else { throw fault("请填写有效日期，可加时分秒") }
+                if let a, let b, a > b && !(b.count == 10 && a.hasPrefix(b)) { throw fault("拍摄时间范围倒置") }
+                #else
                 let (a, b) = try range(canonicalDate)
+                #endif
                 return .day(a, b)
             case .stars:
                 let (a, b) = try range { Int($0).flatMap { (0...5).contains($0) ? $0 : nil } }
@@ -125,11 +131,31 @@ struct SearchDraft {
     var any: Bool
     var candidates: Bool
     var collection: String?
+    #if LUMA2
+    var albums = AlbumRules()
+
+    mutating func toggleAlbum(_ field: String, excluding: Bool = false) {
+        if let collection, collection.hasPrefix("album:") {
+            albums.included.insert(collection)
+            self.collection = nil
+        }
+        if excluding {
+            albums.included.remove(field)
+            if !albums.excluded.insert(field).inserted { albums.excluded.remove(field) }
+        } else {
+            albums.excluded.remove(field)
+            if !albums.included.insert(field).inserted { albums.included.remove(field) }
+        }
+    }
+    #endif
 
     init(_ search: PhotoSearch) {
         any = search.any
         candidates = search.candidates == true
         collection = search.collection
+        #if LUMA2
+        albums = search.albums ?? AlbumRules()
+        #endif
         rows = search.include.map { Row($0) } + search.exclude.map { Row($0, excluded: true) }
         if rows.isEmpty { rows.append(Row()) }
     }
@@ -167,6 +193,9 @@ struct SearchDraft {
 
     func search() throws -> PhotoSearch {
         var search = PhotoSearch(any: any, collection: collection, candidates: candidates ? true : nil)
+        #if LUMA2
+        search.albums = albums.isEmpty ? nil : albums
+        #endif
         for row in rows {
             guard let rule = try row.rule() else { continue }
             if row.excluded { search.exclude.append(rule) } else { search.include.append(rule) }
@@ -254,7 +283,13 @@ final class SearchSession: ObservableObject {
     let people: PeopleSession
     private var subscriptions = Set<AnyCancellable>()
     private var committedKeyword = ""
+    @Published var order: SavedView.Order
     var firstTag = 0
+    lazy var availableAlbums: [String] = {
+        guard let identities = browser?.db.identities else { return [] }
+        return Set(identities.fields.values.flatMap { $0.filter { $0.hasPrefix("album:") } })
+            .union(draft.albums.included).union(draft.albums.excluded).sorted()
+    }()
     #endif
     @Published var draft: SearchDraft
     @Published var reference: SemanticQuery?
@@ -273,6 +308,7 @@ final class SearchSession: ObservableObject {
         self.browser = browser
         #if LUMA2
         people = PeopleSession(browser)
+        order = browser.searchOrder ?? .timeDescending
         #endif
         let semantic = browser.semanticQuery
         draft = SearchDraft(browser.photoSearch)
@@ -340,7 +376,7 @@ final class SearchSession: ObservableObject {
     func apply(_ search: PhotoSearch, _ semantic: SemanticQuery? = nil, grouped: Bool = false) {
         guard let browser, browser.searchSession === self else { return }
         #if LUMA2
-        let keyword = browser.searchField.stringValue
+        let keyword = browser.searchField.stringValue, submittedOrder = order
         people.resolve { [weak self, weak browser] filter in
             guard let self, let browser, browser.searchSession === self else { return }
             self.committedKeyword = keyword
@@ -349,6 +385,7 @@ final class SearchSession: ObservableObject {
             browser.filter = .all
             browser.switchMode(true)
             browser.folded.removeAll()
+            browser.searchOrder = submittedOrder
             browser.applyPeople(filter, search: search, semantic: semantic, grouped: grouped)
         }
         #else
@@ -378,6 +415,12 @@ final class SearchSession: ObservableObject {
         if let collection = draft.collection {
             items.append((PhotoCollection.title(collection), { [weak self] in self?.draft.collection = nil }))
         }
+        for field in draft.albums.included.sorted() {
+            items.append((PhotoCollection.title(field), { [weak self] in self?.draft.albums.included.remove(field) }))
+        }
+        for field in draft.albums.excluded.sorted() {
+            items.append(("排除 " + PhotoCollection.title(field), { [weak self] in self?.draft.albums.excluded.remove(field) }))
+        }
         for row in draft.rows {
             let name = row.minimumStars.map { "\($0) 星及以上" } ??
                 (row.field.rawValue + " " + row.lower + (row.upper.isEmpty ? "" : " 至 " + row.upper))
@@ -399,7 +442,7 @@ final class SearchSession: ObservableObject {
         if !enabled && !text.isEmpty { search.include.append(.text(text)) }
         let semantic: SemanticQuery? = pending ? .pending : reference ?? (!enabled || text.isEmpty ? nil : .similar(text))
         let saved = browser.peopleFilter?.selection ?? PeopleSelection()
-        return search != browser.photoSearch || semantic != browser.semanticQuery ||
+        return order != (browser.searchOrder ?? .timeDescending) || search != browser.photoSearch || semantic != browser.semanticQuery ||
             saved.groups.map(\.id) != people.selection.groups.map(\.id) || saved.mode != people.selection.mode
     }
 
@@ -431,6 +474,7 @@ final class SearchSession: ObservableObject {
         draft = SearchDraft(PhotoSearch())
         draft.rows = []
         people.clearSelection()
+        order = .timeDescending
         pending = false
         reference = nil
         wholeDescription = false
@@ -582,6 +626,29 @@ struct SearchEditor: View {
                     Button("移除") { session.draft.collection = nil }
                 }
             }
+            let albums = session.availableAlbums
+            if !albums.isEmpty {
+                HStack {
+                    Menu("普通相册") {
+                        ForEach(albums, id: \.self) { field in
+                            let included = session.draft.albums.included.contains(field) || session.draft.collection == field
+                            Button((included ? "✓ " : "") + field.dropFirst(6)) { session.draft.toggleAlbum(field) }
+                        }
+                    }
+                    Menu("排除相册") {
+                        ForEach(albums, id: \.self) { field in
+                            let excluded = session.draft.albums.excluded.contains(field)
+                            Button((excluded ? "✓ " : "") + field.dropFirst(6)) { session.draft.toggleAlbum(field, excluding: true) }
+                        }
+                    }
+                }
+                if session.draft.albums.included.count > 1 {
+                    Picker("普通相册", selection: $session.draft.albums.requireAll) {
+                        Text("任一命中").tag(false)
+                        Text("全部满足").tag(true)
+                    }.pickerStyle(.segmented)
+                }
+            }
             HStack(spacing: 7) {
                 Button("日期") { add(.day) }
                 Button("排除") { add(.text, excluding: true) }
@@ -592,11 +659,12 @@ struct SearchEditor: View {
                     }
                 }.fixedSize()
             }
-            if session.draft.rows.count > 1 {
-                Picker("匹配", selection: $session.draft.any) {
-                    Text("全部包含条件").tag(false)
-                    Text("任一包含条件").tag(true)
-                }.pickerStyle(.segmented).labelsHidden()
+            if session.draft.any {
+                Toggle("同类备选条件命中任一，不同类别须同时满足", isOn: $session.draft.any)
+            }
+            if session.draft.rows.contains(where: { $0.field == .day }) {
+                Text("按相机当地时间，可加 HH:mm 或 HH:mm:ss。单日请两端填同一天，多行日期命中任一即可。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             ForEach($session.draft.rows) { item in
                 editor(item)
@@ -620,6 +688,8 @@ struct SearchEditor: View {
                         descriptionOptions
                         Divider()
                         addConditions
+                        SortPicker(order: $session.order)
+                        Text("语义和以图搜图按相似度排列。").font(.caption).foregroundStyle(.secondary)
                         Divider()
                         if session.canSearchIndex { semantic }
                         Button(action: session.openPhotography) {
@@ -751,11 +821,9 @@ extension Browser {
         if searching { return "正在筛选…" }
         #if LUMA2
         if let incompleteSearch { return incompleteSearch }
-        if !query.isEmpty, let indexCoverage {
-            return "命中 \(list.count) · " + indexCoverage + " · 离线 \(offlineCount)"
-        }
-        if let detail = peopleFilter?.detail, !detail.isEmpty {
-            return "命中 \(list.count) · " + detail + " · 离线 \(offlineCount)"
+        if !query.isEmpty {
+            let counts = "命中 \(list.count) · 原片可用 \(list.count - offlineCount) · 可迁移 \(migratableCount)"
+            return [counts, indexCoverage, "离线 \(offlineCount)"].compactMap { $0 }.joined(separator: " · ")
         }
         #endif
         #if LUMA_PREVIEW

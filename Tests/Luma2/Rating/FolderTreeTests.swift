@@ -184,17 +184,76 @@ func checkFolderTree(_ parent: URL, jpeg: Data) throws {
     click(nas.appendingPathComponent("1999-11-10"))
     expect(view.current?.capture?.day == "2026-01-01" && view.offlineCount == 1 && view.list.count == 1,
            "真实路径与相机日期独立，离线副本可浏览")
+    view.applySearch(PhotoSearch(include: [.path("1999-11-10"), .day("2026-01-01", "2026-01-01")]))
+    waitForPhotos(view)
+    let coverage = view.accessibilityLabel() ?? ""
+    expect(coverage.contains("命中 1 · 原片可用 0 · 可迁移 0") && coverage.contains("1 / 7") && coverage.contains("14%"),
+           "离线相册命中、原片可用和迁移资格独立统计，显示已同步的覆盖率")
     view.applySearch(PhotoSearch(include: [.filename("不存在")]))
     click(nil)
     let summary = view.accessibilityLabel() ?? ""
     expect(summary.contains("暂无匹配结果 · 索引未完成") && summary.contains("1 / 7") && !summary.contains("命中 0"),
            "未同步完整时说明范围，不把未知内容计为零命中")
     print("PASS · 配对图库跨端去重，错误日期目录按路径单选，索引覆盖与原片离线分别提示")
+
+    let location = "1999-11-10/夜场/"
+    let aKey = a.evidence!.digest, bKey = b.evidence!.digest, cKey = c.evidence!.digest
+    func group(_ name: String, _ digest: String) -> [String: Any] {
+        ["location": location + name, "revision": 1,
+         "files": [["path": location + name + ".jpg", "sha256": digest]], "capture": ["day": "2026-01-01"]]
+    }
+    let device = TreeDevice(digest: bKey, extra: [group("a", aKey), group("c", cKey)])
+    _ = try shared.receive(device, root: nas.path)
+    let index = try SemanticIndex(directory: db.directory)
+    let state = MirrorState(service: device.serviceID, root: nas.path, profile: SemanticProfile.gemma560.remoteID,
+                            policy: "tree", folders: [], cursor: "1", complete: true)
+    func row(_ name: String, _ key: String, _ x: Float, _ y: Float) -> MirrorPage.Row {
+        var bytes = [x, y].withUnsafeBytes { Data($0) }
+        bytes.append(Data(count: SemanticProfile.gemma560.byteCount - bytes.count))
+        return .init(location: location + name, frame: key, vector: bytes)
+    }
+    let rows = [row("a", aKey, -1, 0), row("b", bKey, 1, 0), row("c", cKey, 0, 1)]
+    try index.apply(MirrorPage(token: "tree", profile: state.profile, reset: true, complete: true, cursor: "1", rows: rows),
+                    state: state, replacing: nil,
+                    allowed: Dictionary(uniqueKeysWithValues: rows.map { (nas.path + "/" + $0.location, $0.frame!) }))
+    func reopen() throws {
+        view = Browser(try Ratings(db.url))
+        view.root = nas.path
+        window.contentView = view
+        view.load(checkShared: false)
+        waitForPhotos(view)
+    }
+    try reopen()
+    view.applySearch(PhotoSearch(include: [.filename("B.jpg")]))
+    waitForPhotos(view)
+    view.search()
+    guard let session = view.searchSession else { throw fault("无法打开以图搜图") }
+    session.clear()
+    session.useCurrent()
+    session.order = .filenameAscending
+    session.draft.rows = [SearchDraft.Row(.filename("B.jpg"), excluded: true)]
+    session.parse(applyNow: true)
+    waitForPhotos(view)
+    expect(view.list.map(\.stem) == ["c", "a"], "排除最相似的参考图后再按相似度排序，不受文件名顺序影响")
+    view.showSavedViews()
+    guard let album = view.albums, var candidate = album.current else { throw fault("无法保存参考图智能相册") }
+    candidate.name = "同场参考"
+    candidate.photo = nil
+    try album.store(candidate, sharePoseTerms: false)
+    waitForPhotos(view)
+    try reopen()
+    view.showSavedViews()
+    guard let saved = view.albums?.saved.first(where: { $0.name == "同场参考" }) else { throw fault("无法重开参考图相册") }
+    view.albums?.choose(saved)
+    waitForPhotos(view)
+    expect(view.list.map(\.stem) == ["c", "a"], "离线重开相册仍按图库参考图的相似度排列")
+    print("PASS · 配对图库离线以图搜图严格筛选，重开智能相册恢复相似度排序")
 }
 
 private struct TreeDevice: LibraryDevice {
     let serviceID = "tree-fixture"
     let digest: String
+    var extra: [[String: Any]] = []
     func call(_ operation: String, _ payload: [String: Any]) throws -> [String: Any] {
         switch operation {
         case "protection.sync":
@@ -203,7 +262,7 @@ private struct TreeDevice: LibraryDevice {
         case "library.sync":
             let group: [String: Any] = ["location": "1999-11-10/夜场/b", "revision": 1,
                 "files": [["path": "1999-11-10/夜场/B.jpg", "sha256": digest]], "capture": ["day": "2026-01-01"]]
-            return ["online": true, "reset": true, "groups": [group], "count": 7, "complete": false,
+            return ["online": true, "reset": true, "groups": [group] + extra, "count": 7, "complete": false,
                     "cursor": "1", "excluded": [], "aiExcluded": [], "invalidate": []]
         default: throw TestError("未预期的设备请求 " + operation)
         }

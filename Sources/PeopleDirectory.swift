@@ -16,6 +16,7 @@ struct PeopleLibrary {
 struct PeopleFace: Identifiable {
     let id, frame: String
     let box: [Double]
+    var candidate: UUID?
     let shot: Shot? // An authorized, verified copy for a thumbnail. May be absent locally.
 }
 
@@ -27,6 +28,7 @@ struct PeopleGroup: Identifiable {
     var models = Set<UUID>()
     var rejected = Set<UUID>()
     var denied = Set<String>()
+    var profile: UUID?
 
     func mergeBlock(with other: PeopleGroup) -> String? {
         if cover.frame == other.cover.frame || !frames.isDisjoint(with: other.frames) {
@@ -56,10 +58,17 @@ enum PeopleDestination {
     case existing(String)
 }
 
+enum ProfileChoice {
+    case new(String)
+    case existing(UUID)
+}
+
 enum PeopleChange {
+    case link(group: String, profile: ProfileChoice)
     case rename(group: String, name: String)
     case cover(group: String, member: String)
     case split(group: String, members: [String], destination: PeopleDestination = .new())
+    case visibility(group: String, members: [String]?, ignored: Bool)
     case deny(groups: [String])
     case merge(groups: [String]) // target first
 }
@@ -72,6 +81,17 @@ struct PeopleMatches {
     let cacheIDs: Set<String>
     let total: Int       // unique frames before mapping to the gallery
     let represented: Int // unique matched frames with at least one allowed copy
+}
+
+enum PeopleConflict: String, LocalizedError {
+    case frame, denied, models
+    var errorDescription: String? {
+        switch self {
+        case .frame: return "所选组有同框的不同人脸，请调整选择。"
+        case .denied: return "所选组合已被否决，请调整选择。"
+        case .models: return "所选组已确认是不同模特，请调整选择。"
+        }
+    }
 }
 
 enum PeopleDirectoryError: LocalizedError {
@@ -87,6 +107,7 @@ enum PeopleDirectoryError: LocalizedError {
 // Each instance is used on one background queue, including construction.
 // Write conflicts must never be replayed. Search resolves *all* pages.
 protocol PeopleDirectory: AnyObject {
+    func ignored(q: String, offset: Int, limit: Int, version: String?, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup>
     func list(q: String, offset: Int, limit: Int, version: String?, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup>
     func targets(from origin: String, q: String, offset: Int, limit: Int, version: String, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup>
     func similar(group: String, q: String, offset: Int, limit: Int, version: String, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup>

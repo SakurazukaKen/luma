@@ -177,7 +177,7 @@ assert web(version=version, offset=2)["groups"] == []
 assert web("search", version=version, groups=[A, B])["total"] == 1
 assert web("search", version=version, groups=[A, B], mode="any")["total"] == 4
 assert web("similar", version=version, group=A) == dict(state="ok", version=version, total=0, groups=[])
-assert web("merge", version=version, groups=[A, B]) == dict(state="invalid")
+assert web("merge", version=version, groups=[A, B]) == dict(state="invalid", reason="frame")
 assert mac("members", version=version, group=A, offset=2)["members"][0]["revision"] == rev["scope/pair"]
 print("PASS consent, incremental processing and replay, two-person intersection, stable pages and singleton")
 
@@ -496,7 +496,7 @@ def offline(change):
 
 left, right = fixed["id"], before["id"]
 assert offline(dict(action="deny", groups=[left, right]))["group"] == left
-assert web("merge", groups=[right, left], version=web()["version"]) == dict(state="invalid")
+assert web("merge", groups=[right, left], version=web()["version"]) == dict(state="invalid", reason="denied")
 assert all(right in m["denied"] for row in sync()["rows"] for m in row["members"] if m["group"] == left)
 assert right not in [item["id"] for item in mac("similar", group=left, version=web()["version"])["groups"]]
 print("PASS paired rejection blocks a reverse Web merge and survives directory sync")
@@ -566,3 +566,91 @@ for _ in range(2):
     assert {m["id"] for m in synced} == set(moving[1:])
     assert web("search", version=web()["version"], groups=[new_id])["total"] == 2
 print("PASS named offline split keeps the same searchable identity across exchange and replay")
+
+for client in (web, mac):
+    suggestions = client("similar", group=right, version=client()["version"])["groups"]
+    assert another["group"] not in [item["id"] for item in suggestions], "different confirmed models"
+print("PASS different confirmed models are excluded from both clients' suggestions")
+
+hidden_member = destination["cover"]["id"]
+assert offline(dict(action="ignore", group=left, members=[hidden_member]))["group"] == left
+for client in (mac, web):
+    version = client()["version"]
+    assert client("search", groups=[left], version=version)["total"] == 1
+    assert client("search", groups=[another["group"]], version=version)["total"] == 1
+    hidden = client(ignored=True)["groups"]
+    assert len(hidden) == 1 and hidden[0]["count"] == 1 and hidden[0]["cover"]["id"] == hidden_member
+assert web("restore", group=left, members=[hidden_member], version=web()["version"])["state"] == "ok"
+assert mac("search", groups=[left], version=mac()["version"])["total"] == 2
+assert web("ignore", group=right, version=web()["version"])["state"] == "ok"
+assert web(q="旅拍")["total"] == 0
+assert mac("search", groups=[right], version=mac()["version"])["total"] == 0
+assert panel("rebuild", "copy")["waiting"] == 1
+submit("copy", face(40, .1))
+assert next(m for row in sync()["rows"] for m in row["members"] if m["group"] == right)["groupIgnored"]
+assert web(ignored=True)["groups"][0]["id"] == right
+assert offline(dict(action="restore", group=right))["group"] == right
+assert web(q="旅拍")["total"] == 1
+assert left not in [g["id"] for g in web("similar", group=right, version=web()["version"])["groups"]]
+print("PASS ignoring and restoring one member or group survives changed descriptors, preserves other faces and denials")
+
+candidate = profile["id"].lower()
+assert offline(dict(action="link", group=right, model=candidate))["group"] == right
+assert next(m for row in sync()["rows"] for m in row["members"] if m["group"] == right)["profile"] == candidate
+assert mac(q="旅拍")["groups"][0]["profile"] == candidate
+assert another["group"] not in [g["id"] for g in mac("similar", group=right, version=mac()["version"])["groups"]]
+assert mac("merge", groups=[right, another["group"]], version=mac()["version"]) == dict(state="invalid", reason="models")
+print("PASS a linked profile syncs independently and never replaces a confirmed subject")
+
+# A changed detector cannot silently replace an ignored face with an
+# unreviewed lookalike, even when the vector matches a known identity.
+assert offline(dict(action="ignore", group=right))["group"] == right
+assert panel("rebuild", "copy")["waiting"] == 1
+submit("copy", face(40, .11), face(40, .14))
+pending = next(row for row in sync()["rows"] if row["revision"] == rev["copy"])
+assert pending["review"] == 1 and not pending["members"]
+assert not any(row["cover"]["revision"] == rev["copy"] for row in web()["groups"])
+assert panel("rebuild", "copy")["waiting"] == 1
+submit("copy", face(42, .1))
+assert web(ignored=True)["groups"][0]["id"] == right
+assert offline(dict(action="restore", group=right))["group"] == right
+print("PASS changed face boxes wait for review, exact redetection restores the ignored group")
+
+# Newly paired Mac choices accompany only a verified rendering. Order of
+# the two independent publications must not affect the group veto.
+tag = dict(choice, groupIgnored=True, ignored=True, profile=candidate, denied=[other_choice["local"]])
+assert upload("copy", [face(42, .1)], [tag])["state"] == "ok"
+migrated = next(m for row in sync()["rows"] for m in row["members"] if m["group"] == right)
+assert migrated["ignored"] and migrated["groupIgnored"] and another["group"] in migrated["denied"]
+assert web(q="旅拍")["total"] == 0
+assert web("restore", group=right, version=web()["version"])["state"] == "ok"
+assert web(q="旅拍")["total"] == 0
+assert web("restore", group=right, version=web()["version"])["state"] == "ok"
+assert web(q="旅拍")["total"] == 1
+print("PASS first publication keeps independent single-face and group visibility, profile and veto")
+
+# Same vector as the confirmed person in the ignored group. A second
+# photo already carries a different user's explicit annotation.
+images.update(guest=18, labelled=19)
+for name in ("guest", "labelled"):
+    (root / (name + ".png")).write_bytes(pixel(images[name]))
+assert ingest.scan(root) and ingest.scan(root, settle=0)
+auth, rev = inventory()
+labelled = dict(id=str(uuid.uuid4()).upper(), version=str(uuid.uuid4()).upper(),
+                person=dict(frame=digest(pixel(images["labelled"])), box=unseen["box"], model=profile["id"],
+                            role="primary", session="", look="", representative=False))
+assert call("owner", "people.sync", edits=[labelled])["receipts"] == ["accepted"]
+assert web("ignore", group=right, version=web()["version"])["state"] == "ok"
+submit("guest", face(42, .1))
+assert web(ignored=True)["groups"][0]["count"] == 2
+submit("labelled", face(42, .1))
+assert web(ignored=True)["groups"][0]["count"] == 2
+assert any(group["cover"]["revision"] == rev["labelled"] for group in web()["groups"])
+assert not any(group["cover"]["revision"] == rev["guest"] for group in web()["groups"])
+print("PASS ignored groups accept high-confidence arrivals except conflicting confirmed models")
+assert web("restore", group=right, version=web()["version"])["state"] == "ok"
+for client in (web, mac):
+    occupants = client("members", group=right, version=client()["version"])["members"]
+    assert next(m for m in occupants if m["revision"] == rev["guest"])["candidate"] == candidate
+    assert "candidate" not in next(m for m in occupants if m["revision"] == rev["copy"])
+print("PASS only unconfirmed arrivals receive the linked profile as a candidate")

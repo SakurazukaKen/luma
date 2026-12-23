@@ -613,3 +613,47 @@ test("an offline transition clears temporary face previews and never falls throu
   assert.equal(get("#frames").childElementCount, 0);
   assert.equal(catalog.length, 1);
 });
+
+test("face recommendations allow denial, merged conflicts name the constraint", async t => {
+  const { groups } = await gallery(t, data => {
+    if (data.action === "similar") return page([group(2)]);
+    if (data.action === "merge") return {state:"invalid", reason:"models"};
+    if (data.action === "deny") return {state:"ok", version:"v2", group:group(1).id};
+    return page([group(1), group(2)], data.version);
+  });
+  click("#faces");
+  await tick();
+  click(".face-choice");
+  click("#face-merge-start");
+  await tick();
+  click(".face-choice");
+  click("#merge-apply");
+  click("#face-confirm");
+  await tick();
+  assert.match(get("#face-note").textContent, /不同模特/);
+  click(".face-deny");
+  await tick();
+  assert.deepEqual(groups.find(row => row.action === "deny"),
+    {action:"deny", groups:["group-1","group-2"], version:"v1"});
+});
+
+test("ignore a group in Web and recover it from the ignored page without searching", async t => {
+  const { groups, searches } = await gallery(t, data => {
+    if (data.action === "ignore") return {state:"ok", version:"v2", group:"group-1"};
+    if (data.action === "restore") return {state:"ok", version:"v3", group:"group-1"};
+    return page(data.ignored ? [group(1)] : [group(1), group(2)], data.version);
+  });
+  click("#faces");
+  await tick();
+  click(".face-manage");
+  click(".face-ignore");
+  await tick();
+  assert.deepEqual(groups.find(row => row.action === "ignore"), {action:"ignore", version:"v1", group:"group-1"});
+  click("#face-ignored");
+  await tick();
+  assert.equal(groups.at(-1).ignored, true);
+  click(".face-restore");
+  await tick();
+  assert.deepEqual(groups.find(row => row.action === "restore"), {action:"restore", version:"v2", group:"group-1"});
+  assert.equal(searches.length, 0);
+});

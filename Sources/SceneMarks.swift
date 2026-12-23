@@ -107,7 +107,7 @@ extension Browser {
         let changes = rows.filter { !$0.edits.isEmpty }
         guard !changes.isEmpty else { return }
         history.append(contentsOf: try db.applyBatch(changes))
-        if photoSearch.collection != nil || photoSearch.usesScene { rebuild(shot.id, at: index) }
+        if photoSearch.hasCollections || photoSearch.usesScene { rebuild(shot.id, at: index) }
         needsDisplay = true
     }
 

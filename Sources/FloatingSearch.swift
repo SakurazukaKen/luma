@@ -224,6 +224,7 @@ extension Browser {
         searchSession?.people.cancelSearch()
         searchSession = nil
         beforeSearch = nil
+        activeAlbum = nil
         searchField.stringValue = ""
         needsDisplay = true
     }

@@ -200,6 +200,10 @@ func runNASPeopleTests() throws {
          ["group":device.first, "members":[id], "name":"晴天"], device.second),
         (.split(group: device.first, members: [id], destination: .existing(device.second)), "move",
          ["group":device.first, "members":[id], "target":device.second], device.second),
+        (.visibility(group: device.first, members: [id], ignored: true), "ignore",
+         ["group":device.first, "members":[id]], device.first),
+        (.visibility(group: device.first, members: nil, ignored: false), "restore", ["group":device.first], device.first),
+        (.deny(groups: [device.first, device.second]), "deny", ["groups":[device.first, device.second]], device.first),
         (.merge(groups: [device.first, device.second]), "merge", ["groups": [device.first, device.second]], device.first)
     ]
     var version = "v1"
@@ -218,6 +222,13 @@ func runNASPeopleTests() throws {
         let updated = try nas.change(edit, version: version, flag: flag)
         guard updated.group == target, updated.version == next else { throw fault("编辑后未切到最新版本和目标组") }
         version = updated.version
+    }
+    for reason in ["frame", "models", "denied"] {
+        device.response = { _ in ["state":"invalid", "reason":reason] }
+        do {
+            _ = try nas.change(.merge(groups: [device.first, device.second]), version: version, flag: flag)
+            preconditionFailure("服务端冲突不可视作成功")
+        } catch let conflict as PeopleConflict { precondition(conflict.rawValue == reason) }
     }
     func changed<T>(_ action: () throws -> T) throws {
         do { _ = try action(); throw fault("过期请求被当成有效结果") }
@@ -275,6 +286,10 @@ private func checkOfflineTransfer(_ device: PeopleDevice, library: PeopleLibrary
     var covers = Set([1, 8])
     var third: String?
     var receipt: String?
+    var hidden = false
+    var veto = false
+    var linked: String?
+    var visibilityVersion = "before"
     func handle(_ i: Int) -> String { device.member(i)["id"] as! String }
     let detection: [String:Any] = ["box":[0.2,0.1,0.4,0.6], "eyes":[], "confidence":0.95,
                                    "vector":[1.0] + Array(repeating: 0.0, count: 511)]
@@ -283,13 +298,34 @@ private func checkOfflineTransfer(_ device: PeopleDevice, library: PeopleLibrary
             var rows = [[String:Any]]()
             for i in 1...8 {
                 let name = group[i-1] == device.first ? "原组" : group[i-1] == device.second ? "目标" : "独立"
-                let member: [String:Any] = ["id":handle(i), "box":detection["box"]!, "name":name,
+                var member: [String:Any] = ["id":handle(i), "box":detection["box"]!, "name":name,
                     "group":group[i-1], "aliases":[], "cover":covers.contains(i), "previousCover":false]
+                if group[i-1] == device.second {
+                    member["groupIgnored"] = hidden
+                    member["profile"] = linked
+                    member["denied"] = veto ? [device.first] : []
+                }
                 let faces: [String:Any] = ["width":16, "height":16, "digest":device.frame(i), "detections":[detection]]
                 rows.append(["frame":device.frame(i), "revision":String(i), "faces":faces, "members":[member]])
             }
-            return ["state":"ok", "version":third ?? "before", "complete":true, "profile":fields["profile"]!,
+            return ["state":"ok", "version":visibilityVersion == "before" ? (third ?? "before") : visibilityVersion, "complete":true, "profile":fields["profile"]!,
                     "token":"policy", "rows":rows]
+        }
+        if let action = change["action"] as? String, ["deny", "ignore", "link", "restore"].contains(action) {
+            if action == "deny" {
+                precondition(change["groups"] as? [String] == [device.second, device.first])
+                veto = true
+            } else {
+                precondition(change["group"] as? String == device.second)
+                if action == "link" {
+                    linked = change["model"] as? String
+                } else {
+                    precondition(change["members"] == nil)
+                    hidden = action == "ignore"
+                }
+            }
+            visibilityVersion = action
+            return ["state":"ok", "group":device.second]
         }
         guard let ids = change["members"] as? [String], change["group"] as? String == device.first,
               let id = fields["id"] as? String else { throw fault("缺少出站身份") }
@@ -329,6 +365,27 @@ private func checkOfflineTransfer(_ device: PeopleDevice, library: PeopleLibrary
     precondition(updated.rows.first { $0.id == device.first }?.cover.frame == device.frame(4))
     precondition(updated.rows.first { $0.id == device.second }?.cover.frame == device.frame(8))
     print("PASS · 配对图库离线迁移三张再拆两张，丢回执重连后保留成员、封面和新组身份")
+    let edits = try directory()
+    let denied = try edits.change(.deny(groups: [device.second, device.first]), version: updated.version, flag: flag)
+    let assigned = try edits.change(.link(group: device.second, profile: .new("蓝")), version: denied.version, flag: flag)
+    let profile = try Ratings(library.url).profiles().first { $0.profile?.cn == "蓝" }!
+    _ = try edits.change(.visibility(group: device.second, members: nil, ignored: true), version: assigned.version, flag: flag)
+    try exchange()
+    let paired = try directory()
+    let hiddenPage = try paired.ignored(q: "", offset: 0, limit: 48, version: nil, flag: flag)
+    guard veto, hidden, linked == profile.id.uuidString.lowercased(), hiddenPage.rows.map(\.id) == [device.second],
+          hiddenPage.rows[0].profile == profile.id else { throw fault("离线人工约束没有随组同步") }
+    let hiddenSearch = try paired.search(groups: [device.second], mode: .all, version: hiddenPage.version, flag: flag)
+    precondition(hiddenSearch.cacheIDs.isEmpty)
+    _ = try paired.change(.visibility(group: device.second, members: nil, ignored: false), version: hiddenPage.version, flag: flag)
+    try exchange()
+    let restored = try directory()
+    let wall = try restored.list(q: "", offset: 0, limit: 48, version: nil, flag: flag)
+    let ranked = try restored.similar(group: device.second, q: "", offset: 0, limit: 48, version: wall.version, flag: flag)
+    let restoredFaces = try restored.members(group: device.second, offset: 0, limit: 48, version: wall.version, flag: flag)
+    precondition(!hidden && ranked.rows.map(\.id) == [third!] && restoredFaces.total == 4)
+    precondition(restoredFaces.rows.allSatisfy { $0.candidate == profile.id })
+    print("PASS · 配对图库重开同步否决、忽略、恢复和模特关联，默认搜索及推荐遵守人工记录")
 }
 
 private func checkSearchRequests(_ device: PeopleDevice, url: URL, state: LibraryCheckpoint, photos: [Shot]) throws {

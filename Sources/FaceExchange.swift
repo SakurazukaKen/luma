@@ -48,6 +48,17 @@ struct FaceExchange: Codable {
                 if !name.isEmpty { fields["name"] = name }
             }
             if let replacement { fields["replacement"] = members[replacement] }
+        case let .link(group, choice):
+            guard known(group), case let .existing(model) = choice else { return }
+            fields = ["action":"link", "group":group, "model":model.uuidString.lowercased()]
+        case let .visibility(group, selected, ignored):
+            guard known(group) else { return }
+            fields = ["action": ignored ? "ignore" : "restore", "group":group]
+            if let selected {
+                let ids = selected.compactMap { members[$0] }
+                guard !ids.isEmpty else { return }
+                fields["members"] = ids
+            }
         case let .deny(groups):
             guard groups.count == 2, groups.allSatisfy(known) else { return }
             fields = ["action":"deny", "groups":groups]
@@ -78,6 +89,8 @@ struct FaceExchange: Codable {
         let aliases: [String]
         let redirects, denied: [String]?
         let corrections: [Correction]?
+        let ignored, groupIgnored, managed: Bool?
+        let profile: UUID?
         let cover, previousCover: Bool
         let box: [Double]
     }

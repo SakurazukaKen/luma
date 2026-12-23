@@ -6,6 +6,11 @@ import SQLite3
 // Only explicit group choices are persisted. No paths, images or descriptors
 // leave the existing stores, and an edit never creates a person or sample.
 final class LocalPeople: PeopleDirectory {
+    // Legacy IDs used the then-current detector string as a prefix. Freeze
+    // this namespace so new models can reuse a decision on the same box.
+    private static let identityPrefix = "SCRFD-10GF-LVFace-B-Glint360K-sRGB2560-960-v2"
+    private var unresolved = Set<String>()
+
     private struct Member {
         let face: PeopleFace
         let detection: FaceDetection
@@ -23,6 +28,12 @@ final class LocalPeople: PeopleDirectory {
         func canMerge(_ other: Group) -> Bool {
             frames.isDisjoint(with: other.frames) && models.isDisjoint(with: other.rejected) &&
             rejected.isDisjoint(with: other.models) && (models.isEmpty || other.models.isEmpty || models == other.models)
+        }
+
+        mutating func includeChecked(_ member: Member) throws {
+            guard !frames.contains(member.face.frame) else { throw PeopleConflict.frame }
+            if let model = member.model, !models.isEmpty && !models.contains(model) { throw PeopleConflict.models }
+            guard include(member) else { throw PeopleConflict.denied }
         }
 
         mutating func include(_ member: Member) -> Bool {
@@ -43,6 +54,33 @@ final class LocalPeople: PeopleDirectory {
         var aliases: [String: Set<String>]?
         var redirects: [String: String]?
         var denied: [String: Set<String>]?
+        var ignoredGroups: Set<String>?
+        var ignoredMembers: Set<String>?
+        // Only opaque location keys survive erasure of the face index.
+        var placements: [String: Set<String>]?
+        var profiles: [String: UUID]?
+
+        mutating func remember(scope: String, box: [Double]) {
+            if placements == nil { placements = [:] }
+            placements?[hashName(scope), default: []].insert(hashName(String(describing: box)))
+        }
+
+        mutating func link(_ group: String, to profile: UUID?) {
+            if profiles == nil { profiles = [:] }
+            profiles?[group] = profile
+        }
+
+        mutating func visibility(group: String, members: [String]?, ignored: Bool) {
+            if let members {
+                if ignored {
+                    if ignoredMembers == nil { ignoredMembers = [] }
+                    ignoredMembers?.formUnion(members)
+                } else { ignoredMembers?.subtract(members) }
+            } else if ignored {
+                if ignoredGroups == nil { ignoredGroups = [] }
+                ignoredGroups?.insert(group)
+            } else { ignoredGroups?.remove(group) }
+        }
 
         mutating func deny(_ a: String, _ b: String) {
             if denied == nil { denied = [:] }
@@ -52,6 +90,7 @@ final class LocalPeople: PeopleDirectory {
 
         mutating func absorb(_ old: String, into target: String) {
             guard old != target else { return }
+            if ignoredGroups?.remove(old) != nil { ignoredGroups?.insert(target) }
             if aliases == nil { aliases = [:] }
             if redirects == nil { redirects = [:] }
             var names = aliases?[old] ?? []
@@ -213,14 +252,28 @@ final class LocalPeople: PeopleDirectory {
                   detected.model == FaceDetection.version, detected.source == source,
                   FaceDetection.validFrame(detected.detections) else { continue }
             let counts = Dictionary(grouping: detected.detections, by: \.box)
-            let faces = detected.detections.filter { counts[$0.box]?.count == 1 }
+            var faces = detected.detections.filter { counts[$0.box]?.count == 1 }
                 .sorted { $0.box.lexicographicallyPrecedes($1.box) }
+            // When any manual location disappeared, retain only the unique
+            // exact matches on this rendering. Similarity cannot disambiguate
+            // a replacement box or reintroduce an ignored person as a new face.
+            if let pinned = choices.placements?[hashName(key)],
+               !pinned.isSubset(of: faces.map({ hashName(String(describing: $0.box)) })) {
+                unresolved.insert(source)
+                faces.removeAll { !pinned.contains(hashName(String(describing: $0.box))) }
+            }
+            if let journal = choices.exchange, journal.review.contains(source), journal.received.contains(source) {
+                faces.removeAll { face in
+                    let id = hashName(Self.identityPrefix + hashName(frame + String(describing: face.box)) + source)
+                    return journal.members[id] == nil
+                }
+            }
             let people = annotated.contains(frame)
                 ? try db.peopleSQL("SELECT payload FROM people_current WHERE frame=? ORDER BY entity", [frame]) : []
             var regions = corrections.regions[frame] ?? []
             if let journal = choices.exchange {
                 for face in faces {
-                    let key = hashName(FaceDetection.version + hashName(frame + String(describing: face.box)) + source)
+                    let key = hashName(Self.identityPrefix + hashName(frame + String(describing: face.box)) + source)
                     for record in journal.corrections[key] ?? [] where !regions.contains(where: { $0.group == record.id }) {
                         // Old group operations are already represented by the stable placement.
                         switch record.action {
@@ -236,7 +289,7 @@ final class LocalPeople: PeopleDirectory {
             // faces, including ones that sort earlier than the original seed.
             var remaining = [FaceMember](), fixed = located.fixed, occupied = Set<Int>()
             for member in located.unknown {
-                let key = hashName(FaceDetection.version + member.id + source)
+                let key = hashName(Self.identityPrefix + member.id + source)
                 guard let id = choices.groups[key] else {
                     remaining.append(member)
                     continue
@@ -269,7 +322,9 @@ final class LocalPeople: PeopleDirectory {
         // Scope choices to the placement so later manual corrections take precedence.
         func add(_ candidate: FaceMember, to base: String, constraint: String = "") {
             guard let frame = candidate.shot.frameVersion else { return }
-            let id = hashName(FaceDetection.version + candidate.id + frame + constraint)
+            let legacy = hashName(Self.identityPrefix + candidate.id + frame + constraint)
+            let plain = hashName(Self.identityPrefix + candidate.id + frame)
+            let id = choices.groups[legacy] != nil ? legacy : plain
             let face = PeopleFace(id: id, frame: frame, box: candidate.detection.box, shot: candidate.shot)
             let member = Member(face: face, detection: candidate.detection, scope: candidate.frame + "|" + frame,
                                 model: candidate.edit?.person.flatMap { UUID(uuidString: $0.model) },
@@ -290,10 +345,18 @@ final class LocalPeople: PeopleDirectory {
         }
         for group in review.groups {
             try flag.checkpoint()
-            let key = group.placement ?? hashName(FaceDetection.version + group.id)
+            let key = group.placement ?? hashName(Self.identityPrefix + group.id)
             for candidate in group.members { add(candidate, to: key) }
         }
         refreshOrder()
+    }
+
+    // Hidden members still constrain co-occurrences and seed future matches.
+    private func visible(_ id: String, ignored: Bool = false) -> [Member] {
+        guard let group = groups[id] else { return [] }
+        if choices.ignoredGroups?.contains(id) == true { return ignored ? group.members : [] }
+        guard let hidden = choices.ignoredMembers else { return ignored ? [] : group.members }
+        return group.members.filter { hidden.contains($0.face.id) == ignored }
     }
 
     private func refreshOrder() {
@@ -319,6 +382,10 @@ final class LocalPeople: PeopleDirectory {
         return rows.dropFirst(offset).prefix(limit)
     }
 
+    func ignored(q: String, offset: Int, limit: Int, version: String?, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup> {
+        try groupPage(target: nil, ignored: true, q: q, offset: offset, limit: limit, version: version, flag: flag)
+    }
+
     func list(q: String, offset: Int, limit: Int, version: String?, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup> {
         try groupPage(target: nil, q: q, offset: offset, limit: limit, version: version, flag: flag)
     }
@@ -327,7 +394,7 @@ final class LocalPeople: PeopleDirectory {
         try groupPage(target: group, q: q, offset: offset, limit: limit, version: version, flag: flag)
     }
 
-    private func groupPage(target: String?, q: String, offset: Int, limit: Int, version: String?,
+    private func groupPage(target: String?, ignored: Bool = false, q: String, offset: Int, limit: Int, version: String?,
                            flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup> {
         try check(version, flag)
         let text = q.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -337,8 +404,9 @@ final class LocalPeople: PeopleDirectory {
             choices.aliases?[id]?.contains(where: { $0.localizedCaseInsensitiveContains(text) }) == true ||
             choices.exchange?.aliases[id]?.contains(where: { $0.localizedCaseInsensitiveContains(text) }) == true
         }
+        matches.removeAll { visible($0, ignored: ignored).isEmpty }
         if let target {
-            guard let kept = groups[target] else { throw PeopleDirectoryError.changed }
+            guard let kept = groups[target], !visible(target).isEmpty else { throw PeopleDirectoryError.changed }
             // Use one fixed exemplar, independent of the chosen cover. Even
             // very dissimilar groups stay available for manual corrections.
             let reference = kept.members[0].detection
@@ -354,11 +422,11 @@ final class LocalPeople: PeopleDirectory {
         let trash = RecycledCopies(directory: db.directory)
         let rows = try page(matches, offset, limit).map { id in
             try flag.checkpoint()
-            let members = groups[id]!.members
+            let members = visible(id, ignored: ignored)
             let cover = choices.covers[id].flatMap { key in members.first { $0.face.id == key } } ?? members[0]
             return try PeopleGroup(id: id, name: choices.names[id] ?? "", count: members.count, cover: preview(cover, trash),
                                    frames: groups[id]!.frames, models: groups[id]!.models, rejected: groups[id]!.rejected,
-                                   denied: choices.denied?[id] ?? [])
+                                   denied: choices.denied?[id] ?? [], profile: choices.profiles?[id])
         }
         try check(version, flag)
         return PeopleDirectoryPage(version: self.version, total: matches.count, rows: rows)
@@ -366,14 +434,19 @@ final class LocalPeople: PeopleDirectory {
 
     func members(group: String, offset: Int, limit: Int, version: String, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleFace> {
         try check(version, flag)
-        guard let group = groups[group] else { throw PeopleDirectoryError.changed }
+        let people = visible(group)
+        guard !people.isEmpty else { throw PeopleDirectoryError.changed }
         let trash = RecycledCopies(directory: db.directory)
-        let rows = try page(group.members, offset, limit).map { member in
+        let rows = try page(people, offset, limit).map { member in
             try flag.checkpoint()
-            return try preview(member, trash)
+            var face = try preview(member, trash)
+            if let proposed = choices.profiles?[group], member.model == nil, !member.rejected.contains(proposed) {
+                face.candidate = proposed
+            }
+            return face
         }
         try check(version, flag)
-        return PeopleDirectoryPage(version: version, total: group.members.count, rows: rows)
+        return PeopleDirectoryPage(version: version, total: people.count, rows: rows)
     }
 
     private func selected(_ ids: [String]) throws -> [Group] {
@@ -389,15 +462,17 @@ final class LocalPeople: PeopleDirectory {
         var uniqueGroups = Set<String>()
         let resolved = ids.map { choices.redirects?[$0] ?? $0 }.filter { uniqueGroups.insert($0).inserted }
         guard mode != .all || resolved.count == ids.count else { throw PeopleDirectoryError.changed }
-        let selected = try selected(resolved)
-        var frames = selected[0].frames
+        _ = try selected(resolved)
+        let selected = resolved.map { visible($0) }
+        var frames = Set(selected[0].map(\.face.frame))
         for group in selected.dropFirst() {
-            if mode == .all { frames.formIntersection(group.frames) } else { frames.formUnion(group.frames) }
+            if mode == .all { frames.formIntersection(group.map(\.face.frame)) }
+            else { frames.formUnion(group.map(\.face.frame)) }
         }
         let trash = RecycledCopies(directory: db.directory)
         var cacheIDs = Set<String>(), seen = Set<String>()
         for group in selected {
-            for member in group.members where frames.contains(member.face.frame) && seen.insert(member.scope).inserted {
+            for member in group where frames.contains(member.face.frame) && seen.insert(member.scope).inserted {
                 try flag.checkpoint()
                 cacheIDs.formUnion(try verified(member, trash).compactMap { galleryIDs[$0.cacheID] })
             }
@@ -443,7 +518,7 @@ final class LocalPeople: PeopleDirectory {
             case .existing(let destination):
                 target = destination
                 guard destination != group, saved.denied?[group]?.contains(destination) != true else {
-                    throw PeopleDirectoryError.conflict
+                    throw PeopleConflict.denied
                 }
                 changes[target] = try selected([destination])[0]
             }
@@ -451,13 +526,29 @@ final class LocalPeople: PeopleDirectory {
             guard movingMembers.count == moving.count else { throw PeopleDirectoryError.changed }
             for member in current.members {
                 let id = moving.contains(member.face.id) ? target : group
-                guard changes[id, default: Group()].include(member) else { throw PeopleDirectoryError.conflict }
+                try changes[id, default: Group()].includeChecked(member)
             }
             if let cover = current.members.first(where: { $0.face.id == saved.covers[group] }) ?? current.members.first,
                moving.contains(cover.face.id) {
                 if case .new = destination { saved.covers[target] = cover.face.id }
                 replacement = changes[group]?.members.first?.face.id
                 saved.covers[group] = replacement
+            }
+        case let .link(group, _):
+            target = group
+            changes[group] = try selected([group])[0]
+        case let .visibility(group, members, ignored):
+            target = group
+            let current = try selected([group])[0]
+            changes[group] = current
+            if let members {
+                guard !members.isEmpty, Set(members).isSubset(of: visible(group, ignored: !ignored).map(\.face.id))
+                else { throw PeopleDirectoryError.changed }
+                saved.visibility(group: group, members: members, ignored: ignored)
+            } else if !ignored, saved.ignoredGroups?.contains(group) != true {
+                saved.visibility(group: group, members: current.members.map(\.face.id), ignored: false)
+            } else {
+                saved.visibility(group: group, members: nil, ignored: ignored)
             }
         case let .deny(ids):
             guard ids.count == 2 else { throw PeopleDirectoryError.changed }
@@ -467,7 +558,7 @@ final class LocalPeople: PeopleDirectory {
             saved.deny(ids[0], ids[1])
         case let .merge(ids):
             guard ids.allSatisfy({ saved.denied?[$0]?.isDisjoint(with: ids) != false }) else {
-                throw PeopleDirectoryError.conflict
+                throw PeopleConflict.denied
             }
             guard ids.count > 1 else { throw fault("请至少选择两组人脸") }
             let sources = try selected(ids)
@@ -476,7 +567,7 @@ final class LocalPeople: PeopleDirectory {
             var merged = sources[0]
             for source in sources.dropFirst() {
                 for member in source.members {
-                    guard merged.include(member) else { throw PeopleDirectoryError.conflict }
+                    try merged.includeChecked(member)
                 }
             }
             // If a former cover was removed, pin the currently displayed
@@ -500,13 +591,27 @@ final class LocalPeople: PeopleDirectory {
                 try flag.checkpoint()
                 _ = try verified(member, trash)
                 saved.groups[member.face.id] = id
+                saved.remember(scope: member.scope, box: member.face.box)
             }
         }
-        try saved.exchange?.enqueue(edit, target: target, replacement: replacement)
-        let json = String(decoding: try JSONEncoder().encode(saved), as: UTF8.self)
         try db.peopleSQL("BEGIN IMMEDIATE")
         do {
             try check(version, flag)
+            var outgoing = edit
+            if case let .link(group, choice) = edit {
+                let model: UUID
+                switch choice {
+                case let .existing(id):
+                    guard try db.profiles().contains(where: { $0.id == id }) else { throw PeopleDirectoryError.changed }
+                    model = id
+                case let .new(name):
+                    model = try db.saveProfile(ModelProfile(cn: name)).id
+                }
+                saved.link(group, to: model)
+                outgoing = .link(group: group, profile: .existing(model))
+            }
+            try saved.exchange?.enqueue(outgoing, target: target, replacement: replacement)
+            let json = String(decoding: try JSONEncoder().encode(saved), as: UTF8.self)
             try db.peopleSQL("INSERT OR REPLACE INTO local_people VALUES (1,?)", [json])
             let updated = try currentEpoch()
             try flag.checkpoint()
@@ -525,7 +630,7 @@ final class LocalPeople: PeopleDirectory {
 }
 
 extension LocalPeople {
-    var pendingReview: Int { choices.exchange?.review.count ?? 0 }
+    var pendingReview: Int { unresolved.union(choices.exchange?.review ?? []).count }
 
     var paired: Bool {
         guard let exchange = choices.exchange, exchange.version != nil else { return false }
@@ -587,14 +692,24 @@ extension LocalPeople {
         journal.pending.removeAll()
         let legacy = try db.faceCorrections().regions
         var assignments = [String: [[String: Any]]]()
-        for (id, group) in groups {
+        let eligible = Set(groups.compactMap { id, group in
+            group.members.contains { targets[$0.face.frame] != nil } ? id : nil
+        })
+        for (id, group) in groups where eligible.contains(id) {
             for member in group.members where choices.groups[member.face.id] != nil || choices.names[id] != nil {
                 guard journal.members[member.face.id] == nil,
                       let photo = member.face.shot, library.corrections.sharedDigest(photo) != nil else { continue }
-                assignments[member.face.frame, default: []].append([
+                var choice: [String: Any] = [
                     "box": member.face.box, "local": journal.localIDs[id] ?? hashName(id),
                     "name": choices.names[id] ?? "", "cover": choices.covers[id] == member.face.id
-                ])
+                ]
+                if choices.ignoredGroups?.contains(id) == true { choice["groupIgnored"] = true }
+                if choices.ignoredMembers?.contains(member.face.id) == true { choice["ignored"] = true }
+                choice["profile"] = choices.profiles?[id]?.uuidString.lowercased()
+                if let denied = choices.denied?[id]?.intersection(eligible), !denied.isEmpty {
+                    choice["denied"] = denied.map { journal.localIDs[$0] ?? hashName($0) }.sorted()
+                }
+                assignments[member.face.frame, default: []].append(choice)
             }
         }
         // Migrate explicit group choices before accepting the server projection.
@@ -612,7 +727,7 @@ extension LocalPeople {
             for correction in legacy[annotation] ?? [] {
                 let matches = value.detections.filter(correction.contains)
                 guard matches.count == 1 else { journal.review.insert(frame); continue }
-                let key = hashName(FaceDetection.version + hashName(annotation + String(describing: matches[0].box)) + frame)
+                let key = hashName(Self.identityPrefix + hashName(annotation + String(describing: matches[0].box)) + frame)
                 guard journal.corrections[key]?.contains(where: { $0.id == correction.group }) != true else { continue }
                 records.append(["id":correction.group.uuidString.lowercased(), "box":matches[0].box,
                                 "action":try JSONSerialization.jsonObject(with: JSONEncoder().encode(correction.action))])
@@ -716,7 +831,7 @@ extension LocalPeople {
                 journal.review.insert(row.frame)
                 continue
             }
-            let key = hashName(FaceDetection.version + hashName(annotation + String(describing: member.box)) + row.frame)
+            let key = hashName(Self.identityPrefix + hashName(annotation + String(describing: member.box)) + row.frame)
             let group = member.group
             if let old = saved.groups[key], journal.members[key] == nil, old != group {
                 saved.absorb(old, into: group)
@@ -730,6 +845,10 @@ extension LocalPeople {
                 if saved.denied == nil { saved.denied = [:] }
                 saved.denied?[group] = Set(denied)
             }
+            saved.link(group, to: member.profile)
+            if let hidden = member.groupIgnored { saved.visibility(group: group, members: nil, ignored: hidden) }
+            if let hidden = member.ignored { saved.visibility(group: group, members: [key], ignored: hidden) }
+            if member.managed == true { saved.remember(scope: annotation + "|" + row.frame, box: member.box) }
             saved.groups[key] = group
             saved.names[group] = member.name
             journal.members[key] = member.id

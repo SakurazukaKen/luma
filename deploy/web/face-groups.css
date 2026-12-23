@@ -204,3 +204,4 @@
 #face-draft { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-bottom: 10px }
 #face-draft .face-chips { width: 100% }
 #face-global { color: var(--accent) }
+.face-tile :is(.face-quick-merge,.face-deny) { font-size: 12px; padding-inline: 4px; margin-top: 4px }
