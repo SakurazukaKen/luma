@@ -158,16 +158,6 @@ private struct FaceTile: View {
     }
 }
 
-private struct SourcePicker: View {
-    @ObservedObject var session: PeopleSession
-    var body: some View {
-        Picker("人物来源", selection: Binding(get: { session.source }, set: session.choose)) {
-            Text("本机").tag(PeopleSource.local)
-            Text("NAS").tag(PeopleSource.nas)
-        }.pickerStyle(.segmented).labelsHidden().fixedSize().disabled(session.locked)
-    }
-}
-
 private struct ModePicker: View {
     @ObservedObject var session: PeopleSession
     var body: some View {
@@ -313,7 +303,6 @@ private struct MergePeople: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 15) {
                     Text("合并人脸").font(.system(size: 22, weight: .semibold))
-                    Text(session.source.rawValue).foregroundStyle(.secondary)
                     Spacer()
                     GroupSearch(text: $session.mergeQuery).disabled(session.locked)
                     Button("取消", action: session.cancelMerge).disabled(session.locked)
@@ -338,7 +327,6 @@ struct PeopleSearchSection: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Text("人物").font(.headline)
-                SourcePicker(session: session).controlSize(.small)
                 Spacer()
                 Button(action: session.manage) {
                     HStack(spacing: 3) {
@@ -400,7 +388,6 @@ struct PeopleManager: View {
         HStack(spacing: 15) {
             Text("全部人物").font(.system(size: 22, weight: .semibold))
             Text("\(session.total) 组").monospacedDigit().foregroundStyle(.secondary)
-            SourcePicker(session: session)
             Spacer()
             GroupSearch(text: $session.query).disabled(session.locked)
             Button(action: session.reload) { Image(systemName: "arrow.clockwise") }

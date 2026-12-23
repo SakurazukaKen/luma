@@ -104,7 +104,7 @@ extension Ratings {
             """)
     }
 
-    func exchangeViews(_ device: MacDevice, photos: Set<String>, flag: StopFlag = StopFlag()) throws {
+    func exchangeViews(_ device: LibraryDevice, photos: Set<String>, flag: StopFlag = StopFlag()) throws {
         // Older cursors may have advanced past unsupported person or scene rules.
         let cursor = try owner {
             try payloads(SavedView.self, """

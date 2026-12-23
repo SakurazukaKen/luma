@@ -131,8 +131,7 @@ func checkSemanticProfiles(_ base: URL) throws {
         throw fault("本机 1024 维索引必须在末维仍能得分，且对两个旧模型不可见")
     }
     let db = try Ratings(base.appendingPathComponent("ratings.sqlite"))
-    let scope = SearchScope(ratings: RatingSnapshot(db), excluded: [], unified: false, connected: false,
-                            filter: .all, search: PhotoSearch())
+    let scope = SearchScope(Browser(db))
     for (query, order) in [(positive, [a.id,z.id]), (negative, [z.id,a.id]), (positive, [a.id,z.id])] {
         let cached = try scope.semanticResults(shots, access: access, index: large, vector: query,
                                                keep: nil, flag: StopFlag())

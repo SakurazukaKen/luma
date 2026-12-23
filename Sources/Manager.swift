@@ -164,6 +164,15 @@ extension Browser {
     func nextTask() {
         let m = transfers
         guard copying == nil, !m.busy, !m.waiting.isEmpty else { return }
+        #if LUMA2
+        if let task = m.waiting.first, task.route != .card, sharedCheckpoint != nil,
+           task.source == root || task.destination == root {
+            guard online, sharedSync == nil, pairedSync == nil, pairedRetry == nil else {
+                m.status = online ? "等待共享保护记录" : "等待原片连接"
+                return
+            }
+        }
+        #endif
         let task = m.waiting.removeFirst()
         let flag = StopFlag()
         copying = flag

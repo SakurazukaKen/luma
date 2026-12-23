@@ -242,6 +242,10 @@ def check(db, device, payload):
     done = db.execute("SELECT 1 FROM public.ai_receipts WHERE device=%s AND token=%s",
                       (device, token)).fetchone()
     reply = dict(current=bool(done) and token == payload.get("token"))
+    if reply["current"] and "checkInventory" in payload:
+        # A no-op poll must not rotate the cursor underlying active face
+        # selections and task submissions.
+        reply["inventoryCurrent"] = current_inventory(db, device, payload["checkInventory"])
     if reply["current"] and payload.get("capabilities") is True:
         import jobs
         import surface_store

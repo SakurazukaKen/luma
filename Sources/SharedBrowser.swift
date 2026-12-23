@@ -64,6 +64,9 @@ extension Browser {
     }
 
     var sharedRatingStatus: String {
+        #if LUMA2
+        if sharedCheckpoint?.revoked == true { return "设备已撤销，请重新配对" }
+        #endif
         var text = sharedRatingMode.title
         let local = db.identities.pendingLocal.count
         if local > 0 { text += " · 本机未同步 \(local) 组" }
@@ -73,7 +76,7 @@ extension Browser {
         if ratingExchange != nil { return text + " · 正在核对" }
         if !sharedRatingMessage.isEmpty { return text + " · " + sharedRatingMessage }
         #if LUMA2
-        if sharedCheckpoint == nil && macRatingGrant != nil { return text + " · 仅评分" }
+        if sharedCheckpoint == nil && macRatingGrant != nil { return text + " · 等待共享清单" }
         #endif
         if sharedCheckpoint?.ratingsReconciled != true { return text + " · 请先同步图库" }
         return text
@@ -103,6 +106,9 @@ extension Browser {
     }
 
     func showSharedRatingSync() {
+        #if LUMA2
+        sharedDialog()
+        #else
         guard sharedCheckpoint != nil else { sharedDialog(); return }
         let dialog = NSAlert()
         dialog.messageText = "Mac 与 Web · 共享评分与整理"
@@ -128,6 +134,7 @@ extension Browser {
             if mode == .automatic { pollProtection() }
             toast("共享评分 · " + sharedRatingStatus)
         } catch { alert("无法切换共享评分同步", error.localizedDescription) }
+        #endif
     }
 
     func configureSharedRatings(_ mode: SharedRatingMode) throws {
@@ -162,8 +169,40 @@ extension Browser {
 
     func sharedDialog(completed: Bool = false) {
         #if LUMA2
-        if resultSync != nil { showSharedResults(); return }
-        #endif
+        guard !root.isEmpty, !singlePhoto else { return settings(tab: 4) }
+        guard let state = sharedCheckpoint else {
+            if macRatingGrant != nil || networkFolder || LibrarySettings().share != nil {
+                resumePairedLibrary()
+            } else {
+                // An arbitrary local folder is not evidence of a NAS mapping.
+                guard confirm("关联共享图库", "请确认当前文件夹对应已配对 NAS 的原片根目录。\n" + root, "关联图库") else { return }
+                do {
+                    guard let device = try sharedDevice() else { return settings(tab: 4) }
+                    configureMacRatings(.automatic, pairing: device.pairingID)
+                    resumePairedLibrary()
+                } catch { toast(error.localizedDescription) }
+            }
+            return
+        }
+        if state.revoked == true { return settings(tab: 4) }
+        let panel = NSAlert()
+        panel.messageText = "共享图库"
+        panel.informativeText = "已索引 \(library.count) / \(state.total) 组 · \(online ? "原片可用" : "原片暂不可用")\n"
+            + sharedRatingStatus + "\n" + sharedRatingSummary
+        panel.addButton(withTitle: "完成")
+        panel.addButton(withTitle: "立即核对")
+        if state.ratingMode == .off { panel.addButton(withTitle: "恢复评分同步") }
+        else if !combined.sharedConflicts.isEmpty { panel.addButton(withTitle: "核对评分冲突") }
+        switch panel.runModal() {
+        case .alertSecondButtonReturn: resumePairedLibrary()
+        case .alertThirdButtonReturn:
+            if state.ratingMode == .off {
+                do { try configureSharedRatings(.automatic); resumePairedLibrary() }
+                catch { toast(error.localizedDescription) }
+            } else { reviewSharedRatings() }
+        default: break
+        }
+        #else
         guard !singlePhoto else { toast("共享前请用 ⌘O 选择 NAS 照片文件夹"); return }
         if let sharedSync {
             sharedSync.stop()
@@ -199,11 +238,7 @@ extension Browser {
             #if LUMA_PREVIEW
             automatic.state = .off
             #else
-            #if LUMA2
-            automatic.state = macRatingMode == .automatic ? .on : .off
-            #else
             automatic.state = .on
-            #endif
             automatic.sizeToFit()
             panel.accessoryView = automatic
             #endif
@@ -214,50 +249,26 @@ extension Browser {
                 本机未同步 \(db.identities.pendingLocal.count) 组。只核对当前来源和已选 Mac 文件夹中的修改。
                 首次同步前备份本机评分库，双向同步已匹配照片的评分、收藏、标签、普通相册、智能相册条件、续选位置、人物标注与历史，并同步模特档案。只按照片内容匹配，不移动原片，不上传本机路径和缓存设置。
                 """
-            #if LUMA2
-            panel.informativeText += "\n\n同源旧版回执只补入 NAS 未评分的正星。\(Self.nasRatingNotice)"
-            if macRatingMode == .off {
-                automatic.isEnabled = false
-                panel.informativeText += "\n评分同步已关闭，本次将跳过评分和整理。"
-            }
-            #endif
-        }
-        func present() -> NSApplication.ModalResponse {
-            #if LUMA2
-            if sharedCheckpoint?.complete == true {
-                if !resultSummary.isEmpty { panel.informativeText += "\n\n" + resultSummary }
-                if !completed {
-                    let option = NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + panel.buttons.count
-                    panel.addButton(withTitle: "同步本机 AI 结果…")
-                    let action = panel.runModal()
-                    if action.rawValue == option { showSharedResults(); return .cancel }
-                    return action
-                }
-            }
-            #endif
-            return panel.runModal()
         }
         if sharedCheckpoint != nil, library.contains(where: { db.conflict($0) != nil }) {
             panel.addButton(withTitle: "核对评分冲突")
             panel.addButton(withTitle: completed ? "完成" : "同步 / 续传")
             if !completed { panel.addButton(withTitle: "取消") }
-            let action = present()
+            let action = panel.runModal()
             if action == .alertFirstButtonReturn { reviewSharedRatings(); return }
             guard !completed, action == .alertSecondButtonReturn else { return }
         } else {
-            if completed { _ = present(); return }
+            if completed { _ = panel.runModal(); return }
             panel.addButton(withTitle: sharedCheckpoint == nil ? "备份并同步" : "同步 / 续传")
             panel.addButton(withTitle: "取消")
-            guard present() == .alertFirstButtonReturn else { return }
+            guard panel.runModal() == .alertFirstButtonReturn else { return }
         }
         do {
             guard let device = try sharedDevice() else { settings(tab: 4); return }
-            var first: SharedRatingMode? = sharedCheckpoint == nil ? (automatic.state == .on ? .automatic : .manual) : nil
-            #if LUMA2
-            if first != nil && macRatingMode == .off { first = .off }
-            #endif
+            let first: SharedRatingMode? = sharedCheckpoint == nil ? (automatic.state == .on ? .automatic : .manual) : nil
             syncShared(using: device, mode: first)
         } catch { alert("无法读取设备", error.localizedDescription) }
+        #endif
     }
 
     func syncShared(using device: MacDevice, showReport: Bool = true, mode requested: SharedRatingMode? = nil) {
@@ -393,12 +404,8 @@ extension Browser {
     // Administrative changes always take precedence over replaying offline edits.
     func pollProtection() {
         #if LUMA2
-        if sharedCheckpoint == nil {
-            if let grant = macRatingGrant, grant.mode == .automatic { syncMacRatings(pairing: grant.pairing) }
-            return
-        }
-        guard !root.isEmpty, sharedCheckpoint?.root == root else { return }
-        #endif
+        pollPairedLibrary()
+        #else
         guard !checkingProtection, scanning == nil, copying == nil,
               sharedSync == nil, !clearingAnalysis else { return }
         checkingProtection = true
@@ -444,6 +451,7 @@ extension Browser {
                 }
             }
         }
+        #endif
     }
 
     func refreshProtection(_ device: MacDevice, clear: Bool, protectedRoot: String? = nil,
