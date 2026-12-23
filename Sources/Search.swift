@@ -8,7 +8,12 @@ enum PhotoRule: Codable, Equatable {
     case day(String?, String?), stars(Int?, Int?)
     case focalLength(Double?, Double?), equivalent(Double?, Double?)
 
-    func matches(_ shot: Shot, stars: Int?, sharedRoot: String?, scene: SceneMarks?) -> Bool? {
+    var isDate: Bool {
+        if case .day = self { return true }
+        return false
+    }
+
+    func matches(_ shot: Shot, stars: Int?, sharedRoot: String?, scene: SceneMarks?, capture: Capture?) -> Bool? {
         func within<T: Comparable>(_ value: T?, _ lower: T?, _ upper: T?) -> Bool? {
             guard let value else { return nil }
             return (lower ?? value) <= value && value <= (upper ?? value)
@@ -25,15 +30,37 @@ enum PhotoRule: Codable, Equatable {
         case .pitch(let value): return scene?.pitch.map { $0 == value }
         case .background(let name): return scene?.matchesBackground(name)
         case .text(let text): return shot.files.contains { (prefix() + $0).localizedCaseInsensitiveContains(text) }
-        case .lens(let text): return shot.capture?.lens?.localizedCaseInsensitiveContains(text)
+        case .lens(let text): return capture?.lens?.localizedCaseInsensitiveContains(text)
         case .filename(let text): return shot.files.contains { $0.localizedCaseInsensitiveContains(text) }
         case .path(let text): return prefix().localizedCaseInsensitiveContains(text)
-        case .camera(let text): return shot.capture?.camera?.localizedCaseInsensitiveContains(text)
-        case .day(let a, let b): return within(shot.capture?.day, a, b)
+        case .camera(let text): return capture?.camera?.localizedCaseInsensitiveContains(text)
+        case .day(let a, let b):
+            #if LUMA2
+            return capture?.inRange(a, b)
+            #else
+            return within(capture?.day, a, b)
+            #endif
         case .stars(let a, let b): return within(stars, a, b)
-        case .focalLength(let a, let b): return within(shot.capture?.focalLength, a, b)
-        case .equivalent(let a, let b): return within(shot.capture?.equivalent, a, b)
+        case .focalLength(let a, let b): return within(capture?.focalLength, a, b)
+        case .equivalent(let a, let b): return within(capture?.equivalent, a, b)
         }
+    }
+}
+
+struct AlbumRules: Codable, Equatable {
+    var included = Set<String>()
+    var excluded = Set<String>()
+    var requireAll = false
+
+    var isEmpty: Bool { included.isEmpty && excluded.isEmpty }
+    func accepts(_ photo: String, ratings: RatingSnapshot) -> Bool {
+        func membership(_ field: String) -> Int? {
+            let state = ratings.current[RatingChange.key(photo, field)]
+            return state?.conflict == nil ? state?.stars ?? 0 : nil
+        }
+        guard excluded.allSatisfy({ membership($0) == 0 }) else { return false }
+        return included.isEmpty || (requireAll ? included.allSatisfy { membership($0) == 1 }
+                                                : included.contains { membership($0) == 1 })
     }
 }
 
@@ -43,10 +70,17 @@ struct PhotoSearch: Codable, Equatable {
     var any = false
     var collection: String?
     var candidates: Bool?
+    var albums: AlbumRules?
 
-    var isEmpty: Bool { include.isEmpty && exclude.isEmpty && collection == nil }
+    var hasCollections: Bool { collection != nil || albums != nil }
+    var isEmpty: Bool { include.isEmpty && exclude.isEmpty && !hasCollections }
+
+    func usesCollection(_ field: String) -> Bool {
+        field == collection || albums?.included.contains(field) == true || albums?.excluded.contains(field) == true
+    }
 
     var title: String {
+        if let albums { return "普通相册 · " + (albums.requireAll ? "全部满足" : "任一命中") }
         if let collection {
             let count = include.count + exclude.count
             return PhotoCollection.title(collection) + (count == 0 ? "" : " · \(count) 项筛选条件")
@@ -69,43 +103,61 @@ struct PhotoSearch: Codable, Equatable {
     }
 
     func matches(_ shot: Shot, ratings: RatingSnapshot, sharedRoot: String?, people: PersonIndex? = nil) -> Bool {
-        matcher(ratings: ratings, sharedRoot: sharedRoot, people: people)(shot, ratings.knownStars(shot))
+        matcher(ratings: ratings, sharedRoot: sharedRoot, people: people)(shot, ratings.knownStars(shot), shot.capture)
     }
 
     // Callers with only a star value have no observation of scene tags.
     func matches(_ shot: Shot, stars: Int?, sharedRoot: String? = nil, people: PersonIndex? = nil) -> Bool {
-        matcher(ratings: nil, sharedRoot: sharedRoot, people: people)(shot, stars)
+        matcher(ratings: nil, sharedRoot: sharedRoot, people: people)(shot, stars, shot.capture)
     }
 
     // Partition person rules once per query. They must be evaluated together
     // on the same subject, while metadata applies to the individual copy.
-    fileprivate func matcher(ratings: RatingSnapshot?, sharedRoot: String?, people: PersonIndex?) -> (Shot, Int?) -> Bool {
-        if include.isEmpty && exclude.isEmpty { return { _, _ in true } }
+    fileprivate func matcher(ratings: RatingSnapshot?, sharedRoot: String?, people: PersonIndex?) -> (Shot, Int?, Capture?) -> Bool {
+        if include.isEmpty && exclude.isEmpty { return { _, _, _ in true } }
         let omit = exclude.compactMap(\.person), positive = include.compactMap(\.person)
-        let rejected = exclude.filter { $0.person == nil }, required = include.filter { $0.person == nil }
+        let rejected = exclude.filter { $0.person == nil }
+        #if LUMA2
+        // A choice between filenames cannot bypass an independent star
+        // threshold. Repeated dates always form one set of allowed ranges.
+        let groups = Dictionary(grouping: include.filter { $0.person == nil }) { SearchDraft.Row($0).field }
+        let personAlternatives = any && Set(positive.map { $0.0 }).count == 1
+        #else
+        let required = include.filter { $0.person == nil }
         let alternatives = any && !include.isEmpty
+        #endif
         let sceneRatings = usesScene ? ratings : nil
-        return { shot, stars in
+        return { shot, stars, capture in
             let scene = sceneRatings.map { SceneMarks($0, on: shot) }
             // Unknown observations cannot satisfy negative conditions either.
             if !omit.isEmpty && people?.matches(omit, on: shot, any: false, candidates: candidates == true, excluded: true) != true { return false }
             for rule in rejected {
-                guard rule.matches(shot, stars: stars, sharedRoot: sharedRoot, scene: scene) == false else { return false }
+                guard rule.matches(shot, stars: stars, sharedRoot: sharedRoot, scene: scene, capture: capture) == false else { return false }
             }
+            #if LUMA2
+            for (field, rules) in groups {
+                func matches(_ rule: PhotoRule) -> Bool {
+                    rule.matches(shot, stars: stars, sharedRoot: sharedRoot, scene: scene, capture: capture) == true
+                }
+                guard (field == .day || any) ? rules.contains(where: matches) : rules.allSatisfy(matches) else { return false }
+            }
+            return positive.isEmpty || people?.matches(positive, on: shot, any: personAlternatives, candidates: candidates == true) == true
+            #else
             if !positive.isEmpty {
                 let matched = people?.matches(positive, on: shot, any: any, candidates: candidates == true) == true
                 if matched == alternatives { return matched }
             }
             for rule in required {
-                let matched = rule.matches(shot, stars: stars, sharedRoot: sharedRoot, scene: scene) == true
+                let matched = rule.matches(shot, stars: stars, sharedRoot: sharedRoot, scene: scene, capture: capture) == true
                 if matched == alternatives { return matched }
             }
             return !alternatives
+            #endif
         }
     }
 }
 
-enum SemanticQuery: Equatable {
+enum SemanticQuery: Codable, Equatable {
     case pending, personCandidates
     case similar(String)
     case reference(id: String, frame: String)
@@ -225,19 +277,23 @@ struct SearchScope {
                         access: AnalysisAccess?, merge: Bool, sorted: Bool = true, paths: inout Set<String>) -> ([Int], String?, RatingChoices?)? {
         let needsStars = search.usesRating
         let skipExcluded = needsStars || filter.usesRating
-        let accepts = colors?.matcher(search, corrections: ratings.corrections)
-            ?? search.matcher(ratings: ratings, sharedRoot: sharedRoot ?? access?.shared?.root, people: people)
+        let colorMatch = colors?.matcher(search, corrections: ratings.corrections)
+        let accepts = search.matcher(ratings: ratings, sharedRoot: sharedRoot ?? access?.shared?.root, people: people)
         // A saved order includes bookmarks with no rules. Outside shared
         // queries, physical folder and transfer views keep every copy.
         let portable = filter.supportsSavedView
         #if LUMA2
         let filtered = !search.isEmpty || faceCopies != nil
+        let sorting = order ?? (filtered ? .timeDescending : nil)
+        let sortByTime = sorted && (sorting == .timeDescending || sorting == .timeAscending)
+        var captureTimes = [Int: String]()
+        let needsCapture = search.usesMetadata
         #else
         let filtered = !search.isEmpty
         #endif
         let shared = merge && !unified && portable && (order != nil || filtered)
             && source.first?.sharedRevision != nil
-        let combine = merge && (unified || shared || (portable && search.collection != nil))
+        let combine = merge && (unified || shared || (portable && search.hasCollections))
         var target = resume
         var slots = [String: Int]()
         var matches = [Int]()
@@ -272,35 +328,69 @@ struct SearchScope {
             guard !catalogUnknown, allowedFolder, access?.visible(shot) != false,
                   !filter.requiresCatalog || !unified || ratings.present.contains(shot.id),
                   filter == .all || filter.accepts(shot, ratings) else { continue }
-            guard accepts(shot, needsStars ? ratings.knownStars(shot) : nil) else { continue }
-            if combine || search.collection != nil {
+            if search.hasCollections {
                 let photo = ratings.corrections.identity(shot)
                 if let field = search.collection, ratings.current[RatingChange.key(photo, field)]?.stars != 1 { continue }
+                if search.albums?.accepts(photo, ratings: ratings) == false { continue }
+            }
+            var capture = shot.capture
+            #if LUMA2
+            if needsCapture { capture = shot.searchCapture }
+            #endif
+            let stars = needsStars ? ratings.knownStars(shot) : nil
+            guard colorMatch?(shot, stars) ?? accepts(shot, stars, capture) else { continue }
+            #if LUMA2
+            if sortByTime {
+                let metadata = needsCapture ? capture : shot.searchCapture
+                captureTimes[index] = metadata?.localTime
+            }
+            #endif
+            if combine {
+                let photo = ratings.corrections.identity(shot)
                 #if LUMA2
                 if filtered { paths.insert(shot.id) }
                 #endif
-                if combine {
-                    if let slot = slots[photo] {
-                        // Web uses max(location) among qualifying copies, even in ascending views.
-                        // A local original still has priority in the unified library.
-                        let previous = source[matches[slot]]
-                        if preserveSelection && previous.id == keep { continue }
-                        if (preserveSelection && shot.id == keep) ||
-                            (unified && ratings.present.contains(shot.id) && !ratings.present.contains(previous.id)) ||
-                            (previous.sharedRevision != nil && shot.sharedRevision != nil && previous.id < shot.id) {
-                            matches[slot] = index
-                        }
-                        continue
+                if let slot = slots[photo] {
+                    // Web uses max(location) among qualifying copies, even in ascending views.
+                    // A local original still has priority in the unified library.
+                    let previous = source[matches[slot]]
+                    if preserveSelection && previous.id == keep { continue }
+                    if (preserveSelection && shot.id == keep) ||
+                        (unified && ratings.present.contains(shot.id) && !ratings.present.contains(previous.id)) ||
+                        (previous.sharedRevision != nil && shot.sharedRevision != nil && previous.id < shot.id) {
+                        matches[slot] = index
                     }
-                    slots[photo] = matches.count
+                    continue
                 }
+                slots[photo] = matches.count
             }
             matches.append(index)
         }
         if flag.value { return nil }
+        #if LUMA2
+        if sorted, let sorting {
+            matches.sort {
+                let a = source[$0], b = source[$1]
+                switch sorting {
+                case .timeDescending, .timeAscending:
+                    let first = captureTimes[$0], second = captureTimes[$1]
+                    if let first, let second {
+                        if first != second { return sorting == .timeDescending ? first > second : first < second }
+                    } else if first != second { return first != nil }
+                case .filenameAscending, .filenameDescending:
+                    let result = a.main.localizedStandardCompare(b.main)
+                    if result != .orderedSame { return result == (sorting == .filenameAscending ? .orderedAscending : .orderedDescending) }
+                case .ascending: return a.id < b.id
+                case .descending: return a.id > b.id
+                }
+                return a.id < b.id
+            }
+        }
+        #else
         if sorted, let order = order ?? (shared ? .descending : nil) {
             matches.sort { order == .ascending ? source[$0].id < source[$1].id : source[$0].id > source[$1].id }
         }
+        #endif
         return (matches, target, choices)
     }
 
@@ -353,7 +443,7 @@ extension SearchScope {
         guard try index.policyToken() == access.token else { throw fault("语义索引的授权已过期，请同步共享图库") }
         // Only pending physical copies retain the saved path order. Every
         // other result has its own final score/identity ordering.
-        let merge = unified || source.first?.sharedRevision != nil || search.collection != nil
+        let merge = unified || source.first?.sharedRevision != nil || search.hasCollections
         var paths = Set<String>()
         guard let (strict, _, choices) = select(source, keep: nil, flag: flag, resume: nil,
                                        access: access, merge: false, sorted: vector == nil && !merge, paths: &paths)
@@ -479,6 +569,9 @@ extension Browser {
             }
             #endif
             list = result.photos
+            #if LUMA2
+            if !checkedPhotos.isEmpty { checkedPhotos.formIntersection(list.lazy.map(\.cacheID)) }
+            #endif
             resultCounts = result.counts
             if scope.connected != (onMac || online) { updateAvailability() }
             searchEvidence = result.evidence
@@ -516,7 +609,11 @@ extension Browser {
             return
         }
         #endif
-        if semanticQuery == nil && !scope.search.usesPeople && source.count < 512 {
+        var immediate = semanticQuery == nil && !scope.search.usesPeople && source.count < 512
+        #if LUMA2
+        if immediate && (!query.isEmpty || searchOrder != nil) && source.contains(where: \.needsIdentity) { immediate = false }
+        #endif
+        if immediate {
             if let result = scope.run(source, keep: keep, flag: flag, resume: resume) { publish(result) }
             return
         }

@@ -575,12 +575,36 @@ extension Browser: NSViewToolTipOwner {
         }
         if let searchSession { rowY = drawSearchTags(searchSession, at: rowY) }
         #endif
-        row("收藏与相册", "heart.text.square", nil, inspectorMode == .organize || photoSearch.collection != nil) {
+        #if LUMA2
+        let collections = nextRow(), saved = nextRow()
+        button(R(x: 10, y: collections.minY, width: 120, height: 31), "heart.text.square", "收藏与相册",
+               inspectorMode == .organize || photoSearch.hasCollections) { [unowned self] in showCollections() }
+        button(R(x: 10, y: saved.minY, width: 120, height: 31), "rectangle.stack.badge.play", "智能相册与续选",
+               inspectorMode == .albums) { [unowned self] in showSavedViews() }
+        if !singlePhoto && !list.isEmpty {
+            button(R(x: 130, y: collections.minY, width: 74, height: 31), "checkmark.square", "全选") {
+                [unowned self] in selectAll(nil)
+            }
+            if checkedPhotos.isEmpty {
+                label("⌘A 全选", R(x: 132, y: saved.minY, width: 64, height: 31), 11, dim, .medium, .right)
+            } else {
+                let count = R(x: 130, y: saved.minY, width: 51, height: 31)
+                box(count, active, 7)
+                label(number(checkedPhotos.count), count, 12, accent, .medium, .center)
+                hit(count) { [unowned self] in batchEdit() }
+                button(R(x: 181, y: saved.minY, width: 23, height: 31), "xmark") {
+                    [unowned self] in checkedPhotos = []; needsDisplay = true
+                }
+            }
+        }
+        #else
+        row("收藏与相册", "heart.text.square", nil, inspectorMode == .organize || photoSearch.hasCollections) {
             [unowned self] in showCollections()
         }
         row("智能相册与续选", "rectangle.stack.badge.play", nil, inspectorMode == .albums) {
             [unowned self] in showSavedViews()
         }
+        #endif
         if !db.legacy.unmatched.isEmpty {
             row("未匹配旧评分", "star.bubble", db.legacy.unmatched.count, false) {
                 [unowned self] in reviewLegacyRatings()
@@ -975,6 +999,10 @@ extension Browser {
     }
     func drawFooterHint(_ frame: R) {
         #if LUMA2
+        if !query.isEmpty {
+            label(searchSummary, frame, 11, indexCoverage == nil ? sub : gold, .medium)
+            return
+        }
         if let currentSource { drawSourceFooter(currentSource, in: frame); return }
         if (unified || onMac) && sourceFolder != nil {
             let back = R(x: frame.maxX - 148, y: frame.minY + 3, width: 148, height: 26)

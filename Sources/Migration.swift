@@ -29,7 +29,7 @@ extension Browser {
         onMac || (combinesCopies && current.map { db.present.contains($0.id) } == true)
     }
 
-    func candidates(_ scope: MigrationScope, skipCopied: Bool = false, backup: Bool = false) -> Candidates {
+    func candidates(_ scope: MigrationScope, skipCopied: Bool = false, backup: Bool = false, checkedOnly: Bool = false) -> Candidates {
         if singlePhoto { return Candidates() }
         if (onMac || backup) && mac.catalog == nil && scope.requiresZero { return Candidates() }
         func matchingSide(_ shot: Shot) -> Bool {
@@ -44,7 +44,14 @@ extension Browser {
         }
         var result = Candidates()
         var seen = Set<String>()
-        for s in list where matchingSide(s) && scope.includes(s, db) && seen.insert(s.id).inserted {
+        #if LUMA2
+        // Inventory counts still describe the whole loaded page. Export
+        // and backup commands request the explicit selection even there.
+        let source = checkedOnly || !query.isEmpty || !checkedPhotos.isEmpty ? batchSelection : list
+        #else
+        let source = list
+        #endif
+        for s in source where matchingSide(s) && scope.includes(s, db) && seen.insert(s.id).inserted {
             if !backup && exclusion(s.folder) != nil { result.skipped += 1; continue }
             if skipCopied && db.onDisk(s) && (db.copies[s.id] == nil || db.copies[s.id] == db.value(s)) {
                 continue
@@ -69,7 +76,11 @@ final class ExportOptions: NSView {
         self.browser = browser
         super.init(frame: R(x: 0, y: 0, width: 404, height: 246))
         for n in 1...5 {
+            #if LUMA2
+            popup.addItem(withTitle: "已勾选 · \(n) 星及以上")
+            #else
             popup.addItem(withTitle: "\(n) 星及以上")
+            #endif
             popup.lastItem?.representedObject = MigrationScope.stars(n)
         }
         popup.addItem(withTitle: "当前照片 · " + selected.main)
@@ -92,7 +103,7 @@ final class ExportOptions: NSView {
     @objc private func updateSelection() {
         guard let scope = popup.selectedItem?.representedObject as? MigrationScope else { return }
         skip.isEnabled = scope != .current
-        let result = browser.candidates(scope, skipCopied: skip.state == .on)
+        let result = browser.candidates(scope, skipCopied: skip.state == .on, checkedOnly: true)
         queue = result.photos.map { ($0, browser.db.value($0)) }
         counting.stop()
         counting = StopFlag()
