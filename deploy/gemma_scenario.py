@@ -195,6 +195,8 @@ assert panel("status")["completed"] == 2
 assert call("worker", "jobs.claim", profile=GEMMA, backend="cuda")["state"] == "waiting"
 assert publish(auth, b)["accepted"] == 1
 assert call("mac", "semantic.sync", **auth, cursor=mirror["cursor"])["rows"] == []
+overview = call("mac", "jobs.overview")
+assert [(t["queue"], t["frame"]) for t in overview["tasks"]] == [("gemma", a["frame"])]
 print("PASS matching Mac results are insert-only, no implicit jobs or replay deltas")
 
 

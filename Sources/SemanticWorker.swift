@@ -47,6 +47,7 @@ final class SemanticService {
     private let lock = NSLock()
     private var epoch = UUID()
     private var process: Process?
+    var computing: Bool { lock.withLock { process?.isRunning == true } }
     private var encoder: SemanticEncoder?
     private let searchQueue = DispatchSpecificKey<Bool>()
     private var reader: SemanticIndex?

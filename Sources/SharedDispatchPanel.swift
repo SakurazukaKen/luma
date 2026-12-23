@@ -2,28 +2,23 @@
 import SwiftUI
 
 extension Browser {
+    var inTaskPage: Bool {
+        workspace?.tool is TaskWorkspace || (workspace == nil && inspectorMode == .tasks)
+    }
+
     func showNASDispatch(paired: (() throws -> MacRatingDevice?)? = nil) {
-        guard !singlePhoto, inspectorMode == .tasks,
-              workspace == nil, dispatchView == nil else { return }
-        let session = NASDispatchSession(self, paired: paired ?? sharedDevice)
-        let panel = NASDispatchPanel(session: session, rated: session.rated) { [weak self] in self?.closeNASDispatch() }
-        let host = NSHostingView(rootView: panel.tint(Color(nsColor: accent)).background(Color(nsColor: panelColor)))
-        host.sizingOptions = []
-        host.frame = inspectorBody
-        addSubview(host)
+        guard !singlePhoto, let page = workspace?.tool as? TaskWorkspace, dispatchSession == nil else { return }
+        let session = NASDispatchSession(self, paired: paired ?? ratingPeer)
         dispatchSession = session
-        dispatchView = host
+        page.dispatch = session
         session.observeVisibility()
-        needsDisplay = true
     }
 
     func closeNASDispatch() {
         guard let dispatchSession else { return }
         dispatchSession.stop()
         self.dispatchSession = nil
-        dispatchView?.removeFromSuperview()
-        dispatchView = nil
-        needsDisplay = true
+        (workspace?.tool as? TaskWorkspace)?.dispatch = nil
     }
 }
 
@@ -74,7 +69,7 @@ extension NASDispatch.Report {
     }
 }
 
-private struct NASDispatchPanel: View {
+struct NASDispatchPanel: View {
     @ObservedObject var session: NASDispatchSession
     @ObservedObject var rated: NASRatedSession
     let close: () -> Void

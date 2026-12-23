@@ -175,6 +175,10 @@ extension Browser {
     @discardableResult
     func syncRatings(_ device: LibraryDevice, snapshot: SharedSnapshot, flag: StopFlag, mode: SharedRatingMode,
                      protection: ProtectionPage? = nil, incremental: Bool = false) throws -> [String] {
+        #if LUMA2
+        db.owner { syncingRatings = flag }
+        defer { db.owner { if syncingRatings === flag { syncingRatings = nil } } }
+        #endif
         let corrections = DispatchQueue.main.sync { db.identities.corrections }
         let photos = Set(snapshot.photos.compactMap(corrections.sharedDigest))
         var local = Set<String>()

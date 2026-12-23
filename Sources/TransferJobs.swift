@@ -15,6 +15,7 @@ struct TransferJob: Codable {
     var catalog: URL?
     var cardID: String?
     var automatic: Bool?
+    var historical: Bool?
     var ratingVersions: Set<UUID>?
     var ratingWithdrawn: Bool?
     var requireZero = false
@@ -154,6 +155,8 @@ struct TransferTiming {
 final class TransferMeter {
     let flag: StopFlag
     let publish: (String, String, Double) -> Void
+    var progress: ((String, String?, String?) -> Void)?
+    var currentID = ""
     var name = ""
     var total = 0, written = 0, verified = 0
     var bytes: Int64 = 0, volume: Int64 = 0
@@ -233,6 +236,7 @@ final class TransferMeter {
         }
         let detail = phase == nil ? "正在统计文件大小…"
             : "\(rates)    已写 \(size(bytes))    来源 \(size(volume))\n剩余（含校验）\(eta)    \(name)"
+        progress?(currentID, nil, nil)
         publish("\(phase ?? "扫描文件")    已写入或复用 \(written)/\(total) 张    已校验 \(verified)/\(total) 张",
                 detail, Double(written + verified) / Double(max(1, total * 2)))
         read = 0
@@ -326,7 +330,10 @@ extension TransferJob {
                     let size = try FileStamp.read(file(item.photo.path(item.photo.main))).size
                     let local = (candidates[size] ?? []) + (candidates[nil] ?? [])
                     planned.append(try TransferDestination.plan(item, base: base, local: local) { _,_ in try meter.update() })
-                } catch let error as ImportConflict { failures[item.photo.id] = error.message }
+                } catch let error as ImportConflict {
+                    failures[item.photo.id] = error.message
+                    meter.progress?(item.photo.id, nil, error.message)
+                }
             }
             try meter.beginPass(part, checking: false)
             var staged = [StagedGroup]()
@@ -334,6 +341,7 @@ extension TransferJob {
             for plan in planned {
                 let item = plan.item
                 let s = item.photo
+                meter.currentID = s.id
                 meter.name = s.main
                 try meter.update()
                 do {
@@ -372,11 +380,15 @@ extension TransferJob {
                     try autoreleasepool { try stage.write(editRating: editRating) { try meter.update($0, $1) } }
                     staged.append(stage)
                     meter.written += 1
-                } catch let e as ImportConflict { failures[s.id] = e.message }
+                } catch let e as ImportConflict {
+                    failures[s.id] = e.message
+                    meter.progress?(s.id, nil, e.message)
+                }
             }
             try meter.beginPass(part, checking: true)
             for stage in staged {
                 let s = stage.input.photo
+                meter.currentID = s.id
                 meter.name = s.main
                 try meter.update()
                 do {
@@ -395,7 +407,13 @@ extension TransferJob {
                         if stage.reuseOnly { localCopies?[s.id] = result.first?.destinationID }
                     }
                     meter.verified += 1
-                } catch let e as ImportConflict { failures[s.id] = e.message }
+                    if let report = meter.progress, let receipt = photoProof(for: s) {
+                        report(s.id, receipt.digest.base64EncodedString(), nil)
+                    }
+                } catch let e as ImportConflict {
+                    failures[s.id] = e.message
+                    meter.progress?(s.id, nil, e.message)
+                }
             }
             try autoreleasepool { try save(in: records) }
         }

@@ -9,6 +9,53 @@ extension Browser {
         #endif
     }
 
+    #if LUMA2
+    var sidebarTaskButton: R {
+        sidebar > 0 ? R(x: 10, y: 61, width: sidebar - 20, height: 30) : .zero
+    }
+
+    var taskCount: Int {
+        let local = liveTasks().lazy.filter { $0.state == .active }.count
+        let running = transfers.active != nil && !transfers.paused ? 1 : 0
+        return local + running + (singlePhoto ? 0 : remoteBadge.running)
+    }
+
+    var taskIssue: Bool {
+        (!singlePhoto && remoteBadge.issues) || !combined.sharedConflicts.isEmpty ||
+            (faceExchange?.root == root && faceExchange?.review.isEmpty == false) ||
+            (indexExchange?.root == root && indexExchange?.report.unconfirmed.isEmpty == false) ||
+            (transfers.active != nil && !transfers.groupErrors.isEmpty) || transfers.jobs.contains { job in
+                job.id != transfers.active && job.ratingWithdrawn != true && !job.cleared &&
+                    (!job.failures.isEmpty || transfers.retries[job.id, default: 0] >= 3 ||
+                     (!job.finished && job.resumePending != true))
+            }
+    }
+
+    func refreshTaskBadge() {
+        guard !badgeLoading, !singlePhoto, workspace == nil else { return }
+        badgeLoading = true
+        let paired = ratingPeer
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var next = (running: 0, issues: false)
+            if let device = try? paired(),
+               let status = try? device.call("jobs.overview", ["badge": true]),
+               status["state"] as? String == "ok", (try? paired()?.pairingID) == device.pairingID,
+               let running = status["running"] as? Int, (0...1_000_000).contains(running),
+               let failed = status["failed"] as? Int {
+                next = (running, failed > 0)
+            }
+            let badge = next
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.badgeLoading = false
+                if self.remoteBadge != badge {
+                    self.remoteBadge = badge
+                    self.needsDisplay = true
+                }
+            }
+        }
+    }
+    #else
     var taskCount: Int {
         var total = [scanning != nil, macLoading, searching, warming != nil, convertingPose,
                      clearingAnalysis, ratingExchange != nil, inspection != nil && inspection?.study == nil]
@@ -23,9 +70,11 @@ extension Browser {
         return total
     }
 
+    #endif
+
     func drawTaskInspector() {
         #if LUMA2
-        if dispatchView != nil { return }
+        if dispatchSession != nil { return }
         #endif
         let area = inspectorBody.insetBy(dx: 16, dy: 12)
         var y = area.minY

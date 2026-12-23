@@ -218,6 +218,10 @@ final class Pipeline {
     private let cameras = workers(2)
     private let originals = workers(2)
     private let thumbnails = workers(4)
+    var workingRequests: [Request] {
+        demand.filter { running[$0.key]?.operation.isExecuting == true }
+    }
+    var loadingMetadata: Bool { metadata.sourceStore != nil && metadata.fields == nil }
     private var running = [String: (operation: BlockOperation, queue: OperationQueue)]()
     private var cacheMisses = Set<String>()
     private var withoutCamera = Set<String>()
