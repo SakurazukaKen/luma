@@ -80,10 +80,32 @@ extension Browser {
     private func transferTasks() -> [GalleryTask] {
         let manager = transfers
         let queued = Set(manager.waiting.map(\.id))
+        let downloads = manager.rated
+        let now = manager.clock()
         var result = [GalleryTask]()
+        func pendingDownload(_ photo: String, _ request: RatedDownloads.Request, replacing job: TransferJob? = nil) {
+            let reason = downloads.spaceRequired.map { "空间不足 · 需保留 \($0) GB" }
+            let state: GalleryTask.State = !online ? .network : reason == nil ? .waiting : .held
+            let shot = job?.items.first?.photo
+            let id = shot.flatMap { job?.groupKey($0.id) } ?? "download:" + photo
+            result.append(GalleryTask(id: id, queue: request.historical ? .historical : .download,
+                                      state: state, photo: photo, frame: shot?.frameVersion,
+                                      detail: reason ?? (request.ready > now ? "等待评分稳定" : "等待接收"),
+                                      transferID: job?.id, destination: job?.destination, filename: shot?.main))
+        }
         for job in manager.jobs where job.ratingWithdrawn != true && !job.cleared {
             let queue = job.taskQueue
             let running = manager.active == job.id
+            // A paused historical transfer can be re-rated. Surface the new
+            // request immediately, keeping the same group and transfer ID
+            // while the replacement rating stabilizes.
+            if !running, job.route == .download, job.automatic == true, !job.complete,
+               job.source == root, job.destination == target.path, downloads.cursor != nil,
+               let shot = job.items.first?.photo, let photo = shot.evidence?.digest,
+               let request = downloads.requests[photo], request.versions != job.ratingVersions {
+                pendingDownload(photo, request, replacing: job)
+                continue
+            }
             let retry = job.resumePending == true && (job.retryCount ?? 0) < 3
             var active = running && !manager.paused
             for path in job.reviewFiles ?? [] {
@@ -121,20 +143,14 @@ extension Browser {
             }
         }
         let scheduled = Set(result.filter { $0.queue == .upload && $0.destination == root }.compactMap(\.photo))
-        let now = manager.clock()
         for (photo, request) in manager.uploadHeads where !scheduled.contains(photo) {
             result.append(GalleryTask(id: "upload:" + photo, queue: .upload, state: online ? .waiting : .network,
                                       photo: photo, detail: request.ready > now ? "等待评分稳定" : "等待上传", destination: root))
         }
-        let downloads = manager.rated
         if downloads.cursor != nil, sharedCheckpoint?.revoked != true {
             let known = Set(result.lazy.filter { $0.queue == .download || $0.queue == .historical }.compactMap(\.photo))
             for (photo, request) in downloads.requests where !known.contains(photo) {
-                let reason = downloads.spaceRequired.map { "空间不足 · 需保留 \($0) GB" }
-                let state: GalleryTask.State = !online ? .network : reason == nil ? .waiting : .held
-                result.append(GalleryTask(id: "download:" + photo, queue: request.historical ? .historical : .download,
-                                          state: state, photo: photo,
-                                          detail: reason ?? (request.ready > now ? "等待评分稳定" : "等待接收")))
+                pendingDownload(photo, request)
             }
         }
         return result

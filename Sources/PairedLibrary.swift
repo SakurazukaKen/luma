@@ -92,6 +92,7 @@ extension Browser {
               !checkingProtection, sharedSync == nil, resultSync == nil, scanning == nil,
               ratingExchange == nil, copying == nil, !clearingAnalysis, !clearingPoseCache else { return }
         let path = root, peer = ratingPeer, grant = macRatingGrant, flag = StopFlag()
+        let started = RatingChange.now
         let priority = !folderPath.isEmpty ? folderPath : current?.folder ??
             prefs.string(forKey: lastKey).map { ($0 as NSString).deletingLastPathComponent }
         let network = networkFolder || LibrarySettings().share.map {
@@ -226,6 +227,19 @@ extension Browser {
                 if !unchanged && !ratingPaused { try shared.finishRatings(cursor: snapshot.state.cursor, mode: mode) }
                 if watch {
                     reconciled = snapshot.state.cursor
+                    // A Web selection may predate this Mac without being an
+                    // imported rating. Freeze the first connection boundary
+                    // across relaunches, even while reception is turned off.
+                    let key = "ratedSince." + hashName(db.url.path + "\0" + device.serviceID)
+                    let (cursor, offset, prior) = try db.owner {
+                        (try db.identities.ratingCursor(), db.identities.clockOffset ?? 0, transfers.rated.history)
+                    }
+                    let start = (prefs.object(forKey: key) as? Int64) ?? (started + offset)
+                    if prefs.object(forKey: key) == nil { prefs.set(start, forKey: key) }
+                    if prior == nil || prior?.cursor != cursor {
+                        let versions = try SyncJournal(db.url).historicalRatings(before: start, flag: flag)
+                        db.owner { transfers.rated.history = (cursor, versions) }
+                    }
                     for archive in RecycledCopies(directory: db.directory).records.compactMap(\.archivedRating) {
                         archives[archive.digest] = archive.version
                     }
@@ -243,7 +257,9 @@ extension Browser {
                         transfers.earlyFrames = early
                         if !uploads.isEmpty, let task = readyUpload(uploads, policy: policy.access(local: localAIExcluded)),
                            task.historical != true { return true }
-                        if transfers.rated.requests.values.contains(where: { !$0.historical && $0.ready <= transfers.clock() }) {
+                        let now = transfers.clock()
+                        if transfers.ratingDeadlines.values.contains(where: { $0 <= now }) ||
+                            transfers.rated.requests.values.contains(where: { !$0.historical && $0.ready <= now }) {
                             transfers.rated.archives = archives
                             return readyDownload(preparing: snapshot.state.cursor)?.historical == false
                         }
