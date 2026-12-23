@@ -16,6 +16,7 @@ def install(db):
             seq bigserial PRIMARY KEY, version uuid UNIQUE NOT NULL,
             entity uuid NOT NULL, frame text, model uuid, edit jsonb NOT NULL, active boolean NOT NULL);
         ALTER TABLE public.people_events ADD COLUMN IF NOT EXISTS actor text;
+        ALTER TABLE public.people_events ADD COLUMN IF NOT EXISTS corrected bigint;
         CREATE UNIQUE INDEX IF NOT EXISTS people_heads ON public.people_events(entity) WHERE active;
         CREATE INDEX IF NOT EXISTS people_frame ON public.people_events(frame) WHERE active;
         CREATE INDEX IF NOT EXISTS people_model ON public.people_events(model) WHERE active;
@@ -219,11 +220,72 @@ def valid(edit):
             and box[0] < box[2] and box[1] < box[3])
 
 
-def submit(db, source, edit, current=None, actor=None):
+def valid_references(db, person):
+    model = person.get("model")
+    if "cos" in person and not valid_selection(db, person["cos"]):
+        return False
+    if "proposal" in person:
+        proposal = person["proposal"]
+        if not isinstance(proposal, dict) or set(proposal) != {"model", "cos"}:
+            return False
+        suggested = proposal["model"]
+        if suggested != "" and (model or not identifier(suggested) or not db.execute("""
+            SELECT 1 FROM public.people_events WHERE active AND frame IS NULL AND entity=%s
+        """, (suggested,)).fetchone()):
+            return False
+        cos = person.get("cos", {})
+        if not valid_selection(db, proposal["cos"]) or any(
+                cos.get(k) and proposal["cos"][k] for k in FIELDS):
+            return False
+        if not valid_selection(db, {k: cos.get(k) or proposal["cos"][k] for k in FIELDS}):
+            return False
+    if model and not db.execute("""
+        SELECT 1 FROM public.people_events WHERE active AND frame IS NULL AND entity=%s
+    """, (model,)).fetchone():
+        return False
+    return True
+
+
+def combine(base, older, newer):
+    # Only fields actually edited on the later branch supersede the earlier
+    # one. A proposed identification never displaces a confirmed choice.
+    key = "person" if "person" in newer else "profile"
+    before, first, last = base[key], older[key], newer[key]
+    merged = dict(first)
+    for field, value in last.items():
+        if value != before.get(field) or field not in merged:
+            merged[field] = value
+    if key == "person":
+        suggestions = last.get("proposal", {})
+        if suggestions.get("model") and first["model"]:
+            merged["model"] = first["model"]
+        if "cos" in first and "cos" in last:
+            # Web sends an empty selector even if its base had no cos field.
+            # Distinguish that placeholder from explicitly clearing a choice.
+            merged["cos"] = {
+                k: first["cos"][k] if v == before.get("cos", {}).get(k, "") or suggestions.get("cos", {}).get(k)
+                else v for k, v in last["cos"].items()
+            }
+        if "proposal" in merged:
+            proposal = dict(merged["proposal"])
+            if merged["model"]:
+                proposal["model"] = ""
+            proposal["cos"] = {k: "" if merged.get("cos", {}).get(k) else v
+                               for k, v in proposal["cos"].items()}
+            merged["proposal"] = proposal
+        for field in ("pose", "colors"):
+            # Never attach an observation to another region.
+            if field in merged and set(merged[field]) != {"subject"}:
+                origin = last if merged[field] == last.get(field) else first
+                if merged["box"] != origin["box"]:
+                    return None
+    return dict(newer, **{key: merged})
+
+
+def submit(db, source, edit, current=None, actor=None, sent_at=None):
     if not valid(edit):
         return "invalid"
     target = edit.get("person", {}).get("frame")
-    model = edit.get("person", {}).get("model") or None
     if target is not None:
         if current is None:
             rows = db.execute("""
@@ -234,38 +296,39 @@ def submit(db, source, edit, current=None, actor=None):
                 return "unavailable"
         elif target != current:
             return "stale"
-    if "cos" in edit.get("person", {}) and not valid_selection(db, edit["person"]["cos"]):
-        return "invalid"
     person = edit.get("person", {})
-    if "proposal" in person:
-        proposal = person["proposal"]
-        if not isinstance(proposal, dict) or set(proposal) != {"model", "cos"}:
-            return "invalid"
-        suggested = proposal["model"]
-        if suggested != "" and (model or not identifier(suggested) or not db.execute("""
-            SELECT 1 FROM public.people_events WHERE active AND frame IS NULL AND entity=%s
-        """, (suggested,)).fetchone()):
-            return "invalid"
-        cos = person.get("cos", {})
-        if not valid_selection(db, proposal["cos"]) or any(
-                cos.get(k) and proposal["cos"][k] for k in FIELDS):
-            return "invalid"
-        if not valid_selection(db, {k: cos.get(k) or proposal["cos"][k] for k in FIELDS}):
-            return "invalid"
-    if model and not db.execute("""
-        SELECT 1 FROM public.people_events WHERE active AND frame IS NULL AND entity=%s
-    """, (model,)).fetchone():
+    if not valid_references(db, person):
         return "invalid"
     edit = dict(edit, source=source)
     prior = db.execute("SELECT edit FROM public.people_events WHERE version=%s", (edit["version"],)).fetchone()
     if prior:
         return "accepted" if prior[0] == edit else "invalid"
-    head = db.execute("SELECT version,frame,edit FROM public.people_events WHERE active AND entity=%s",
+    corrected = ratings.corrected_time(edit, sent_at)
+    head = db.execute("SELECT version,frame,edit,corrected FROM public.people_events WHERE active AND entity=%s",
                       (edit["id"],)).fetchone()
+    result, stamp = edit, corrected
     if head:
-        if edit.get("base") != str(head[0]).upper() or target != head[1]:
+        if target != head[1] or "base" not in edit:
             return "stale"
-        previous = head[2].get("person", {})
+        base = head[2]
+        if edit["base"] != base["version"]:
+            row = db.execute("SELECT edit FROM public.people_events WHERE entity=%s AND version=%s",
+                             (edit["id"], edit["base"])).fetchone()
+            if not row or "at" not in edit:
+                return "stale"
+            base = row[0]
+            if corrected is None or head[3] is None or abs(corrected - head[3]) <= 1000:
+                if any(edit.get(k) != head[2].get(k) for k in ("person", "profile")):
+                    return "stale"
+                result, stamp = head[2], head[3]
+            elif corrected > head[3]:
+                result = combine(base, head[2], edit)
+            else:
+                result, stamp = combine(base, edit, head[2]), head[3]
+            if (result is None or not valid({k: v for k, v in result.items() if k != "source"})
+                    or not valid_references(db, result.get("person", {}))):
+                return "stale"
+        previous = base.get("person", {})
         if any(key in previous and key not in person for key in ("cos", "proposal", "pose", "colors")):
             return "stale"  # old clients must not silently erase a manual selection
         for field in ("pose", "colors"):
@@ -282,9 +345,20 @@ def submit(db, source, edit, current=None, actor=None):
         db.execute("UPDATE public.people_events SET active=false WHERE version=%s", (head[0],))
     elif "base" in edit or "pose" in person or "colors" in person:
         return "stale"
-    db.execute("""
-        INSERT INTO public.people_events(version,entity,frame,model,edit,active,actor) VALUES (%s,%s,%s,%s,%s,true,%s)
-    """, (edit["version"], edit["id"], target, model, Jsonb(edit), actor or edit.get("device")))
+
+    def append(value, at, active):
+        db.execute("""
+            INSERT INTO public.people_events(version,entity,frame,model,edit,active,actor,corrected)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+        """, (value["version"], value["id"], target, value.get("person", {}).get("model") or None,
+              Jsonb(value), active, actor if value is edit and actor else value.get("device"), at))
+
+    # Echo every original verbatim, even a late delivery. When it did not
+    # win intact, advance clients to a distinct reconciliation revision.
+    append(edit, corrected, result == edit)
+    if result != edit:
+        resolved = dict(result, version=str(uuid.uuid4()).upper(), base=edit["version"])
+        append(resolved, stamp, True)
     db.execute("NOTIFY luma_manual")
     return "accepted"
 
@@ -293,7 +367,7 @@ def public_edit(edit):
     return {key: value for key, value in edit.items() if key not in ("device", "offset", "at")}
 
 
-def page(db, revision, model, edit):
+def page(db, revision, model, edit, sent_at=None):
     db.execute("SELECT pg_advisory_xact_lock(260069)")
     row = db.execute("""
         SELECT photo,files FROM public.nas_groups, public.nas_volume
@@ -308,7 +382,13 @@ def page(db, revision, model, edit):
         if scope is not None or "at" in edit or "device" in edit:
             if scope != ratings.library(db):
                 return dict(status="stale")
-        return dict(status=submit(db, "Web", edit, current))
+        status = submit(db, "Web", edit, current, sent_at=sent_at)
+        if status == "accepted":
+            latest, = db.execute("SELECT edit FROM public.people_events WHERE active AND entity=%s",
+                                 (edit["id"],)).fetchone()
+            if latest["version"] != edit["version"]:
+                return dict(status=status, current=public_edit(latest))
+        return dict(status=status)
     profiles, people, records = [], [], []
     for data, in db.execute("""
         SELECT edit FROM public.people_events WHERE active AND (frame IS NULL OR frame=%s) ORDER BY entity
@@ -341,7 +421,7 @@ def sync(db, device, payload):
         return dict(error="wrong-library")
     after = db.execute("SELECT seq FROM public.people_events WHERE version=%s", (cursor,)).fetchone()
     reset = cursor is not None and not after
-    receipts = [] if reset else [submit(db, "Mac", edit, actor=device) for edit in edits]
+    receipts = [] if reset else [submit(db, "Mac", edit, actor=device, sent_at=payload.get("sentAt")) for edit in edits]
     events = [edit for edit, in db.execute("""
         SELECT edit FROM public.people_events WHERE seq>%s ORDER BY seq LIMIT 129
     """, (after[0] if after else 0,))]

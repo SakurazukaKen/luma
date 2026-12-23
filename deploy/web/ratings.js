@@ -1,7 +1,8 @@
 // Only committed IndexedDB transactions change the visible rating. A lost
 // response leaves the original ID and observed versions intact for replay.
 export class RatingQueue {
-  constructor(changed, conflict, expired) {
+  constructor(changed, conflict, expired, received) {
+    this.received = received;
     this.changed = changed;
     this.conflict = conflict;
     this.expired = expired;
@@ -211,6 +212,7 @@ export class RatingQueue {
             return;
           }
           this.entries = this.entries.filter(row => row.seq !== seq);
+          if (annotation) this.received?.(edit, result.current);
           const disputed = result.status === "stale" || state?.stars === null || state?.present === null;
           if (disputed && title) this.conflict(title);
           conflict ||= disputed;
