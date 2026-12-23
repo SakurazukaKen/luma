@@ -349,6 +349,21 @@ func checkPublication(_ directory: URL) throws {
     }
     _ = try index.origins([target])
     try checkMissedGemmaDeletion(ratings, root: root, target: target)
+
+    let sourceCopy = shot(directory.path + "/private", "a", digest: frame)
+    var blocked = shot(directory.path + "/ordinary", "a", digest: frame)
+    blocked.inheritedAIExclusion = true
+    let current = try shared.protection()!
+    let seedNew = "INSERT OR REPLACE INTO image_eg2_560 VALUES('synthetic',X'\(hex)'); INSERT INTO frame_eg2_560 VALUES('\(frame)','synthetic',X'00');"
+    guard sqlite3_exec(db, seedNew, nil, nil, nil) == SQLITE_OK else { throw fault("无法准备新向量") }
+    let lifecycle = AnalysisLifecycle(directory: directory)
+    let open = current.access(local: [])
+    try lifecycle.reconcile([sourceCopy, blocked], access: open, scanned: [directory.path])
+    guard try index.reference(sourceCopy, access: open).bytes == vector else { throw fault("合规副本应保留向量") }
+    try lifecycle.reconcile([sourceCopy], access: current.access(local: [sourceCopy.folder]))
+    guard (try? SemanticIndex(directory: directory).reference(sourceCopy, access: open)) == nil else {
+        throw fault("最后一份合规副本排除后不得恢复离线副本的向量")
+    }
 }
 
 // No encoder or original is available. The Mac holds album/a, the NAS

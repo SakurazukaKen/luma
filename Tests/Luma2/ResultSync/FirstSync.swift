@@ -498,6 +498,17 @@ func checkAutomaticFaces(_ directory: URL) throws {
         }, authorized: { true })
         return actual
     }
+    let original = try detect("inherited", [4])
+    var blocked = assemble([["ordinary", "inherited.jpg"]], root: directory.path)[0]
+    blocked.evidence = original.evidence
+    blocked.inheritedAIExclusion = true
+    let lifecycle = AnalysisLifecycle(directory: directory)
+    try lifecycle.reconcile([original, blocked], access: access)
+    guard try index.faceFrame(on: original, access: access) != nil else { throw fault("还有合规副本时不可清除人脸") }
+    try lifecycle.reconcile([original], access: AnalysisAccess(folders: [original.folder]))
+    guard try SemanticIndex(directory: directory).faceFrame(on: original, access: access) == nil else {
+        throw fault("离线的继承排除副本不能保留旧人脸")
+    }
     let pair = try detect("pair", [0,1]), solo = try detect("private", [2])
     let originals = [pair, solo]
     device.digest = pair.frameVersion!
