@@ -17,4 +17,7 @@ for file in Sources/*.swift; do
 done
 sh Tests/build-isolated.sh "$work/check" -j2 -swift-version 5 -target arm64-apple-macosx14.0 -D LUMA2 -whole-module-optimization -Onone \
     "${sources[@]}" Tests/SemanticProfileTests.swift Tests/Luma2/ResultSync/*.swift
+"$work/check" interrupt "$work/library"
+"$work/check" offline "$work/library"
+"$work/check" cached "$work/library"
 "$work/check"

@@ -78,7 +78,14 @@ cleanup() {
 trap cleanup EXIT
 psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c 'CREATE ROLE luma LOGIN' -c 'CREATE DATABASE luma'
 psql -X -v ON_ERROR_STOP=1 -U postgres -d luma -c 'GRANT CREATE ON SCHEMA public TO luma'
-unset WEB_TEST_MAC
+unset WEB_TEST_MAC WEB_TEST_OFFLINE
+if [ "${1:-}" = offline ]; then
+    export WEB_TEST_OFFLINE="$root/offline"
+    sh ../Tests/build-isolated.sh "$WEB_TEST_OFFLINE" -j2 -swift-version 5 -target arm64-apple-macosx14.0 -D LUMA2 \
+        -whole-module-optimization -Onone $(find ../Sources -name '*.swift' ! -name main.swift) test_offline.swift
+    python3 web_scenario.py Gallery.test_offline_thumbnails
+    exit
+fi
 if [ "${1:-}" = web-cos ]; then
     unset LUMA_GEMMA_ENCODER LUMA_SHARE_ENCODER LUMA_TEST_RUNTIME LUMA_JOB_ORIGINALS
     mkdir "$root/tmp"

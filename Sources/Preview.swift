@@ -23,7 +23,13 @@ struct Request {
     var diskKey: String { key }
     #endif
     func cacheURL(_ stamp: String) -> URL {
-        cacheBase.appendingPathComponent(hashName(stamp + diskKey) + ".jpg", isDirectory: false)
+        #if LUMA2
+        if quality == .tile {
+            if let frame = shot.frameVersion { return OfflineThumbnails.file(frame) }
+            return cacheBase.appendingPathComponent(hashName(stamp + diskKey) + ".thumb", isDirectory: false)
+        }
+        #endif
+        return cacheBase.appendingPathComponent(hashName(stamp + diskKey) + ".jpg", isDirectory: false)
     }
 }
 private let context = CIContext(options: [.cacheIntermediates: false])
@@ -298,6 +304,17 @@ final class Pipeline {
     }
     func hasCameraFrame(_ shot: Shot) -> Bool { cameraFrame(shot) != nil }
 
+    func receivedThumbnails(_ frames: Set<String>) {
+        var refresh = false
+        for request in demand {
+            guard let frame = request.shot.frameVersion, frames.contains(frame) else { continue }
+            failures.removeValue(forKey: request.key)
+            cacheMisses.remove(request.key)
+            refresh = true
+        }
+        if refresh { pump(); changed?() }
+    }
+
     func needsThumbnailVersion(_ shot: Shot) -> Bool {
         shot.unidentified == true && cacheMisses.contains(Request(shot: shot, quality: .tile).key)
     }
@@ -364,7 +381,9 @@ final class Pipeline {
     }
     var changed: (() -> Void)?
     var preload = 8
+    #if !LUMA2
     private var writes = 0
+    #endif
     private let openSource: (URL) -> CGImageSource?
     init(openSource: @escaping (URL) -> CGImageSource? = openPreviewSource) {
         self.openSource = openSource
@@ -372,20 +391,37 @@ final class Pipeline {
         previews.totalCostLimit = 480 * 1024 * 1024
         tiles.totalCostLimit = 72 * 1024 * 1024
         #if LUMA2
+        try? fm.createDirectory(at: OfflineThumbnails.directory, withIntermediateDirectories: true)
         cameraFrames.countLimit = 24
         cameraFrames.totalCostLimit = 192 * 1024 * 1024
         #endif
         try? fm.createDirectory(at: cacheBase, withIntermediateDirectories: true)
         disk.async { Self.trim() }
     }
-    private func store(_ url: URL, _ bytes: @escaping () -> Data?) {
+    private func store(_ url: URL, thumbnail: Bool = false, _ bytes: @escaping () -> Data?) {
+        #if LUMA2
+        disk.async {
+            autoreleasepool {
+                guard let data = bytes() else { return }
+                if thumbnail {
+                    try? data.write(to: url, options: .atomic)
+                } else {
+                    try? PreviewBudget.write(data, to: url)
+                }
+            }
+        }
+        #else
         disk.async { [self] in
             autoreleasepool { try? bytes()?.write(to: url, options: .atomic) }
             writes += 1
             if writes % 500 == 0 { Self.trim() }
         }
+        #endif
     }
     private static func trim() {
+        #if LUMA2
+        _ = PreviewBudget.canStore()
+        #else
         let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey]
         guard let paths = try? fm.contentsOfDirectory(at: cacheBase, includingPropertiesForKeys: keys) else {
             return
@@ -406,6 +442,7 @@ final class Pipeline {
                 size -= n
             }
         }
+        #endif
     }
     func reset(_ root: String) {
         if source == root { metadata.update([], stamp: "", changed: changed) }
@@ -635,14 +672,29 @@ final class Pipeline {
                     if checkDisk, let data = try? Data(contentsOf: url) { cg = image(data, 3000) }
                     if checkDisk && cg == nil && q == .tile {
                         let larger = Request(shot: s, quality: .view).cacheURL(stamp)
-                        if let data = try? Data(contentsOf: larger) { cg = image(data, 360) }
+                        if let data = try? Data(contentsOf: larger) {
+                            cg = image(data, 360)
+                            #if LUMA2
+                            if cg != nil { PreviewBudget.used(larger) }
+                            #endif
+                        }
                     }
                     #if LUMA2
+                    if checkDisk, cg == nil, q == .view, let frame = s.frameVersion,
+                       let bytes = try? Data(contentsOf: OfflineThumbnails.file(frame)), let thumb = image(bytes, 480) {
+                        DispatchQueue.main.async { [self] in
+                            guard running[key]?.operation === operation else { return }
+                            storeTile(thumb, for: s)
+                            changed?()
+                        }
+                    }
+                    if checkDisk, cg != nil, q == .view { PreviewBudget.used(url) }
                     let cameraURL = r.cameraURL(stamp)
                     var cachedFrame: CGImage?
                     if checkDisk && cg == nil && s.usesPathPreview && s.jpg != nil,
                        let bytes = try? Data(contentsOf: cameraURL) {
                         cachedFrame = CameraPreview.cached(bytes, maxSide: q == .tile ? 380 : 2048)
+                        if cachedFrame != nil { PreviewBudget.used(cameraURL) }
                         if q == .tile { cg = cachedFrame }
                     }
                     let afterCamera = staged != nil
@@ -715,7 +767,7 @@ final class Pipeline {
                                 (q == .tile ? tiles : q == .detail ? details : previews).setObject(
                                     ns, forKey: key as NSString, cost: pic.bytesPerRow * pic.height)
                                 if !hit && q != .detail {
-                                    store(url) { compress(pic, q == .tile ? 0.8 : 0.92) }
+                                    store(url, thumbnail: q == .tile) { compress(pic, q == .tile ? 0.8 : 0.92) }
                                 }
                             } else {
                                 failures[key] = Date()
@@ -769,11 +821,20 @@ extension Pipeline {
                         }
                     }
                     if fm.fileExists(atPath: url.path) { return }
+                    #if LUMA2
+                    guard PreviewBudget.canStore() else { missed += 1; return }
+                    #endif
                     guard let pic = render(req), !stop.value, let data = compress(pic, 0.92) else {
                         missed += 1
                         return
                     }
-                    do { try data.write(to: url, options: .atomic) } catch { missed += 1 }
+                    do {
+                        #if LUMA2
+                        try PreviewBudget.write(data, to: url)
+                        #else
+                        try data.write(to: url, options: .atomic)
+                        #endif
+                    } catch { missed += 1 }
                 }
                 if index % 250 == 249 { Self.trim() }
                 if index % 5 == 0 || index + 1 == shots.count {
@@ -785,3 +846,46 @@ extension Pipeline {
         }
     }
 }
+
+#if LUMA2
+extension Browser {
+    func cacheLocalThumbnails() {
+        guard let state = sharedCheckpoint, state.complete, state.revoked != true, !macLoading, copyCheck == nil,
+              state.root == root, thumbnailGeneration != macGeneration else { return }
+        thumbnailGeneration = macGeneration
+        let photos = mac.managedPhotos
+        guard !photos.isEmpty else { return }
+        let flag = StopFlag()
+        localThumbnails = flag
+        pipe.cacheThumbnails(photos, folder: folderPath, flag: flag) { [weak self] in
+            if self?.localThumbnails === flag { self?.localThumbnails = nil }
+        }
+    }
+}
+
+extension Pipeline {
+    func cacheThumbnails(_ photos: [Shot], folder: String, flag: StopFlag, done: @escaping () -> Void) {
+        let stamp = epoch, priority = foreground
+        DispatchQueue.global(qos: .background).async {
+            defer { DispatchQueue.main.async(execute: done) }
+            for preferred in [true, false] {
+                for shot in photos {
+                    guard !flag.value else { return }
+                    let inside = folder.isEmpty || shot.folder == folder || shot.folder.hasPrefix(folder + "/")
+                    guard inside == preferred, shot.unidentified != true else { continue }
+                    let request = Request(shot: shot, quality: .tile)
+                    let url = request.cacheURL(stamp)
+                    if fm.fileExists(atPath: url.path) { continue }
+                    while !flag.value && priority.wait(timeout: .now() + 0.1) == .timedOut {}
+                    guard !flag.value else { return }
+                    autoreleasepool {
+                        guard let tile = render(request), !flag.value, let data = compress(tile, 0.8) else { return }
+                        try? data.write(to: url, options: .atomic)
+                    }
+                }
+                if folder.isEmpty { break }
+            }
+        }
+    }
+}
+#endif

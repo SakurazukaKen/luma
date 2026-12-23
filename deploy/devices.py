@@ -228,6 +228,11 @@ def demand(db, device, payload):
     return jobs.demand(db, device, payload, offer=pending)
 
 
+def thumbnails(db, device, payload):
+    from renditions import thumbnails
+    return thumbnails(db, device, payload)
+
+
 # Explicitly opt each role in. Never route by URL, name lookup or client claims.
 handlers = {
     "mac": {"status": status, "protection.sync": protection.sync, "protection.check": protection.check,
@@ -240,7 +245,7 @@ handlers = {
             "faces.sync": face_groups.sync,
             "faces.publish": face_groups.publish,
             "faces.apply": face_groups.apply,
-            "library.sync": ingest.sync, "ratings.sync": sync_ratings,
+            "library.sync": ingest.sync, "library.thumbnails": thumbnails, "ratings.sync": sync_ratings,
             "ratings.match": ratings.match, "ratings.watch": ratings.watch,
             "ratings.check": ratings.check, "people.sync": people.sync, "cos.sync": people.cos_sync,
             "views.sync": views.sync, "poses.sync": poses.sync,

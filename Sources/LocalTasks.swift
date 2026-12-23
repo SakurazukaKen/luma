@@ -13,6 +13,10 @@ extension Browser {
             add(.scan, job)
         }
         if warming != nil { add(.preview, warmStatus) }
+        if localThumbnails != nil { add(.thumbnail, "生成本机缩略图") }
+        if !offlineThumbnails.progress.isEmpty {
+            add(.thumbnail, offlineThumbnails.progress, offlineThumbnails.running ? .active : .waiting)
+        }
         if semanticTask != nil && semantic.computing { add(.gemma, "本机语义分析") }
         if convertingPose { add(.pose, current?.main ?? "", photo: current.map(db.identities.corrections.identity)) }
         if clearingAnalysis || clearingPoseCache { add(.rebuild, "清理本机缓存") }

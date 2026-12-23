@@ -2,22 +2,21 @@
 import asyncio
 import base64
 import hashlib
-import io
 import os
 import re
 import stat
 import tempfile
 import uuid
 from collections import Counter
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from fractions import Fraction
-from functools import cache
 from pathlib import Path
 from threading import Lock
 
 from aiohttp import web
 import exifread
-from PIL import Image, ImageOps
+from PIL import Image
+from renditions import BITMAP, JPEG, SIZES, check_observation, jpeg, original, source_folder
 from psycopg.types.json import Jsonb
 
 import comparison
@@ -34,18 +33,12 @@ from server import database
 
 ROOT = Path(os.getenv("WEB_ORIGINALS", "/originals"))
 CACHE = Path(os.getenv("WEB_PREVIEWS", "/cache/previews"))
-SIZES = {"thumb": 480, "preview": 2560}
 # Overlap two grid reads on the NAS. Neither the grid nor the viewer can
 # occupy every slot, and at most two full-sized images decode at once.
 DECODERS = asyncio.Semaphore(3)
 THUMBNAILS = asyncio.Semaphore(2)
 VIEWERS = asyncio.Semaphore(2)
 READBACK = asyncio.Semaphore(1)
-JPEG = {"jpg", "jpeg"}
-BITMAP = JPEG | {"png", "heic", "heif", "tiff", "tif", "avif"}
-BITMAP_SETUP = Lock()
-
-
 def rating(heads):
     # Only the version IDs and agreed value are public. Never send the journal,
     # device identifiers or source labels (which may contain catalog paths).
@@ -603,36 +596,10 @@ def lookup(revision):
         return row
 
 
-@contextmanager
-def source_folder(volume, path):
-    parts = path.split("/")
-    if any(not p or p.startswith(".") for p in parts):
-        raise web.HTTPNotFound()
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    folder = os.open(ROOT, flags)
-    try:
-        root = os.fstat(folder)
-        if (root.st_dev, root.st_ino) != volume:
-            raise OSError("Originals volume changed")
-        for part in parts[:-1]:
-            child = os.open(part, flags, dir_fd=folder)
-            os.close(folder)
-            folder = child
-        yield folder, parts[-1]
-    finally:
-        os.close(folder)
-
-
-def check_observation(folder, key, stamps):
-    if ingest.receipt(folder, key) == {}:
-        raise ingest.Changed("Transfer in progress")
-    ingest.verify_members(folder, [stamps])
-
-
 def identify(revision):
     device, inode, stamps, files, location = lookup(revision)
     volume = (device, inode)
-    with source_folder(volume, location) as (fd, key):
+    with source_folder(ROOT, volume, location) as (fd, key):
         before = ingest.stamp(os.fstat(fd))
         folder = location[:-len(key)]
         check_observation(fd, key, stamps)
@@ -665,7 +632,7 @@ def identify(revision):
             if not row:
                 raise web.HTTPConflict()
             current, photo, files = row
-            with source_folder(volume, location) as (attached, _):
+            with source_folder(ROOT, volume, location) as (attached, _):
                 if ingest.stamp(os.fstat(attached)) != before:
                     raise ingest.Changed("Folder changed")
                 check_observation(attached, key, stamps)
@@ -682,109 +649,6 @@ async def identify_photo(request):
             return web.json_response(await asyncio.to_thread(identify, int(request.match_info["revision"])))
         except OSError:
             raise web.HTTPConflict()
-
-
-@contextmanager
-def original(volume, member, stamps):
-    with source_folder(volume, member["path"]) as (folder, name):
-        candidate = "sha256" not in member
-        if candidate:
-            check_observation(folder, ingest.group_key(name), stamps)
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
-        with os.fdopen(fd, "rb") as source:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or ingest.stamp(info) != stamps[name]:
-                raise OSError("Source changed")
-            yield source
-            if ingest.stamp(os.fstat(fd)) != stamps[name]:
-                raise OSError("Source changed")
-        if candidate:
-            check_observation(folder, ingest.group_key(name), stamps)
-            ingest.require_volume(ROOT, volume)
-
-
-@cache
-def bitmap_formats():
-    try:
-        from pillow_heif import register_heif_opener
-    except ModuleNotFoundError as error:
-        if error.name != "pillow_heif":
-            raise
-        # The JPEG-only NAS preview uses Alpine's native Pillow package.
-        return ("JPEG", "PNG", "TIFF")
-
-    register_heif_opener()
-    return ("JPEG", "PNG", "HEIF", "TIFF", "AVIF")
-
-
-def camera_thumbnail(image):
-    """Read a declared grid preview, never a stereo view or an HDR gain map."""
-    try:
-        width, height = image.size
-        exif = image.getexif()
-        orientation = exif.get(274, 1)
-        if image.format == "MPO":
-            frames = image.mpinfo[0xB002]
-            if (len(frames) != 2 or frames[0]["Attribute"]["MPType"] != "Baseline MP Primary Image"
-                    or frames[1]["Attribute"]["MPType"] not in (
-                        "Large Thumbnail (Full HD Equivalent)", "Large Thumbnail (VGA Equivalent)")):
-                return image
-            image.seek(1)
-            small = image
-        else:
-            thumbnail = exif.get_ifd(-1)  # EXIF IFD1
-            offset, length = thumbnail[513], thumbnail[514]
-            # TIFF offsets start after the six-byte Exif prefix.
-            data = image.info["exif"][6 + offset:6 + offset + length]
-            if len(data) != length or thumbnail.get(274, orientation) != orientation:
-                return None
-            small = Image.open(io.BytesIO(data), formats=("JPEG",))
-        # A 3:2 camera can pad the preview to 1616x1080. Preserve the
-        # primary aspect and orientation, and never enlarge a tiny IFD1.
-        size = SIZES["thumb"]
-        if (not size <= max(small.size) <= max(width, height)
-                or abs(small.width * height - small.height * width) > small.height * width * 0.01):
-            return None
-        scale = size / max(width, height)
-        small.draft("RGB", (size, size))
-        result = small.resize((round(width * scale), round(height * scale)), Image.Resampling.LANCZOS)
-        result.getexif()[274] = orientation
-        return result
-    except (LookupError, EOFError, OSError, ValueError, TypeError, SyntaxError, Image.DecompressionBombError):
-        return None
-
-
-def jpeg(source, ext, kind):
-    if ext in BITMAP:
-        # Register the plugin once even on concurrent first requests.
-        with BITMAP_SETUP:
-            formats = bitmap_formats()
-        image = Image.open(source, formats=formats)
-        if kind == "thumb" and ext in JPEG and (image.format == "MPO" or "exif" in image.info):
-            small = camera_thumbnail(image)
-            if small:
-                image = small
-            elif image.format == "MPO":
-                # A failed seek or decode may have left the MPO on another view.
-                image = Image.open(source, formats=formats)
-        if kind in SIZES:
-            image.draft("RGB", (SIZES[kind], SIZES[kind]))
-        ImageOps.exif_transpose(image, in_place=True)
-        if image.mode != "RGB":
-            image = image.convert("RGB")
-    else:
-        import rawpy
-
-        try:
-            with rawpy.imread(source) as raw:
-                image = Image.fromarray(raw.postprocess(half_size=kind == "thumb"))
-        except rawpy.LibRawError as error:
-            raise OSError("Cannot decode RAW") from error
-    if kind in SIZES:
-        image.thumbnail((SIZES[kind], SIZES[kind]), Image.Resampling.LANCZOS)
-    output = io.BytesIO()
-    image.save(output, "JPEG", comment=b"", quality={"thumb": 83, "preview": 89, "full": 95}[kind])
-    return output.getvalue()
 
 
 def cached(path):
@@ -821,7 +685,7 @@ def metadata(volume, files, stamps):
     for member in sorted(files, key=lambda f: extension(f) in BITMAP):
         if extension(member) not in ingest.PHOTOS:
             continue
-        with original(volume, member, stamps) as source:
+        with original(ROOT, volume, member, stamps) as source:
             try:
                 exif = exifread.process_file(source, details=False)
             except (ValueError, IndexError, KeyError, TypeError, OverflowError):
@@ -865,7 +729,7 @@ def render(revision, kind):
 
 
 def rendition(volume, member, stamps, kind):
-    with original(volume, member, stamps) as source:
+    with original(ROOT, volume, member, stamps) as source:
         # Ingest already hashed verified inputs. original() checks the file
         # stamp before and after decoding, including when the cache is cold.
         path = None

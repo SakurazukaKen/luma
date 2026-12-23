@@ -656,6 +656,67 @@ class Gallery(Browser):
     async def scan(self):
         self.assertTrue(await asyncio.to_thread(ingest.scan, self.root, settle=0))
 
+    async def test_offline_thumbnails(self):
+        Image.new("RGB", (800, 600), "navy").save(self.folder / "first.jpg")
+        await self.scan()
+        await self.scan()
+        current = self.folder / "正在浏览"
+        current.mkdir()
+        photo = current / "last.jpg"
+        Image.new("RGB", (900, 600), "orange").save(photo)
+        extra = photo.read_bytes()
+        for i in range(250):
+            (current / f"extra{i}.jpg").write_bytes(extra)
+        await self.scan()
+        await self.scan()
+        port, stop = await self.start_devices()
+        mac = DeviceClient.pair(self.ip, port, await self.invite(), "Mac")
+        policy = mac.call("protection.sync")
+        mac.call("protection.ack", dict(token=policy["token"], epoch=policy["epoch"]))
+        folder = current.relative_to(self.root).as_posix()
+        if binary := os.getenv("WEB_TEST_OFFLINE"):
+            async def browse(phase):
+                await asyncio.to_thread(subprocess.run, [binary, str(port), phase, folder], check=True, text=True,
+                                        input=await self.invite() if phase == "interrupt" else "")
+
+            await browse("interrupt")
+            await stop()
+            await browse("offline")
+            _, stop = await self.start_devices(port)
+            await browse("resume")
+        page = mac.call("library.sync", dict(policy=policy["epoch"], priority=folder))
+        self.assertFalse(page["complete"])
+        self.assertTrue(all(group["location"].startswith(folder + "/") for group in page["groups"]))
+        groups = {}
+        while True:
+            groups.update({row["location"]: row["revision"] for row in page["groups"]})
+            if page["complete"]:
+                break
+            page = mac.call("library.sync", dict(policy=policy["epoch"], cursor=page["cursor"]))
+        self.assertEqual(len(groups), 252)
+        groups = {key: groups[key] for key in [folder + "/last", self.folder.name + "/first"]}
+
+        request = dict(token=policy["token"], inventory=page["cursor"], revisions=list(groups.values()))
+        reply = mac.call("library.thumbnails", request)
+        self.assertEqual(reply["state"], "ok")
+        tiles = reply["tiles"]
+        self.assertEqual(set(tiles), {str(r) for r in groups.values()})
+        key = str(groups[folder + "/last"])
+        with Image.open(io.BytesIO(base64.b64decode(tiles[key], validate=True))) as tile:
+            self.assertEqual(tile.size, (480, 320))
+            self.assertGreater(tile.getpixel((10, 10))[0], 220)
+            self.assertFalse(tile.getexif())
+        photo.write_bytes(b"replacement")
+        self.assertNotIn(key, mac.call("library.thumbnails", request)["tiles"])
+        await self.scan()
+        self.assertEqual(mac.call("library.thumbnails", request), {"state": "stale"})
+        worker = DeviceClient.pair(self.ip, port, await self.invite("worker"), "Worker")
+        with self.assertRaisesRegex(DeviceError, "forbidden"):
+            worker.call("library.thumbnails", request)
+        if binary:
+            await stop()
+            await browse("cached")
+
     async def test_shared_selection(self):
         port, _ = await self.start_devices()
         owner = DeviceClient.pair(self.ip, port, await self.invite(), "Mac")
