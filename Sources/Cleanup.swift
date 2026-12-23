@@ -24,10 +24,10 @@ private struct BackupScan {
         }
         var states = [String: Filter]()
         for job in jobs.reversed() {
-            if flag.value { return nil }
+            if (try? flag.checkpoint()) == nil { return nil }
             guard job.route == .card || (job.route == .backup ? job.destination : job.source) == root else { continue }
             for item in job.items {
-                if flag.value { return nil }
+                if (try? flag.checkpoint()) == nil { return nil }
                 let shot = item.photo
                 guard let proof = job.photoProof(for: shot), let group = job.proofs[shot.id] else { continue }
                 let dst = proof.destinationID
@@ -66,6 +66,9 @@ extension Browser {
             if let result = scan.run(flag) { backupRows = result.rows; db.backupState = result.states }
             return
         }
+        #if LUMA2
+        flag.pausedByTask = { [holds] in holds.holds(.verify) }
+        #endif
         backupTask = flag
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let result = scan.run(flag) else { return }

@@ -31,60 +31,7 @@ def selection(data):
     return "%s=ANY(i.parents)", folded(folder)
 
 
-def update(db, action, frames, params):
-    target = " WHERE profile=%s AND frame IN (" + frames + ")"
-    profile = params[0]
-    args = (profile, *params)
-    scheduled = " WHERE " + jobs.queued(profile) + " AND j.frame IN (" + frames + ")"
-    if profile == jobs.POSE_PROFILE and action in ("clear", "rebuild", "retry"):
-        # Keep the non-dispatched permission row in sync with its Windows job.
-        failed = (f" AND frame IN (SELECT frame FROM luma_ai.jobs WHERE profile='{jobs.POSE_V4}'"
-                  + " AND " + jobs.retryable(profile) + ")") if action == "retry" else ""
-        db.execute("UPDATE luma_ai.jobs SET held=%s" + target + " AND reason=%s" + failed,
-                   (action == "clear", *args, jobs.WINDOWS_ONLY))
-    if action in ("focus", "unfocus"):
-        db.execute("UPDATE luma_ai.jobs AS j SET focus=%s" + scheduled, (action == "focus", *args))
-    elif action in ("hold", "resume"):
-        db.execute("UPDATE luma_ai.jobs SET held=%s" + target, (action == "hold", *args))
-        if profile == jobs.POSE_PROFILE:
-            for variant in jobs.POSE_PROFILES[1:]:
-                db.execute("UPDATE luma_ai.jobs SET held=%s" + target, (action == "hold", variant, *params))
-    elif action == "retry":
-        if profile == jobs.POSE_PROFILE:
-            surface_store.retry_missing(db, frames, params)
-        db.execute("UPDATE luma_ai.jobs AS j SET attempts=0,reason=NULL,lease=NULL,expires=NULL,held=false,rated=false"
-                   + scheduled + " AND " + jobs.retryable(profile), args)
-    elif action in ("rebuild", "clear"):
-        # Explicit scope actions apply to the entire selected frame, including
-        # independently published Mac views, even while Windows is still queued.
-        if profile == jobs.POSE_PROFILE and surface_store.installed(db):
-            db.execute("DELETE FROM luma_ai.surface_views WHERE frame IN (" + frames + ")", params)
-        affected = db.execute(f"""
-            UPDATE luma_ai.jobs AS j SET {jobs.RESULT[profile]}=NULL,lease=NULL,expires=NULL,device=NULL,started=NULL,
-              seconds=NULL,location=NULL,revision=NULL,epoch=NULL,transferred=0,input_bytes=0,
-              attempts=0,reason=NULL,held=%s,rated=false
-        """ + scheduled, (action == "clear", *args)).rowcount
-        if profile == jobs.POSE_PROFILE:
-            for variant in jobs.POSE_PROFILES[1:]:
-                db.execute("DELETE FROM luma_ai.jobs AS j" + target + " AND NOT " + jobs.queued(profile),
-                           (variant, *params, profile))
-        if affected and profile in jobs.SEMANTIC_TABLES:
-            db.execute(f"""UPDATE {jobs.SEMANTIC_DELTAS[profile]} SET seq=DEFAULT WHERE location IN (
-                SELECT location FROM {jobs.SEMANTIC_TABLES[profile]} WHERE frame IN (""" + frames + "))", params)
-        if affected and action == "clear":
-            # Prevent restoring a pre-clear AI snapshot against the new core.
-            previous = protection.epoch(db)
-            if profile == jobs.GEMMA_PROFILE:
-                # A returning Mac must discard pre-clear vectors even after
-                # the queue was resumed while the Mac was disconnected.
-                db.execute("""
-                    INSERT INTO public.ai_gemma_invalidations(frame,epoch)
-                    SELECT DISTINCT frame,%s FROM (""" + frames + """) cleared
-                    ON CONFLICT(frame) DO UPDATE SET epoch=excluded.epoch
-                """, (previous + 1, *params))
-            protection.advance(db, previous)
-    else:
-        raise ValueError
+update = jobs.update_scope
 
 
 def progress(db, scope, params, nodes):

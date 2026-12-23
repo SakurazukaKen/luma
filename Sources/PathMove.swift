@@ -130,7 +130,7 @@ struct PathMove: Codable {
     // For an interrupted rename, accept exactly one location per member,
     // with the original inode and bytes. Preflight the *entire* group before
     // undoing any member, even if the changed member is the last sidecar.
-    func move(undo: Bool) throws {
+    func move(undo: Bool, recheck: () throws -> Void) throws {
         try anchor.prepare(destination)
         guard originals.count == stamps.count else { throw fault("缺少整理核验记录") }
         try checkMembers(in: destination, stem: input.destinationStem, expected: targets.map(\.lastPathComponent), allowMissing: true)
@@ -151,6 +151,7 @@ struct PathMove: Codable {
                 try to.verify(member.stamp, member.digest)
             }
         }
+        try recheck()
         for (from, to, stamp) in pending { try from.move(stamp, to: to) }
         for (member, target) in zip(originals, targets) {
             try PinnedFile(undo ? member.original : target, allowVideo: shot.isVideo).verify(member.stamp, member.digest)
@@ -163,6 +164,7 @@ struct PathMove: Codable {
 struct PathBatch: Codable, Identifiable {
     var id = UUID()
     var date = Date()
+    let catalog: PathCatalog?
     var moves: [PathMove]
     var canUndo: Bool { moves.contains { $0.complete && !$0.undone } }
     var canResume: Bool { moves.contains { !$0.complete || $0.reversing } }
@@ -222,11 +224,12 @@ struct PathBatch: Codable, Identifiable {
                 guard reverse ? (moves[i].complete && !moves[i].undone) : !moves[i].complete else { continue }
                 let record = checkpoint(folder, i)
                 do {
-                    try index.check(moves[i])
+                    try index.check(moves[i], in: catalog, undo: reverse)
                     let initial = reverse ? !moves[i].reversing : moves[i].originals.isEmpty
                     if reverse {
                         if initial { try moves[i].checkUndo() }
                         else if try moves[i].finishRestoredUndo() {
+                            try index.check(moves[i], in: catalog, undo: true)
                             try index.record(moves[i])
                             moves[i].undone = true
                             moves[i].reversing = false
@@ -243,7 +246,8 @@ struct PathBatch: Codable, Identifiable {
                     ready.append(i)
                 } catch {
                     try? moves[i].releaseUnmoved()
-                    moves[i].issue = "待核对 · " + moves[i].shot.path(moves[i].shot.main) + " · " + error.localizedDescription
+                    let photo = undo || moves[i].reversing ? moves[i].output : moves[i].shot
+                    moves[i].issue = "待核对 · " + photo.path(photo.main) + " · " + error.localizedDescription
                     try moves[i].save(record)
                 }
             }
@@ -251,10 +255,15 @@ struct PathBatch: Codable, Identifiable {
                 try flag.checkpoint()
                 let record = checkpoint(folder, i)
                 do {
-                    try index.check(moves[i])
                     let reverse = moves[i].reversing
-                    if moves[i].copying { try moves[i].readback(record, batch: id, flag: flag) }
-                    else { try moves[i].move(undo: reverse) }
+                    let item = moves[i], plan = catalog
+                    func recheck() throws { try index.check(item, in: plan, undo: reverse) }
+                    try recheck()
+                    if item.copying { try moves[i].readback(record, batch: id, flag: flag, recheck: recheck) }
+                    else { try item.move(undo: reverse, recheck: recheck) }
+                    // A catalog edit during file verification must not acquire
+                    // a successful receipt, or trigger a blind reverse rename.
+                    try recheck()
                     try index.record(moves[i])
                     try moves[i].publish()
                     moves[i].complete = true
@@ -263,7 +272,8 @@ struct PathBatch: Codable, Identifiable {
                     moves[i].issue = nil
                 } catch {
                     try? moves[i].releaseUnmoved()
-                    moves[i].issue = "待核对 · " + moves[i].shot.path(moves[i].shot.main) + " · " + error.localizedDescription
+                    let photo = undo || moves[i].reversing ? moves[i].output : moves[i].shot
+                    moves[i].issue = "待核对 · " + photo.path(photo.main) + " · " + error.localizedDescription
                 }
                 try moves[i].save(record)
             }

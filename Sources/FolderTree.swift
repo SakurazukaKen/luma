@@ -217,7 +217,7 @@ extension Browser {
     func indexFolders() {
         guard sourceFolder?.root == root, sharedCheckpoint == nil, sharedSync == nil,
               scanning == nil, !singlePhoto, online else { return }
-        let base = root, flag = StopFlag(), cached = db.identities.cached
+        let base = root, flag = holds.flag(.scan), cached = db.identities.cached
         let directory = db.directory, jobs = sourceReceiptJobs
         indexingFolders = flag
         scanning = flag

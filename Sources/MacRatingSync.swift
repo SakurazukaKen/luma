@@ -71,7 +71,9 @@ extension Browser {
                        validate: @escaping () throws -> Void = {}) throws -> MacRatingReport {
         let settings = LibrarySettings()
         let path = settings.source
+        let excluded = db.owner { holds.ratingHolds }
         try db.owner {
+            guard !holds.holds(.ratings) else { throw CancellationError() }
             guard !singlePhoto, !path.isEmpty, path == root else { throw CancellationError() }
             try db.index([], receipts: photoReceipts(transfers.jobs))
             try db.identities.prepareSharing([], legacy: [:])
@@ -84,8 +86,8 @@ extension Browser {
                 if refresh, root == path, scanning == nil { rebuild(current?.id, at: index, preserveView: true) }
             }
         }
-        try db.exchange(device, flag: flag, accepts: { matched.contains($0) }, protection: protection,
-                        beforeSending: validate, starsOnly: true, afterPull: { [self] in
+        try db.exchange(device, flag: flag, accepts: { matched.contains($0) && !excluded.contains($0) }, protection: protection,
+                        beforeSending: validate, stream: .stars, afterPull: { [self] in
             try validate()
             let edits = try verifiedRatingEdits(flag: flag, includePrevious: true)
             let previous = previousRatings()
@@ -95,7 +97,7 @@ extension Browser {
             let journal = try SyncJournal(db.url)
             var pending = Set<String>()
             while !flag.value {
-                let batch = try journal.pendingRatings(where: { _ in true }, flag: flag, starsOnly: true)
+                let batch = try journal.pendingRatings(where: { _ in true }, flag: flag, stream: .stars)
                 if batch.isEmpty { break }
                 pending.formUnion(batch.map { $0.0.photo })
             }
@@ -138,7 +140,7 @@ extension Browser {
             try preparePreviousRatings(matched, flag: flag)
         }) { [self] page, cursor in
             guard root == path, !singlePhoto, !flag.value else { throw CancellationError() }
-            refresh = try receiveSharedRatings(page, after: cursor, starsOnly: true) || refresh
+            refresh = try receiveSharedRatings(page, after: cursor, stream: .stars) || refresh
             report.sent += page.receipts.filter { $0.status == "accepted" }.count
         }
         try flag.checkpoint()

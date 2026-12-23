@@ -94,6 +94,106 @@ def copy(number, complete=False):
 # Interrupt the second group in the same folder, after its image but before
 # the sidecar has passed readback. Earlier groups must already be eligible.
 os.environ["LUMA_GEMMA_AUTO_ENQUEUE"] = "experimental"
+if os.getenv("MODE") == "tasks":
+    def control(action, queue="gemma", **fields):
+        status = call("owner", "jobs.overview")
+        response = call("owner", "jobs.control", policy=status["policy"], action=action, queue=queue, **fields)
+        assert response["state"] == "ok", response
+        return response
+
+    assert devices.dispatch(dict(token="win", op="jobs.control", payload={})) == {"error": "forbidden"}
+    control("pause")
+    control("pause", "all")
+    frames = [copy(n, True) for n in range(2)]
+    assert ingest.scan(root, automatic=True)
+    auth, groups = inventory()
+    assert claim()["state"] == claim("apple")["state"] == "paused"
+    control("resume", "all")
+    with database() as db:
+        jobs.scheduler.upgrade(db)
+    assert claim()["state"] == claim("apple")["state"] == "paused"
+    overview = call("owner", "jobs.overview")
+    assert overview["paused"] == ["gemma"] and [r["state"] for r in overview["tasks"]] == ["held"] * 2
+    control("pause", frames=frames[:1])
+    control("resume")
+    lease = claim()
+    assert lease["frame"] == frames[1] and claim("apple")["state"] == "waiting"
+    print("PASS independent Gemma and single-frame holds survive global resume and restart on both nodes")
+    def submit(lease):
+        task = dict(profile=GEMMA, lease=lease["lease"])
+        assert call("win", "jobs.input", **task, offset=0)["digest"] == lease["frame"]
+        return call("win", "jobs.submit", **task, batch=True, vector=base64.b64encode(FIRST).decode())
+
+    control("pause", "all")
+    assert submit(lease) == dict(state="accepted", paused=True)
+    control("resume", "all")
+    control("resume", frames=frames[:1])
+    for attempt in range(3):
+        retry = claim()
+        assert retry["frame"] == frames[0]
+        failure = call("win", "jobs.fail", profile=GEMMA, lease=retry["lease"], reason="decode")
+        assert failure["state"] == ("retry" if attempt < 2 else "failed")
+    assert claim("apple")["state"] == "waiting"
+    failed = [t for t in call("owner", "jobs.overview")["tasks"] if t["state"] == "failed"]
+    assert len(failed) == 1 and failed[0]["reason"] == "decode"
+    assert control("retry", frames=frames)["changed"] == 1
+    retry = claim()
+    assert retry["frame"] == frames[0] and submit(retry)["state"] == "accepted"
+    assert control("retry")["changed"] == 0 and claim()["state"] == "waiting"
+    assert control("history")["changed"] == 2 and not call("owner", "jobs.overview")["tasks"]
+    assert jobs.auto_enqueue() == "ok" and claim()["state"] == "waiting"
+    assert len(call("owner", "semantic.sync", **auth, manifest=True)["rows"]) == 2
+    print("PASS only the failed photo retried, preserved both results after clearing history")
+    assert control("missing")["changed"] == 0 and claim()["state"] == "waiting"
+    assert control("rerun", frames=[frames[0]])["changed"] == 1
+    redo = claim()
+    assert redo["frame"] == frames[0] and claim()["state"] == "waiting"
+    assert len(call("owner", "semantic.sync", **auth, manifest=True)["rows"]) == 2
+    assert submit(redo)["state"] == "accepted"
+    assert control("clear", frames=[frames[0]])["changed"] == 1
+    auth, _ = inventory()
+    assert [r["frame"] for r in call("owner", "semantic.sync", **auth, manifest=True)["rows"] if "frame" in r] == [frames[1]]
+    assert control("missing")["changed"] == 1
+    redo = claim()
+    assert redo["frame"] == frames[0] and submit(redo)["state"] == "accepted"
+    assert claim()["state"] == "waiting"
+    print("PASS reanalysis keeps existing vector until success, advanced clear and selective refill")
+    del os.environ["LUMA_GEMMA_AUTO_ENQUEUE"]
+    new = copy(8, True)
+    assert ingest.scan(root)
+    auth, _ = inventory()
+    assert claim()["state"] == "waiting"
+    assert control("missing")["changed"] == 1
+    assert control("missing")["changed"] == 0
+    fill = claim()
+    assert fill["frame"] == new and submit(fill)["state"] == "accepted"
+    assert claim()["state"] == "waiting"
+    print("PASS fill only newly verified originals that had no request")
+    import face_groups
+    with database() as db:
+        jobs.install(db, jobs.FACE_PROFILE)
+    auth, _ = inventory()
+    control("pause", "cluster")
+    assert call("owner", "jobs.early", module="face", token=auth["token"], frames=frames[:1])["state"] == "ok"
+    lease = call("win", "jobs.claim", profile=jobs.FACE_PROFILE, backend="cuda", extensions=["png"])
+    task = dict(profile=jobs.FACE_PROFILE, lease=lease["lease"])
+    assert call("win", "jobs.input", **task, offset=0)["digest"] == frames[0]
+    with Image.open(root / "0000.png") as image:
+        faces = dict(width=4, height=4, digest=base64.b64encode(hashlib.sha256(image.tobytes()).digest()).decode(),
+                     detections=[])
+    assert call("win", "jobs.submit", **task, faces=faces)["state"] == "accepted"
+    def cluster():
+        face_groups.advance()
+        return [r["state"] for r in call("owner", "jobs.overview")["tasks"] if r["queue"] == "cluster"]
+    assert cluster() == ["held"]
+    assert control("history", "face")["changed"] == 0 and cluster() == ["held"]
+    control("pause", "face")
+    control("resume", "cluster")
+    assert [r["state"] for r in call("owner", "jobs.overview")["tasks"] if r["queue"] == "cluster"] == ["waiting"]
+    assert cluster() == ["completed"]
+    print("PASS holding clustering allows detection to finish and defers its index")
+    sys.exit()
+
 copy(0)
 copy(1, True)
 first = copy(2, True)

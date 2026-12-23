@@ -135,7 +135,8 @@ extension Browser {
                                   photos: local, corrections: corrections,
                                   access: policy.access(local: exclusions), exclusions: exclusions)
         let directory = try LocalPeople(library: input, flag: flag)
-        let result = try directory.exchange(device: device, snapshot: snapshot, flag: flag) { [self] in
+        let manualOnly = db.owner { holds.holds(.people) }
+        let result = try directory.exchange(device: device, snapshot: snapshot, flag: flag, manualOnly: manualOnly) { [self] in
             guard db.owner({
                 root == policy.root && macGeneration == generation && localAIExcluded == exclusions &&
                     db.identities.corrections.events.count == corrections.events.count && pairedSync === flag &&

@@ -108,8 +108,43 @@ func checkGroupTransfers(in base: URL) throws {
           page.overview.completed < page.overview.tasks.count else {
         throw fault("任务总览只可将取得整组回执的传输计入完成，需保留其他组的异常")
     }
+    let scratch = root.appendingPathComponent("受控传输")
+    try fm.createDirectory(at: scratch, withIntermediateDirectories: true)
+    try seed(source, ["B.JPG", "C.JPG"])
+    let extra = assemble([["", "B.JPG", "C.JPG"]], root: source.path)
+    var mixed = job(.backup, scratch)
+    mixed.items += extra.map { BatchInput(photo: $0, rating: 0, catalogDate: "2025-12-31") }
+    try mixed.execute(TransferMeter(StopFlag()) { _,_,_ in }, limit: 1024, records: root,
+                      volumes: TransferVolumes(writableNAS: { dir($0) }), validate: { item in
+        if item.photo.id != shot.id { throw ImportConflict(message: "失败样本") }
+    }, accepted: { _,_ in })
+    try mixed.save()
+    defer { try? fm.removeItem(at: mixed.url) }
+    monitor.transfers.volumes.writableNAS = { dir($0) }
+    monitor.transfers.refresh()
+    page.update(force: true)
+    guard let failure = page.overview.queues[.upload]?.first(where: { $0.transferID == mixed.id && $0.filename == "B.JPG" }),
+          failure.state == .failed else { throw fault("未列出按组失败") }
+    page.perform(.pause, queue: .upload)
+    page.perform(.retry, queue: .upload, item: failure)
+    expect(!fm.fileExists(atPath: scratch.appendingPathComponent(day + "/B.JPG").path), "队列暂停时仍能重试入队")
+    page.perform(.resume, queue: .upload)
+    let deadline = Date().addingTimeInterval(6)
+    while monitor.copying != nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    page.update(force: true)
+    guard try Data(contentsOf: scratch.appendingPathComponent(day + "/B.JPG")) == Data("B.JPG".utf8),
+          !fm.fileExists(atPath: scratch.appendingPathComponent(day + "/C.JPG").path),
+          let journal = monitor.transfers.jobs.first(where: { $0.id == mixed.id }),
+          journal.proofs[shot.id] == mixed.proofs[shot.id], journal.failures.count == 1 else {
+        throw fault("仅重试 B，须保留 A 的回执和 C 的失败")
+    }
+    page.perform(.history, queue: .upload)
+    guard page.overview.queues[.upload]?.filter({ $0.transferID == mixed.id }).map(\.state) == [.failed],
+          TransferJob.history().first(where: { $0.id == mixed.id })?.proofs.count == 2 else {
+        throw fault("清历史只隐藏完成项，保留核验回执和失败")
+    }
     monitor.toggleTasks()
-    print("PASS · 归属不明保留原位")
+    print("PASS · 归属不明保留原位，按照片重试并保留已成功的传输回执")
 
     for route in [Route.backup, .download] {
         let target = root.appendingPathComponent("Private " + route.rawValue)

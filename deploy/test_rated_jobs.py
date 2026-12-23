@@ -30,6 +30,7 @@ class ResourcePolicy(unittest.TestCase):
             ATTACH ':memory:' AS luma_ai;
             CREATE TABLE luma_ai.schedules(profile, mode, start_hour, end_hour, node, sample);
             INSERT INTO luma_ai.schedules VALUES ('a','eco',7,7,NULL,3), ('b','paused',0,0,NULL,NULL);
+            CREATE TABLE luma_ai.task_pauses(queue,frame);
             CREATE TABLE luma_ai.rated_queue(singleton,paused);
             INSERT INTO luma_ai.rated_queue VALUES(true,false);
         """)

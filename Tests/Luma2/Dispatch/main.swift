@@ -44,6 +44,12 @@ final class DispatchDevice: MacRatingDevice {
                 "files": [["path": "private/C.jpg", "sha256": digest]]]
             return ["online": true, "reset": true, "count": 3, "groups": [group, extra, blocked], "invalidate": [],
                     "complete": true, "cursor": "catalog", "excluded": [], "aiExcluded": ["private"]]
+        case "jobs.control":
+            guard fields["policy"] as? String == "9", fields["action"] as? String == "retry",
+                  fields["queue"] as? String == "face",
+                  fields["frames"] as? [String] == [Data(repeating: 7, count: 32).base64EncodedString()],
+                  fields.count == 4 else { throw fault("错误的单项重试范围") }
+            return ["state": "ok", "changed": 1]
         case "jobs.overview":
             if let queuePage { return queuePage }
             let photo = Data(repeating: 7, count: 32).base64EncodedString()
@@ -328,8 +334,9 @@ func checkBrowsing(_ directory: URL) throws {
         ["queue": "face", "frame": frame, "state": "node"],
         ["queue": "pose", "frame": other, "state": "held", "reason": "manual"]
     ]]
-    page.refresh()
+    page.perform(.retry, queue: .face, item: face)
     try waitUntil { page.inspected?.state == .node }
+    guard device.requests.contains(where: { $0.0 == "jobs.control" }) else { throw fault("单项重试未发送") }
     guard page.matrix?.rows.count == 1, let gemma = page.matrix?.rows.first?.items[.gemma]?.first,
           let until = gemma.selectionUntil, (85...90).contains(until.timeIntervalSinceNow) else {
         throw fault("刷新应保留已展开照片、过滤其他照片并更新选片倒计时")

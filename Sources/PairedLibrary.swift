@@ -219,10 +219,11 @@ extension Browser {
                 let deferred = try syncRatings(connection, snapshot: snapshot, flag: flag, mode: mode,
                                                protection: page, incremental: unchanged)
                 if !deferred.isEmpty { message = deferred.joined(separator: " · ") }
-                watch = mode == .automatic
+                let ratingPaused = db.owner { holds.holds(.ratings) }
+                watch = mode == .automatic && !ratingPaused
                 watchPeople = !deferred.contains { $0.hasPrefix("人物标注") }
                 try flag.checkpoint()
-                if !unchanged { try shared.finishRatings(cursor: snapshot.state.cursor, mode: mode) }
+                if !unchanged && !ratingPaused { try shared.finishRatings(cursor: snapshot.state.cursor, mode: mode) }
                 if watch {
                     reconciled = snapshot.state.cursor
                     for archive in RecycledCopies(directory: db.directory).records.compactMap(\.archivedRating) {
@@ -238,7 +239,7 @@ extension Browser {
                     // The defer above still rechecks live state before starting.
                     let urgent = db.owner { () -> Bool in
                         guard root == path, online, !pendingRatingCheck, !flag.value,
-                              !transfers.busy, transfers.waiting.isEmpty else { return false }
+                              !transfers.busy, !transfers.waiting.contains(where: canStart) else { return false }
                         transfers.earlyFrames = early
                         if !uploads.isEmpty, let task = readyUpload(uploads, policy: policy.access(local: localAIExcluded)),
                            task.historical != true { return true }
@@ -249,6 +250,8 @@ extension Browser {
                         return false
                     }
                     if urgent { return }
+                }
+                if mode == .automatic && db.owner({ !holds.holds(.manual) }) {
                     do {
                         guard watchPeople else { throw SharedResultFailure.changed }
                         try exchangeFaces(shared, device: connection, snapshot: snapshot, policy: policy, flag: flag)
@@ -266,7 +269,7 @@ extension Browser {
                 catch { message += (message.isEmpty ? "" : " · ") + "语义索引待重试 · " + error.localizedDescription }
                 if supportsThumbnails || snapshot.state.thumbnails == true {
                     db.owner {
-                        guard root == path, pairedSync === flag, !flag.value else { return }
+                        guard root == path, pairedSync === flag, !flag.value, !holds.holds(.thumbnail) else { return }
                         offlineThumbnails.resume(self, snapshot: snapshot, token: page.token, peer: device)
                     }
                 }

@@ -33,7 +33,10 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
         return true
     }
 
-    private var remote = [GalleryTask]()
+    @Published var feedback = ""
+    @Published var sending = false
+    var shared: NASOverview.Snapshot?
+    private var remote: [GalleryTask] { shared?.tasks ?? [] }
     private var local = [GalleryTask]()
     private var flag: StopFlag?
     private var timer: Timer?
@@ -48,7 +51,12 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
 
     func update(force: Bool = false) {
         guard let browser else { return }
-        let next = browser.localTasks()
+        var next = browser.localTasks()
+        if paths.running {
+            next.append(GalleryTask(id: "local:paths", queue: .paths,
+                                    state: browser.holds.holds(.paths) ? .held : .active,
+                                    node: "Mac", detail: paths.executing ? "路径整理" : "扫描预览"))
+        }
         guard force || browser.transfers.active != nil || next != local else { return }
         local = next
         // Another Mac may own the only original. Mirror the NAS dependency
@@ -72,11 +80,11 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
     }
 
     func refresh() {
-        guard let browser, !browser.singlePhoto, flag == nil else { return }
+        guard let browser, !browser.singlePhoto, flag == nil, !sending else { return }
         let paired = browser.ratingPeer, request = StopFlag()
         flag = request
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let result = Result { () throws -> [GalleryTask]? in
+            let result = Result { () throws -> NASOverview.Snapshot? in
                 guard let device = try paired() else { return nil }
                 let tasks = try NASOverview.read(device, flag: request)
                 guard try paired()?.pairingID == device.pairingID else { throw DeviceFailure.identity }
@@ -87,17 +95,22 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
                 self.flag = nil
                 switch result {
                 case .success(let tasks):
-                    self.remote = tasks ?? []
+                    self.shared = tasks
                     let status = TaskOverview(self.remote)
                     self.browser?.remoteBadge = (status.running, status.issues > 0)
                     self.connection = tasks == nil ? "未配对" : "NAS 已连接"
                 case .failure(let error):
                     self.connection = error.localizedDescription
-                    self.remote = []
+                    self.shared = nil
                 }
                 self.update(force: true)
             }
         }
+    }
+
+    func invalidateRead() {
+        flag?.stop()
+        flag = nil
     }
 
     func stop() {
@@ -191,14 +204,14 @@ struct TaskPage: View {
             guard queue.category == group else { return false }
             let work = overview.queues[queue] ?? []
             if issues { return work.contains { $0.state.issue } }
-            return showIdle || category != nil || !work.isEmpty
+            return showIdle || category != nil || !work.isEmpty || page.paused(queue)
         }
         return Group {
             if !visible.isEmpty {
                 Text(group.rawValue).font(.title3.bold()).padding(.top, 6)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 318), spacing: 14)], spacing: 14) {
                     ForEach(visible, id: \.self) { queue in
-                        QueueCard(queue: queue, items: overview.queues[queue] ?? [], browser: page.browser,
+                        QueueCard(page: page, queue: queue, items: overview.queues[queue] ?? [], browser: page.browser,
                                   openPhotos: { page.showPhotos(queue) }, openPaths: { showPaths = true })
                     }
                 }
@@ -212,9 +225,12 @@ struct TaskPage: View {
                 HStack {
                     Text(issues ? "待处理" : category?.rawValue ?? "队列总览").font(.title2.bold())
                     Spacer()
+                    Button(page.paused(nil) ? "恢复全部…" : "暂停全部…") { page.confirmGlobalChange() }
+                        .disabled(page.sending)
                     Button { page.showPhotos() } label: { Label("照片明细", systemImage: "photo.stack") }
                     Button { page.refresh() } label: { Label("刷新", systemImage: "arrow.clockwise") }
                 }
+                if !page.message.isEmpty { Text(page.message).font(.callout).foregroundStyle(.secondary) }
                 summary
                 ForEach(TaskCategory.allCases, id: \.self) { group in cards(group) }
                 if issues && overview.issues == 0 { Text("暂无待处理的任务").foregroundStyle(.secondary) }
@@ -251,6 +267,7 @@ struct TaskPage: View {
 }
 
 private struct QueueCard: View {
+    @ObservedObject var page: TaskWorkspace
     let queue: TaskQueue
     let items: [GalleryTask]
     weak var browser: Browser?
@@ -277,10 +294,6 @@ private struct QueueCard: View {
             Button("整理预览", action: openPaths)
         } else if queue.category == .files, let browser, let active = browser.transfers.active,
            items.contains(where: { $0.id.hasPrefix(active.uuidString) }) {
-            Button(browser.transfers.paused ? "继续" : "暂停") {
-                browser.copying?.togglePause()
-                browser.transfers.paused.toggle()
-            }
             Button("停止") { browser.copying?.stop() }
         } else if queue == .preview && browser?.warming != nil {
             Button("停止预读") { browser?.cancelWarm() }
@@ -299,7 +312,7 @@ private struct QueueCard: View {
             HStack {
                 Label(queue.title, systemImage: queue.icon).font(.headline)
                 Spacer()
-                Text(prominent?.state.title ?? "空闲").foregroundStyle(items.isEmpty ? Color.secondary : color)
+                Text(page.paused(queue) ? "队列已暂停" : prominent?.state.title ?? "空闲").foregroundStyle(items.isEmpty ? Color.secondary : color)
                     .font(.callout.weight(.medium))
             }
             HStack(alignment: .firstTextBaseline, spacing: 5) {
@@ -322,6 +335,7 @@ private struct QueueCard: View {
                 if tally.issues > 0 { Text("\(tally.issues) 异常").foregroundStyle(.red) }
                 Spacer()
                 controls
+                TaskActions(page: page, queue: queue)
                 Button(action: openPhotos) { Image(systemName: "chevron.right") }
                     .accessibilityLabel("查看" + queue.title + "照片明细")
             }.font(.callout).controlSize(.small)
