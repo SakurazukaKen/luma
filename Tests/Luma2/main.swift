@@ -24,10 +24,10 @@ func expect(_ result: Bool, _ message: String) {
 expect(applicationID == "local.sakura.Luma2" && applicationName == "Luma 2", "应用身份须与现有 Luma 分开")
 expect(support.lastPathComponent == "Luma2" && cacheBase.lastPathComponent == "local.sakura.Luma2",
        "数据库、任务和预览缓存须与现有版本隔离")
-expect(defaultTarget.path.hasSuffix("/Pictures/Luma 2") && importRoot(nil) == defaultTarget, "独立默认接收目录")
+expect(defaultTarget.path == home.path + "/ImportPhotos" && importRoot(nil) == defaultTarget, "默认接收目录")
 expect(MacDevice.pairings.parent.path == support.deletingLastPathComponent().path, "本机配对目录独立于图库备份")
 try requireLiveLibrary()
-print("PASS · 独立应用、数据、缓存、接收目录和设备凭据，启用正式版功能")
+print("PASS · 独立应用、数据、缓存和设备凭据，启用正式版功能")
 
 let temporary = dir(environment["TMPDIR"]!).appendingPathComponent(UUID().uuidString, isDirectory: true)
 try fm.createDirectory(at: temporary, withIntermediateDirectories: true)
@@ -60,6 +60,7 @@ func waitForPhotos(_ browser: Browser = browser) {
 let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 8, bitsPerSample: 8,
     samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
 let jpeg = image.representation(using: .jpeg, properties: [:])!
+try checkImportPhotos(in: temporary.appendingPathComponent("archive"), image: image.cgImage!)
 try testVisibleThumbnails(in: temporary, jpeg: jpeg)
 try testFolderPreviewRefresh(in: temporary, jpeg: jpeg)
 try fm.createDirectory(at: defaultTarget, withIntermediateDirectories: true)
@@ -714,6 +715,7 @@ try checkPortraitCulling(temporary, jpeg: jpeg)
 try checkSourceResume(temporary, jpeg: jpeg)
 try checkSharedReads(temporary, jpeg: jpeg)
 try checkFolderStatistics(temporary, jpeg: jpeg)
+try checkPhotoCopies(temporary, jpeg: jpeg)
 try checkCopyScope(temporary, jpeg: jpeg)
 try checkDateProgress(temporary, jpeg: jpeg)
 try checkPreviousCopies(temporary, jpeg: jpeg)

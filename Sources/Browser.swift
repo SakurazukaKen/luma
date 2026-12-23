@@ -88,6 +88,7 @@ final class Browser: NSView {
             }
         }
     }
+    var copyCheck: StopFlag?
     var loadedSource: SourceSelection?
     var observedSourceIdentities = Set<String>()
     var previousSourceFolder: (root: String, relative: String, sidebar: SourceSidebar)?
@@ -266,7 +267,11 @@ final class Browser: NSView {
         didSet {
             #if LUMA2
             if scanning !== oldValue { visibleThumbnails.cancel() }
-            if scanning != nil { folderProgress.cancel() }
+            if scanning != nil {
+                folderProgress.cancel()
+                copyCheck?.stop()
+                copyCheck = nil
+            }
             if oldValue?.value == true { discardPendingSourceNames() }
             #endif
         }
@@ -305,7 +310,12 @@ final class Browser: NSView {
         if let depth = prefs.object(forKey: "depth") as? Int, [0, 4, 8, 16].contains(depth) {
             pipe.preload = depth
         }
-        pipe.changed = { [weak self] in self?.needsDisplay = true }
+        pipe.changed = { [weak self] in
+            #if LUMA2
+            self?.recoverOriginal()
+            #endif
+            self?.needsDisplay = true
+        }
         db.identities.localRatingsCommitted = { [weak self] edits in self?.sharedRatingsEdited(edits) }
     }
     @objc private func refreshCandidateSearch() {
@@ -407,6 +417,9 @@ final class Browser: NSView {
                             rebuild(last, at: index, preserveView: !restoring)
                         } else { rebuild(current?.id, at: index, preserveView: true) }
                         status = "原片离线"
+                        #if LUMA2
+                        reconcileCopies()
+                        #endif
                         if checkShared { pollProtection() }
                         needsDisplay = true
                         if report { sharedDialog(completed: true) }
@@ -648,7 +661,10 @@ final class Browser: NSView {
         }
         index = next
         #if LUMA2
-        if old?.id != current?.id { checkSelectedSourceName() }
+        if old?.id != current?.id {
+            checkSelectedSourceName()
+            recoverOriginal()
+        }
         #endif
         if reset || old?.cacheID != current?.cacheID { cancelPhotoPose() }
         updateInspector()

@@ -8,9 +8,10 @@ struct BackupItem {
 }
 struct BackupReceipt {
     let item: BackupItem
-    let day: String
+    let folder: URL
     let existing: Bool
-    var row: [String] { [day] + item.photo.files }
+    var relativeFolder: String { folder.pathComponents.suffix(2).joined(separator: "/") }
+    var row: [String] { [relativeFolder] + item.photo.files }
 }
 
 func requireNAS(_ root: String) throws -> URL {
@@ -26,7 +27,7 @@ func backupGroup(_ item: BackupItem, base: URL) throws -> BackupReceipt {
     let staged = try StagedGroup(input, base: base, nas: true, direct: true)
     try staged.write(editRating: false) { _,_ in }
     _ = try staged.verify { _,_ in }
-    return BackupReceipt(item: item, day: staged.folder.lastPathComponent, existing: staged.existing)
+    return BackupReceipt(item: item, folder: staged.folder, existing: staged.existing)
 }
 
 func extendIndex(_ root: String, receipts: [BackupReceipt]) throws {
@@ -35,7 +36,7 @@ func extendIndex(_ root: String, receipts: [BackupReceipt]) throws {
     guard fm.fileExists(atPath: url.path) else { return }
     var rows = try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: url))
     var additions = [String: Set<String>]()
-    for receipt in receipts { additions[receipt.day, default: []].formUnion(receipt.item.photo.files) }
+    for receipt in receipts { additions[receipt.relativeFolder, default: []].formUnion(receipt.item.photo.files) }
     for i in rows.indices {
         guard let rel = rows[i].first, let names = additions.removeValue(forKey: rel) else { continue }
         rows[i] = [rel] + Set(rows[i].dropFirst()).union(names).sorted()
@@ -60,7 +61,7 @@ extension Browser {
         }
         func item(_ s: Shot) -> BackupItem {
             BackupItem(
-                photo: s, value: db.value(s), catalogDate: db.catalogStars[s.id] != nil ? s.date : nil,
+                photo: s, value: db.value(s), catalogDate: mac.catalogData[s.id]?.main(s)?.date,
                 bytes: mac.bytes[s.id] ?? 0)
         }
         let choices: [(String, MigrationScope)] = [
@@ -95,7 +96,7 @@ extension Browser {
         }
         picker.selectItem(at: 0)
         view.addSubview(picker)
-        let label = NSTextField(labelWithString: "目标    " + root + "/拍摄日期（如 260913）/")
+        let label = NSTextField(labelWithString: "目标    " + root + "/年份/拍摄日期（如 2026/2026-09-13）/")
         label.frame = R(x: 3, y: 26, width: 427, height: 20)
         label.lineBreakMode = .byTruncatingMiddle
         label.toolTip = root

@@ -40,7 +40,7 @@ enum RoundTrip {
             if mounted {
                 var info = stat()
                 guard try mountedTarget(args, drill: "roundtrip") == nas, try requireNAS(path).path == nas.path,
-                      lstat(nas.appendingPathComponent("260105").path, &info) != 0, errno == ENOENT
+                      lstat(nas.appendingPathComponent("2026").path, &info) != 0, errno == ENOENT
                 else { throw fault("需要空白 SMB 测试目标") }
             }
             return nas

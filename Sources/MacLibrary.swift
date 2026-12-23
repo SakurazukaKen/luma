@@ -355,6 +355,9 @@ extension Browser {
                     if let day, scopeDays[day] == nil { self.day = nil }
                     rebuild(keep, at: self.index, preserveView: true)
                 } else if filter.usesBackupState { rebuild(current?.id) }
+                #if LUMA2
+                reconcileCopies()
+                #endif
                 if !result.warnings.isEmpty { toast(result.warnings.first!) }
                 needsDisplay = true
                 completion?()

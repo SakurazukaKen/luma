@@ -56,27 +56,8 @@ extension Browser {
                       !macLoading, scanning == nil else { unavailable?(); return }
                 do {
                     let verified = try checked.get()
-                    try db.index(Array(verified.values), receipts: photoReceipts(transfers.jobs))
+                    try installIdentities(verified)
                     func resolved(_ shot: Shot) -> Shot { verified[shot.cacheID] ?? shot }
-                    library = library.map(resolved)
-                    mac.photos = mac.photos.map(resolved)
-                    byDate = Dictionary(grouping: library, by: \.date)
-                    macDays = Dictionary(grouping: mac.photos, by: \.date)
-                    list = list.map(resolved)
-                    for i in history.indices {
-                        let entry = history[i]
-                        // Another copy can share this edit without promoting
-                        // it. Follow the journal actually moved by index().
-                        let photo = verified[entry.shot.cacheID]
-                        let promoted = db.identities.corrections.confirmed[entry.edit.photo]
-                        guard photo != nil || promoted != nil else { continue }
-                        let edit = promoted.map { entry.edit.assigned(to: $0) } ?? entry.edit
-                        history[i] = UndoEntry(photo ?? entry.shot, edit, batch: entry.batch)
-                        history[i].expected = entry.expected
-                    }
-                    recount()
-                    updateInspector()
-                    needsDisplay = true
                     perform(photos.map(resolved))
                 } catch {
                     unavailable?()
@@ -155,6 +136,99 @@ extension Browser {
             recount()
             if filter.usesRating || filter == .ratingConflict || photoSearch.usesRating {
                 rebuild(current?.id, at: index, preserveView: true)
+            }
+        }
+    }
+
+
+    private func installIdentities(_ verified: [String: Shot]) throws {
+        try db.index(Array(verified.values), receipts: photoReceipts(transfers.jobs))
+        func resolved(_ shot: Shot) -> Shot { verified[shot.cacheID] ?? shot }
+        library = library.map(resolved)
+        mac.photos = mac.photos.map(resolved)
+        byDate = Dictionary(grouping: library, by: \.date)
+        macDays = Dictionary(grouping: mac.photos, by: \.date)
+        list = list.map(resolved)
+        for i in history.indices {
+            let entry = history[i]
+            // Another copy can share this edit without promoting
+            // it. Follow the journal actually moved by index().
+            let photo = verified[entry.shot.cacheID]
+            let promoted = db.identities.corrections.confirmed[entry.edit.photo]
+            guard photo != nil || promoted != nil else { continue }
+            let edit = promoted.map { entry.edit.assigned(to: $0) } ?? entry.edit
+            history[i] = UndoEntry(photo ?? entry.shot, edit, batch: entry.batch)
+            history[i].expected = entry.expected
+        }
+        recount()
+        updateInspector()
+        needsDisplay = true
+    }
+
+    // Keep both records after a read failure and only switch
+    // within the current selection to another copy of the very same frame.
+    func recoverOriginal() {
+        guard !grid, combinesCopies, let shot = current, let frame = shot.frameVersion,
+              pipe.failed(shot, zoom ? .detail : .view), semanticQuery == nil, !photoSearch.usesPeople else { return }
+        let scope = SearchScope(self)
+        let alternatives = copies(of: shot).filter {
+            $0.id != shot.id && $0.frameVersion == frame && scope.available($0) &&
+            !pipe.failed($0, .view) && (!zoom || !pipe.failed($0, .detail))
+        }
+        guard let matches = scope.run(alternatives, keep: nil, flag: StopFlag(), merge: false),
+              let replacement = matches.photos.first(where: { candidate in
+                  selectionPhotos.contains { $0.cacheID == candidate.cacheID }
+              }) else { return }
+        list[index] = replacement
+        cancelPhotoPose()
+        updateAvailability()
+        updateInspector()
+        needsDisplay = true
+    }
+
+    // A listing is enough for the first paint. Once both inventories arrive,
+    // size only narrows the work. Only verified primary digests link copies.
+    func reconcileCopies() {
+        copyCheck?.stop()
+        copyCheck = nil
+        guard !singlePhoto, !macLoading, scanning == nil, loadedSource?.firstScreen != true,
+              !mac.photos.isEmpty, !combined.source.photos.isEmpty else { return }
+        let flag = StopFlag(), previous = RatingSnapshot(db), path = root, generation = macGeneration
+        let local = mac, source = combined.source.photos, overlap = combined.overlap
+        copyCheck = flag
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            func size(_ shot: Shot) -> Int64? {
+                shot.browseVersion?.primary.stamp.size ?? shot.evidence?.stamp?.size ?? shot.evidence?.sharedSize
+            }
+            let managed = local.managedPhotos.filter { !overlap.contains($0.id) }
+            let sizes = Set(managed.compactMap(size)).intersection(source.compactMap(size))
+            let shared = source.contains { $0.sharedDigests != nil && size($0) == nil }
+            var verified = [String: Shot]()
+            func check(_ shot: Shot, againstIndex: Bool) {
+                guard shot.browseID != nil, previous.corrections.previousIdentity(shot) == nil,
+                      againstIndex || size(shot).map(sizes.contains) == true,
+                      let photo = try? shot.identifiedForAction(flag: flag, previous: previous) else { return }
+                verified[shot.cacheID] = photo
+            }
+            for shot in managed {
+                guard !flag.value else { return }
+                check(shot, againstIndex: shared)
+            }
+            for shot in source {
+                guard !flag.value else { return }
+                check(shot, againstIndex: false)
+            }
+            let checked = verified
+            DispatchQueue.main.async { [weak self] in
+                guard let self, copyCheck === flag else { return }
+                copyCheck = nil
+                guard !checked.isEmpty, !flag.value, path == root, generation == macGeneration,
+                      scanning == nil, !macLoading else { return }
+                do {
+                    try installIdentities(checked)
+                    refreshBackupStates(.folder)
+                    rebuild(current?.id, at: index, preserveView: true)
+                } catch { toast(error.localizedDescription) }
             }
         }
     }

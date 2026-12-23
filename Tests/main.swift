@@ -83,7 +83,11 @@ try (jpg + Data([2])).write(to: day.appendingPathComponent("C.JPG"))
 let xml =
     "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"\(rdfNS)\"><rdf:Description xmlns:xmp=\"\(xmpNS)\" xmp:Rating=\"1\" xmp:Label=\"Red\"/></rdf:RDF></x:xmpmeta>"
 try Data(xml.utf8).write(to: day.appendingPathComponent("A.xmp"))
-let shots = assemble(try scan(root.path, progress: { _ in }, cancelled: { false }), root: root.path).map { $0.identified(nil) }
+let shots = assemble(try scan(root.path, progress: { _ in }, cancelled: { false }), root: root.path).map {
+    var shot = $0.identified(nil)
+    shot.evidence?.capture = Capture(day: "2026-01-01")
+    return shot
+}
 precondition(shots.count == 3 && shots[0].paired && shots[0].files.count == 4)
 let batch = try prepareDestination(base.appendingPathComponent("mac"), root: root.path)
 for shot in shots { try transfer(shot, 5, root: root.path, destination: batch) }
@@ -97,7 +101,7 @@ let store = TestPreferences()
 var config = LibrarySettings(store)
 config.exclusions = [day.path]
 precondition(config.source.isEmpty && config.folders.isEmpty && config.share == nil)
-precondition(defaultTarget == fm.urls(for: .picturesDirectory, in: .userDomainMask)[0].appendingPathComponent("Luma", isDirectory: true))
+precondition(defaultTarget == home.appendingPathComponent("ImportPhotos", isDirectory: true))
 for invalid in ["https://example.invalid/share", "smb://user:password@example.invalid/share", "smb://example.invalid"] {
     config.address = invalid
     precondition(config.share == nil)
@@ -189,18 +193,18 @@ do {
 } catch {}
 let item = BackupItem(photo: shots[0], value: 5, catalogDate: "251231", bytes: 0)
 let receipt = try backupGroup(item, base: fakeShare)
-precondition(receipt.day == "251231" && !receipt.existing)
-let files = try fm.contentsOfDirectory(atPath: fakeShare.path + "/251231")
+precondition(receipt.relativeFolder == "2025/2025-12-31" && !receipt.existing)
+let files = try fm.contentsOfDirectory(atPath: fakeShare.path + "/2025/2025-12-31")
 precondition(Set(files.filter { !$0.hasPrefix(".luma-transfer-") }) == Set(shots[0].files))
 precondition(files.count == shots[0].files.count + 1)
 let again = try backupGroup(item, base: fakeShare)
 precondition(again.existing)
-try Data("do not replace".utf8).write(to: fakeShare.appendingPathComponent("251231/a.JPG"))
+try Data("do not replace".utf8).write(to: fakeShare.appendingPathComponent("2025/2025-12-31/a.JPG"))
 do {
     _ = try backupGroup(item, base: fakeShare)
     fatalError("overwrote conflict")
 } catch is ImportConflict {}
-let kept = try Data(contentsOf: fakeShare.appendingPathComponent("251231/a.JPG"))
+let kept = try Data(contentsOf: fakeShare.appendingPathComponent("2025/2025-12-31/a.JPG"))
 precondition(kept == Data("do not replace".utf8))
 let unscored = BackupItem(photo: shots[1], value: 0, catalogDate: "260101", bytes: 0)
 let b0 = try backupGroup(unscored, base: fakeShare)
@@ -408,7 +412,8 @@ func fixturePhoto(_ name: String, _ exif: [CFString: Any]) {
     precondition(CGImageDestinationFinalize(out))
 }
 fixturePhoto("T.ARW", [kCGImagePropertyExifFNumber: 2.8, kCGImagePropertyExifExposureTime: 0.4])
-fixturePhoto("T.JPG", [kCGImagePropertyExifFNumber: 8, kCGImagePropertyExifLensModel: "Test Lens"])
+fixturePhoto("T.JPG", [kCGImagePropertyExifFNumber: 8, kCGImagePropertyExifLensModel: "Test Lens",
+                       kCGImagePropertyExifDateTimeOriginal: "2026:01:01 12:34:56"])
 try Data(xml.utf8).write(to: shoot.appendingPathComponent("T.xmp"))
 let pair = assemble([["260101/sub", "T.ARW", "T.JPG", "T.xmp"]], root: series.path)
 let checkPipe = Pipeline()

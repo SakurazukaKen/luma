@@ -113,3 +113,19 @@ LibrarySettings.reset(migrated)
 migrated.set(root, forKey: "root")
 guard previous() == nil else { print("FAIL · 重置后选择同一目录也不再沿用旧配置"); exit(1) }
 print("PASS · 单张、移除本机目录和手动重置优先于旧回执")
+
+for old in ["Luma", "Luma 2"] {
+    let stored = TestPreferences()
+    stored.set(home.path + "/Pictures/" + old, forKey: "target")
+    let updated = LibrarySettings(stored)
+    updated.save(stored)
+    guard updated.destination == home.path + "/ImportPhotos", LibrarySettings(stored).localRoots.isEmpty else {
+        print("FAIL · 旧默认目录停止接收，新默认目录尚未获准扫描"); exit(1)
+    }
+}
+let custom = TestPreferences()
+custom.set(home.path + "/Selected/Luma", forKey: "target")
+guard LibrarySettings(custom).localRoots == [home.path + "/Selected/Luma"] else {
+    print("FAIL · 保留自定义接收目录"); exit(1)
+}
+print("PASS · 两个旧默认目录停止接收，保留明确选择的自定义目录")

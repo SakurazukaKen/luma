@@ -245,7 +245,7 @@ extension Browser {
                     let receipts = run.items.compactMap { item -> BackupReceipt? in
                         guard let folder = run.proofs[item.photo.id]?.first?.destination.deletingLastPathComponent() else { return nil }
                         return BackupReceipt(item: BackupItem(photo: item.photo, value: item.rating, catalogDate: item.catalogDate,
-                            bytes: item.bytes), day: folder.lastPathComponent, existing: run.reused.contains(item.photo.id))
+                            bytes: item.bytes), folder: folder, existing: run.reused.contains(item.photo.id))
                     }
                     try extendIndex(task.destination, receipts: receipts)
                 }
