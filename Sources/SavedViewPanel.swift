@@ -18,7 +18,14 @@ private extension SavedView {
         #else
         let library = scope == .all ? "去重全库" : scope == .mac ? "本机" : "NAS"
         #endif
-        let sorting = semantic?.title ?? order.title
+        var sorting = semantic?.title ?? order.title
+        #if LUMA2
+        if let people {
+            let count = people.ids.count - people.excluded.count
+            let mode = people.mode == .all ? "同框" : "任意"
+            sorting = "\(mode) \(count) 人 · 排除 \(people.excluded.count) 人 · " + sorting
+        }
+        #endif
         return [library, day, filter.title, search.isEmpty ? nil : search.title, sorting]
             .compactMap { $0 }.joined(separator: " · ")
     }
@@ -52,6 +59,7 @@ final class AlbumSession: ObservableObject {
             photo: browser.current.flatMap { $0.evidence == nil ? nil : browser.db.identity($0) })
         #if LUMA2
         current?.semantic = browser.semanticQuery
+        current?.people = browser.peopleFilter.map(SavedPeople.init)
         #endif
     }
 
@@ -215,7 +223,7 @@ extension Browser {
         activeAlbum = view.name == nil ? nil : view
         folderPath = ""
         checkedPhotos = []
-        peopleFilter = nil
+        peopleFilter = view.people?.filter
         #endif
         semanticQuery = view.semantic
         photoSearch = view.search

@@ -88,6 +88,159 @@ func testLocalPeople(in folder: URL) throws {
     precondition(final.rows.first?.count == 2 && final.rows.first?.cover.id == star.id)
     print("PASS · 封面、改名、拆分及合并可恢复，保留同框约束并拒绝跨窗口过期写入")
 
+    let searchClient = Browser(db)
+    searchClient.root = root.path
+    searchClient.online = true
+    searchClient.library = [pair, copy, one, other]
+    searchClient.unified = true
+    searchClient.recount()
+    searchClient.folderPath = copy.folder
+    searchClient.rebuild()
+    searchClient.search()
+    let editor = searchClient.searchSession!
+    let picker = editor.people
+    picker.start()
+    settle(picker)
+    let ava = picker.groups.first { $0.id == group }!
+    let companion = picker.groups.first { $0.id == partner }!
+    picker.toggle(ava)
+    picker.toggle(companion)
+    guard searchClient.list.map(\.stem) == ["pair"], searchClient.query.isEmpty else { throw fault("编辑头像不得提交搜索") }
+    func submitPeople(_ names: Set<String>) throws {
+        editor.parse(applyNow: true)
+        settle(picker)
+        guard !searchClient.searching, Set(searchClient.list.map(\.stem)) == names,
+              searchClient.list.count == names.count, searchClient.folderPath.isEmpty else {
+            throw fault("人物组合搜索应命中 \(names)，实际 \(searchClient.list.map(\.stem))，\(picker.issue)")
+        }
+        searchClient.search()
+    }
+    try submitPeople(["pair"])
+    picker.mode = .any
+    try submitPeople(["pair", "one"])
+    picker.toggle(companion)
+    guard editor.tags.contains(where: { $0.title.hasPrefix("排除") }) else { throw fault("第二次点击头像应排除") }
+    try submitPeople(["one"])
+    picker.toggle(ava)
+    try submitPeople(["other"])
+    picker.toggle(ava)
+    try submitPeople(["one", "other"])
+    picker.toggle(companion)
+    try submitPeople(["one", "other", "pair"])
+    guard !editor.changed, picker.mode == .all else { throw fault("移除全部头像后再次选人应默认同框且无待提交条件") }
+    print("PASS · 头像包含、排除和取消，草稿不提交，跨目录同框、任意与纯排除")
+
+    let duo = try photo("duo"), againTogether = try photo("duo2", "trip")
+    let a = try photo("portrait-a"), b = try photo("portrait-b"), c = try photo("portrait-c")
+    for shot in [duo, againTogether] { try detect(shot, [face(422), face(423, right: true)]) }
+    try detect(a, [face(422)])
+    try detect(b, [face(423)])
+    try detect(c, [face(424)])
+    func client() throws -> Browser {
+        let app = Browser(try Ratings(db.url))
+        app.root = root.path
+        app.online = true
+        app.unified = true
+        app.library = [a, b, c, duo, againTogether]
+        app.recount()
+        app.rebuild()
+        return app
+    }
+    var viewer = try client()
+    func manageFaces() -> PeopleSession {
+        viewer.showFaceManagement()
+        let manage = viewer.workspace!.tool as! PeopleSession
+        settle(manage)
+        return manage
+    }
+    var manage = manageFaces()
+    func name(_ shot: Shot, _ value: String) {
+        manage.rename(manage.groups.first { $0.frames.contains(shot.frameVersion!) }!, value)
+        settle(manage)
+    }
+    name(a, "云")
+    name(b, "风")
+    name(c, "雨")
+    viewer.closeWorkspace()
+    viewer.search()
+    let selection = viewer.searchSession!.people
+    selection.start()
+    settle(selection)
+    for who in ["云","风"] { selection.toggle(selection.groups.first { $0.name == who }!) }
+    viewer.searchSession!.parse(applyNow: true)
+    settle(selection)
+    viewer.showSavedViews()
+    guard let albums = viewer.albums, var value = albums.current else { throw fault("无法保存同框条件") }
+    value.name = "同行"
+    value.photo = nil
+    try albums.store(value, sharePoseTerms: false)
+    func reopenAlbum(_ names: Set<String>, _ title: String) throws {
+        viewer = try client()
+        viewer.showSavedViews()
+        guard let read = viewer.albums, let saved = read.saved.first(where: { $0.name == "同行" }) else {
+            throw fault("人物相册丢失")
+        }
+        read.choose(saved)
+        let deadline = Date().addingTimeInterval(5)
+        while viewer.searching && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        guard !viewer.searching, Set(viewer.list.map(\.stem)) == names, viewer.query.contains(title) else {
+            throw fault("重开同框相册应显示 \(title) 和 \(names)，实际 \(viewer.query) 和 \(viewer.list.map(\.stem))")
+        }
+    }
+    try reopenAlbum(["duo", "duo2"], "风")
+    manage = manageFaces()
+    guard manage.selection.groups.isEmpty else { throw fault("管理页不能沿用相册选人") }
+    name(b, "晚风")
+    try reopenAlbum(["duo", "duo2"], "晚风")
+    manage = manageFaces()
+    manage.ignore(manage.groups.first { $0.name == "云" }!)
+    settle(manage)
+    try reopenAlbum([], "云")
+    manage = manageFaces()
+    manage.showIgnored(true)
+    settle(manage)
+    manage.restore(manage.groups.first { $0.name == "云" }!)
+    settle(manage)
+    manage.showIgnored(false)
+    settle(manage)
+    manage.open(manage.groups.first { $0.name == "晚风" }!)
+    settle(manage)
+    manage.check(manage.members.first { $0.frame == duo.frameVersion }!)
+    manage.split(name: "新风")
+    settle(manage)
+    try reopenAlbum(["duo2"], "晚风")
+    manage = manageFaces()
+    for who in ["雨", "晚风"] { manage.toggle(manage.groups.first { $0.name == who }!) }
+    manage.mergeSelected()
+    settle(manage)
+    try reopenAlbum(["duo2"], "雨")
+    viewer.search()
+    let renamePicker = viewer.searchSession!.people
+    renamePicker.start()
+    settle(renamePicker)
+    renamePicker.query = "风"
+    settle(renamePicker)
+    guard renamePicker.groups.contains(where: { $0.name == "雨" }) else { throw fault("应能用别名找到合并后的组") }
+    manage = manageFaces()
+    manage.open(manage.groups.first { $0.name == "雨" }!)
+    settle(manage)
+    manage.check(manage.members.first { $0.frame == againTogether.frameVersion }!)
+    manage.split(name: "北风")
+    settle(manage)
+    manage.back()
+    settle(manage)
+    for who in ["云", "雨"] { manage.toggle(manage.groups.first { $0.name == who }!) }
+    manage.mergeSelected()
+    settle(manage)
+    let limitForRefresh = Date().addingTimeInterval(5)
+    while viewer.searching && Date() < limitForRefresh { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    guard viewer.list.isEmpty, viewer.searchSummary.contains("同框"), viewer.searchSummary.contains("修正") else {
+        throw fault("已提交搜索在管理页合并后应提示修正 · " + viewer.searchSummary)
+    }
+    try reopenAlbum([], "同框")
+    guard viewer.searchSummary.contains("修正") else { throw fault("同框折叠后应提示修正") }
+    print("PASS · 同框相册重开跟随改名、忽略恢复、拆分与合并，按别名查找，折叠明确提示修正")
+
     func neighbor(_ score: Float, axis: Int, right: Bool = false) -> FaceDetection {
         var v = [Float](repeating: 0, count: 512)
         v[0] = score

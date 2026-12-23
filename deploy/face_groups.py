@@ -51,9 +51,9 @@ def assign(vectors, representatives):
             else None for first, second, group, managed in best]
 
 
-PAGES = {"history", "list", "members", "search", "similar"}
+PAGES = {"references", "history", "list", "members", "search", "similar"}
 FIELDS = {
-    "history": set(), "undo": {"event"},
+    "history": set(), "undo": {"event"}, "references": {"groups"},
     "list": set(), "members": {"group"}, "search": {"groups"}, "similar": {"group"},
     "cover": {"group", "member"}, "rename": {"group", "name"},
     "move": {"group", "members", "target"},
@@ -69,6 +69,8 @@ def valid(data, *, native=False):
     action = data.get("action")
     if not isinstance(action, str) or action not in FIELDS:
         return False
+    if action == "references" and not native:
+        return False
     required = {"action"} | FIELDS[action]
     optional = set()
     if native:
@@ -83,7 +85,7 @@ def valid(data, *, native=False):
             return False
         if native and "version" in data:
             optional.add("moveFrom")
-    if action in PAGES:
+    if action in PAGES and action != "references":
         optional.update(("limit", "offset"))
     if action in ("ignore", "restore"):
         optional.add("members")
@@ -785,7 +787,16 @@ def request(db, data, *, native=False, device=None):
     action = data["action"]
     try:
         version, horizon = snapshot(db, data.get("version"), write=action not in PAGES)
-        if action == "search":
+        if action == "references":
+            # Keep input order and duplicates so the client can detect when
+            # two required people have become the same group.
+            ids = resolve_groups(db, data["groups"])
+            require_groups(db, ids, horizon)
+            names = dict(db.execute("""
+                SELECT id::text,name FROM luma_ai.face_clusters WHERE id=ANY(%s::uuid[])
+            """, (ids,)).fetchall())
+            result = dict(groups=[dict(id=group, name=names[group]) for group in ids])
+        elif action == "search":
             result = search(db, data, horizon, native)
         elif action == "history":
             result = face_history.page(db, data)

@@ -3,7 +3,7 @@ import SwiftUI
 
 // This view of the library deliberately ignores the active page, day and
 // selection. Capture both arrays without concatenating them on the UI thread.
-private extension Browser {
+extension Browser {
     func peopleLibrary() -> () throws -> PeopleLibrary {
         let url = db.url, root = root, state = sharedCheckpoint
         let corrections = db.identities.corrections, local = combined.local.photos
@@ -176,7 +176,8 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         } then: { state, refreshed in
             state.history = nil
             state.cache.clear()
-            state.browser?.invalidatePeople()
+            if refreshed { state.browser?.refreshFaceResults() }
+            else { state.browser?.invalidatePeople() }
             state.browser?.scheduleRatingCheck()
             state.reload()
             state.notice = refreshed ? "已撤销" + entry.title : "已撤销，本机等待同步"
@@ -264,14 +265,17 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         let saved = managing ? nil : browser.peopleFilter
         source = saved?.source ?? (browser.sharedCheckpoint == nil ? .local : .nas)
         if let saved {
-            if saved.matches != nil {
-                version = saved.version
-                selection = saved.selection
-            }
+            if !saved.version.isEmpty { version = saved.version }
+            selection = saved.selection
+            issue = saved.issue ?? ""
             blocked = true // Do not widen a previous query while validating it.
         }
         let paired = browser.ratingPeer
-        self.make = make ?? { source, library, flag, refresh in
+        self.make = make ?? Self.directory(paired)
+    }
+
+    static func directory(_ paired: @escaping () throws -> MacRatingDevice?) -> Factory {
+        { source, library, flag, refresh in
             switch source {
             case .local: return try LocalPeople(library: library, flag: flag)
             case .nas:
@@ -430,7 +434,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         notice = ""
         keeperID = nil
         if !managing && !selection.groups.isEmpty { blocked = true }
-        selection = PeopleSelection()
+        if !fromSearch { selection = PeopleSelection() }
     }
 
     func invalidate(_ reason: String = "人物分组或授权已变化，请刷新后重新选择。") {
@@ -449,6 +453,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     func choose(_ value: PeopleSource) {
         guard source != value else { return }
         reset()
+        selection = PeopleSelection()
         source = value
         resetting = true
         query = ""
@@ -474,6 +479,9 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             }
             if let count = (state.loaded?.directory as? LocalPeople)?.pendingReview, count > 0 {
                 state.notice = "有 \(count) 张照片的人脸待核对，可查看操作历史"
+            }
+            if state.blocked, let issue = state.browser?.peopleFilter?.issue {
+                state.issue = issue
             }
             state.version = page.version
             state.total = page.total
@@ -564,7 +572,14 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     func toggle(_ group: PeopleGroup) {
         guard !busy else { return }
         if let position = selection.groups.firstIndex(where: { $0.id == group.id }) {
+            if fromSearch && selection.excluded.insert(group.id).inserted {
+                issue = ""
+                blocked = false
+                return
+            }
+            selection.excluded.remove(group.id)
             selection.groups.remove(at: position)
+            if selection.groups.isEmpty { selection.mode = .all }
             if keeperID == group.id { keeperID = nil }
         } else {
             guard selection.groups.count < 12 else { issue = "一次最多选择 12 组人脸。"; return }
@@ -575,7 +590,11 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     }
 
     func removeFromSelection(_ id: String) {
+        if keeperID == id { keeperID = nil }
+        selection.excluded.remove(id)
         selection.groups.removeAll { $0.id == id }
+        blocked = false
+        issue = ""
         if selection.groups.isEmpty { clearSelection() }
     }
 
@@ -682,6 +701,22 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         return nil
     }
 
+    func followUpdate(from old: PeopleFilter, to updated: PeopleFilter) {
+        guard fromSearch, source == old.source, !locked else { return }
+        if listing { cancel() }
+        if selection.groups.map(\.id) == old.selection.groups.map(\.id),
+           selection.excluded == old.selection.excluded, selection.mode == old.selection.mode {
+            selection = updated.selection
+            issue = updated.issue ?? ""
+            blocked = updated.issue != nil
+        }
+        loaded = nil
+        version = updated.version
+        groups = []
+        started = false
+        if browser?.searchPanel != nil { start() }
+    }
+
     func cancelSearch() {
         if let resolving, active === resolving { cancel() }
     }
@@ -691,15 +726,22 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         guard !blocked else { issue = "请重新选择人物或清除人物筛选。"; return }
         if selection.groups.isEmpty { done(nil); return }
         guard let version, !busy else { return }
-        let selection = selection
+        let selection = selection, source = source
+        let photos = selection.included.isEmpty ? browser?.combined.photos ?? [] : []
         request("正在查找照片…") { directory, flag in
-            try directory.search(groups: selection.groups.map(\.id), mode: selection.mode, version: version, flag: flag)
-        } then: { state, matches in
-            if matches.total > 0, matches.represented == 0 {
+            try selection.resolve(in: directory, version: version, source: source, photos: photos, flag: flag)
+        } then: { state, filter in
+            state.selection = filter.selection
+            if let issue = filter.issue {
+                state.issue = issue
+                state.blocked = true
+                return
+            }
+            if let matches = filter.matches, matches.total > 0, matches.represented == 0 {
                 state.issue = "匹配 \(matches.total) 张，但当前图库没有已核验的对应照片。请载入原片或同步共享图库。"
                 return
             }
-            done(PeopleFilter(source: state.source, version: version, selection: selection, matches: matches))
+            done(filter)
         }
         resolving = active
     }
@@ -764,6 +806,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                 draft.list()
             }
             saved(state, update.group)
+            if state.managing { state.browser?.refreshFaceResults() }
         }
     }
 
@@ -890,7 +933,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     private func afterRegrouping() {
         refreshWall = false
         back()
-        if browser?.peopleFilter?.source == source { browser?.invalidatePeople() }
+        if !managing, browser?.peopleFilter?.source == source { browser?.invalidatePeople() }
         selection = PeopleSelection()
         keeperID = nil
         blocked = !managing && browser?.peopleFilter != nil
