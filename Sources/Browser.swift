@@ -364,6 +364,7 @@ final class Browser: NSView {
         status = "来源已连接"
         #if LUMA2
         resumeTransfers()
+        receiveRatedOriginals()
         #endif
         // Mounting changes availability, not the current search or its anchor.
         if !onMac && !searching { updateAvailability() }

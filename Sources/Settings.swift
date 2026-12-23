@@ -119,7 +119,14 @@ private struct SettingsView: View {
                     Text("默认导入目录").bold()
                     folder("选择 Mac 接收目录", $draft.destination, local: true)
                     #if LUMA2
-                    Text("选择接收目录或确认导入后，这个目录才会加入本机图库。")
+                    Toggle("自动接收已评分原片", isOn: $draft.receiveRated)
+                    HStack {
+                        Text("本机剩余空间低于")
+                        TextField("GB", value: $draft.minimumFreeGB, format: .number)
+                            .frame(width: 72).multilineTextAlignment(.trailing)
+                        Text("GB 时暂停自动接收")
+                    }.disabled(!draft.receiveRated)
+                    Text("仅影响这台 Mac。选择接收目录或接收原片后，目录会加入本机图库。")
                         .font(.caption).foregroundStyle(.secondary)
                     #endif
                     Text("额外扫描的本地文件夹").bold()
@@ -218,6 +225,9 @@ private struct SettingsView: View {
                     .keyboardShortcut(.cancelAction)
                 Button(welcome ? "开始使用" : "保存") {
                     draft.name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    #if LUMA2
+                    draft.minimumFreeGB = min(100_000, max(1, draft.minimumFreeGB))
+                    #endif
                     draft.save()
                     NSApp.stopModal(withCode: .OK)
                 }.keyboardShortcut(.defaultAction)

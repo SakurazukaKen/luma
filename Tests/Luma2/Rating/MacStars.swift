@@ -2,7 +2,7 @@ import Foundation
 
 // In-memory peer speaks the protected, stars-only device protocol. All file
 // accesses are confined to the old-receipt fixture created by the test.
-private final class StarPeer: MacRatingDevice {
+final class StarPeer: MacRatingDevice {
     let serviceID = "test-rating-service"
     let pairingID = "test-mac"
     let page = ProtectionPage(epoch: 2, token: "approved", folders: [], history: [:], cleared: 0, deletions: [])
@@ -10,6 +10,7 @@ private final class StarPeer: MacRatingDevice {
     var groups = [[String: Any]]()
     var history = [[String: Any]]()
     var sent = [[String: Any]]()
+    var onRatingCheck: (() -> Void)?
     var disconnect = false
     var failBeforeCommit = false
 
@@ -20,6 +21,14 @@ private final class StarPeer: MacRatingDevice {
     }
 
     func call(_ operation: String, _ payload: [String: Any]) throws -> [String: Any] {
+        if operation == "ratings.check" {
+            onRatingCheck?()
+            let event = history.last { $0["photo"] as? String == payload["photo"] as? String }
+            let stars = (event?["after"] as? [String:[String:Int]])?["choices"]?.values.first
+            let version = event?["id"] as? String
+            return ["current": stars == payload["expectedStars"] as? Int &&
+                    payload["versions"] as? [String] == [version].compactMap { $0 }]
+        }
         if operation == "protection.sync" {
             guard payload["records"] == nil else { throw TestError("评分同步发送了回收记录") }
             return try JSONSerialization.jsonObject(with: JSONEncoder().encode(page)) as! [String:Any]

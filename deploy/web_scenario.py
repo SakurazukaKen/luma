@@ -2383,6 +2383,13 @@ class Gallery(Browser):
                 change, = [e["edit"] for e in events if e["edit"]["photo"] == item["photo"]]
                 self.assertEqual(change["after"], {"choices": {"Web": 4}})
                 self.assertEqual(change["source"], "Web")
+                inventory = mac.call("library.sync")
+                self.assertTrue(inventory["complete"])
+                verify = dict(cursor=inventory["cursor"], location=inventory["groups"][0]["location"],
+                              photo=item["photo"], versions=[edit["id"]])
+                self.assertFalse(mac.call("ratings.check", verify)["current"])
+                self.assertTrue(mac.call("ratings.check", dict(verify, expectedStars=4))["current"])
+                self.assertFalse(mac.call("ratings.check", dict(verify, expectedStars=3))["current"])
                 if binary := os.getenv("WEB_TEST_MAC"):
                     pairing = await asyncio.to_thread(subprocess.check_output,
                         [sys.executable, "devices.py", "invite", "mac"], text=True)

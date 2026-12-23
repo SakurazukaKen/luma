@@ -87,6 +87,8 @@ struct LibrarySettings {
     #endif
     #if LUMA2
     // Keep file and directory grants distinct even if a path changes type.
+    var receiveRated = true
+    var minimumFreeGB = 20
     var singlePhoto = false
     var browseByFolder: Bool { !singlePhoto && !source.isEmpty }
     var source: String { didSet { singlePhoto = false } }
@@ -183,6 +185,8 @@ struct LibrarySettings {
         source = store.string(forKey: "root") ?? ""
         destination = importRoot(store.string(forKey: "target")).path
         #if LUMA2
+        receiveRated = !store.bool(forKey: "disableRatedDownloads")
+        if let gb = store.object(forKey: "minimumFreeGB") as? Int, (1...100_000).contains(gb) { minimumFreeGB = gb }
         if let selected = store.string(forKey: "selectedPhoto"), !selected.isEmpty {
             source = selected
             singlePhoto = true
@@ -230,6 +234,8 @@ struct LibrarySettings {
         Self.lock.withLock { Self.sessionSource = source }
         #else
         #if LUMA2
+        store.set(!receiveRated, forKey: "disableRatedDownloads")
+        store.set(minimumFreeGB, forKey: "minimumFreeGB")
         // A removal revokes the previous edition's implicit scope as well.
         if !(store.stringArray(forKey: "extraRoots") ?? []).allSatisfy(folders.contains) {
             store.set(true, forKey: "previousCopiesDisabled")
@@ -260,7 +266,7 @@ struct LibrarySettings {
         store.set(true, forKey: "checkedOriginalSource")
         store.set(true, forKey: "previousCopiesDisabled")
         store.removeObject(forKey: "macRatingGrant")
-        for key in ["selectedPhoto", "browseByFolder", "ratingSyncCatalog", "ratingSyncMode"] { store.removeObject(forKey: key) }
+        for key in ["selectedPhoto", "browseByFolder", "ratingSyncCatalog", "ratingSyncMode", "disableRatedDownloads", "minimumFreeGB"] { store.removeObject(forKey: key) }
         #endif
         for key in ["root", "target", "extraRoots", "sourceName", "smbAddress", "excludedFolders", "ratingCatalog"] {
             store.removeObject(forKey: key)

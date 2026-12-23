@@ -180,7 +180,9 @@ extension Browser {
             alert("暂停回收", "请先完成共享图库和评分同步。"); return
         }
         let paths = choices.flatMap { $0.group.map { $0.source.path } }.joined(separator: "\n")
-        guard confirm("回收 \(choices.count) 张未评分照片的 Mac 副本？",
+        let rated = choices.contains { $0.stars > 0 }
+        let title = rated ? "归档 \(choices.count) 张已评分照片并保留评分？" : "回收 \(choices.count) 张未评分照片的 Mac 副本？"
+        guard confirm(title,
             "将重新核验并保留 NAS 原片。LrC 本机链接可能失效。回收后仍占用空间，超过一个月后可手动清理。\n" + paths,
             "核验并移入回收站") else { return }
         maintain("回收本机副本", recycling: true) { [self] in

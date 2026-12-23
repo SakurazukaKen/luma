@@ -55,11 +55,25 @@ struct TransferReview {
         let cursor: String?
         let catalog: URL?
         let catalogGroup: CatalogGroup?
+        var stars = 0
     }
     var downloads = [Shot]()
     var imports = [Shot]()
     var changes = [Change]()
     var releases = [Release]()
+    var ratedReleases = [Release]()
+}
+
+private extension TransferJob {
+    // The release manifest always points from the Mac to the retained NAS
+    // group. Never recycle an edit whose bytes differ from the NAS copy.
+    func downloadedGroup(_ shot: Shot) throws -> [Proof] {
+        let group = try verifiedMembers(shot)
+        guard route == .download, group.count == shot.files.count,
+              group.allSatisfy({ $0.sourceDigest == nil }) else { throw fault("本机有独立修图文件") }
+        return group.map { Proof(source: $0.destination, destination: $0.source,
+                                 original: $0.copy, copy: $0.original, digest: $0.digest) }
+    }
 }
 
 extension Browser {
@@ -97,6 +111,20 @@ extension Browser {
                     review.changes.append(.init(shot: shot, previous: item.rating, stars: stars))
                 }
                 let folder = primary.destination.deletingLastPathComponent().path
+                #if LUMA2
+                if !backup, let stars, stars > 0, let state = sharedCheckpoint, state.ratingsReconciled == true,
+                   let versions = db.identities.version[digest], !versions.isEmpty,
+                   let copy = local[primary.destinationID], exclusion(folder) == nil,
+                   folder.hasPrefix(target.path + "/"), mac.catalogData[copy.id]?.hasStars != true,
+                   let reverse = try? job.downloadedGroup(shot),
+                   shot.matches(reverse.map(\.savedCopy)),
+                   Set(copy.files.map(copy.path)) == Set(reverse.map { $0.source.path }),
+                   db.identities.corrections.sharedDigest(shot) == digest {
+                    review.ratedReleases.append(.init(shot: copy, retained: shot, job: job.id, group: reverse,
+                        version: versions, cursor: state.cursor, catalog: mac.catalog,
+                        catalogGroup: mac.catalogData[copy.id], stars: stars))
+                }
+                #endif
                 guard backup, stars == 0, item.rating == 0, job.catalog == mac.catalog,
                       shot.files == original.files, mac.catalogData[shot.id]?.hasStars != true,
                       shot.folder == target.path || shot.folder.hasPrefix(target.path + "/"),
@@ -118,7 +146,7 @@ extension Browser {
 extension Browser {
     // Called from the transfer worker only, after confirmation. File reads never
     // hold the UI queue. Reject a stale selection even if a rating went 0 → 5 → 0.
-    func release(_ choices: [TransferReview.Release], device: MacDevice?, catalog: URL?,
+    func release(_ choices: [TransferReview.Release], device: LibraryDevice?, catalog: URL?,
                  in directory: URL = BinEntry.directory) throws -> Int {
         guard !choices.isEmpty, choices.allSatisfy({ $0.catalog == catalog }) else {
             throw fault("请核对 LrC 目录和归档范围")
@@ -128,14 +156,15 @@ extension Browser {
         var count = 0
         for choice in choices {
             let s = choice.shot
-            guard let digest = s.evidence?.digest, let first = choice.group.first else { throw fault("缺少核验记录") }
+            let rated = choice.stars > 0
+            guard let digest = choice.retained.evidence?.digest, let first = choice.group.first else { throw fault("缺少核验记录") }
             let folder = first.destination.deletingLastPathComponent().path
             guard try dir(s.folder).resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal == true else {
                 throw fault("只能回收 Mac 本地文件")
             }
             func check() throws {
                 let state = try shared.checkpoint()
-                if device != nil || choice.cursor != nil || state != nil {
+                if rated || device != nil || choice.cursor != nil || state != nil {
                     guard let device, let state, state.complete, state.ratingsReconciled == true, state.ratingMode != .off,
                           state.cursor == choice.cursor, folder.hasPrefix(state.root + "/") else {
                         throw fault("共享评分尚未核对，请先同步")
@@ -143,18 +172,31 @@ extension Browser {
                     let location = String(folder.dropFirst(state.root.count + 1)) + "/" + first.destinationStem.lowercased()
                     let result = try device.call("ratings.check", [
                         "cursor": state.cursor, "photo": digest, "location": location,
-                        "versions": choice.version.map(\.uuidString).sorted()
+                        "versions": choice.version.map(\.uuidString).sorted(), "expectedStars": choice.stars
                     ])
                     guard result["current"] as? Bool == true else {
                         throw fault("共享评分或 NAS 索引已变化，请先同步")
                     }
                 }
                 guard try DispatchQueue.main.sync(execute: {
-                    try self.db.identities.confirmUnrated(digest, version: choice.version, shared: state != nil)
-                    guard let job = self.transfers.jobs.first(where: { $0.id == choice.job }),
-                          job.route == .backup, job.source == self.target.path, job.destination == self.root,
-                          try job.verifiedMembers(s) == choice.group else { return false }
+                    try self.db.identities.confirmRating(digest, stars: choice.stars, version: choice.version, shared: state != nil)
+                    guard let job = self.transfers.jobs.first(where: { $0.id == choice.job }) else { return false }
                     let corrections = self.db.identities.corrections
+                    if rated {
+                        guard job.source == self.root, job.destination == self.target.path,
+                              try job.downloadedGroup(choice.retained) == choice.group,
+                              choice.retained.matches(choice.group.map(\.savedCopy)),
+                              Set(s.files.map(s.path)) == Set(choice.group.map { $0.source.path }),
+                              corrections.detached[PhotoCopy(path: s.id, digest: digest)] == nil,
+                              self.db.knownStars(choice.retained) == choice.stars else { return false }
+                        #if LUMA2
+                        if let key = s.browseID, self.db.identities.pendingLocal[key] != nil { return false }
+                        #endif
+                    } else {
+                        guard job.route == .backup, job.source == self.target.path, job.destination == self.root,
+                              try job.verifiedMembers(s) == choice.group, corrections.sharedDigest(s) == digest,
+                              self.db.unrated(s) else { return false }
+                    }
                     return !self.macLoading && !self.mac.previousOnly.contains(s.id) &&
                         self.scanning == nil && self.mac.catalog == catalog &&
                         !self.catalogSync.running && self.sharedCheckpoint?.cursor == choice.cursor &&
@@ -162,13 +204,13 @@ extension Browser {
                         !s.folder.hasPrefix(self.root + "/") && s.folder != self.root &&
                         (s.folder == self.target.path || s.folder.hasPrefix(self.target.path + "/")) &&
                         self.exclusion(s.folder) == nil && self.exclusion(folder) == nil &&
-                        corrections.sharedDigest(s) == digest && corrections.sharedDigest(choice.retained) == digest &&
-                        self.db.unrated(s) && (self.db.identities.version[digest] ?? []) == choice.version
+                        corrections.sharedDigest(choice.retained) == digest && (self.db.identities.version[digest] ?? []) == choice.version
                 }) else { throw fault("评分、图库或排除范围已改变，请重新核对") }
                 for proof in choice.group { try PinnedFile(proof.destination).check(proof.copy) }
                 try ratings?.check(s, expected: choice.catalogGroup)
             }
-            let entry = BinEntry(members: choice.group.map(\.localSource), retained: choice.group.map(\.savedCopy))
+            var entry = BinEntry(members: choice.group.map(\.localSource), retained: choice.group.map(\.savedCopy))
+            if rated { entry.archivedRating = .init(digest: digest, version: choice.version) }
             // Recheck on both sides of the group rename. A concurrent edit or
             // lost connection during the move takes the same rollback path as
             // a failed rename. A failed rollback keeps the recovery manifest.

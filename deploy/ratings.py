@@ -314,7 +314,7 @@ def sync(db, actor, payload):
 
 
 def check(db, device, payload):
-    """Read-only guard for one Mac archive. Never accept a cached zero alone."""
+    """Unrated release by default. A rated archive requires explicit matching stars."""
     cursor, location = payload.get("cursor"), payload.get("location")
     if not isinstance(cursor, str) or not isinstance(location, str):
         return {"current": False}
@@ -329,5 +329,7 @@ def check(db, device, payload):
     if not row or not (photo := identity(row[0])) or payload.get("photo") != photo:
         return {"current": False}
     heads = current(db, [photo])[photo]
-    return {"current": payload.get("versions") == sorted(edit["id"] for edit in heads)
-            and all(not any(edit["after"]["choices"].values()) for edit in heads)}
+    stars = payload.get("expectedStars", 0)
+    return {"current": type(stars) is int and 0 <= stars <= 5 and (stars == 0 or bool(heads))
+            and payload.get("versions") == sorted(edit["id"] for edit in heads)
+            and all(set(edit["after"]["choices"].values() or [0]) == {stars} for edit in heads)}
