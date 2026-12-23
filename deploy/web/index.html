@@ -52,10 +52,15 @@
       <input id="face-query" type="search" aria-label="按人物名字查找" placeholder="按人物名字查找" maxlength="48" autocomplete="off" spellcheck="false">
     </label>
     <button id="face-browse">全部人物 <span aria-hidden="true">›</span></button>
+    <button id="face-history" hidden>操作历史</button>
     <button id="face-ignored" hidden>已忽略</button>
     <button id="face-merge-start" class="primary" hidden>合并人脸</button>
     <button id="face-close" aria-label="关闭人物和搜索">×</button>
   </div>
+  <dialog id="face-log" aria-labelledby="face-log-heading">
+    <div><h3 id="face-log-heading">操作历史与待核对</h3><button id="face-log-close">关闭</button></div>
+    <div id="face-events"></div><button id="face-log-more" hidden>查看更早记录</button>
+  </dialog>
   <div id="face-keep" role="status" hidden></div>
   <div id="face-scroll">
     <div id="face-grid"></div>

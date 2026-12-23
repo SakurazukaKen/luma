@@ -250,6 +250,7 @@ extension Browser {
                     }
                     if urgent { return }
                     do {
+                        guard watchPeople else { throw SharedResultFailure.changed }
                         try exchangeFaces(shared, device: connection, snapshot: snapshot, policy: policy, flag: flag)
                     } catch DeviceFailure.unauthorized { throw DeviceFailure.unauthorized }
                     catch is CancellationError { throw CancellationError() }

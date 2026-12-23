@@ -246,6 +246,22 @@ func runNASPeopleTests() throws {
     guard (try? nas.change(edits[0].0, version: version, flag: stopped)) == nil, device.queries.count == before
     else { throw fault("用户取消后不应发出请求") }
     print("PASS · 改名、封面、拆分、合并和冲突不重放")
+    let event = UUID().uuidString.lowercased()
+    device.response = { fields in
+        guard fields["action"] as? String == "history" else { throw fault("未查询跨端历史") }
+        return ["state":"ok", "version":"history1", "more":false, "entries":[
+            ["id":event, "action":"merge", "source":"Web", "name":"蓝", "undone":false, "canUndo":true]
+        ]]
+    }
+    let log = try nas.history(offset: 0, version: nil, flag: flag)
+    guard let merge = log.entries.first, merge.canUndo, merge.source == "Web" else { throw fault("跨端历史缺失") }
+    device.response = { [unowned device] fields in
+        guard fields["action"] as? String == "undo", fields["event"] as? String == event,
+              fields["version"] as? String == "history1" else { throw fault("撤销未绑定已加载的历史版本") }
+        return ["state":"ok", "group":device.first, "version":"history2"]
+    }
+    try nas.undo(merge, version: log.version, flag: flag)
+    print("PASS · Mac 可按历史版本撤销已同步的 Web 合并")
 
     device.response = { [unowned device] _ in
         ["state": "ok", "version": "v1", "total": 2, "groups": [device.group(1), device.group(1)]]
@@ -286,6 +302,7 @@ private func checkOfflineTransfer(_ device: PeopleDevice, library: PeopleLibrary
     var covers = Set([1, 8])
     var third: String?
     var receipt: String?
+    var originalTime: Int64?
     var hidden = false
     var veto = false
     var linked: String?
@@ -309,7 +326,7 @@ private func checkOfflineTransfer(_ device: PeopleDevice, library: PeopleLibrary
                 rows.append(["frame":device.frame(i), "revision":String(i), "faces":faces, "members":[member]])
             }
             return ["state":"ok", "version":visibilityVersion == "before" ? (third ?? "before") : visibilityVersion, "complete":true, "profile":fields["profile"]!,
-                    "token":"policy", "rows":rows]
+                    "token":"policy", "rows":rows, "head":37]
         }
         if let action = change["action"] as? String, ["deny", "ignore", "link", "restore"].contains(action) {
             if action == "deny" {
@@ -334,7 +351,10 @@ private func checkOfflineTransfer(_ device: PeopleDevice, library: PeopleLibrary
             for i in 0..<3 { group[i] = device.second }
             covers = [4,8]
             precondition(change["replacement"] as? String == handle(4))
-            guard let receipt else { receipt = id; throw DeviceFailure.connection }
+            guard let stamp = fields["at"] as? Int64, fields["base"] as? Int64 == 37,
+                  let sent = fields["sentAt"] as? Int64, sent >= stamp else { throw fault("离线操作缺少原始时间或已知版本") }
+            guard let receipt else { receipt = id; originalTime = stamp; throw DeviceFailure.connection }
+            precondition(originalTime == stamp)
             precondition(id == receipt)
             return ["state":"ok", "group":device.second]
         }

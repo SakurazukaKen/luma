@@ -37,7 +37,7 @@ echo "$name" > "$ssd/cache/.drill"
 chmod 644 "$ssd/cache/.drill"
 install -d -m 755 "$ssd/code"
 install -m 644 server.py devices.py device_client.py device_scenario.py pose_fixture.py archives.py restore.py \
-    ai_paths.py ingest.py renditions.py protection.py jobs.py dispatch_jobs.py face_groups.py rated_jobs.py scheduler.py job_input.py job_results.py mirror.py query_cpu.py ratings.py \
+    ai_paths.py ingest.py renditions.py protection.py jobs.py dispatch_jobs.py face_groups.py face_history.py rated_jobs.py scheduler.py job_input.py job_results.py mirror.py query_cpu.py ratings.py \
     people.py views.py poses.py retrieval.py gallery.py comparison.py surface_store.py analysis_admin.py two_pool_scenario.py "$ssd/code/"
 # No source, credentials or library are in the build context.
 engine build --pull=false --force-rm --memory 512m --cpu-quota 100000 -t "$name" - <<'DOCKERFILE'

@@ -562,7 +562,10 @@ final class LocalPeople: PeopleDirectory {
             }
             guard ids.count > 1 else { throw fault("请至少选择两组人脸") }
             let sources = try selected(ids)
+            let profiles = Set(ids.compactMap { saved.profiles?[$0] })
+            guard profiles.count <= 1 else { throw PeopleConflict.models }
             target = ids[0]
+            saved.link(target, to: profiles.first)
             removed = Array(ids.dropFirst())
             var merged = sources[0]
             for source in sources.dropFirst() {
@@ -610,7 +613,7 @@ final class LocalPeople: PeopleDirectory {
                 saved.link(group, to: model)
                 outgoing = .link(group: group, profile: .existing(model))
             }
-            try saved.exchange?.enqueue(outgoing, target: target, replacement: replacement)
+            try saved.exchange?.enqueue(outgoing, target: target, replacement: replacement, offset: db.identities.clockOffset)
             let json = String(decoding: try JSONEncoder().encode(saved), as: UTF8.self)
             try db.peopleSQL("INSERT OR REPLACE INTO local_people VALUES (1,?)", [json])
             let updated = try currentEpoch()
@@ -630,7 +633,9 @@ final class LocalPeople: PeopleDirectory {
 }
 
 extension LocalPeople {
-    var pendingReview: Int { unresolved.union(choices.exchange?.review ?? []).count }
+    var pendingReview: Int {
+        unresolved.union(choices.exchange?.review ?? []).union(choices.exchange?.decisionReview ?? []).count
+    }
 
     var paired: Bool {
         guard let exchange = choices.exchange, exchange.version != nil else { return false }
@@ -647,6 +652,17 @@ extension LocalPeople {
         try db.peopleSQL("INSERT OR REPLACE INTO local_people VALUES (1,?)", [json])
         epoch = try currentEpoch()
         choices = value
+    }
+
+    func refreshAfterUndo(device: LibraryDevice, flag: StopFlag) throws {
+        let store = try SharedLibrary(library.url)
+        guard let snapshot = try store.snapshot(root: library.root),
+              snapshot.state.cursor == library.checkpoint?.cursor else { throw SharedResultFailure.changed }
+        _ = try exchange(device: device, snapshot: snapshot, flag: flag) {
+            guard try store.checkpoint()?.cursor == snapshot.state.cursor,
+                  try store.protection()?.hasLocalChanges(directory: self.db.directory) == false
+            else { throw SharedResultFailure.changed }
+        }
     }
 
     func exchange(device: LibraryDevice, snapshot: SharedSnapshot, flag: StopFlag,
@@ -675,21 +691,6 @@ extension LocalPeople {
             targets[frame] = photo
         }
         let hasEdits = !journal.pending.isEmpty
-        var redirected = [String: String]()
-        for edit in journal.pending {
-            guard var change = try JSONSerialization.jsonObject(with: edit.fields) as? [String:Any] else {
-                throw SharedResultFailure.incompatible
-            }
-            if let group = change["group"] as? String { change["group"] = redirected[group] ?? group }
-            if let groups = change["groups"] as? [String] { change["groups"] = groups.map { redirected[$0] ?? $0 } }
-            let result = try call("faces.apply", ["id":edit.id, "change":change])
-            try SharedResultFailure.requireOK(result)
-            guard let id = result["group"] as? String, UUID(uuidString: id) != nil else {
-                throw SharedResultFailure.incompatible
-            }
-            redirected[edit.result] = id
-        }
-        journal.pending.removeAll()
         let legacy = try db.faceCorrections().regions
         var assignments = [String: [[String: Any]]]()
         let eligible = Set(groups.compactMap { id, group in
@@ -749,6 +750,26 @@ extension LocalPeople {
             journal.published[frame] = digest
             exchanged.insert(frame)
         }
+        // Apply pending decisions only after publishing any newly verified
+        // corrections so a late merge cannot override a manual veto.
+        for edit in journal.pending {
+            guard let change = try JSONSerialization.jsonObject(with: edit.fields) as? [String:Any] else {
+                throw SharedResultFailure.incompatible
+            }
+            // Resolve redirects on the server. Rewriting an operation after a
+            // lost receipt would change its durable identity on the next retry.
+            var fields: [String:Any] = ["id": edit.id, "change": change]
+            fields["base"] = edit.base
+            fields["at"] = edit.at
+            fields["offset"] = edit.offset
+            if edit.at != nil { fields["sentAt"] = RatingChange.now }
+            let result = try call("faces.apply", fields)
+            try SharedResultFailure.requireOK(result)
+            guard let id = result["group"] as? String, UUID(uuidString: id) != nil else {
+                throw SharedResultFailure.incompatible
+            }
+        }
+        journal.pending.removeAll()
         // Each accepted page commits the cursor, decisions and descriptors
         // together. A crash can replay the last upload but never skip a page.
         if !journal.received.isSubset(of: targets.keys) { journal.version = nil; journal.after = nil }
@@ -771,7 +792,7 @@ extension LocalPeople {
                 throw SharedResultFailure.incompatible
             }
             if !hasEdits, page.version == journal.version, journal.after == nil, page.rows.isEmpty,
-               choices.exchange?.published == journal.published { break }
+               journal.head == page.head, choices.exchange?.published == journal.published { break }
             var saved = choices
             try db.peopleTransaction {
                 try check(nil, flag)
@@ -786,6 +807,7 @@ extension LocalPeople {
                     exchanged.insert(row.frame)
                 }
                 journal.version = page.version
+                if page.complete { journal.head = page.head }
                 journal.after = page.complete ? nil : page.rows.last?.frame
                 if page.complete {
                     let local = Set(copies.values.flatMap { $0 }.compactMap { $0.sharedRevision == nil ? $0.frameVersion : nil })
@@ -799,11 +821,15 @@ extension LocalPeople {
                 try save(saved)
             }
         } while journal.after != nil || journal.version == nil
-        return (exchanged, journal.review.intersection(targets.keys))
+        return (exchanged, journal.review.union(journal.decisionReview ?? []).intersection(targets.keys))
     }
 
     private func accept(_ row: FaceExchange.Frame, photo: Shot, saved: inout Choices,
                         journal: inout FaceExchange) throws {
+        if row.decisionReview == true {
+            if journal.decisionReview == nil { journal.decisionReview = [] }
+            journal.decisionReview?.insert(row.frame)
+        } else { journal.decisionReview?.remove(row.frame) }
         let input = row.faces
         if let review = row.review {
             if review > 0 { journal.review.insert(row.frame) }
@@ -833,6 +859,9 @@ extension LocalPeople {
             }
             let key = hashName(Self.identityPrefix + hashName(annotation + String(describing: member.box)) + row.frame)
             let group = member.group
+            // A previously absorbed group can exist again after an undo.
+            saved.redirects?[group] = nil
+            saved.aliases?[group] = Set(member.aliases)
             if let old = saved.groups[key], journal.members[key] == nil, old != group {
                 saved.absorb(old, into: group)
                 journal.localIDs[group] = hashName(old)
