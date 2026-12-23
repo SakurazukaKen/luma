@@ -268,6 +268,10 @@ def relocate(db, item, reverse, recover, stores):
         (target,Jsonb({renames.get(n,n):current[renames.get(n,n)] for n in stamps}),time.time(),Jsonb(files),photo,Jsonb(capture))).fetchone()
     # Re-key existing inputs, retaining the actual vectors, landmarks and poses.
     # The mirror trigger publishes the new path. Also invalidate its old key.
+    if any(profile == jobs.POSE_PROFILE for profile, _ in stores):
+        # The pose_inputs trigger invalidates derived geometry on version
+        # changes. Rebind views before changing the version of this input.
+        jobs.surface_store.relocate_views(db, item["revision"], revision)
     for profile, table in stores:
         changed = db.execute(f"""UPDATE {table} SET location=%s, parents=%s, revision=%s
                                  WHERE location=%s AND revision=%s""",

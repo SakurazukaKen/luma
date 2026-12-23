@@ -1,5 +1,6 @@
 """End-to-end test for an isolated, empty Postgres and synthetic Unraid binds only."""
 import asyncio
+import base64
 import os
 from pathlib import Path
 import secrets
@@ -13,6 +14,7 @@ import jobs
 import path_disk
 import path_tasks
 import protection
+import surface_store
 from server import database
 import webapp
 
@@ -41,6 +43,10 @@ def snapshot(expected):
     return result
 
 
+def projection(frame):
+    return dict(origin="mac", profile=jobs.POSE_V4, frame=frame, pose={"bodies":[]})
+
+
 def setup():
     if not __debug__ or os.getenv("LUMA_FIXTURE") != "isolated" or os.getenv("PGHOST") != "/pg":
         raise RuntimeError("Needs an isolated fixture")
@@ -60,11 +66,17 @@ def setup():
         webapp.set_password(db, password)
         protection.exclude(db, "protected", False)
         jobs.install(db)
+        jobs.install(db, jobs.POSE_PROFILE)
         revision, photo, files = db.execute("""
             SELECT revision,photo,files FROM public.nas_groups WHERE location='a/one' AND state='ready'
         """).fetchone()
         frame = protection.frame(photo, files)
         jobs.register_inputs(db, [("a/one", parents("a/one"), revision, frame)])
+        jobs.register_inputs(db, [("a/one", parents("a/one"), revision, frame)], jobs.POSE_PROFILE)
+        db.execute("""INSERT INTO luma_ai.jobs(profile,frame,location,revision)
+                       VALUES (%s,%s,'a/one',%s)""", (jobs.POSE_V4, frame, revision))
+        mesh = dict(faces=base64.b64encode(bytes(221244)), vertices=base64.b64encode(bytes(221268)))
+        assert surface_store.save(db, revision, projection(frame), {"ray":[1,2]}, mesh)
         db.execute("""INSERT INTO luma_ai.jobs(profile,frame,location,revision,vector)
                        VALUES (%s,%s,'a/one',%s,%s)""", (jobs.PROFILE, frame, revision, b"fixture-result"))
     return before, password, frame
@@ -78,17 +90,24 @@ def check_index(one, two, frame):
               FROM {jobs.SEMANTIC_INPUTS} i
               JOIN public.nas_groups g USING(location,revision)
               JOIN luma_ai.jobs j USING(location,revision,frame)
-              WHERE g.state='ready'
+              WHERE g.state='ready' AND j.vector IS NOT NULL
         """).fetchall()
         assert len(row) == 1, row
         location, folders, linked, files, photo, vector = row[0]
         assert (location, folders, linked, vector) == (one, parents(one), frame, b"fixture-result")
         assert protection.frame(photo, files) == frame
+        rev, key, person, vertices, seal = db.execute("""
+            SELECT i.revision,v.version,m.person,m.vertices,m.seal FROM luma_ai.pose_inputs i
+            JOIN luma_ai.surface_views v USING(revision,frame)
+            JOIN luma_ai.surface_meshes m USING(version) WHERE i.location=%s
+        """, (one,)).fetchone()
+        assert key == surface_store.version(rev, projection(frame))
+        assert vertices == bytes(221268) and seal == surface_store.digest(key + person + vertices)
         assert {f["path"] for f in files} == {one + suffix for suffix in (".JPG", ".ARW", ".xmp")}
         revision, = db.execute("SELECT revision FROM public.nas_groups WHERE location=%s AND state='ready'",
                                (two,)).fetchone()
         assert protection.authorize(db, two, revision, protection.epoch(db)) is None
-        assert db.execute("SELECT count(*) FROM luma_ai.jobs").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM luma_ai.jobs").fetchone() == (2,)
 
 
 async def test_queue():
@@ -168,7 +187,7 @@ async def test_queue():
         assert snapshot(FIXTURE) == before
         assert all(not (ROOT / target(p)).exists() for p in FIXTURE if p != target(p))
         check_index("a/one", "protected/two", frame)
-    print("PASS: login, preview, collision, pause, resume, 3 groups on 3 disks, AI and exclusion, undo")
+    print("PASS: login, preview, collision, pause, resume, 3 groups on 3 disks, AI, mesh, exclusion, undo")
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 const el = id => document.getElementById("paths-" + id);
 const panel = document.getElementById("paths");
 const labels = {expired:"预览已过期",idle:"尚无整理记录",scan:"扫描中",preview:"待选择",run:"整理中",pausing:"正在停止",
-  stopped:"已停止扫描",paused:"已暂停",blocked:"等待核对",done:"已完成",failed:"扫描失败"};
+  stopped:"已停止扫描",paused:"已暂停",blocked:"等待核对",done:"已结束",failed:"扫描失败"};
 let id = "", version, page = 0, timer, busy = false;
 const count = n => n.toLocaleString("zh-CN");
 const label = item => item.reverse && item.state === "run" ? "撤销中" : labels[item.state];
@@ -21,11 +21,16 @@ function render(data) {
   const totals = data.counts || {}, scan = data.state === "scan", choosing = data.state === "preview";
   const active = ["scan","run","pausing"].includes(data.state);
   const done = data.selected - (totals["等待处理"] || 0);
+  const moved = totals["已整理"] || 0, undone = totals["已撤销"] || 0;
+  const skipped = totals["已停止"] || 0;
+  const review = done - moved - undone - skipped;
   const undo = data.state === "done" && Boolean(totals["已整理"]);
   options(el("history"), data.history.map(h=>[h.id,h.at+" · "+(h.scope||"全部图库")+" · "+label(h)]),id);
   el("history").hidden = !id;
   el("status").textContent = !id ? labels.idle : [label(data),"共 "+count(data.total)+" 组",
-    choosing || scan ? "可整理 "+count(totals["可整理"]||0)+" 组" : "已处理 "+count(done)+" / "+count(data.selected)+" 组",
+    choosing || scan ? "可整理 "+count(totals["可整理"]||0)+" 组" :
+      ["已整理 "+count(moved), undone && "已撤销 "+count(undone), review > 0 && "待核对 "+count(review),
+        skipped && "已停止 "+count(skipped), totals["等待处理"] && "剩余 "+count(totals["等待处理"])].filter(Boolean).join(" · "),
     data.note].filter(Boolean).join("　");
   el("progress").hidden = !active;
   if (scan) el("progress").removeAttribute("value");
@@ -107,6 +112,9 @@ async function load(action="status", extra={}) {
 }
 el("open").onclick=()=>{
   id=""; page=0; el("filter").value=""; el("confirm").checked=false;
+  el("list").replaceChildren();
+  el("tools").hidden = true;
+  el("status").textContent="正在读取整理记录…";
   panel.showModal(); load();
 };
 el("close").onclick=()=>panel.close();
