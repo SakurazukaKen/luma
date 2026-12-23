@@ -21,6 +21,14 @@ struct LocalAnalysisPanel: View {
     @State private var progress = 0.0
     @State private var stop: StopFlag?
 
+    private var sharedBackfill: Bool {
+        #if LUMA2
+        entireLibrary && module == .semantic
+        #else
+        false
+        #endif
+    }
+
     private func run(_ action: LocalAnalysis.Action) {
         do {
             guard !browser.transfers.busy, !browser.clearingAnalysis, browser.sharedSync == nil else { throw fault("请等待传输、同步或清理结束") }
@@ -118,8 +126,12 @@ struct LocalAnalysisPanel: View {
                     Button("停止") { stop.stop() }
                 } else {
                     Button("核对覆盖") { run(.status) }
-                    Button(module == .cos ? "重新检查…" : module == .face ? "重试未覆盖" : "重试未覆盖…") { run(.retry) }
-                    if module != .cos { Button(module == .face ? "重建" : "重建…") { run(.rebuild) } }
+                    if sharedBackfill {
+                        Text("全库缺项由 NAS 核验后补齐").foregroundStyle(.secondary)
+                    } else {
+                        Button(module == .cos ? "重新检查…" : module == .face ? "重试未覆盖" : "重试未覆盖…") { run(.retry) }
+                        if module != .cos { Button(module == .face ? "重建" : "重建…") { run(.rebuild) } }
+                    }
                     Button("清理…") { run(.clear) }
                     Spacer()
                     Button("完成") { dismiss() }

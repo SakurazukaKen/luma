@@ -102,6 +102,17 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
 
     let managing: Bool
     @Published var wallSize: CGFloat = 72
+    @Published var memberSize: CGFloat = 64
+    private var anchor: String?
+    @Published private(set) var targets = [PeopleGroup]()
+    @Published private(set) var targetQuery = ""
+    private var targetOffset = 0
+    private var targetTotal = 0
+    private var refreshWall = false
+    var hasMoreTargets: Bool { targetOffset < targetTotal }
+    var movingCover: Bool { detail.map { checked.contains($0.cover.id) } ?? false }
+    var remaining: Int { memberTotal - checked.count }
+    var canSeparate: Bool { !busy && remaining > 0 && (1...1000).contains(checked.count) }
     @Published private var keeperID: String?
 
     var keeper: PeopleGroup? {
@@ -295,13 +306,15 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     private func reset() {
         cancel()
         version = nil
+        resetTargets()
+        refreshWall = false
         loaded = nil
         groups = []
         total = 0
         detail = nil
         members = []
         memberTotal = 0
-        checked = []
+        clearFaces()
         mergeDraft = nil
         notice = ""
         keeperID = nil
@@ -484,15 +497,16 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         }
     }
 
-    func open(_ group: PeopleGroup, offset: Int = 0) {
+    func open(_ group: PeopleGroup, offset: Int = 0, replacingCover: Bool = false) {
         guard let version else { return }
-        if offset == 0 { detail = group; members = []; memberTotal = group.count; checked = [] }
+        if offset == 0 { detail = group; members = []; memberTotal = group.count; clearFaces() }
         request("正在读取人脸…") { directory, flag in
             try directory.members(group: group.id, offset: offset, limit: 48, version: version, flag: flag)
         } then: { state, page in
             guard page.version == version else { state.invalidate(); return }
             state.memberTotal = page.total
             state.members += page.rows
+            if replacingCover, let first = state.members.first { state.detail?.cover = first }
         }
     }
 
@@ -500,7 +514,49 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         cancel()
         detail = nil
         members = []
-        checked = []
+        clearFaces()
+        resetTargets()
+        if refreshWall {
+            refreshWall = false
+            list()
+        }
+    }
+
+    private func resetTargets() {
+        targets = []
+        targetOffset = 0
+        targetTotal = 0
+        targetQuery = ""
+    }
+
+    func findTargets(_ text: String, more: Bool = false) {
+        guard !locked, let group = detail, let version else { return }
+        if !more { resetTargets(); targetQuery = text }
+        let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard q.isEmpty || PhotoCollection.validText(q, limit: 48) else {
+            cancel()
+            issue = "请填写 48 字以内的组名。"
+            return
+        }
+        request("正在查找目标组…", listing: true, delay: more || q.isEmpty ? 0 : 0.18) { [targetOffset] directory, flag in
+            try directory.targets(from: group.id, q: q, offset: targetOffset, limit: 48, version: version, flag: flag)
+        } then: { state, page in
+            guard page.version == version else { state.invalidate(); return }
+            state.targetTotal = page.total
+            state.targetOffset += page.rows.count
+            state.targets += page.rows.filter { $0.id != group.id }
+        }
+    }
+
+    func moveBlock(_ target: PeopleGroup) -> String? {
+        if members.contains(where: { checked.contains($0.id) &&
+            ($0.frame == target.cover.frame || target.frames.contains($0.frame)) }) {
+            return "目标组已有同框的另一张人脸"
+        }
+        if let detail, target.denied.contains(detail.id) || detail.denied.contains(target.id) {
+            return "已标记为不同的人"
+        }
+        return nil
     }
 
     func cancelSearch() {
@@ -525,13 +581,45 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         resolving = active
     }
 
-    func check(_ face: PeopleFace) {
-        guard !busy else { return }
-        if checked.contains(face.id) { checked.remove(face.id) }
-        else if checked.count < 1_000 { checked.insert(face.id) }
-        else { issue = "一次最多拆分 1,000 张人脸。"; return }
+    func check(_ face: PeopleFace, extending: Bool = false) {
+        guard !busy, let end = members.firstIndex(where: { $0.id == face.id }) else { return }
+        if extending, let start = members.firstIndex(where: { $0.id == anchor }) {
+            checked.formUnion(members[min(start, end)...max(start, end)].map(\.id))
+        } else {
+            anchor = face.id
+            if !checked.insert(face.id).inserted { checked.remove(face.id) }
+        }
         issue = ""
         notice = ""
+    }
+
+    func clearFaces() {
+        anchor = nil
+        checked = []
+    }
+
+    func invertFaces() {
+        guard !busy, let group = detail, let version else { return }
+        anchor = nil
+        if members.count == memberTotal {
+            checked = Set(members.map(\.id)).subtracting(checked)
+            return
+        }
+        // Invert the complete group, even before a user has scrolled to the end.
+        request("正在读取其余人脸…") { [members, memberTotal] directory, flag in
+            var all = members
+            while all.count < memberTotal {
+                let page = try directory.members(group: group.id, offset: all.count, limit: 80, version: version, flag: flag)
+                guard page.version == version, page.total == memberTotal, !page.rows.isEmpty else {
+                    throw PeopleDirectoryError.changed
+                }
+                all += page.rows
+            }
+            return all
+        } then: { state, all in
+            state.members = all
+            state.invertFaces()
+        }
     }
 
     private func edit(_ change: PeopleChange, message: String,
@@ -580,7 +668,9 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             updated.id = id
             updated.name = value
             state.replace(group.id, with: updated)
-            if !state.query.isEmpty { state.list() }
+            if !state.query.isEmpty {
+                if state.detail == nil { state.list() } else { state.refreshWall = true }
+            }
         }
     }
 
@@ -594,11 +684,39 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         }
     }
 
-    func split() {
-        guard let group = detail, !checked.isEmpty, checked.count < memberTotal else { return }
-        let selected = members.filter { checked.contains($0.id) }.map(\.id)
-        edit(.split(group: group.id, members: selected), message: "已拆出 \(selected.count) 张人脸") { state, _ in
-            state.afterRegrouping()
+    func move(to target: PeopleGroup) {
+        guard targets.contains(where: { $0.id == target.id }), moveBlock(target) == nil else { return }
+        separate(into: .existing(target.id), message: "已迁移 \(checked.count) 张到「\(target.title)」")
+    }
+
+    func split(name: String = "") {
+        let text = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.isEmpty || PhotoCollection.validText(text, limit: 48) else {
+            issue = "请填写 48 字以内的组名。"
+            return
+        }
+        separate(into: .new(name: text), message: "已拆出 \(checked.count) 张人脸")
+    }
+
+    private func separate(into target: PeopleDestination, message: String) {
+        guard let group = detail, canSeparate else { return }
+        let moving = checked
+        let selected = members.filter { moving.contains($0.id) }.map(\.id)
+        edit(.split(group: group.id, members: selected, destination: target), message: message) { state, _ in
+            state.clearFaces()
+            state.resetTargets()
+            state.members.removeAll { moving.contains($0.id) }
+            state.memberTotal -= moving.count
+            state.refreshWall = true
+            state.clearSelection()
+            var current = group
+            current.count = state.memberTotal
+            if moving.contains(group.cover.id), let first = state.members.first { current.cover = first }
+            state.detail = current
+            if state.members.isEmpty {
+                // All loaded members moved, but the original group still has another page.
+                state.open(current, replacingCover: moving.contains(group.cover.id))
+            }
         }
     }
 
@@ -646,6 +764,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     }
 
     private func afterRegrouping() {
+        refreshWall = false
         back()
         if browser?.peopleFilter?.source == source { browser?.invalidatePeople() }
         selection = PeopleSelection()

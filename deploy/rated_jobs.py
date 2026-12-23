@@ -1,4 +1,6 @@
 """NAS enrollment and controls for the rated photos queue."""
+import os
+
 import jobs
 import people
 import protection
@@ -17,7 +19,8 @@ def profiles(approved):
 
 
 def valid(payload):
-    return (not payload or (payload.keys() == {"paused", "policy"} and type(payload["paused"]) is bool
+    field = "backfillPaused" if "backfillPaused" in payload else "paused"
+    return (not payload or (payload.keys() == {field, "policy"} and type(payload[field]) is bool
             and isinstance(payload["policy"], str) and 0 < len(payload["policy"]) <= 128))
 
 
@@ -39,11 +42,21 @@ def control(db, payload):
         # Serialize with them and other toggles without blocking ratings
         # or changing the AI policy, quota, worker target or working hours.
         db.execute("SELECT profile FROM luma_ai.schedules ORDER BY profile FOR UPDATE")
-    paused, generation = db.execute("SELECT paused,generation FROM luma_ai.rated_queue").fetchone()
+    paused, generation, backfill = db.execute("""
+        SELECT paused,generation,backfill_paused FROM luma_ai.rated_queue
+    """).fetchone()
     if payload:
         if payload["policy"] != f"{epoch}.{generation}":
             return dict(state="stale")
-        if paused != payload["paused"]:
+        if "backfillPaused" in payload:
+            if jobs.GEMMA_PROFILE not in approved:
+                return dict(state="disabled")
+            if backfill != payload["backfillPaused"]:
+                backfill, generation = db.execute("""
+                    UPDATE luma_ai.rated_queue SET backfill_paused=%s,generation=generation+1
+                    RETURNING backfill_paused,generation
+                """, (payload["backfillPaused"],)).fetchone()
+        elif paused != payload["paused"]:
             paused, generation = db.execute("""
                 UPDATE luma_ai.rated_queue SET paused=%s,generation=generation+1 RETURNING paused,generation
             """, (payload["paused"],)).fetchone()
@@ -78,6 +91,11 @@ def control(db, payload):
                 row["waiting"] += pending
                 row["total"] += pending
     report = dict(state="ok", paused=paused, policy=f"{epoch}.{generation}", rated=count, modules=modules)
+    # The Web process may not have the device listener's environment.
+    # Its latest scan state also records whether automatic enrollment ran.
+    if jobs.GEMMA_PROFILE in approved and (backfill or os.getenv("LUMA_GEMMA_AUTO_ENQUEUE") == "experimental"
+            or db.execute("SELECT 1 FROM public.nas_scan WHERE enqueue<>'off'").fetchone()):
+        report["backfillPaused"] = backfill
     if remaining := scheduler.selection_wait(db):
         report["selectionWait"] = remaining
     return report
@@ -109,6 +127,7 @@ def upgrade(db):
         """)
     if db.execute("SELECT to_regclass('luma_ai.rated_queue')").fetchone()[0]:
         db.execute("""
+            ALTER TABLE luma_ai.rated_queue ADD COLUMN IF NOT EXISTS backfill_paused boolean NOT NULL DEFAULT false;
             ALTER TABLE luma_ai.rated_queue ADD COLUMN IF NOT EXISTS initial_revision bigint;
             UPDATE luma_ai.rated_queue SET initial_revision=(SELECT coalesce(max(revision),0)
                 FROM public.rating_events),models='{}' WHERE initial_revision IS NULL
@@ -119,6 +138,7 @@ def upgrade(db):
         ALTER TABLE luma_ai.capabilities ADD COLUMN last_claim timestamptz;
         CREATE TABLE luma_ai.rated_queue(
             singleton boolean PRIMARY KEY CHECK(singleton), paused boolean NOT NULL DEFAULT false,
+            backfill_paused boolean NOT NULL DEFAULT false,
             generation bigint NOT NULL DEFAULT 0, journal bigint NOT NULL DEFAULT 0,
             inventory bigint NOT NULL DEFAULT 0, models text[] NOT NULL DEFAULT '{}',
             exclusions bigint NOT NULL DEFAULT 0, checked bigint NOT NULL DEFAULT 0,
@@ -331,7 +351,8 @@ def early(db, device, payload):
                       AND NOT {jobs.manual_request(model)} AND NOT held
                       AND j.{jobs.RESULT[model]} IS NULL AND attempts<{jobs.MAX_ATTEMPTS}
                       AND (expires IS NULL OR expires<=now())
-                      AND (j.backfill OR {positive("split_part(j.frame,'.',1)")})
+                      AND ((j.backfill AND NOT (SELECT backfill_paused FROM luma_ai.rated_queue))
+                           OR {positive("split_part(j.frame,'.',1)")})
                       AND EXISTS (SELECT FROM {jobs.INPUTS[model]} i JOIN public.nas_groups g
                           ON g.location=i.location AND g.revision=i.revision
                           WHERE i.frame=j.frame AND g.state='ready')
@@ -509,6 +530,9 @@ def overview(db, device, payload):
         if module == "pose" and jobs.surface_store.installed(db):
             state = f"""CASE WHEN j.rated AND EXISTS (SELECT FROM luma_ai.surface_views s
                 WHERE s.frame=j.frame AND s.origin='mac') THEN 'completed' ELSE {state} END"""
+        if module == "gemma" and jobs.backfill_paused(db):
+            state = f"""CASE WHEN {jobs.backfill_only()} AND ({state})='waiting'
+                        THEN 'held' ELSE {state} END"""
         query = f"""
             SELECT j.frame,j.device::text,j.transferred,j.input_bytes,j.reason,
                    NOT {jobs.manual_request(model)} AS automatic,{state} AS state

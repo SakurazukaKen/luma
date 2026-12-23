@@ -279,6 +279,7 @@ def check(db, device, payload):
         if gemma:
             reply["gemmaPublish"] = 1
             reply["gemmaManifest"] = 1
+            reply["gemmaPriority"] = 1
     return reply
 
 

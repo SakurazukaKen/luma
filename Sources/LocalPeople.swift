@@ -410,6 +410,7 @@ final class LocalPeople: PeopleDirectory {
         try check(version, flag)
         var saved = choices, changes = [String: Group](), removed = [String]()
         let target: String
+        var replacement: String?
         switch edit {
         case let .rename(group, raw):
             let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -427,20 +428,36 @@ final class LocalPeople: PeopleDirectory {
             target = group
             changes[group] = current
             saved.covers[group] = member
-        case let .split(group, members):
+        case let .split(group, members, destination):
             let current = try selected([group])[0]
             let moving = Set(members)
             guard (1...1000).contains(members.count), moving.count == members.count, moving.count < current.members.count
             else { throw fault("请在组内选择部分人脸，最多 1,000 张") }
-            target = UUID().uuidString
+            switch destination {
+            case .new(let name):
+                target = UUID().uuidString.lowercased()
+                if !name.isEmpty {
+                    guard PhotoCollection.validText(name, limit: 48) else { throw fault("请填写 48 字以内的组名") }
+                    saved.names[target] = name
+                }
+            case .existing(let destination):
+                target = destination
+                guard destination != group, saved.denied?[group]?.contains(destination) != true else {
+                    throw PeopleDirectoryError.conflict
+                }
+                changes[target] = try selected([destination])[0]
+            }
+            let movingMembers = current.members.filter { moving.contains($0.face.id) }
+            guard movingMembers.count == moving.count else { throw PeopleDirectoryError.changed }
             for member in current.members {
                 let id = moving.contains(member.face.id) ? target : group
-                _ = changes[id, default: Group()].include(member)
+                guard changes[id, default: Group()].include(member) else { throw PeopleDirectoryError.conflict }
             }
-            guard changes[target]?.members.count == moving.count else { throw PeopleDirectoryError.changed }
-            if let cover = saved.covers[group], moving.contains(cover) {
-                saved.covers[target] = cover
-                saved.covers[group] = nil
+            if let cover = current.members.first(where: { $0.face.id == saved.covers[group] }) ?? current.members.first,
+               moving.contains(cover.face.id) {
+                if case .new = destination { saved.covers[target] = cover.face.id }
+                replacement = changes[group]?.members.first?.face.id
+                saved.covers[group] = replacement
             }
         case let .deny(ids):
             guard ids.count == 2 else { throw PeopleDirectoryError.changed }
@@ -485,7 +502,7 @@ final class LocalPeople: PeopleDirectory {
                 saved.groups[member.face.id] = id
             }
         }
-        try saved.exchange?.enqueue(edit, target: target)
+        try saved.exchange?.enqueue(edit, target: target, replacement: replacement)
         let json = String(decoding: try JSONEncoder().encode(saved), as: UTF8.self)
         try db.peopleSQL("BEGIN IMMEDIATE")
         do {

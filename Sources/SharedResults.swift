@@ -128,14 +128,26 @@ struct SharedResults {
                     exchange.notify()
                     let allowed = try index.authorizedOrigins(permitted, remote: remote, flag: flag)
                     let publishable = sources.intersection(allowed)
+                    let priority = manifest && capabilities["gemmaPriority"] as? Int == 1 && !targets.isEmpty
+                    func receive(_ operation: String, _ payload: [String: Any]) throws -> [String: Any] {
+                        var fields = payload
+                        if priority, payload["manifest"] as? Bool == true { fields["exchanging"] = true }
+                        return try call(operation, fields)
+                    }
                     try index.receiveMirror(snapshot: inventory, policy: policy, access: access, flag: flag, check: verify,
-                                            call: call, localFrames: manifest ? publishable : nil) { frames in
+                                            call: receive, localFrames: manifest ? publishable : nil) { frames in
                         exchange.report.received += frames.count
                         exchange.report.exchanged.formUnion(frames)
                         exchange.notify()
                     }
                     try publishVectors(index, sources: publishable, targets: targets,
                                        exchange: &exchange)
+                    if priority {
+                        // An interrupted exchange expires on the NAS. Never
+                        // replay uploads just because this release was lost.
+                        _ = try? exchange.publish("semantic.sync", ["profile": index.profile.remoteID,
+                            "dimensions": index.profile.dimensions, "exchanging": false])
+                    }
                 } catch SharedResultFailure.disabled { exchange.report.issues.append("Gemma 尚未获服务端批准") }
             } else { exchange.report.issues.append("服务器不支持 Gemma 同步") }
         }

@@ -51,10 +51,15 @@ struct PeopleDirectoryPage<Row> {
     let rows: [Row]
 }
 
+enum PeopleDestination {
+    case new(name: String = "")
+    case existing(String)
+}
+
 enum PeopleChange {
     case rename(group: String, name: String)
     case cover(group: String, member: String)
-    case split(group: String, members: [String])
+    case split(group: String, members: [String], destination: PeopleDestination = .new())
     case deny(groups: [String])
     case merge(groups: [String]) // target first
 }
@@ -83,9 +88,18 @@ enum PeopleDirectoryError: LocalizedError {
 // Write conflicts must never be replayed. Search resolves *all* pages.
 protocol PeopleDirectory: AnyObject {
     func list(q: String, offset: Int, limit: Int, version: String?, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup>
+    func targets(from origin: String, q: String, offset: Int, limit: Int, version: String, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup>
     func similar(group: String, q: String, offset: Int, limit: Int, version: String, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup>
     func members(group: String, offset: Int, limit: Int, version: String, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleFace>
     func search(groups: [String], mode: PeopleMode, version: String, flag: StopFlag) throws -> PeopleMatches
     func change(_ edit: PeopleChange, version: String, flag: StopFlag) throws -> (version: String, group: String)
+}
+
+// Local pages already contain the authorized frames needed to check a transfer.
+extension PeopleDirectory {
+    func targets(from origin: String, q: String, offset: Int, limit: Int,
+                 version: String, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup> {
+        try list(q: q, offset: offset, limit: limit, version: version, flag: flag)
+    }
 }
 #endif
