@@ -105,7 +105,7 @@ class RatedProfiles(unittest.TestCase):
     def test_job_profiles_stay_opt_in_and_never_use_large_or_vision(self):
         import jobs
         import rated_jobs
-        self.assertEqual(rated_jobs.profiles({jobs.PROFILE}), {})
+        self.assertEqual(rated_jobs.profiles({"semantic/Siglip2-787800c8-sRGB2560-v1"}), {})
         self.assertEqual(rated_jobs.profiles({jobs.POSE_PROFILE, jobs.GEMMA_PROFILE}),
                          {"pose": jobs.POSE_V4, "gemma": jobs.GEMMA_PROFILE})
         with patch.dict(jobs.PROFILES, face="faces/test"):

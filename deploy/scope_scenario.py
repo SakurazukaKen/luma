@@ -103,10 +103,10 @@ class Scope(Browser):
         self.assertEqual((await self.panel())["focused"], 1)
         self.assertEqual((await self.panel(revisions=selected))["focused"], 1)
 
-        vector = base64.b64encode(struct.pack("<f", 1.0) + bytes(4092)).decode()
-        self.assertEqual(worker.call("jobs.submit", dict(lease, vector=vector))["state"], "accepted")
+        vector = base64.b64encode(struct.pack("<f", 1.0) + bytes(3068)).decode()
+        self.assertEqual(worker.call("jobs.submit", dict(profile=lease["profile"], lease=lease["lease"], vector=vector))["state"], "accepted")
         self.assertEqual((await self.panel("enqueue", **request))["completed"], 1)
-        gaps = await self.client.post("/api/search", headers={"Origin": self.origin}, json=dict(pending=True))
+        gaps = await self.client.post("/api/search", headers={"Origin": self.origin}, json=dict(profile=profile, pending=True))
         self.assertEqual(gaps.status, 200)
         found = await gaps.json()
         self.assertEqual((found["eligible"], found["coverage"]), (3, 1))

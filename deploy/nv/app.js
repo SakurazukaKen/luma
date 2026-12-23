@@ -81,11 +81,10 @@
   function render(node) {
     record(node);
     get("workspace").hidden = get("controls").hidden = false;
-    const taskName = { semantic: "Large 256", gemma: "EmbeddingGemma 2 · 560",
+    const taskName = { gemma: "EmbeddingGemma 2 · 560",
       "pose-v4": "三维姿态", face: "人脸候选 · CUDA" }[node.task];
     document.title = "Luma · " + (taskName || "RTX") + " 计算节点";
     const detected = [];
-    if (node.largeAvailable === true) detected.push("Large 256");
     if (node.gemmaAvailable === true) detected.push("Gemma 2 · 560");
     if (node.poseAvailable === true) detected.push("三维姿态");
     if (node.faceAvailable === true) detected.push("人脸候选 · CUDA");

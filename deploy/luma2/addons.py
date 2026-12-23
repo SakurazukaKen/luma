@@ -16,11 +16,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build_windows_desktop import bundle as desktop_bundle
 from build_windows_worker import bundle as windows_bundle, git, snapshot
 
-RESOURCES = ("Semantic/encoder.py", "Benchmarks/Search/semantic.py", "Benchmarks/Search/vectors.py")
+RESOURCES = ("Semantic/encoder.py", "Semantic/embedding_gemma.py")
 GEMMA = ("Semantic/embedding_gemma.py", "Semantic/requirements-gemma560.txt")
 SERVER = """
-    .dockerignore Dockerfile Dockerfile.archives Dockerfile.restore Dockerfile.web Dockerfile.encoder Dockerfile.gemma
-    compose.yaml standalone.yaml web.yaml surface.yaml semantic.yaml gemma.yaml share-model.yaml Caddyfile env.example init.sh restore.sh
+    .dockerignore Dockerfile Dockerfile.archives Dockerfile.restore Dockerfile.web Dockerfile.gemma
+    compose.yaml standalone.yaml web.yaml surface.yaml gemma.yaml Caddyfile env.example init.sh restore.sh
     ai_paths.py analysis_admin.py archives.py comparison.py device_client.py devices.py gallery.py ingest.py
     job_input.py job_results.py jobs.py dispatch_jobs.py face_groups.py rated_jobs.py mirror.py people.py poses.py protection.py query_cpu.py ratings.py
     restore.py retrieval.py scheduler.py server.py surface.py surface_store.py views.py webapp.py
@@ -46,7 +46,7 @@ def checksums(files):
 
 def server_bundle(revision, scratch):
     names = ["deploy/" + name for name in SERVER] + ["deploy/web/" + name for name in WEB]
-    files = snapshot(revision, [*names, *RESOURCES[1:], *GEMMA, "deploy/luma2/UNRAID.md"])
+    files = snapshot(revision, [*names, *GEMMA, "deploy/luma2/UNRAID.md"])
     if b"const bundledMannequin = false;" not in files["deploy/web/compare.js"].splitlines():
         raise ValueError("Web 比较页必须使用独立的白模资源")
     if "LUMA_POSE_MESH" in os.environ or "LUMA_POSE_MHR" in os.environ:

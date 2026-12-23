@@ -35,13 +35,6 @@ class PipeTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout[4:], b"SHA-256 mismatch: model.safetensors")
 
-    def test_existing_workers_can_check_their_own_profiles_without_loading_gemma(self):
-        from encoder import MODELS, semantic
-        self.assertIs(MODELS, encoder.MODELS)
-        self.assertIn(encoder.LARGE_256, MODELS)
-        self.assertIs(semantic.FILES, MODELS[encoder.BASE])
-        self.assertNotIn(encoder.GEMMA_560, MODELS)
-
     def test_gemma_560_rejects_wrong_local_checkpoint_before_inference(self):
         with tempfile.TemporaryDirectory() as root:
             folder = Path(root)
@@ -49,15 +42,11 @@ class PipeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SHA-256 mismatch: model.safetensors"):
                 encoder.load(folder, profile="EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1")
 
-    def test_mac_large_profile_verifies_weights_before_loading(self):
+    def test_encoder_rejects_retired_recipes_before_loading_a_checkpoint(self):
         with tempfile.TemporaryDirectory() as root:
-            folder = Path(root)
-            (folder / "model.safetensors").write_bytes(b"wrong checkpoint")
-            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch: model.safetensors"):
-                encoder.load(folder, profile="Siglip2-787800c8-sRGB2560-v1")
-            with self.assertRaises(KeyError):
-                encoder.load(folder, profile="unknown")
-            self.assertEqual(encoder.BASE, "Siglip2-75de2d55-sRGB2560-v1")
+            for revision in ("75de2d55", "3f9f96cb", "787800c8"):
+                with self.subTest(revision=revision), self.assertRaisesRegex(ValueError, "profile"):
+                    encoder.load(Path(root), profile=f"Siglip2-{revision}-sRGB2560-v1")
 
     def test_new_workers_only_offer_bgr_to_new_clients(self):
         self.assertEqual(encoder.greeting(["encoder.py", "dir", "profile"]), b"ready")

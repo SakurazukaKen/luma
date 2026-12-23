@@ -90,8 +90,6 @@ extension Browser {
         analysisGeneration = UUID()
         if !preservingPhotoPose { photoPoseGeneration = UUID() }
         faceErrors.removeAll()
-        modelReview = nil
-        comparingModels = false
         NotificationCenter.default.post(name: .cosHistoryInvalidated, object: nil)
         inspection = nil
         semanticTask?.stop()
@@ -182,9 +180,8 @@ extension Browser {
         // Opening a workspace normally cancels the selected photo's conversion.
         guard !convertingPose else { return toast("正在转换白模，请稍后再打开管理页") }
         #endif
-        let page = SemanticWorkspace { [weak self] task in
+        let page = SemanticWorkspace { [weak self] _ in
             guard let self else { return }
-            if let task, self.semanticTask === task, self.comparingModels { self.scheduleSemanticAnalysis() }
             if self.semanticQuery != nil {
                 if self.semantic.settings == nil { self.semanticQuery = nil }
                 self.rebuild(self.current?.id)
@@ -199,22 +196,8 @@ extension Browser {
 }
 
 private extension SemanticProfile {
-    var label: String {
-        switch self {
-        case .original: return "Base 224"
-        case .large: return "Base 256"
-        case .large16: return "Large 256"
-        case .gemma560: return "EmbeddingGemma 2 · 560"
-        }
-    }
-
-    var size: String {
-        switch self {
-        case .gemma560: return "1.53 GB"
-        case .large16: return "3.56 GB"
-        case .original, .large: return "1.54 GB"
-        }
-    }
+    var label: String { "EmbeddingGemma 2 · 560" }
+    var size: String { "1.53 GB" }
 }
 
 private struct SemanticPanel: View {
@@ -228,18 +211,13 @@ private struct SemanticPanel: View {
     @State private var activity = ""
     @State private var validating = false
     @State private var showModules = false
-    @State private var description = ""
 
     init(browser: Browser, page: SemanticWorkspace) {
         self.browser = browser
         self.page = page
         let current = browser.semantic.settings
         _settings = State(initialValue: current)
-        var choices = SemanticSetup(current: current)
-        if let trial = browser.modelReview, trial.current.installation == current?.installation {
-            choices.profile = trial.candidate.installation.profile
-            choices.select(root: trial.candidate.installation.runtime)
-        }
+        let choices = SemanticSetup(current: current)
         _setup = State(initialValue: choices)
     }
 
@@ -367,12 +345,8 @@ private struct SemanticPanel: View {
     }
 
     private func cancel() {
-        let task = page.pending
         page.cancel()
         activity = ""
-        if let task, browser.semanticTask === task, browser.comparingModels {
-            browser.scheduleSemanticAnalysis()
-        }
         reload()
         issue = "已取消。"
     }
@@ -388,7 +362,7 @@ private struct SemanticPanel: View {
             let service = browser.semantic
             let flag = try page.begin()
             issue = ""
-            activity = operation.downloads ? "正在从配对 NAS 下载 Large 256 并校验…" : "正在本机核验文件摘要、依赖和图文编码…"
+            activity = "正在本机核验文件摘要、依赖和图文编码…"
             service.queue.async {
                 let probe = Result {
                     try flag.checkpoint()
@@ -406,76 +380,6 @@ private struct SemanticPanel: View {
         } catch { issue = error.localizedDescription }
     }
 
-    private func compare(_ candidate: SemanticInstallation) {
-        do {
-            let policy = try checkedAccess()
-            guard let settings, !settings.paused, settings.profile != candidate.profile else {
-                throw fault("请继续分析并选择另一模型")
-            }
-            let query = description.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !query.isEmpty else { throw fault("请输入比较用的画面描述") }
-            let sample = Array(browser.list.lazy.filter {
-                policy.allows($0) && (browser.online || browser.db.present.contains($0.id))
-            }.prefix(24))
-            guard !sample.isEmpty else { throw fault("请先筛选在线且允许分析的样本") }
-            try policy.checkRuntime(candidate.runtime)
-            let flag = try page.begin()
-            browser.stopSemanticAnalysis()
-            browser.semanticTask = flag
-            browser.comparingModels = true
-            issue = ""
-            activity = "正在比较 \(sample.count) 张照片，当前使用的模型保持不变…"
-            let service = browser.semantic
-            service.queue.async {
-                let result = Result {
-                    try service.compare(sample, query: query, runtime: candidate.runtime, profile: candidate.profile,
-                                        access: policy, flag: flag)
-                }
-                DispatchQueue.main.async {
-                    guard finish(flag), browser.semanticTask === flag else { return }
-                    browser.scheduleSemanticAnalysis()
-                    do {
-                        let trial = try result.get()
-                        guard try checkedAccess() == policy else { throw fault("授权已变化，请重新比较") }
-                        browser.modelReview = trial
-                    } catch { issue = error.localizedDescription }
-                }
-            }
-        } catch { issue = error.localizedDescription }
-    }
-
-    private func switchModel(_ trial: ModelComparison?, target: SemanticInstallation) {
-        do {
-            let policy = try checkedAccess()
-            let service = browser.semantic
-            let generation = browser.analysisGeneration
-            let flag = try page.begin()
-            issue = ""
-            activity = "正在核验 \(target.profile.label) 的环境和索引…"
-            service.queue.async {
-                let authorized = { try browser.analysisAllowed(policy, generation, flag) }
-                let result = Result {
-                    if let trial { try service.activate(trial, access: policy, authorized: authorized) }
-                    else { try service.rollback(access: policy, authorized: authorized) }
-                }
-                DispatchQueue.main.async {
-                    guard finish(flag) else { return }
-                    do {
-                        try result.get()
-                        reload()
-                        browser.scheduleSemanticAnalysis()
-                    } catch { issue = error.localizedDescription }
-                }
-            }
-        } catch { issue = error.localizedDescription }
-    }
-
-    private func summary(_ sample: ModelComparison.Sample) -> some View {
-        let top = sample.photos.prefix(5).map(\.main).joined(separator: "、")
-        return Text(sample.installation.profile.title + String(format: " · 查询 %.1f ms · ", sample.queryMS) + top)
-            .lineLimit(1).help(sample.photos.map(\.id).joined(separator: "\n"))
-    }
-
     private func environmentPath(_ url: URL) -> some View {
         Text((url.path as NSString).abbreviatingWithTildeInPath)
             .font(.callout.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
@@ -484,7 +388,7 @@ private struct SemanticPanel: View {
 
     private func details(_ profile: SemanticProfile) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(profile == .gemma560 ? profile.title : "SigLIP 2 " + profile.title).font(.title2.bold())
+            Text(profile.title).font(.title2.bold())
             Text("模型约 \(profile.size) · \(profile.dimensions) 维 · 每张向量 \(profile.byteCount / 1024) KiB")
             Text("Apple 芯片 Mac · Python 3.11 · PyTorch 2.11 · Apache-2.0")
                 .font(.callout).foregroundStyle(.secondary)
@@ -499,13 +403,6 @@ private struct SemanticPanel: View {
 
     private var selection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if setup.profiles.count > 1 {
-                Picker("模型版本", selection: Binding(get: { setup.profile }, set: { setup.profile = $0; issue = "" })) {
-                    ForEach(setup.profiles, id: \.self) { profile in
-                        Text(profile.label).tag(profile)
-                    }
-                }.pickerStyle(.segmented).labelsHidden()
-            }
             details(setup.profile)
             HStack {
                 Text("本机运行环境").font(.headline)
@@ -521,9 +418,6 @@ private struct SemanticPanel: View {
             } else {
                 Text("选择包含 .venv/bin/python 和 model 的本机目录。")
                     .foregroundStyle(.secondary)
-                if settings == nil && setup.profile == .shared {
-                    Text("已配对 NAS 时，也可以先选仅含 .venv 的环境，再选择下载。").font(.callout)
-                }
             }
         }
     }
@@ -534,14 +428,10 @@ private struct SemanticPanel: View {
             selection
             Divider()
             if let operation = setup.operation {
-                if operation.downloads {
-                    Text("将从已配对的 NAS 下载约 3.56 GB 到此目录，并启用 Large 256 共享索引同步。")
-                } else {
-                    Text("启用时会在本机核验模型文件的 SHA-256、依赖和图文编码，不会下载模型。")
-                }
+                Text("启用时会在本机核验模型文件的 SHA-256、依赖和图文编码，不会下载模型。")
                 Text("点击启用即确认你有权使用该模型，并信任上方目录中的 Python 运行环境。")
                     .foregroundStyle(.secondary)
-                Button(operation.downloads ? "从 NAS 下载并启用 Large 256" : "信任并启用 " + setup.profile.label) {
+                Button("信任并启用 " + setup.profile.label) {
                     enable(operation)
                 }.buttonStyle(.borderedProminent).controlSize(.large).disabled(access == nil)
             } else {
@@ -558,7 +448,7 @@ private struct SemanticPanel: View {
             #if LUMA2
             Text("已配对图库自动交换符合 AI 排除规则的 Gemma 向量。").foregroundStyle(.secondary)
             #else
-            Text("照片和查询只在本机处理。只有 Large 256 可同步 NAS 语义索引。").foregroundStyle(.secondary)
+            Text("照片和查询只在本机处理。可同步 NAS 上的 Gemma 语义索引。").foregroundStyle(.secondary)
             #endif
             Divider()
             HStack {
@@ -583,52 +473,6 @@ private struct SemanticPanel: View {
             Text("需要更改范围时，请先到「图库 → AI 排除文件夹」调整。")
                 .font(.callout).foregroundStyle(.secondary)
         }.fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func versions(_ settings: SemanticSettings) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("其他本机模型").font(.title3.bold())
-            selection
-            if let operation = setup.operation, operation.target.profile == .gemma560 {
-                Text("信任上方环境并确认有权使用后即可独立切换。保留旧索引和暂停设置，逐步建立新索引。未完成的照片暂不参与语义检索。")
-                    .font(.callout).foregroundStyle(.secondary)
-                Button("信任并切换到 EmbeddingGemma 2 · 560") { enable(operation) }
-                    .buttonStyle(.borderedProminent).disabled(access == nil)
-                Divider()
-                Text("可选对比").font(.headline)
-            }
-            Text("按同一描述比较当前列表前 24 张可用照片。确认有使用权并信任所选环境后再开始。比较会为两个版本分别建立样本索引，不会自动切换。")
-                .font(.callout).foregroundStyle(.secondary)
-            HStack {
-                TextField("比较用的画面描述", text: $description)
-                Button("比较 " + setup.profile.label) {
-                    if case .local(let candidate) = setup.operation { compare(candidate) }
-                }
-                .disabled(settings.paused || access == nil || setup.operation == nil ||
-                          description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            if settings.paused {
-                Text("分析已暂停，点「继续」后可比较。").foregroundStyle(.secondary)
-            }
-            if let trial = browser.modelReview, setup.selection == trial.candidate.installation {
-                let candidate = trial.candidate.installation
-                Text("「\(trial.query)」· 同批 \(trial.current.photos.count) 张 · 前五名").lineLimit(1)
-                summary(trial.current)
-                summary(trial.candidate)
-                environmentPath(candidate.runtime)
-                Button("切换到 " + candidate.profile.label) { switchModel(trial, target: candidate) }
-                    .buttonStyle(.borderedProminent).disabled(access == nil)
-            }
-            if let previous = settings.previous {
-                Divider()
-                Button("回退到 " + previous.profile.label) { switchModel(nil, target: previous) }.disabled(access == nil)
-                environmentPath(previous.runtime)
-            }
-            if settings.previous != nil || (browser.modelReview != nil && setup.selection == browser.modelReview?.candidate.installation) {
-                Text("切换和回退会重新校验环境，保留原版索引，并按现有分析设置补齐新版本。")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-        }
     }
 
     private func active(_ settings: SemanticSettings) -> some View {
@@ -672,16 +516,10 @@ private struct SemanticPanel: View {
                     Text("上次完成语义同步 " + (checkpoint?.lastSync?.formatted(date: .numeric, time: .shortened) ?? "尚未完成")
                          + (checkpoint?.complete == false ? " · 待续传" : ""))
                 }
-            } else { Text("此版本只使用本机索引。").foregroundStyle(.secondary) }
+            }
             #endif
             Toggle("电池供电时仍分析", isOn: toggle(\.allowBattery))
             Toggle("退出 Luma 后继续本轮分析", isOn: toggle(\.continueAfterExit))
-            Divider().padding(.vertical, 4)
-            if settings.profile == .gemma560 {
-                DisclosureGroup("旧模型比较与手动回退") { versions(settings).padding(.top, 10) }
-            } else {
-                versions(settings)
-            }
         }
     }
 

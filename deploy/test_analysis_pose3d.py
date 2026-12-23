@@ -99,7 +99,7 @@ class SinglePose(unittest.TestCase):
     def test_only_one_explicit_pose_revision_gets_the_option(self):
         for scope in ({}, dict(folder="."), dict(revisions=["7", "7"]), dict(revisions=["7", "8"])):
             self.assertNotIn("pose3d", admin.panel(dict(action="status", module="pose", **scope)))
-        self.assertNotIn("pose3d", self.status(module="semantic"))
+        self.assertNotIn("pose3d", self.status(module="gemma"))
         self.assertNotIn("pose3d", admin.panel(dict(action="status", profile=jobs.POSE_PROFILE, revisions=["7"])))
         self.assertEqual(self.status()["pose3d"], dict(state="available", online=False))
         node = dict(online=True, compatible=True, backend="cuda", extensions=["jpeg"])

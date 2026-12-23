@@ -141,8 +141,8 @@ enum Worker {
             luma-worker check [--module pose|pose-v2] [HOST PORT NAME]
             luma-worker run|serve --experimental (RUNTIME | --module pose|pose-v2)
             luma-worker once --experimental (RUNTIME | --module pose|pose-v2) HOST PORT NAME
-            RUNTIME 为本机 SigLIP 2 Large patch16 256 环境根目录，包含 .venv/bin/python 和 model/。
-            共享语义版本 \(semanticProfile) · 1024 维小端 float32
+            RUNTIME 为本机 EmbeddingGemma 2 · 560 环境根目录，包含 .venv/bin/python 和 model/。
+            共享语义版本 \(semanticProfile) · 768 维小端 float32
             """
         case help
         case pair(Endpoint)

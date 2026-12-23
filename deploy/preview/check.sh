@@ -25,7 +25,7 @@ for file in pose.html pose.css pose-female.js pose-model.js pose.js pose-export.
     fi
 done
 cmp deploy/web/conditions.js "$res/conditions.js"
-for file in Benchmarks/Faces/detector.py Semantic/{encoder,faces}.py Benchmarks/Search/{semantic,vectors}.py; do
+for file in Benchmarks/Faces/detector.py Semantic/{encoder,embedding_gemma,faces}.py; do
     cmp "$file" "$res/$file"
 done
 for file in "$res"/Demo/*.jpg; do

@@ -26,22 +26,19 @@ from device_client import (DeviceClient, DeviceError, DeviceOffline, check_local
                            windows_dpapi, worker_credential)
 
 # Keep the transport-only outage kit usable without the encoder sources.
-DEFAULT_MODEL = Path(r"D:\Luma2Node\model-large256")
+DEFAULT_MODEL = Path(r"D:\Luma2Node\embeddinggemma-2-560")
 GEMMA_FOLDER = "embeddinggemma-2-560"
 FACE_FOLDER = "face-v2"
 FACE_FILES = ("det_10g.onnx", "LVFace-B_Glint360K.onnx", "SCRFD-README.md", "LVFace-README.md")
-MODEL_ID = "Siglip2-787800c8-sRGB2560-v1"
-PROFILE = "semantic/" + MODEL_ID
 SAM_PROFILE = "pose/YOLOX-tiny-RTMPose-m-SAM3DB-H-RGB2560-v4"
 FACE_PROFILE = "face/SCRFD-10GF-LVFace-B-Glint360K-sRGB2560-960-v2"
 FACE_TARGET = dict(model="SCRFD-10GF + LVFace-B · CUDA", profile=FACE_PROFILE, dimensions=512)
-VECTOR = struct.Struct("<1024f")
-TARGET = dict(model="SigLIP 2 Large 256", profile=PROFILE, dimensions=VECTOR.size // 4)
 GEMMA_ID = "EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1"
 GEMMA_PROFILE = "semantic/" + GEMMA_ID
 GEMMA_VECTOR = struct.Struct("<768f")
 GEMMA_TARGET = dict(model="EmbeddingGemma 2 · 560", profile=GEMMA_PROFILE, dimensions=GEMMA_VECTOR.size // 4)
-VECTORS = {PROFILE: VECTOR, GEMMA_PROFILE: GEMMA_VECTOR}
+PROFILE, VECTOR, TARGET = GEMMA_PROFILE, GEMMA_VECTOR, GEMMA_TARGET
+VECTORS = {GEMMA_PROFILE: GEMMA_VECTOR}
 EXTENSIONS = ["jpg", "jpeg", "png"]
 AUTO_EXTENSIONS = EXTENSIONS + ["tif", "tiff"]
 LIMIT = 512 * 1024 * 1024
@@ -195,12 +192,13 @@ def prepare(args, runtime, *, profile=PROFILE):
     os.environ.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", TRANSFORMERS_OFFLINE="1")
     from encoder import load
     check_local_directory(args.model)
-    if profile == GEMMA_PROFILE:
-        from embedding_gemma import FILES
-        if (args.device != "cuda" or sys.version_info[:2] != (3, 11)
-                or not local_files(*(args.model.absolute() / name for name in FILES))):
-            raise ValueError("check Gemma 2 model files, CUDA and Python 3.11")
-    encoder = load(args.model, args.device, profile=GEMMA_ID if profile == GEMMA_PROFILE else MODEL_ID)
+    if profile != GEMMA_PROFILE:
+        raise ValueError("unsupported semantic profile")
+    from embedding_gemma import FILES
+    if (args.device not in ("cpu", "cuda") or sys.version_info[:2] != (3, 11)
+            or not local_files(*(args.model.absolute() / name for name in FILES))):
+        raise ValueError("check Gemma 2 model files, CUDA and Python 3.11")
+    encoder = load(args.model, args.device, profile=GEMMA_ID)
     import torch
     from PIL import Image
     runtime.enter_context(torch.inference_mode())
@@ -609,7 +607,8 @@ def process(client, encode, job, busy, *, cancelled=lambda: False, stopped=lambd
             profile=PROFILE, surface=False, session=None, extensions=EXTENSIONS, read_direct=None,
             pause_batch=None, prepared=None):
     if (job.get("profile") != profile or (surface and profile != SAM_PROFILE)
-            or not isinstance(profile, str) or (profile.startswith("face/") and profile != FACE_PROFILE)
+            or not isinstance(profile, str) or (profile.startswith("semantic/") and profile != GEMMA_PROFILE)
+            or (profile.startswith("face/") and profile != FACE_PROFILE)
             or not isinstance(job.get("lease"), str) or not job["lease"]):
         raise DeviceError("incompatible")
 
@@ -1000,18 +999,15 @@ def cuda_report():
         return {"state": "failed"}
 
 
-def _missing_runtime(device, gemma):
-    from encoder import missing_packages
-    if gemma:
-        from embedding_gemma import PACKAGES
-        from encoder import GEMMA_560
-        if GEMMA_560 != GEMMA_ID:
-            raise ValueError("incompatible Gemma profile")
-        return missing_packages(device, PACKAGES)
-    return missing_packages(device)
+def _missing_runtime(device):
+    from embedding_gemma import PACKAGES
+    from encoder import GEMMA_560, missing_packages
+    if GEMMA_560 != GEMMA_ID:
+        raise ValueError("incompatible Gemma profile")
+    return missing_packages(device, PACKAGES)
 
 
-def node_report(*, gemma=False):
+def node_report():
     """Local Windows/CUDA prerequisites only. No pairing, model or scheduler."""
     windows = sys.platform == "win32"
     actions = []
@@ -1021,17 +1017,11 @@ def node_report(*, gemma=False):
     if sys.version_info[:2] != (3, 11) or sysconfig.get_platform() != "win-amd64":
         actions.append("Create a Windows x64 Python 3.11 environment.")
     try:
-        files = (("Semantic/embedding_gemma.py",) if gemma else
-                 ("Benchmarks/Search/semantic.py", "Benchmarks/Search/vectors.py"))
-        for name in ("Semantic/encoder.py", *files):
+        for name in ("Semantic/encoder.py", "Semantic/embedding_gemma.py"):
             path = HERE.parent / name
             if path.is_symlink() or not path.is_file():
                 raise ImportError
-        if not gemma:
-            from encoder import MODELS
-            if MODEL_ID not in MODELS:
-                raise ValueError
-        missing = _missing_runtime("cuda", gemma)
+        missing = _missing_runtime("cuda")
     except (ImportError, OSError, SyntaxError, ValueError):
         actions.append("Verify the ZIP and extract the full worker kit again.")
         return dict(ready=False, windows=windows, missing=[], dpapi="skipped", cuda={"state": "skipped"},
@@ -1066,7 +1056,7 @@ def model_report(args):
         except Exception:
             return dict(report, ready=False, actions=["Check SCRFD-10GF, LVFace-B, both license files and ONNX Runtime GPU with CUDA."])
         return dict(report, ready=True, actions=[])
-    target = GEMMA_TARGET if getattr(args, "gemma", False) else TARGET
+    target = GEMMA_TARGET
     profile = target["profile"]
     report = dict(**target, device=args.device, ready=False, vectorBytes=0)
     try:
@@ -1077,9 +1067,7 @@ def model_report(args):
         with ExitStack() as runtime:
             prepare(args, runtime, profile=profile)
     except Exception:
-        if profile == GEMMA_PROFILE:
-            return dict(report, actions=["Check Gemma 2 checkpoint files and the isolated CUDA runtime."])
-        return dict(report, actions=["Check the six Large 256 files and the selected device runtime."])
+        return dict(report, actions=["Check Gemma 2 checkpoint files and the isolated CUDA runtime."])
     return dict(report, ready=True, vectorBytes=VECTORS[profile].size, actions=[])
 
 
@@ -1259,11 +1247,11 @@ def main():
             parser.error("use --check-node alone or with --gemma")
         # Vendor warnings may contain local paths. The CLI emits only our report.
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            report = node_report(gemma=args.gemma)
-        print(json.dumps(dict(report, **(GEMMA_TARGET if args.gemma else TARGET))))
+            report = node_report()
+        print(json.dumps(dict(report, **GEMMA_TARGET)))
         raise SystemExit(0 if report["ready"] else 1)
     if args.check_runtime:
-        missing = _missing_runtime(args.device, args.gemma)
+        missing = _missing_runtime(args.device)
         if sys.version_info[:2] != (3, 11):
             missing.insert(0, "Python 3.11")
         try:
@@ -1277,8 +1265,8 @@ def main():
     if (args.experimental or args.check_model) and not args.model:
         if os.name != "nt":
             parser.error("provide --model for local encoding")
-        folder = FACE_FOLDER if args.face else GEMMA_FOLDER if args.gemma else None
-        args.model = DEFAULT_MODEL.parent / folder / "model" if folder else DEFAULT_MODEL
+        folder = FACE_FOLDER if args.face else GEMMA_FOLDER
+        args.model = DEFAULT_MODEL.parent / folder / "model"
     if args.check_model:
         if args.config or args.serve:
             parser.error("use --check-model without --config or --serve")
@@ -1298,7 +1286,7 @@ def main():
                     from rtmpose import PROFILE as pose_profile
                 run(client, args, lambda: prepare_pose(args.model, sam=args.sam3d), profile=pose_profile)
             else:
-                profile = GEMMA_PROFILE if args.gemma else PROFILE
+                profile = GEMMA_PROFILE
                 run(client, args, lambda: prepare(args, runtime, profile=profile), profile=profile)
     except KeyboardInterrupt:
         raise SystemExit(130) from None

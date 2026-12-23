@@ -64,7 +64,7 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
   const applied = get("face-applied"), preview = get("face-draft");
   const description = get("description"), note = get("face-note");
   const start = get("quick-start"), end = get("quick-end"), rating = get("quick-rating");
-  const text = get("quick-text"), model = get("quick-model");
+  const text = get("quick-text");
   const win = document.defaultView;
   const query = get("face-query"), more = get("face-more");
   const mergeStart = get("face-merge-start"), keep = get("face-keep");
@@ -623,9 +623,7 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
       version = previous?.version;
       mode = previous?.mode || "all";
       for (const group of previous?.groups || []) chosen.set(group.id, group);
-      model.value = get("semantic-model").value;
       text.value = get("whole-description").checked ? "whole" : "auto";
-      model.disabled = false;
     }
     reading?.abort();
     buttons.clear();
@@ -647,13 +645,8 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
   description.addEventListener("focus", () => open(true));
   description.addEventListener("click", () => open(true));
   text.onchange = () => {
-    model.disabled = text.value === "text";
     get("whole-description").checked = text.value === "whole";
     get("whole-description").onchange();
-  };
-  model.onchange = () => {
-    get("semantic-model").value = model.value;
-    get("semantic-model").onchange();
   };
   get("quick-more").onclick = refine;
   win.addEventListener("resize", () => { hideMenu(); place(); });

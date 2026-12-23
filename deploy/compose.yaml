@@ -18,7 +18,7 @@ services:
     environment:
       <<: *database
       LUMA_SCAN_INTERVAL: ${LUMA_SCAN_INTERVAL:-0}
-      LUMA_AUTO_ENQUEUE: ${LUMA_AUTO_ENQUEUE:-off}
+      LUMA_GEMMA_AUTO_ENQUEUE: ${LUMA_GEMMA_AUTO_ENQUEUE:-off}
     healthcheck:
       test: ["CMD", "python", "/server.py", "--check"]
       interval: 30s

@@ -74,7 +74,7 @@ def pair(service, role="mac"):
 
 def vector(axis):
     # A fixed orthogonal unit vector in the Worker wire format. No inference.
-    return base64.b64encode(bytes(axis * 4) + b"\x00\x00\x80?" + bytes((1023 - axis) * 4)).decode()
+    return base64.b64encode(bytes(axis * 4) + b"\x00\x00\x80?" + bytes(jobs.VECTOR.size - (axis + 1) * 4)).decode()
 
 
 def fixed_pose(data, axis):
@@ -104,7 +104,7 @@ class Drill(unittest.TestCase):
             root / name for name in ("originals", "data", "cache", "backup")]
         os.environ.update(LUMA_DEVICE_DIR=str(self.cache / "identity"), LUMA_JOB_ORIGINALS=str(self.photos),
                           LUMA_SCAN_INTERVAL="0")
-        for name in ("LUMA_AUTO_ENQUEUE", "LUMA_SHARE_ENCODER", "LUMA_LEASE_SECONDS", "LUMA_IO_PRESSURE"):
+        for name in ("LUMA_GEMMA_AUTO_ENQUEUE", "LUMA_SHARE_ENCODER", "LUMA_LEASE_SECONDS", "LUMA_IO_PRESSURE"):
             os.environ.pop(name, None)
 
     def fixtures(self):
@@ -366,7 +366,7 @@ class Drill(unittest.TestCase):
             self.enroll("pose", 4)
             self.assertEqual(worker.call("jobs.claim", SEMANTIC)["state"], "disabled")
             panel(dict(action="configure", profile=jobs.POSE_PROFILE, mode="paused", start=0, end=0))
-            self.enroll("semantic", 4)
+            self.enroll("gemma", 4)
             axes = {photo: 2, yellow: 3, frames["blue/frame"]: 4, frames["green/frame"]: 5}
             lease = self.batch(worker, SEMANTIC, axes, interrupt=yellow)
             self.assertEqual(worker.call("jobs.claim", POSE)["state"], "paused")
@@ -375,7 +375,7 @@ class Drill(unittest.TestCase):
             panel(dict(action="configure", profile=jobs.POSE_PROFILE, mode="balanced", start=0, end=0))
             pose_lease = self.batch(worker, POSE, axes, interrupt=yellow)
             self.assertNotEqual(lease["lease"], pose_lease["lease"])
-            self.assertEqual(panel(dict(action="status", module="semantic"))["nodes"][0]["backend"], "cpu")
+            self.assertEqual(panel(dict(action="status", module="gemma"))["nodes"][0]["backend"], "cpu")
             mirror = owner.call("semantic.sync", dict(profile=jobs.PROFILE, token=old["token"],
                                                        inventory=inventory["cursor"]))
             self.assertEqual({r["location"] for r in mirror["rows"] if "vector" in r},
@@ -408,7 +408,7 @@ class Drill(unittest.TestCase):
             self.assertEqual(report["ai"]["snapshot"], archives.verify(ai)["created"])
             # A timeout alone would also reject replay. Require active leases
             # immediately before the permission change that invalidates them.
-            for module in ("semantic", "pose"):
+            for module in ("gemma", "pose"):
                 progress = panel(dict(action="status", module=module))
                 self.assertEqual((progress["active"], progress["completed"]), (1, 3))
             owner.call("protection.sync", dict(records=[purge(groups["green/frame"])]))
@@ -530,7 +530,7 @@ class Drill(unittest.TestCase):
                 allowed = {"red/frame": 0, "yellow/frame": 1}
                 axes = {groups[key]["files"][0]["sha256"]: axis for key, axis in allowed.items()}
                 self.empty_queue()
-                self.enroll("semantic", len(allowed))
+                self.enroll("gemma", len(allowed))
                 self.assertEqual(worker.call("jobs.claim", POSE)["state"], "disabled")
                 self.reject_replays(worker, state["leases"])
                 self.batch(worker, SEMANTIC, axes)

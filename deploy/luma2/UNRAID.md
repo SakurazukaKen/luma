@@ -4,14 +4,14 @@
 
 ## Compose Manager 离线部署
 
-适用 Unraid 6.12、Docker 24 和 Compose 2.27 的七服务组合。使用独立 PostgreSQL 15，只通过 Unix 套接字和系统用户身份认证。设备服务及 HTTPS 仅向指定的内网 IPv4 发布 TCP 7443、8443。两者共用关闭容器互通和 IP 伪装的桥接网络，这两个选项仍允许访问网关。其余五个服务和可选的第八个服务 Luma-Gemma 均禁用网络。只用于可信内网，不做公网转发。
+适用 Unraid 6.12、Docker 24 和 Compose 2.27 的六服务组合。使用独立 PostgreSQL 15，只通过 Unix 套接字和系统用户身份认证。设备服务及 HTTPS 仅向指定的内网 IPv4 发布 TCP 7443、8443。两者共用关闭容器互通和 IP 伪装的桥接网络，这两个选项仍允许访问网关。其余五个服务和可选的第八个服务 Luma-Gemma 均禁用网络。只用于可信内网，不做公网转发。
 
 已有 `luma` 项目请直接看「原项目升级」，跳过首次安装和初始化。
 
 ### 准备运行环境
 
 - 将已核验的本机核心镜像标记为 `luma/core:15-alpine-v1`。按源码库 `deploy/preview.sh` 的 `build_image` 准备，需含 PostgreSQL 15 服务端及工具、OpenSSL、Caddy、Python 3 和对应依赖，账户 `postgres`、`lumasvc`、`lumaweb` 的 UID 和 GID 分别为 70、22626、22627。确认数值身份在宿主机上没有无关授权。
-- Web 与 Encoder 使用本机 Linux x86_64 镜像 `python@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254`。分别按 `deploy/Dockerfile.web`、`deploy/Dockerfile.encoder` 核对 Python 3.11 的依赖，Web 须含 cryptography 42+。在同平台准备离线包，置于各自运行环境中的 `packages`、`torch` 子目录，容器只读加载。按 `deploy/query_cpu.py` 中的 `FILES` 校验六个已授权模型文件。此组合允许向已配对 Mac 提供该模型，只在有分发权限时部署。
+- Web 与可选 Gemma 使用本机 Linux x86_64 镜像 `python@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254`。分别按 `deploy/Dockerfile.web`、`deploy/Dockerfile.gemma` 核对 Python 3.11 依赖，Web 须含 cryptography 42+。
 - `pull_policy` 固定为 `never`。在 NAS 执行 `docker image inspect` 核对上述两个引用及其镜像 ID。升级要先独立校验镜像、依赖和应用版本，避免使用强制拉取或自动更新功能。渲染器只生成文件，不安装运行环境。
 
 ### 准备宿主目录
@@ -27,8 +27,8 @@
 | `R/surface` | 22627:22626 02710 | 单人原生网格请求的临时 Unix 套接字，Web 可写，Server 只读挂载 |
 | `R/public/root.crt` | root:root 0444 | 单独复制给 Web 的根证书 |
 | `R/releases/<提交号>` | root 管理，目录 0755、文件 0644 | 解压并核验的完整发行包，`R/current` 软链接指向此目录 |
-| `R/lightroom`、`R/models/semantic-65` | 目录 0555，文件只读 | 空 Lightroom 挂载和已授权的模型 |
-| `R/runtime/web`、`R/runtime/encoder` | 目录可进入，文件可读取 | 两套只读 Python 依赖 |
+| `R/lightroom`、`R/models` | 目录 0555，文件只读 | 空 Lightroom 挂载和已授权的模型 |
+| `R/runtime/web` | 目录可进入，文件可读取 | 只读 Python 依赖 |
 | `A` | 22626:22626 0700 | 独立归档盘，核实物理挂载后新建空文件 `.luma-backup` |
 
 本版 `deploy/unraid/render.py` 已为 Web 和 Server 配好 `/surface`。即使暂不用网格，首次安装和从旧版升级也要先准备此目录，Compose 不会自动创建。核实 SSD 挂载和 `R` 后，仅在路径尚不存在时以 root 新建，任何一步失败即停止。
@@ -46,11 +46,11 @@ mkdir -m 0700 "$R/surface" &&
 
 ### 可选的 Gemma 2 · 560 查询
 
-在下方渲染命令末尾加 `--gemma`，单独增加 `Luma-Gemma` 及 Compose Manager 图标和管理入口。省略时仍为原七服务。两种配置均关闭 Large 的全库自动排队。已评分照片的三类任务随各自授权自动补齐。查询服务不负责授权、同步向量或计算图库索引。
+在下方渲染命令末尾加 `--gemma`，单独增加 `Luma-Gemma` 及 Compose Manager 图标和管理入口。省略时仍为六服务。两种配置均关闭 Gemma 的全库自动排队。已评分照片的三类任务随各自授权自动补齐。查询服务不负责授权、同步向量或计算图库索引。
 
-- 先在同平台准备 Linux x86_64、Python 3.11 环境。沿用 Encoder 的固定 Python 镜像与 `R/runtime/encoder/torch` 中的 `torch==2.11.0+cpu`。将 [依赖清单](Semantic/requirements-gemma560.txt) 中除 torch、torchvision 外的包及 `torchvision==0.26.0+cpu` 放在独立的 `R/runtime/gemma/packages`。不要替换 Large 的依赖。
+- 先在同平台准备 Linux x86_64、Python 3.11 环境。沿用 Web 的固定 Python 镜像与 `R/runtime/encoder/torch` 中的 `torch==2.11.0+cpu`。将 [依赖清单](Semantic/requirements-gemma560.txt) 中除 torch、torchvision 外的包及 `torchvision==0.26.0+cpu` 放在独立的 `R/runtime/gemma/packages`。不要替换 Gemma 的依赖。
 - `R/models/gemma-560` 只能放获准使用的 `google/embeddinggemma-2` 修订 `f9972ac22e696a105c482202646979e33e4b5a1e` 的 14 个文件。按 [模型清单](Semantic/embedding_gemma.py) 的 `FILES` 核对相对路径和 SHA-256，保留子目录，不用链接。模型和依赖只读，允许 22627 进入及读取。
-- 容器用 22627:22627，限制 2 CPU、5 GiB，不挂原片、数据库或设备凭据。仅套接字目录 `R/encoder` 可写，Gemma 使用 `/encoder/gemma.sock`，Large 使用 `/encoder/query.sock`。文本和临时截图查询需要对应服务。按已有向量搜相似和查看缺口无需编码服务。
+- 容器用 22627:22627，限制 2 CPU、5 GiB，不挂原片、数据库或设备凭据。仅套接字目录 `R/encoder` 可写，Gemma 使用 `/encoder/gemma.sock`。文本和临时截图查询需要对应服务。按已有向量搜相似和查看缺口无需编码服务。
 
 ### 渲染和启动
 
@@ -74,7 +74,7 @@ python3 -ISB deploy/unraid/render.py ./luma \
     set -euC
     umask 022
     cd /boot/config/plugins/compose.manager/projects/luma
-    for role in Web Server Database HTTPS Encoder Backup Restore
+    for role in Web Server Database HTTPS Backup Restore
     do
         icon=/var/lib/docker/unraid/images/Luma-${role}-icon.png
         test ! -L "$icon"
@@ -102,7 +102,7 @@ docker compose exec -T archives python3 -B archives.py status
 docker compose exec -T restore python3 -B restore.py status
 ```
 
-登录验证成功后移除单次传输的 `admin.hash`。首次访问前核对并安装可信根证书，打开 `https://内网地址:8443/`。原片会自动只读扫描，间隔 300 秒。Large 全库自动排队关闭。首次使用请先核对 AI 排除，再按模块批准已评分照片的分析。归档首次启动检查核心档和 AI 档，此后每 15 分钟检查，隔离试恢复每周一次。归档不含原片、管理员凭据、设备私钥和 Web CA，须另行保护。试恢复仅使用独立临时目录和只读归档。
+登录验证成功后移除单次传输的 `admin.hash`。首次访问前核对并安装可信根证书，打开 `https://内网地址:8443/`。原片会自动只读扫描，间隔 300 秒。Gemma 全库自动排队关闭。首次使用请先核对 AI 排除，再按模块批准已评分照片的分析。归档首次启动检查核心档和 AI 档，此后每 15 分钟检查，隔离试恢复每周一次。归档不含原片、管理员凭据、设备私钥和 Web CA，须另行保护。试恢复仅使用独立临时目录和只读归档。
 
 - 日常启停通过 Compose Manager 管理整个项目，或使用 `docker compose stop` 和 `docker compose up -d --no-build --pull never --wait`。禁用容器日志，故障时用 `docker compose ps -a`、`docker inspect` 的健康检查结果和上面的状态命令排查。
 - 更换密码用 `docker compose exec web python -Bs webapp.py reset`。配对用 `docker compose exec server python3 -B devices.py invite mac` 或 `invite worker`，仅在私有终端查看配对码。
@@ -113,7 +113,7 @@ docker compose exec -T restore python3 -B restore.py status
 
 1. 在原项目目录执行 `docker compose exec -T archives python3 -B archives.py pre-upgrade` 并确认成功。该命令只备份核心，另核对最近的 AI 周档。保留保护记录、当前项目六个文件和 `R/current` 的原目标。单独解压核验新发行包，放进新的 `R/releases/<提交号>`。
 2. 用新包渲染到空闲的新路径，沿用原 IP、路径和自启动设置，比对六个文件。2.5.0（34）已为 `server`、`web` 配好 `/surface`。按上文核对 `R/surface` 权限，配置一致就原样保留。更早的项目若缺此挂载，按上文准备目录，确认配置仅增加这两个服务的挂载和对应环境变量。启用 Gemma 时另核对两个 Compose 文件中的新增服务与标签。若有其他差异，先停下核实。
-3. 关闭对照，等在途任务完成，在原项目目录执行 `docker compose stop web server`。仅在配置有变时更新核对过的文件，然后将 `R/current` 切到新发行目录。逐条执行下列命令，遇到失败即停止。重建使这两个容器重新挂载新版本，其他五个容器保持运行。
+3. 关闭对照，等在途任务完成，在原项目目录执行 `docker compose stop web server`。仅在配置有变时更新核对过的文件，然后将 `R/current` 切到新发行目录。逐条执行下列命令，遇到失败即停止。重建使这两个容器重新挂载新版本，其他容器保持运行。
 
 ```sh
 cd /boot/config/plugins/compose.manager/projects/luma
@@ -136,7 +136,7 @@ docker compose ps -a
 
 ### 分别启用共享结果
 
-在原项目目录按授权选择下列命令。已有姿态模块只需启动新版 Server 并查状态。首次 `init-pose` 要求已有有效 Large 审批和分模块的节点报告。Gemma 和人脸要求已有 `luma_ai` 及有效权限快照。初始化命令本身不登记照片，后台随后按已评分范围补齐任务，重复执行返回 `unchanged`，保留暂停状态。若权限失效或遗留记录冲突，先核查旧档，不要用全库 `enqueue` 代替初始化。
+在原项目目录按授权选择下列命令。已有姿态模块只需启动新版 Server 并查状态。首次 `init-pose` 要求已有有效 Gemma 审批和分模块的节点报告。Gemma 和人脸要求已有 `luma_ai` 及有效权限快照。初始化命令本身不登记照片，后台随后按已评分范围补齐任务，重复执行返回 `unchanged`，保留暂停状态。若权限失效或遗留记录冲突，先核查旧档，不要用全库 `enqueue` 代替初始化。
 
 ```sh
 docker compose exec -T server python3 -B jobs.py init-pose --experimental
@@ -149,14 +149,14 @@ docker compose exec -T server python3 -B jobs.py status --module face
 
 Mac 配对后，选择与 NAS 原片根目录对应的来源。打开「图库 → 同步本机 AI 结果…」，按需勾选 Gemma 向量双向交换、SAM 网格和识别结果上传，点「同步所选」。首次同步会先获取授权与索引，不会开启普通共享。两项默认关闭。仅允许匹配已批准副本及当前画面，网格附带整图人体关节、相机参数和摘要，不上传原片或 Mac 路径。旧网格如需读取本机原片核验，需另行勾选，仅当次有效。可单独选择以后随手动同步执行。
 
-Web 在「筛选」的「语义模型」和「任务 → 手动派单与调度 → 分析模块」分别选择 Gemma 2 · 560（768 维）或 Large（1024 维）。两者独立审批、排队和检索。选模型或查状态不会入队。
+Web 在「任务 → 手动派单与调度 → 分析模块」选择 Gemma 2 · 560（768 维）。查看状态不会入队。
 
 - 搜索默认拆分人工条件。勾选「整句作为画面描述」后，整句交给选中的模型，已设置的筛选条件继续生效。搜索结果会列出当前模型的覆盖数，「未分析」只查该模型的缺口。
 - 在「筛选」中点「查看当前照片索引」或「查看本页分析」，也可在网格勾选照片后打开「任务」。核对分析模块、所选照片和新增任务数量，再确认优先分析。范围变化后须重新核对。
 
 ### 验证单人原生网格
 
-在 Web 单张模式打开「照片转白模」。已有网格无需计算节点在线，单人直接显示，多人先选定拍摄主体。Mac 同步的单 RAW 无对照图时仅展示网格。Mac 手动同步未包含的其他人物须回 Mac 生成并同步。
+在 Web 单张模式打开「照片转白模」。若提示「造型不可用，已保留原始 SAM」，可继续查看原始网格。已有网格无需计算节点在线，单人直接显示，多人先选定拍摄主体。Mac 同步的单 RAW 无对照图时仅展示网格。Mac 手动同步未包含的其他人物须回 Mac 生成并同步。
 
 需新计算时使用已配对、获准且有 v4 与 MHR 的 Mac 或 Windows 节点。保留自动或指定节点，点「分析当前照片」后核对整图授权，点「确认分析并预览」。仅有一位可选人物时，自动生成并保存该人物的 SAM 网格。必要时会再次发送整张原片，包含同框其他人。多位可选时先选人。仅本次新建或重排的分析在对照持续可见、授权和版本未变且引导有效时可自动生成。已有节点计算的姿态但缺少网格时，点「生成 SAM 网格（发送整图）」。同一节点可在 90 秒内复用中间结果。生成请求等待领取最多 20 秒，总时限 120 秒。
 
@@ -189,6 +189,6 @@ luma2_compose exec web python /webapp.py reset
 
 - Web 管理员为 `admin`，由 reset 交互设置独立密码。从可信 NAS 管理终端用 `luma2_compose exec -T caddy cat /data/caddy/pki/authorities/local/root.crt` 仅导出根证书。用 `openssl x509 -in root.crt -noout -fingerprint -sha256` 核对可信指纹后才在浏览设备安装证书，访问 `https://内网地址:8443/`。私钥保留在受保护的 CA 目录。出现证书警告时停止访问并核实挂载和证书。
 - 原生设备直连 7443。按需用 `luma2_compose exec server python /devices.py invite mac` 或 `invite worker` 生成对应角色的一次性配对码。私下交付，勿写入命令行或日志。用同一命令的 `list` 和 `revoke 设备UUID` 查看或撤销授权。
-- 通用 Compose 默认关闭自动扫描和 Large 全库自动排队。已评分任务按上文分别批准即可。先核对只读原片根与 AI 排除文件夹，手动执行 `luma2_compose exec -T server python /ingest.py scan`。外部新增文件需相隔至少 30 秒的两次一致观察才能就绪。首次批准分析前，管理员先在 luma 库执行 `CREATE SCHEMA luma_ai AUTHORIZATION luma;`。核准全库分析范围后才用 `luma2_compose exec server python /jobs.py enqueue --experimental` 排语义任务，姿势任务另加 `--module pose`。
-- 如需 Web 语义查询，在支持 `additional_contexts` 的 Linux x86_64 构建机保留 `../Benchmarks/Search`，按 `query_cpu.py` 中的 `FILES` 核对六个获授权模型文件，放入 `MODELS/semantic-65`，给 Web 用户只读权限。预建该用户独占的 `WEB_STATE/encoder`（0700），在上述函数的 `"$@"` 前追加 `-f semantic.yaml` 并重新检查配置、构建。Gemma 的模型改放在 `MODELS/gemma-560`，保留 `../Semantic`。使用同一套接字目录，可单独或同时追加 `-f gemma.yaml`。通用 Compose 的初始化与状态命令将上文 `docker compose exec -T server python3 -B jobs.py` 换成 `luma2_compose exec -T server python -B /jobs.py`。模型分发须另行授权，默认不开启 `share-model.yaml`。
+- 通用 Compose 默认关闭自动扫描和 Gemma 全库自动排队。已评分任务按上文分别批准即可。先核对只读原片根与 AI 排除文件夹，手动执行 `luma2_compose exec -T server python /ingest.py scan`。外部新增文件需相隔至少 30 秒的两次一致观察才能就绪。首次批准分析前，管理员先在 luma 库执行 `CREATE SCHEMA luma_ai AUTHORIZATION luma;`。核准全库分析范围后才用 `luma2_compose exec server python /jobs.py enqueue --experimental` 排语义任务，姿势任务另加 `--module pose`。
+- 如需 Web 语义查询，在支持 `additional_contexts` 的 Linux x86_64 构建机保留 `../Semantic`，按上文校验模型，放入 `MODELS/gemma-560`，给 Web 用户只读权限。预建该用户独占的 `WEB_STATE/encoder`（0700），在上述函数的 `"$@"` 前追加 `-f gemma.yaml` 并重新检查配置、构建。通用 Compose 的初始化与状态命令将上文 `docker compose exec -T server python3 -B jobs.py` 换成 `luma2_compose exec -T server python -B /jobs.py`。
 - 查备份和隔离试恢复用 `luma2_compose exec server python /archives.py status` 与 `luma2_compose exec restore python /restore.py status`。升级前先用 `luma2_compose exec archives python /archives.py pre-upgrade` 创建核心档。备份不含原片、设备密钥、密码或 Web CA，须另行保护。恢复时用隔离空库，核对保护记录后重新配对，切勿覆盖在用实例。

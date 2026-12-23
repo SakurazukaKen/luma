@@ -198,6 +198,26 @@ test("offline annotation uses only the inspected frame and expires with gallery 
   await assert.rejects(app.request(portrait));
 });
 
+test("an offline annotation cache reopens the reconciled value after a late upload", async () => {
+  const app = await browser(), path = "/api/people/1";
+  const observed = { id: "subject", version: "base", person: { frame: "A", look: "原始" } };
+  app.respond = () => Response.json({ frame: "A", people: [observed], profiles: [], cos: [] });
+  await app.request(path);
+  const current = { ...observed, source: "Mac", version: "winner", base: "other",
+    person: { frame: "A", look: "晚装" } };
+  app.respond = () => Response.json({ status: "accepted", current });
+  await app.request(path, { method: "POST", body: JSON.stringify({
+    ...observed, version: "late", base: "base", person: { frame: "A", look: "旧装" }
+  }) });
+  app.respond = () => { throw new Error("offline"); };
+  app.online = false;
+  app.restart();
+  const page = await (await app.request(path)).json();
+  assert.equal(page.people[0].version, "winner");
+  assert.equal(page.people[0].source, "Mac");
+  assert.equal(page.people[0].person.look, "晚装");
+});
+
 test("session denial, login page, expiry and logout lock access even after worker restart", async () => {
   for (const reason of ["denied", "login", "expired", "logout"]) {
     const app = await browser();

@@ -216,7 +216,7 @@ async function updatePages(edit, response, before) {
   });
 }
 
-async function updateAnnotation(path, edit, before) {
+async function updateAnnotation(path, submitted, before, edit = submitted) {
   await transaction("readwrite", (bytes, meta, sizes) => {
     if (generation !== before) return;
     const total = meta.get("total"), size = sizes.get(path), read = bytes.get(path);
@@ -227,8 +227,8 @@ async function updateAnnotation(path, edit, before) {
       if (edit.person && edit.person.frame !== page.frame) return;
       const list = edit.person ? page.people : page.profiles;
       const index = list.findIndex(row => row.id === edit.id);
-      if (list[index]?.version !== edit.base) return;
-      const saved = { id: edit.id, version: edit.version, source: "Web" };
+      if (list[index]?.version !== submitted.base) return;
+      const saved = { id: edit.id, version: edit.version, source: edit.source || "Web" };
       if (edit.person) saved.person = edit.person;
       else saved.profile = { cn: edit.profile.cn };
       if (index < 0) list.push(saved);
@@ -329,8 +329,9 @@ async function serve(event, path) {
     await lock();
   } else if (response.ok && manual) {
     try {
-      if ((await response.clone().json()).status === "accepted") {
-        await updateAnnotation(path, await manual.json(), before);
+      const receipt = await response.clone().json();
+      if (receipt.status === "accepted") {
+        await updateAnnotation(path, await manual.json(), before, receipt.current);
       }
     } catch { /* A full read can refresh the preview later. */ }
   } else if (response.ok && (edit || path === "/api/photo-states")) {

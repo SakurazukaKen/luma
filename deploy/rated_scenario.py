@@ -142,7 +142,7 @@ with database() as db:
     jobs.install(db, jobs.FACE_PROFILE)
 settle()
 assert module("face")["waiting"] == 2
-assert analysis_admin.panel(dict(action="status", module="semantic"))["total"] == 0
+assert analysis_admin.panel(dict(action="status", module="gemma"))["total"] == 2
 assert call("apple", "jobs.claim", profile=jobs.POSE_PROFILE, backend="mac", extensions=["png"])["state"] == "waiting"
 print("PASS initial backlog by photo and frame, duplicate and exclusion, no Large or Vision")
 
@@ -244,7 +244,7 @@ for n, ext in enumerate(("tif", "tiff")):
     rated = rate(key, 4)
     settle()
     assert panel()["rated"] == 1
-    assert demand(jobs.PROFILE, sam, gemma, face)["state"] == "waiting"
+    assert demand(sam, gemma, face)["state"] == "waiting"
     for profile in (sam, gemma):
         assert call("win", "jobs.claim", backend="cuda", profile=profile)["state"] == "waiting"
     pixels = dict(width=1, height=1, digest=base64.b64encode(hashlib.sha256(bytes((n, 120, 220))).digest()).decode())

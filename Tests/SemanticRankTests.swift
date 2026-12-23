@@ -1,7 +1,7 @@
 import Foundation
 import SQLite3
 
-// Existing Large 256 rows are a fixture. Observe every result through the
+// Existing Gemma 560 rows are a fixture. Observe every result through the
 // production query queue, including changes committed by another connection.
 func checkSemanticRank(_ base: URL) throws {
     try fm.createDirectory(at: base, withIntermediateDirectories: true)
@@ -17,7 +17,7 @@ func checkSemanticRank(_ base: URL) throws {
     func vector(_ x: Float, _ y: Float = 0) -> SemanticVector {
         var bytes = [x, y].withUnsafeBytes { Data($0) }
         bytes.append(Data(count: SemanticEncoder.bytes - bytes.count))
-        return SemanticVector(profile: .large16, bytes: bytes)
+        return SemanticVector(profile: .gemma560, bytes: bytes)
     }
     let positive = vector(1), negative = vector(-1)
     try seedOldFrames(base, images: ["x": positive, "y": vector(0, 1), "bad": vector(.nan),
@@ -40,7 +40,7 @@ func checkSemanticRank(_ base: URL) throws {
     let settings = SemanticSettings(runtime: base.appendingPathComponent("absent"))
     try service.configure(settings)
     try index.commitPolicy("one", epoch: 1)
-    var state = MirrorState(service: "test", root: base.path, profile: "semantic/Siglip2-787800c8-sRGB2560-v1",
+    var state = MirrorState(service: "test", root: base.path, profile: "semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1",
                             policy: "one", folders: policy.folders, cursor: "1", complete: true)
     func replace(_ first: SemanticVector, _ last: SemanticVector, prior: MirrorState?) throws {
         let page = MirrorPage(token: state.policy, profile: state.profile, reset: prior == nil, complete: true,
@@ -103,15 +103,9 @@ func checkSemanticRank(_ base: URL) throws {
     let unrestricted = AnalysisAccess(folders: [], token: "one")
     try hits(positive, ["m", "a"], eligible: 2, search: focal, access: unrestricted)
     guard (try? run(positive, access: unrestricted)) == nil,
-          (try? run(SemanticVector(profile: .large16, bytes: Data()))) == nil else {
+          (try? run(SemanticVector(profile: .gemma560, bytes: Data()))) == nil else {
         throw fault("无效查询或异常索引行必须拒绝")
     }
-    var alternate = settings
-    alternate.selected = .large
-    try service.configure(alternate)
-    guard (try? run(positive)) == nil else { throw fault("查询与索引版本不匹配") }
-    try hits(SemanticVector(profile: .large, bytes: Data([0, 0, 128, 63]) + Data(count: 3068)), [], coverage: 0)
-    try service.configure(settings)
     try hits(positive, ["z", "m"])
     var revoked = policy
     revoked.deleted[z.id] = ["x": 1]
@@ -184,7 +178,7 @@ private func seedOldFrames(_ base: URL, images: [String: SemanticVector]) throws
     }
     for (key, vector) in images {
         let hex = vector.bytes.map { String(format: "%02x", $0) }.joined()
-        let sql = "INSERT INTO image_l16_256 VALUES('\(key)',X'\(hex)'); INSERT INTO frame_l16_256 VALUES('\(key)','\(key)',X'00')"
+        let sql = "INSERT INTO image_eg2_560 VALUES('\(key)',X'\(hex)'); INSERT INTO frame_eg2_560 VALUES('\(key)','\(key)',X'00')"
         guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else { throw fault("旧索引样本写入失败") }
     }
 }

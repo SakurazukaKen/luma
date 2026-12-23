@@ -10,8 +10,13 @@ struct MacWorkerCapability: Equatable {
     var dimensions: Int?
     var modelDirectory: URL?
 
+    var supported: Bool {
+        profile == Self.faceProfile || profile == RTMPose.guidedModel ||
+            (profile == SemanticProfile.sharedID && dimensions == SemanticProfile.shared.dimensions)
+    }
+
     func validVector(_ encoded: String) -> Bool {
-        guard let dimensions, let data = Data(base64Encoded: encoded), data.count == dimensions * 4 else { return false }
+        guard supported, let dimensions, let data = Data(base64Encoded: encoded), data.count == dimensions * 4 else { return false }
         let norm = data.withUnsafeBytes { values in
             stride(from: 0, to: data.count, by: 4).reduce(0.0) {
                 let bits = values.loadUnaligned(fromByteOffset: $1, as: UInt32.self)
@@ -122,7 +127,7 @@ final class MacWorkerSession {
     }
 
     func reports(_ capabilities: [MacWorkerCapability]) -> [Packet] {
-        capabilities.filter { allowFace || $0.profile != MacWorkerCapability.faceProfile }
+        capabilities.filter { $0.supported && (allowFace || $0.profile != MacWorkerCapability.faceProfile) }
             .map { $0.report(allowTIFF: allowTIFF) }
     }
 
@@ -190,7 +195,7 @@ final class MacWorkerSession {
         if waiting { return Outcome(state: "volume") }
         let demand = try state(response, "waiting", "paused", "disabled", "incompatible", "ready")
         guard demand == "ready" else { return Outcome(state: demand) }
-        guard let capability = capabilities.first(where: { $0.profile == response["profile"] as? String }),
+        guard let capability = capabilities.first(where: { $0.supported && $0.profile == response["profile"] as? String }),
               allowFace || capability.profile != MacWorkerCapability.faceProfile,
               let requested = response["surface"] as? Bool, !requested || capability.surface
         else { throw DeviceFailure.incompatible }

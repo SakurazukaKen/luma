@@ -126,8 +126,6 @@ test("the main search combines people, stars, dates and an AI description with t
   await tick();
   assert.equal(get("#face-panel").hidden, false);
   click("#face-grid .face-choice");
-  get("#quick-model").value = "gemma";
-  get("#quick-model").dispatchEvent(new win.Event("change"));
   get("#quick-start").value = "2024-06-01";
   get("#quick-end").value = "2024-07-20";
   get("#quick-rating").value = "4";

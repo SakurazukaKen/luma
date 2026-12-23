@@ -13,15 +13,6 @@ if CommandLine.arguments.count == 5, CommandLine.arguments[2] == "--semantic-gem
     catch { print(error.localizedDescription); exit(1) }
     exit(0)
 }
-if CommandLine.arguments.count == 6, CommandLine.arguments[2] == "--semantic-large16" {
-    try checkOfflineLarge16(base, runtime: dir(CommandLine.arguments[3]), resources: dir(CommandLine.arguments[4]),
-                           upgrade: dir(CommandLine.arguments[5]))
-    exit(0)
-}
-if CommandLine.arguments.count == 6, CommandLine.arguments[2] == "--semantic-models" {
-    try checkModelVersions(base, runtime: dir(CommandLine.arguments[3]), resources: dir(CommandLine.arguments[4]), upgrade: dir(CommandLine.arguments[5]))
-    exit(0)
-}
 if CommandLine.arguments.count == 5, CommandLine.arguments[2] == "--semantic" {
     try checkSemantic(base, runtime: dir(CommandLine.arguments[3]), resources: dir(CommandLine.arguments[4]))
     exit(0)
