@@ -45,6 +45,12 @@ extension Browser {
     }
 
     func toggleTasks() {
+        #if LUMA2
+        if workspace?.tool is TaskWorkspace { closeWorkspace(); return }
+        let page = TaskWorkspace(self)
+        openWorkspace("后台任务", tool: page, TaskPage(page: page))
+        page.start()
+        #else
         closeWorkspace()
         stopSlide()
         window?.makeFirstResponder(self)
@@ -61,6 +67,7 @@ extension Browser {
         reveal()
         needsLayout = true
         needsDisplay = true
+        #endif
     }
 
     func openInspector(_ mode: InspectorMode?) {

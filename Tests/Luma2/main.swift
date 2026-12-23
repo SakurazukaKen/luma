@@ -288,6 +288,15 @@ while browsing.current.flatMap({ browsing.pipe.get($0, .view) }) == nil && Date(
 }
 expect(browsing.current.flatMap { browsing.pipe.get($0, .view) } != nil, "冷启动可直接看到预览")
 print("PASS · 沿用来源启动即打开最新日期首张，不扫描全库或等待内容摘要")
+let beforeTasks = browsing.current?.id
+browsing.mouseDown(with: NSEvent.mouseEvent(with: .leftMouseDown,
+    location: browsing.convert(NSPoint(x: 64, y: 76), to: nil), modifierFlags: [], timestamp: 0,
+    windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+drawBrowser()
+expect(browsing.workspace?.title == "后台任务", "最小窗口左栏常驻后台任务，打开独立主页面")
+sourceKey(53, flags: [])
+expect(browsing.workspace == nil && browsing.current?.id == beforeTasks && browsing.sourceFolder?.relative == "260103",
+       "退出任务总览保留当前目录和照片")
 try fm.moveItem(at: oldNames, to: temporary.appendingPathComponent("旧索引.json"))
 let ownHint = SourceFolder.firstScreen(root: archive.path, requested: "260103", directory: db.directory,
                                       limit: 2, cached: [:], flag: StopFlag())

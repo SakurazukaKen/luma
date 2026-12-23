@@ -143,6 +143,15 @@ with database() as db:
     jobs.install(db, jobs.FACE_PROFILE)
 settle()
 assert module("face")["waiting"] == 2
+assert inventory() == groups
+overview = call("owner", "jobs.overview")
+assert overview["state"] == "ok"
+assert devices.dispatch(dict(token="win", op="jobs.overview", payload={})) == {"error": "forbidden"}
+assert len(overview["tasks"]) == 6
+for key in ("a", "b"):
+    identity = ratings.identity(groups[key]["files"])
+    rows = [task for task in overview["tasks"] if task["frame"].split(".")[0] == identity]
+    assert sorted(task["queue"] for task in rows) == ["face", "gemma", "pose"]
 assert analysis_admin.panel(dict(action="status", module="gemma"))["total"] == 2
 assert call("apple", "jobs.claim", profile=jobs.POSE_PROFILE, backend="mac", extensions=["png"])["state"] == "waiting"
 print("PASS initial backlog by photo and frame, duplicate and exclusion, no Large or Vision")

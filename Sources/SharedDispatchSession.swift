@@ -40,8 +40,7 @@ final class NASDispatchSession: ObservableObject {
             revision = browser.current?.sharedRevision
             generation = browser.resultGeneration
             grid = browser.grid
-            valid = !browser.singlePhoto && !root.isEmpty && browser.inspectorMode == .tasks &&
-                browser.workspace == nil && browser.sharedSync == nil && browser.resultSync == nil &&
+            valid = !browser.singlePhoto && !root.isEmpty && browser.inTaskPage && browser.sharedSync == nil && browser.resultSync == nil &&
                 browser.scanning == nil && !browser.macLoading && browser.copying == nil &&
                 !browser.clearingAnalysis && !browser.clearingPoseCache && !browser.transfers.busy &&
                 !browser.searching && (browser.sharedCheckpoint.map {
@@ -310,7 +309,7 @@ final class NASDispatchSession: ObservableObject {
 
     func syncInventory() {
         guard !stopped, visible, manual, !busy, let browser, !browser.singlePhoto, !browser.root.isEmpty,
-              browser.inspectorMode == .tasks, browser.sharedCheckpoint == nil,
+              browser.inTaskPage, browser.sharedCheckpoint == nil,
               browser.sharedSync == nil, browser.resultSync == nil, browser.scanning == nil,
               !browser.macLoading, !browser.clearingAnalysis, !browser.clearingPoseCache,
               !browser.convertingPose, browser.copying == nil,

@@ -205,6 +205,13 @@ func checkFirstResultAction(_ directory: URL) throws {
                                 "protection.check", "semantic.sync"] else {
         throw fault("一次操作只交换授权和所选 AI 结果 " + browser.resultSummary)
     }
+    browser.toggleTasks()
+    guard let page = browser.workspace?.tool as? TaskWorkspace,
+          page.overview.queues[.semanticSync]?.count == 1,
+          page.overview.queues[.semanticSync]?.first?.state == .completed,
+          page.overview.queues[.semanticSync]?.first?.photo == device.digest,
+          page.overview.queues[.gemma] == nil else { throw fault("交换已有向量应单列一项索引同步，不新增推理") }
+    browser.toggleTasks()
     print("PASS · one manual action receives only approved Gemma rows off the main thread, withholds unreported restores")
 
     let saved = try inventory.checkpoint()

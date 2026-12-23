@@ -84,7 +84,7 @@ extension SemanticIndex {
     // cached Gemma data never launches an encoder or changes the active model.
     func receiveMirror(snapshot: SharedSnapshot, policy: SharedProtection, access: AnalysisAccess, flag: StopFlag,
                        check: () throws -> Void, call: (String, [String: Any]) throws -> [String: Any],
-                       received: (Int) -> Void = { _ in }) throws {
+                       received: ([String]) -> Void = { _ in }) throws {
         guard profile.supportsMirror, let page = policy.page, !policy.pending, snapshot.state.complete,
               policy.root == snapshot.state.root, page.token == access.token else { throw SharedResultFailure.changed }
         var state = MirrorState(service: policy.service, root: policy.root, profile: profile.remoteID,
@@ -118,7 +118,10 @@ extension SemanticIndex {
             if state.complete { state.lastSync = Date() }
             try apply(delta, state: state, replacing: prior, allowed: allowed)
             prior = state
-            received(delta.rows.filter { $0.frame != nil && allowed[policy.root + "/" + $0.location] == $0.frame }.count)
+            received(delta.rows.compactMap { row in
+                guard allowed[policy.root + "/" + row.location] == row.frame else { return nil }
+                return row.frame
+            })
         } while !state.complete
     }
 }

@@ -455,11 +455,17 @@ extension Browser: NSViewToolTipOwner {
         #endif
         box(R(x: 0, y: 57, width: w, height: 1), line)
         #if LUMA2
-        let heading = "筛选与相册"
+        let tasks = sidebarTaskButton
+        button(tasks, "list.bullet", "后台任务", taskCount > 0) { [unowned self] in toggleTasks() }
+        label(number(taskCount), R(x: 99, y: tasks.minY, width: 43, height: tasks.height),
+              12, taskCount > 0 ? accent : sub, .semibold, .right, mono: true)
+        if taskIssue {
+            icon("exclamationmark.circle.fill", R(x: 144, y: tasks.minY, width: 18, height: tasks.height), 12, .systemRed)
+        }
+        label("⌘T", R(x: 162, y: tasks.minY, width: 34, height: tasks.height), 11, dim, .medium, .right)
         #else
-        let heading = "图库与筛选"
+        label("图库与筛选", R(x: 20, y: 65, width: 110, height: 25), 11, dim, .semibold)
         #endif
-        label(heading, R(x: 20, y: 65, width: 110, height: 25), 11, dim, .semibold)
         var rowY: CGFloat = 93
         func nextRow() -> R {
             defer { rowY += 33 }
