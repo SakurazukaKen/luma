@@ -39,7 +39,8 @@ struct Proof: Codable, Equatable {
 typealias Traffic = (Int64, Int64) throws -> Void
 
 // Hash the source during the write pass. Reused targets are read only in the verify pass.
-func streamHash(_ url: URL, to target: URL? = nil, pinned: PinnedFile? = nil, frame: JPEGFrame? = nil, created: (FileStamp) -> Void = { _ in }, traffic: Traffic = { _,_ in }) throws -> Data {
+func streamHash(_ url: URL, to target: URL? = nil, pinned: PinnedFile? = nil,
+                reserved: (stat) throws -> Void = { _ in }, frame: JPEGFrame? = nil, created: (FileStamp) -> Void = { _ in }, traffic: Traffic = { _,_ in }) throws -> Data {
     let source = try FileStamp.read(url)
     let input = try FileHandle(forReadingFrom: url)
     defer { try? input.close() }
@@ -74,6 +75,19 @@ func streamHash(_ url: URL, to target: URL? = nil, pinned: PinnedFile? = nil, fr
         }
         try? output?.close()
     }
+    func setTimestamp(_ output: FileHandle) throws {
+        var times = [timeval(), timeval(tv_sec: source.seconds, tv_usec: Int32(source.nanos / 1000))]
+        gettimeofday(&times[0], nil)
+        guard futimes(output.fileDescriptor, &times) == 0 else { throw fault("无法保留文件时间") }
+    }
+    if pinned != nil, let output {
+        // APFS and HFS+ can lower birth time to match an earlier mtime.
+        // Do that before journaling the new inode, before any payload bytes.
+        try setTimestamp(output)
+        var held = stat()
+        guard fstat(output.fileDescriptor, &held) == 0, held.st_nlink == 1 else { throw fault("无法确认新文件身份") }
+        try reserved(held)
+    }
     var hash = SHA256()
     // FileHandle bridges reads through autoreleased NSData. The worker runs
     // for an entire job, so drain each block before asking for the next one.
@@ -92,9 +106,7 @@ func streamHash(_ url: URL, to target: URL? = nil, pinned: PinnedFile? = nil, fr
     try output?.synchronize()
     guard count == source.size, try FileStamp.read(url) == source else { throw fault("文件在读取时改变 · " + url.path) }
     if let output, let target {
-        var times = [timeval(), timeval(tv_sec: source.seconds, tv_usec: Int32(source.nanos / 1000))]
-        gettimeofday(&times[0], nil)
-        guard futimes(output.fileDescriptor, &times) == 0 else { throw fault("无法保留文件时间") }
+        try setTimestamp(output)
         var held = stat()
         guard fstat(output.fileDescriptor, &held) == 0, held.st_size == count,
               try FileStamp(held) == FileStamp.read(target) else { throw fault("写入时目标文件已替换") }
@@ -116,7 +128,7 @@ struct BatchInput: Codable {
 
 // On SMB a destination can be visible before readback. Leave pending
 // receipts in place on interruption, even when no temporary file survives.
-struct TransferReceipt: Codable {
+struct TransferReceipt: Codable, Equatable {
     let files: [String]
     var complete = false
     var sha256 = [String: Data]()

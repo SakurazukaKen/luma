@@ -236,6 +236,10 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
     defer { try? fm.removeItem(at: retired) }
     let sourceFiles = ["Test.MPG", "Test.MPG.SRT"]
     for name in sourceFiles { try Data(name.utf8).write(to: retired.appendingPathComponent(name)) }
+    let marker = retired.appendingPathComponent(TransferReceipt.name("Test"))
+    var previous = TransferReceipt(files: sourceFiles, complete: true, attempt: UUID(), aiExcluded: true, videoDay: "2024-01-02")
+    for name in sourceFiles { previous.sha256[name] = try streamHash(retired.appendingPathComponent(name)) }
+    try JSONEncoder().encode(previous).write(to: marker)
     client.target = otherVolume
     let cross = mounted == nil ? PathPreview(client, sameVolume: { _, _ in false }) : PathPreview(client)
     cross.start(.folder(retired), options: VideoArchive(fallbackDay: "2024-01-02"))
@@ -251,8 +255,36 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
           !fm.fileExists(atPath: otherVolume.path), fm.fileExists(atPath: movie.id)
     else { throw fault("断开的目标不得在原卷重建，保留整组源文件") }
     try fm.moveItem(at: detached, to: otherVolume)
+    func interrupt(_ stage: String) throws {
+        // End only our isolated child. No unwind, catch or cleanup may run.
+        let child = Process()
+        child.executableURL = file(CommandLine.arguments[0])
+        child.arguments = [stage, client.db.url.path]
+        try child.run()
+        child.waitUntilExit()
+        guard child.terminationStatus == 91 else { throw fault("未在预定写入点中断") }
+    }
+    try interrupt("--path-copy-interruption")
+    let pendingStamp = try FileStamp.read(movie.targets[0])
+    guard fm.fileExists(atPath: movie.id), !fm.fileExists(atPath: movie.targets[1].path),
+          try TransferReceipt.read(movie.destination!.appendingPathComponent(TransferReceipt.name("Test")))?.complete == false
+    else { throw fault("未完成的跨卷组不得回收原件或发布回执") }
+    let savedTarget = otherVolume.appendingPathComponent("interrupted")
+    try fm.moveItem(at: movie.targets[0], to: savedTarget)
+    try Data(contentsOf: savedTarget).write(to: movie.targets[0])
+    let replacement = try FileStamp.read(movie.targets[0])
     cross.resume(interrupted)
     try settle(cross)
+    guard !cross.notice.isEmpty, try FileStamp.read(movie.targets[0]) == replacement,
+          fm.fileExists(atPath: movie.id), !fm.fileExists(atPath: movie.targets[1].path)
+    else { throw fault("同内容的替换文件不属于原整理操作") }
+    try fm.moveItem(at: movie.targets[0], to: otherVolume.appendingPathComponent("replacement"))
+    try fm.moveItem(at: savedTarget, to: movie.targets[0])
+    cross.resume(interrupted)
+    try settle(cross)
+    guard try FileStamp.read(movie.targets[0]) == pendingStamp, cross.notice.isEmpty else {
+        throw fault("强退后应复核并续用已落盘的同一文件 · " + cross.notice)
+    }
     let bin = BinEntry.history().first { $0.members.first?.original.path == movie.id }
     guard let bin, bin.members.count == 2, !fm.fileExists(atPath: movie.id),
           let latest = cross.history.first,
@@ -264,12 +296,33 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
         guard try streamHash(movie.destination!.appendingPathComponent(member.original.lastPathComponent)) == member.digest,
               receipt.sha256[member.original.lastPathComponent] == member.digest else { throw fault("回收和归档内容须与回执一致") }
     }
-    cross.undo(latest)
-    try settle(cross)
+    try interrupt("--path-undo-interruption")
+    let restoredStamp = try FileStamp.read(marker)
+    let retry = PathPreview(client)
+    guard let interruptedUndo = retry.history.first, interruptedUndo.id == latest.id,
+          interruptedUndo.canResume, try TransferReceipt.read(marker)?.attempt == previous.attempt
+    else { throw fault("撤销强退前应已恢复旧回执") }
+    let originalMarker = retired.appendingPathComponent(".saved-receipt")
+    try fm.moveItem(at: marker, to: originalMarker)
+    var otherReceipt = previous
+    otherReceipt.attempt = UUID()
+    try JSONEncoder().encode(otherReceipt).write(to: marker)
+    retry.resume(interruptedUndo)
+    try settle(retry)
+    guard !retry.notice.isEmpty, try TransferReceipt.read(marker)?.attempt == otherReceipt.attempt else {
+        throw fault("不同传输的回执不得被覆盖")
+    }
+    try fm.moveItem(at: marker, to: retired.appendingPathComponent(".other-receipt"))
+    try fm.moveItem(at: originalMarker, to: marker)
+    retry.resume(interruptedUndo)
+    try settle(retry)
+    guard retry.notice.isEmpty, retry.history.first?.canUndo == false, retry.history.first?.canResume == false,
+          try FileStamp.read(marker) == restoredStamp else { throw fault("强退后应认出已恢复的旧回执 · " + retry.notice) }
     guard !fm.fileExists(atPath: movie.targets[0].path), try Data(contentsOf: movie.files[1]) == Data("Test.MPG.SRT".utf8),
           !BinEntry.history().contains(where: { $0.id == bin.id }),
           BinEntry.history().contains(where: { $0.members.first?.original == movie.targets[0] })
     else { throw fault("跨卷撤销恢复原件并回收新副本 · " + cross.notice) }
+    print("PASS · 跨卷写入强退后复用同一文件并拒绝替换，撤销强退后认出原回执")
     print("PASS · 跨卷整组独占写入并回读，逐文件原卷回收，撤销保留副本")
     client.target = local
     let savedPhoto = copies.appendingPathComponent("other.JPG")

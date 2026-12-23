@@ -2,6 +2,27 @@
 import Foundation
 
 extension PathMove {
+    struct CopyReservation: Codable {
+        let target: URL
+        let device: dev_t
+        let inode: ino_t
+        let birth: Int
+        let nanos: Int
+
+        init(_ target: URL, _ held: stat) {
+            self.target = target
+            device = held.st_dev
+            inode = held.st_ino
+            birth = held.st_birthtimespec.tv_sec
+            nanos = held.st_birthtimespec.tv_nsec
+        }
+
+        func matches(_ url: URL, _ stamp: FileStamp) -> Bool {
+            target == url && device == stamp.device && inode == stamp.inode &&
+                birth == stamp.birth && nanos == stamp.birthNanos
+        }
+    }
+
     func save(_ record: URL) throws {
         try JSONEncoder().encode(self).write(to: record, options: .atomic)
     }
@@ -17,6 +38,36 @@ extension PathMove {
         return receipt
     }
 
+    // Publication restored the original receipt (possibly no receipt) and
+    // then removed the pending marker. A crash between those operations or
+    // before the final checkpoint must not claim the old receipt as a new one.
+    func finishRestoredUndo() throws -> Bool {
+        guard reversing, try TransferReceipt.read(sourceMarker) == previous else { return false }
+        let pending = try TransferReceipt.read(targetMarker)
+        if let pending {
+            guard !pending.complete, pending.attempt == token, pending.files == targets.map(\.lastPathComponent)
+            else { return false }
+        }
+        guard originals.count == shot.files.count else { throw fault("缺少原件核验记录") }
+        try checkMembers(in: dir(shot.folder), stem: shot.stem, expected: shot.files, source: true)
+        for member in originals { try member.verify(at: member.original) }
+        for url in targets {
+            let pinned = try PinnedFile(url, allowVideo: shot.isVideo)
+            var info = stat()
+            guard fstatat(pinned.fd, pinned.name, &info, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else {
+                throw fault("撤销后归档位置已变化")
+            }
+        }
+        if copying {
+            guard let reversed, reversed.members == copies, reversed.retained == originals,
+                  try JSONDecoder().decode(BinEntry.self, from: Data(contentsOf: reversed.manifest(BinEntry.directory))) == reversed
+            else { throw fault("撤销回收记录已变化") }
+            for member in copies { try member.verify(at: member.location(reversed.id)) }
+        }
+        if pending != nil { try removeMarker(targetMarker) }
+        return true
+    }
+
     // Both Mac readers and NAS job_input reject pending transfer receipts.
     // A retry may only take over the same attempt, never another writer's.
     func begin() throws {
@@ -26,10 +77,14 @@ extension PathMove {
         let old = reversing ? destinationReceipt : previous
         let existing = try TransferReceipt.read(from)
         let other = try TransferReceipt.read(to)
+        if let reservation, fm.fileExists(atPath: reservation.target.path) {
+            guard existing?.attempt == token, existing?.complete == false, existing?.files == shot.files,
+                  other?.attempt == token, other?.complete == false, other?.files == targets.map(\.lastPathComponent)
+            else { throw fault("中断写入的回执已变化") }
+        }
         guard other == nil || other?.attempt == token else { throw fault("目标已有其他传输记录") }
         if let existing, existing.attempt != token || existing.complete {
-            guard let old, existing.complete, existing.files == old.files, existing.sha256 == old.sha256,
-                  existing.aiExcluded == old.aiExcluded, existing.attempt == old.attempt else { throw fault("原传输回执已变化") }
+            guard existing.complete, existing == old else { throw fault("原传输回执已变化") }
         } else if existing == nil, old != nil, other?.attempt != token {
             throw fault("原传输回执已丢失")
         }
@@ -78,6 +133,9 @@ extension PathMove {
             try JSONEncoder().encode(receipt).write(to: to, options: .atomic)
         } else { try removeMarker(to) }
         try removeMarker(from)
+        #if LUMA_TESTING
+        if reversing && CommandLine.arguments.dropFirst().first == "--path-undo-interruption" { _exit(91) }
+        #endif
     }
 
     private func removeMarker(_ marker: URL) throws {
@@ -93,14 +151,32 @@ extension PathMove {
             let url = targets[i]
             var stamp: FileStamp?
             let pinned = try PinnedFile(url, allowVideo: shot.isVideo)
-            let digest = try streamHash(member.original, to: url, pinned: pinned, created: { stamp = $0 }, traffic: { _, _ in try flag.checkpoint() })
+            let digest: Data
+            if let reservation, fm.fileExists(atPath: url.path) {
+                let existing = try FileStamp.read(url)
+                guard reservation.matches(url, existing), existing.size == member.stamp.size else {
+                    throw fault("中断写入的目标身份或大小不符 · " + url.path)
+                }
+                try pinned.verify(existing, member.digest)
+                stamp = existing
+                digest = member.digest
+            } else {
+                digest = try streamHash(member.original, to: url, pinned: pinned, reserved: { held in
+                    reservation = CopyReservation(url, held)
+                    try save(record)
+                }, created: { stamp = $0 }, traffic: { _, _ in try flag.checkpoint() })
+            }
             guard let stamp, digest == member.digest else { throw fault("复制时源文件已变化") }
+            #if LUMA_TESTING
+            if CommandLine.arguments.dropFirst().first == "--path-copy-interruption" { _exit(91) }
+            #endif
+            reservation = nil
             copies.append(BinMember(original: url, stamp: stamp, digest: digest))
             try save(record)
         }
     }
 
-    mutating func readback(_ record: URL, batch: UUID, flag: StopFlag) throws {
+    mutating func readback(_ record: URL, batch: UUID, flag: StopFlag, recheck: () throws -> Void) throws {
         guard copies.count == originals.count else { throw fault("缺少整组回读证据") }
         if reversed == nil {
             try checkMembers(in: destination, stem: input.destinationStem, expected: targets.map(\.lastPathComponent))
@@ -109,6 +185,7 @@ extension PathMove {
                 try member.verify(at: member.original)
             }
         }
+        try recheck()
         if reversing {
             guard let retired else { throw fault("缺少原卷回收记录") }
             if fm.fileExists(atPath: retired.manifest(BinEntry.directory).path) { try retired.restore() }

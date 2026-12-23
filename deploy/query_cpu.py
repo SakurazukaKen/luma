@@ -1,4 +1,4 @@
-"""Offline CPU-only text and temporary image encoding over a private, local Unix socket."""
+"""Offline CPU-only text encoding over a private, local Unix socket."""
 import argparse
 import os
 from pathlib import Path
@@ -11,8 +11,6 @@ GEMMA_PROFILE = PROFILE = "semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1"
 DIMENSIONS = 768
 VECTOR = struct.Struct(f"<{DIMENSIONS}f")
 VECTORS = {PROFILE: VECTOR}
-IMAGE_SIZE = 256
-PIXELS = IMAGE_SIZE * IMAGE_SIZE * 3
 GEMMA_SOCKET = os.getenv("LUMA_GEMMA_ENCODER", "/encoder/gemma.sock")
 
 
@@ -35,7 +33,6 @@ def serve(model, profile=PROFILE):
     try:
         from embedding_gemma import Encoder, verify
         verify(model)
-        from PIL import Image
         import torch
         engine = Encoder(model, device="cpu")
     except (ImportError, OSError, ValueError, RuntimeError):
@@ -44,6 +41,7 @@ def serve(model, profile=PROFILE):
     Path(path).unlink(missing_ok=True)
     with socket.socket(socket.AF_UNIX) as server, torch.inference_mode():
         server.bind(path)
+        os.chmod(path, 0o660)
         server.listen(4)
         while True:
             with server.accept()[0] as client:
@@ -51,15 +49,15 @@ def serve(model, profile=PROFILE):
                 try:
                     with client.makefile("rb") as stream:
                         size, = struct.unpack(">I", stream.read(4))
-                        if size != PIXELS and not 0 < size <= 4096:
+                        if size == 0:
+                            client.sendall(profile.encode() + b"\n")
+                            continue
+                        if not 0 < size <= 4096:
                             continue
                         query = stream.read(size)
                         if len(query) != size:
                             continue
-                        if size == PIXELS:
-                            with Image.frombytes("RGB", (IMAGE_SIZE, IMAGE_SIZE), query) as image:
-                                vector = engine.images([image])[0]
-                        elif query.decode().strip():
+                        if query.decode().strip():
                             vector = engine.text(query.decode())
                         else:
                             continue

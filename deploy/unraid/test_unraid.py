@@ -215,6 +215,7 @@ class Stack(unittest.TestCase):
                 self.assertEqual(volumes["/models"], SSD + "/models")
             if role == "server":
                 self.assertEqual(volumes["/devices"], SSD + "/devices")
+                self.assertEqual(volumes["/encoder"], SSD + "/encoder")
                 self.assertEqual(volumes["/lightroom"], SSD + "/lightroom")
             if role in ("web", "caddy"):
                 self.assertEqual(volumes["/run/luma"], SSD + "/run")
@@ -253,9 +254,9 @@ class Stack(unittest.TestCase):
                 self.assertEqual(env["LUMA_SURFACE_SERVER_UID"], "22626")
                 self.assertEqual(service["network_mode"], "none")
 
-    def test_generic_gemma_overlay_is_independent_of_large_and_only_shares_the_socket_with_web(self):
+    def test_generic_gemma_overlay_is_independent_of_large_and_shares_only_the_socket_with_web_and_server(self):
         overlay = read_yaml(HERE.parent / "gemma.yaml")["services"]
-        self.assertCountEqual(overlay, ("web", "gemma"))
+        self.assertCountEqual(overlay, ("web", "gemma", "server"))
         service = overlay["gemma"]
         self.assertEqual(service["network_mode"], "none")
         self.assertTrue(service["read_only"])
@@ -272,6 +273,7 @@ class Stack(unittest.TestCase):
         self.assertFalse(volumes["/encoder"].get("read_only", False))
         web_socket, = overlay["web"]["volumes"]
         self.assertEqual(web_socket, dict(volumes["/encoder"], read_only=True))
+        self.assertEqual(overlay["server"]["volumes"], [web_socket])
         for volume in volumes.values():
             self.assertFalse(volume["bind"]["create_host_path"])
 

@@ -177,6 +177,10 @@ extension Browser {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.root == state.root else { return }
                 self.resultSummary = report.summary(selection)
+                if selection.gemma, self.sharedSync == nil, self.semanticQuery != nil, !self.searching,
+                   report.received > 0 || self.resultCounts.localSearch || self.resultCounts.semanticIssue != nil {
+                    self.rebuild(self.current?.id, at: self.index, preserveView: true)
+                }
                 if selection.gemma && (!report.exchanged.isEmpty || !report.unconfirmed.isEmpty) {
                     self.indexExchange = (state.root, report)
                 }

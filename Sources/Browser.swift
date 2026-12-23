@@ -208,7 +208,14 @@ final class Browser: NSView {
     var analysisGeneration = UUID()
     var analysisExpiry: Timer?
     var scannedSource: String?
+    #if LUMA2
+    var submission = SubmittedGemma()
+    var semanticQuery: SemanticQuery? {
+        didSet { submission = SubmittedGemma() }
+    }
+    #else
     var semanticQuery: SemanticQuery?
+    #endif
     var query: String {
         get {
             var title = photoSearch.isEmpty ? [] : [photoSearch.title]

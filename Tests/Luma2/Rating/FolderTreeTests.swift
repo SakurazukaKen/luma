@@ -248,6 +248,25 @@ func checkFolderTree(_ parent: URL, jpeg: Data) throws {
     waitForPhotos(view)
     expect(view.list.map(\.stem) == ["c", "a"], "离线重开相册仍按图库参考图的相似度排列")
     print("PASS · 配对图库离线以图搜图严格筛选，重开智能相册恢复相似度排序")
+
+    view.loadMac(catalog: nil, roots: [root])
+    waitForPhotos(view)
+    view.applySearch(PhotoSearch(include: [.stars(4, nil)]), semantic: .reference(id: nas.path + "/" + location + "b", frame: bKey))
+    waitForPhotos(view)
+    expect(view.list.count == 1 && view.current?.folder.hasPrefix(root.path) == true && view.offlineCount == 0,
+           "共享画面已有语义索引时，断开来源也能从符合条件的本地副本打开原片")
+    view.sharedSourceConnected()
+    view.checkedPhotos = [view.current!.cacheID]
+    view.zoom = true
+    view.offset = NSPoint(x: 3, y: 4)
+    view.sourceUnavailable("模拟断开")
+    waitForPhotos(view)
+    expect(view.zoom && view.offset == NSPoint(x: 3, y: 4) && view.checkedPhotos == [view.current!.cacheID],
+           "搜索中来源断开后，保留当前画面的缩放和勾选")
+    view.applySearch(PhotoSearch(include: [.path("1999-11-10")]), semantic: .reference(id: nas.path + "/" + location + "b", frame: bKey))
+    waitForPhotos(view)
+    expect(view.list.count == 3 && view.offlineCount == 3, "不能换到不符合已提交路径的本机副本")
+    print("PASS · 语义检索按画面切换离线副本且遵守严格范围")
 }
 
 private struct TreeDevice: LibraryDevice {
