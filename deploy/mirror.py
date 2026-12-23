@@ -36,7 +36,7 @@ def authorization(db, device, payload):
         return "incompatible"
     if not protection.check(db, device, payload)["current"]:
         return "changed"
-    if not jobs.enabled(db, profile) or not db.execute("SELECT to_regclass(%s)", (SEMANTIC_DELTAS[profile],)).fetchone()[0]:
+    if not jobs.serving(db, profile) or not db.execute("SELECT to_regclass(%s)", (SEMANTIC_DELTAS[profile],)).fetchone()[0]:
         return "disabled"
     if not protection.current_inventory(db, device, payload.get("inventory")):
         return "inventory"

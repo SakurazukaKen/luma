@@ -139,12 +139,17 @@ def retire_semantics(db):
     """
     revisions = ("75de2d55", "3f9f96cb", "787800c8")
     retired = [f"semantic/Siglip2-{revision}-sRGB2560-v1" for revision in revisions]
+    remove_semantic_data(db, retired, ("", *("_" + r for r in revisions)))
+
+
+def remove_semantic_data(db, retired, suffixes):
+    # Only called with pinned recipe names and SQL identifiers.
     for table in ("jobs", "schedules", "capabilities", "cursors"):
         if db.execute("SELECT to_regclass(%s)", ("luma_ai." + table,)).fetchone()[0]:
             db.execute(f"DELETE FROM luma_ai.{table} WHERE profile=ANY(%s::text[])", (retired,))
     # The Base recipe predates versioned names. Dropping inputs removes
     # their triggers and indexes, and dropping deltas removes owned sequences.
-    for suffix in ("", *("_" + r for r in revisions)):
+    for suffix in suffixes:
         db.execute(f"""
             DROP TABLE IF EXISTS luma_ai.inputs{suffix}, luma_ai.delta{suffix};
             DROP FUNCTION IF EXISTS luma_ai.changed{suffix}();

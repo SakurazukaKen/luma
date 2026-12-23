@@ -210,6 +210,66 @@ async def check_web():
 
 asyncio.run(check_web())
 
+
+def release_handover():
+    # An isolated prior release, never offered to clients as a model.
+    # Exercise the new release with the actual bundled Gemma profile.
+    from unittest.mock import patch
+    from aiohttp import web
+    import job_results
+
+    prior = GEMMA.replace("-v1", "-v0")
+    suffix = "eg2_earlier_test"
+    with database() as db:
+        db.execute(f"""
+            CREATE TABLE luma_ai.inputs_{suffix} (LIKE luma_ai.inputs_eg2_f9972ac2_560 INCLUDING ALL);
+            INSERT INTO luma_ai.inputs_{suffix} SELECT * FROM luma_ai.inputs_eg2_f9972ac2_560;
+            CREATE TABLE luma_ai.delta_{suffix}(location text PRIMARY KEY, seq bigserial)
+        """)
+        db.execute("INSERT INTO luma_ai.schedules(profile,approved_epoch) VALUES (%s,0)", (prior,))
+        db.execute(f"""INSERT INTO luma_ai.jobs(profile,frame,vector)
+                       SELECT %s,frame,%s FROM luma_ai.inputs_{suffix}""", (prior, LAST))
+        db.execute("UPDATE luma_ai.jobs SET vector=NULL WHERE profile=%s AND frame=%s", (GEMMA, b["frame"]))
+
+    with patch.object(job_results, "GEMMA_PREDECESSOR", (prior, suffix)):
+        # Computation is available, but neither search nor mirroring can expose
+        # a partial replacement. The deployment runs its previous reader until promotion.
+        assert call("worker", "jobs.check", profile=GEMMA)["state"] == "ready"
+        assert call("mac", "semantic.sync", **auth)["state"] == "disabled"
+        try:
+            asyncio.run(search(profile=GEMMA, reference=rev))
+            raise AssertionError("partial release became searchable")
+        except web.HTTPServiceUnavailable:
+            pass
+        with database() as db:
+            assert jobs.promote_gemma(db)["state"] == "incomplete"
+            # A missing input cannot be hidden by equal vector counts.
+            db.execute("UPDATE luma_ai.jobs SET vector=%s WHERE profile=%s AND frame=%s", (FIRST, GEMMA, b["frame"]))
+            db.execute("UPDATE luma_ai.inputs_eg2_f9972ac2_560 SET revision=revision+100 WHERE location='b'")
+        with database() as db:
+            assert jobs.promote_gemma(db)["state"] == "incomplete"
+            assert db.execute("SELECT count(*) FROM luma_ai.jobs WHERE profile=%s", (prior,)).fetchone() == (2,)
+            db.execute("UPDATE luma_ai.inputs_eg2_f9972ac2_560 SET revision=revision-100 WHERE location='b'")
+        with database() as db:
+            db.execute("UPDATE luma_ai.jobs SET vector=%s WHERE profile=%s AND frame=%s",
+                       (FIRST + bytes(1024), GEMMA, b["frame"]))
+            assert jobs.promote_gemma(db)["state"] == "incomplete"
+            db.execute("UPDATE luma_ai.jobs SET vector=%s WHERE profile=%s AND frame=%s", (FIRST, GEMMA, b["frame"]))
+        with database() as db:
+            assert jobs.promote_gemma(db)["state"] == "activated"
+        with database() as db:
+            assert jobs.promote_gemma(db)["state"] == "unchanged"
+            assert db.execute("SELECT to_regclass(%s)", ("luma_ai.inputs_" + suffix,)).fetchone() == (None,)
+        assert call("mac", "semantic.sync", **auth)["state"] == "ok"
+        assert call("mac", "semantic.sync", **dict(auth, profile=prior))["state"] == "incompatible"
+        hits = asyncio.run(search(profile=GEMMA, reference=rev))
+        assert hits["coverage"] == 2 and hits["items"][0]["revision"] == rev
+        print("PASS separate Gemma releases, full coverage barrier, atomic activation and retirement")
+
+
+assert cli("promote-gemma", "--experimental") == dict(state="unchanged")
+release_handover()
+
 assert panel("clear", profile=GEMMA, revisions=[rev], policy="0")["held"] == 1
 assert publish(auth, a)["state"] == "changed"
 auth, _ = inventory()

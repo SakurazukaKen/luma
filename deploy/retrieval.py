@@ -260,7 +260,7 @@ def unavailable(profile):
 def approved(profile=jobs.PROFILE):
     from server import database
     with database() as db:
-        enabled = jobs.enabled(db, profile)
+        enabled = jobs.serving(db, profile)
     if not enabled:
         with serial:
             discard()

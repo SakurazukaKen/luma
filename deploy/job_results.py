@@ -7,6 +7,21 @@ from query_cpu import PROFILE, REVISION, VECTOR, GEMMA_PROFILE, VECTORS
 
 # Earlier Base installations use unversioned inputs and delta tables.
 # A new checkpoint never inherits their reviewed copies or tombstones.
+# A release that replaces Gemma pins the previous (wire profile, SQL suffix)
+# here, independently of the one accepted for work. Never infer this from a
+# backup or a request. The first release has no Gemma predecessor.
+GEMMA_PREDECESSOR: tuple[str, str] | None = None
+
+
+def previous_gemma():
+    if GEMMA_PREDECESSOR:
+        profile, revision = GEMMA_PREDECESSOR
+        if (profile == GEMMA_PROFILE or not profile.startswith("semantic/EmbeddingGemma")
+                or revision == REVISION or not revision.isidentifier() or not revision.isascii()):
+            raise RuntimeError("Gemma releases require distinct profiles and index namespaces")
+    return GEMMA_PREDECESSOR
+
+
 SEMANTIC_REVISIONS = {GEMMA_PROFILE: REVISION}
 SEMANTIC_TABLES = {p: f"luma_ai.inputs_{r}" for p, r in SEMANTIC_REVISIONS.items()}
 SEMANTIC_DELTAS = {p: f"luma_ai.delta_{r}" for p, r in SEMANTIC_REVISIONS.items()}

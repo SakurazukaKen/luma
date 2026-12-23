@@ -28,6 +28,10 @@ docker compose exec -T server python3 -B jobs.py status --module gemma
 
 Gemma 使用 `semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1`。Web 分析用 `module=gemma`，搜索指定该 profile。Unraid 的 `--gemma` 或通用 Compose 的 `-f gemma.yaml` 只提供 Web 文字和截图查询，支持单独启用。详见[部署与同步](luma2/UNRAID.md#分别启用共享结果)。Mac 通过 `semantic.publish` 上传向量、`semantic.sync` 接收向量，按模型独立存游标。通过 `surface.publish` 单独上传已选人物的 SAM 网格。两种上传都要求当前保护版本和已完成的配对设备清单，只登记已核验的完成结果。需要整库排 Gemma 任务时才用 `jobs.py enqueue --module gemma --experimental`。
 
+**后续 Gemma 升级**　首次安装当前版本不需要切换。以后发布新版本时，在 `job_results.py` 的 `GEMMA_PREDECESSOR` 固定上一版标识与索引后缀，为新版指定不同的模型标识和 SQL 后缀。不要从请求、环境变量或备份自动选择前一版。保留当前 Web、设备读取服务及对应编码器，自新版本运行 `init-gemma` 并按批准范围派单。新版计算使用独立的任务、输入、镜像和游标。准备期间只由旧版对外检索、同步，不向用户发布半成品。
+
+在新版本执行 `jobs.py promote-gemma --experimental`。命令在同一个授权快照内按路径、清单修订号、画面版本和向量宽度核对两版。返回 `incomplete` 时保留旧版并继续补算。返回 `activated` 时已在同一事务内切换并清除上一版的语义任务和索引，可切换读取服务。重复执行返回 `unchanged`。已淘汰的 SigLIP 不参与此流程。
+
 **全库入队**　仅在确实要处理全库时使用以下命令。省略 `--module` 等同于 `--module gemma`。
 
 ```sh
