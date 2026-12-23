@@ -124,8 +124,8 @@ extension Browser {
         }
     }
 
-    // Run only after an approved manual action. No network waits or SQLite
-    // readers on the main queue. Do not change the displayed selection.
+    // Automatic and manual exchanges share the same protected inventory.
+    // Keep network waits and SQLite readers off the main queue.
     func exchangeResults(_ library: SharedLibrary, device: LibraryDevice, snapshot: SharedSnapshot,
                          selection: SharedResultSelection, flag: StopFlag, following: Bool, verifyLegacy: Bool) throws {
         let state = snapshot.state
@@ -160,8 +160,8 @@ extension Browser {
                 let message = update.progress(selection)
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
-                    if following, self.sharedSync === flag { self.job = message; self.needsDisplay = true }
-                    else if self.resultSync === flag { self.resultProgress = message }
+                    if self.pairedSync === flag || self.resultSync === flag { self.resultProgress = message }
+                    else if following, self.sharedSync === flag { self.job = message; self.needsDisplay = true }
                 }
             }
             DispatchQueue.main.async { [weak self] in

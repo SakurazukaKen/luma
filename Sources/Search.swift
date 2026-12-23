@@ -554,9 +554,13 @@ extension Browser {
                         result = hits
                     } else {
                         let index: SemanticIndex
-                        if case .pending = query, service.settings == nil {
-                            index = try SemanticIndex(directory: service.directory)
-                        } else { index = try service.activeIndex() }
+                        switch query {
+                        case .pending, .reference:
+                            // Both read stored vectors. An offline paired Mac may
+                            // have a complete mirror and no encoder installation.
+                            index = try service.settings == nil ? SemanticIndex(directory: service.directory) : service.activeIndex()
+                        default: index = try service.activeIndex()
+                        }
                         let vector = try query.vector(in: photos, service: service, access: access, index: index)
                         result = try scope.withPeople(from: url, flag: flag).semanticResults(source, access: access,
                             index: index, vector: vector, keep: keep, flag: flag)
