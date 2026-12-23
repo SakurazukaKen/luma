@@ -361,6 +361,10 @@ removal = dict(id=str(uuid4()), location="b", frame=fresh["frame"], action="soft
 call("mac", "protection.sync", records=[removal])
 assert publish(auth, fresh)["state"] == "changed"
 call("mac", "protection.sync", records=[dict(removal, action="restore")])
+# A Mac can miss both actions. Its old inventory must still be fenced.
+history = call("mac", "protection.sync").get("restored", [])
+assert [(r["location"], r["frame"], r["revision"]) for r in history] == [
+    ("b", fresh["frame"], latest["b"]["revision"])]
 assert ingest.scan(root) and ingest.scan(root, settle=0)
 auth, _ = inventory()
 assert available(auth) == {}

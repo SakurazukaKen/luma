@@ -20,6 +20,7 @@ private final class ResultDevice: MacRatingDevice {
     var disconnected = false
     var blocked = ["private"]
     var invalidGemma = [String: Int]()
+    var restored = [SharedRemoval]()
     var manifest = false
     var digest = Data(repeating: 7, count: 32).base64EncodedString()
 
@@ -52,7 +53,8 @@ private final class ResultDevice: MacRatingDevice {
                 throw fault("仅同步 AI 时不上传本机回收记录")
             }
             return ["epoch": epoch, "token": token, "folders": blocked, "history": [:],
-                    "cleared": cleared, "deletions": [], "invalidGemma": invalidGemma]
+                    "cleared": cleared, "deletions": [], "invalidGemma": invalidGemma,
+                    "restored": try JSONSerialization.jsonObject(with: JSONEncoder().encode(restored))]
         case "protection.ack":
             guard input["token"] as? String == token, input["epoch"] as? Int == epoch,
                   input.count == 2 else { throw fault("只能确认当前授权") }
@@ -562,4 +564,22 @@ func checkAutomaticFaces(_ directory: URL) throws {
         }
     }
     print("PASS · 离线改名持久保存，重连后自动补传并保留稳定组身份")
+}
+
+func checkMissedGemmaDeletion(_ db: Ratings, root: String, target: Shot) throws {
+    let device = ResultDevice()
+    device.epoch = 3
+    device.token = "after-restore"
+    device.restored = [SharedRemoval(id: UUID(), location: "manual", frame: target.frameVersion!, action: "restore",
+                                     files: ["manual.nef", "manual.jpg"], purgedAt: nil, revision: 17)]
+    let library = try SharedLibrary(db.url)
+    _ = try library.reconcileProtection(device, root: root)
+    let after = try library.protection()!.access(local: [])
+    let index = try SemanticIndex(directory: db.directory)
+    var restored = target
+    restored.sharedRevision = 18
+    guard after.allows(restored), (try? index.reference(restored, access: after)) == nil else {
+        throw fault("最后副本删除后，重新核验的新副本不可复活旧向量")
+    }
+    print("PASS · 离线期间最后一份副本删除又恢复，后续同画面副本没有旧向量")
 }

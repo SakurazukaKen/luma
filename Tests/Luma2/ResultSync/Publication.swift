@@ -348,18 +348,7 @@ func checkPublication(_ directory: URL) throws {
         throw fault("其他画面不应受局部清理影响")
     }
     _ = try index.origins([target])
-    let deletion = SharedRemoval(id: UUID(), location: "manual", frame: source, action: "soft",
-                                 files: ["manual.nef", "manual.jpg"], purgedAt: nil, revision: 17)
-    let removed = ProtectionPage(epoch: 3, token: "deleted", folders: [], history: [:], cleared: 0, deletions: [deletion])
-    let protection = SharedProtection(root: root, service: previous.service, page: removed, pending: false)
-    let after = protection.access(local: [])
-    try AnalysisLifecycle(directory: directory).reconcile([], access: after, protection: protection)
-    try index.commitPolicy("deleted", epoch: 3)
-    target.sharedRevision = 18
-    guard after.allows(target), (try? index.reference(target, access: after)) == nil else {
-        throw fault("最后副本删除后，重新核验的新副本不可复活旧向量")
-    }
-    print("PASS · 最后一份副本软删除后，后续同画面副本没有旧向量")
+    try checkMissedGemmaDeletion(ratings, root: root, target: target)
 }
 
 // No encoder or original is available. The Mac holds album/a, the NAS
