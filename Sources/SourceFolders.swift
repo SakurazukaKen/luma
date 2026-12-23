@@ -165,6 +165,7 @@ extension Browser {
         } else {
             path = (listing.relative as NSString).deletingLastPathComponent
         }
+        selectingPhotos()
         closeWorkspace(forSelection: true)
         load(checkShared: false, folder: path, picker: true)
     }
@@ -174,6 +175,7 @@ extension Browser {
         guard let listing = folder ?? sourceFolder, listing.root == root, !listing.photos.isEmpty,
               page.map(listing.pages.contains) != false,
               scanning == nil, copying == nil, sharedSync == nil else { throw fault("请选择可用的照片范围") }
+        if !preserving && !fresh && resume == nil { selectingPhotos() }
         if !preserving { closeWorkspace(forSelection: true) }
         cancelWarm()
         let requested = SourceSelection(folder: listing, page: page)
