@@ -14,7 +14,7 @@ extension Browser {
                      clearingAnalysis, ratingExchange != nil, inspection != nil && inspection?.study == nil]
             .filter { $0 }.count
         #if LUMA2
-        if resultSync != nil { total += 1 }
+        if resultSync != nil || (pairedSync != nil && !resultProgress.isEmpty) { total += 1 }
         #endif
         if syncingLibrary && sharedSync !== scanning { total += 1 }
         #if !LUMA_PREVIEW
@@ -64,6 +64,8 @@ extension Browser {
         if resultSync != nil {
             item("同步本机 AI 结果", resultProgress, accent)
             button(row(28), "stop.circle", "停止同步") { [unowned self] in resultSync?.stop() }
+        } else if pairedSync != nil && !resultProgress.isEmpty {
+            item("同步分析结果", resultProgress, accent)
         }
         #endif
         if searching { item("正在筛选照片") }

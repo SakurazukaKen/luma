@@ -322,12 +322,12 @@ extension Browser {
                     if !flag.value {
                         try shared.finishRatings(cursor: snapshot.state.cursor, mode: mode)
                         #if LUMA2
-                        if let selected = snapshot.state.resultSelection, !selected.isEmpty, !flag.value {
-                            try exchangeResults(shared, device: device, snapshot: snapshot, selection: selected,
-                                                flag: flag, following: true, verifyLegacy: false)
-                        }
-                        #endif
+                        let selected = SharedResultSelection(gemma: true, meshes: snapshot.state.resultSelection?.meshes == true)
+                        try exchangeResults(shared, device: device, snapshot: snapshot, selection: selected,
+                                            flag: flag, following: true, verifyLegacy: false)
+                        #else
                         try shared.syncSemantics(device, snapshot: snapshot, service: semantic, flag: flag)
+                        #endif
                     }
                 }
             }

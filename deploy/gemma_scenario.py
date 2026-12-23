@@ -198,6 +198,25 @@ assert call("mac", "semantic.sync", **auth, cursor=mirror["cursor"])["rows"] == 
 print("PASS matching Mac results are insert-only, no implicit jobs or replay deltas")
 
 
+# After reconnect the Mac already holds b. A lost fetch response may be
+# retried without advancing the manifest or transferring b a second time.
+cap = call("mac", "protection.check", token=auth["token"], capabilities=True)
+assert cap.get("gemmaManifest") == 1, cap
+manifest = call("mac", "semantic.sync", **auth, manifest=True, dimensions=768)
+assert manifest["complete"] and manifest["reset"] and manifest["dimensions"] == 768
+assert sorted(manifest["rows"], key=lambda r: r["location"]) == [
+    dict(location=r["location"], frame=r["frame"]) for r in (a, b)]
+fetch = dict(auth, fetch=[dict(location="a", frame=a["frame"])], dimensions=768)
+for _ in range(2):
+    assert call("mac", "semantic.sync", **fetch)["rows"] == [dict(a, vector=b64(LAST))]
+assert call("mac", "semantic.sync", **dict(fetch, dimensions=1024))["state"] == "incompatible"
+assert call("mac", "semantic.sync", **dict(fetch, profile=GEMMA.replace("-v1", "-v0")))["state"] == "incompatible"
+assert call("mac", "semantic.sync", **dict(fetch, fetch=[dict(location="a", frame=b["frame"])]))["state"] == "inventory"
+assert not call("mac", "semantic.sync", **auth, manifest=True, cursor=manifest["cursor"])["rows"]
+assert call("worker", "jobs.claim", profile=GEMMA, backend="cuda")["state"] == "waiting"
+print("PASS Gemma metadata-only reconciliation and retry of a missing vector")
+
+
 async def check_web():
     import struct
     from aiohttp import web
@@ -300,13 +319,39 @@ release_handover()
 
 assert panel("clear", profile=GEMMA, revisions=[rev], policy="0")["held"] == 1
 assert publish(auth, a)["state"] == "changed"
+assert call("mac", "protection.sync").get("invalidGemma") == {a["frame"]: 1}
 auth, _ = inventory()
 assert publish(auth, a)["skipped"] == 1
 assert panel("status")["completed"] == 1
+# A newly verified duplicate of b has never been enrolled in a queue.
+# Reuse the result on the second copy before invalidating the first.
+(root / "copy").mkdir()
+(root / "copy/other.png").write_bytes((root / "b.png").read_bytes())
+assert ingest.scan(root) and ingest.scan(root, settle=0)
+auth, _ = inventory()
+def available(authorization):
+    page = call("mac", "semantic.sync", **authorization, manifest=True, dimensions=768)
+    return {r["location"]: r["frame"] for r in page["rows"] if "frame" in r}
+
+assert available(auth) == {"b":b["frame"], "copy/other":b["frame"]}
+assert call("worker", "jobs.claim", profile=GEMMA, backend="cuda")["state"] == "waiting"
 Image.new("RGB", (16, 16), "green").save(root / "b.png")
 assert publish(auth, b)["skipped"] == 1
 assert ingest.scan(root) and ingest.scan(root, settle=0)
 assert publish(auth, b)["state"] == "inventory"
+auth, _ = inventory()
+assert available(auth) == {"copy/other":b["frame"]}
+with database() as db:
+    protection.exclude(db, "copy", False)
+assert call("mac", "semantic.sync", **auth, fetch=[dict(location="copy/other", frame=b["frame"])])["state"] == "changed"
+auth, _ = inventory()
+assert available(auth) == {}
+assert publish(auth, dict(b, location="copy/other"))["skipped"] == 1
+with database() as db:
+    protection.exclude(db, "copy", True)
+auth, _ = inventory()
+assert available(auth) == {}
+print("PASS verified duplicate reuses Gemma, final exclusion invalidates stale requests and restored coverage")
 with database() as db:
     protection.exclude(db, ".", False)
 auth, _ = inventory()

@@ -73,7 +73,16 @@ def update(db, action, frames, params):
                 SELECT location FROM {jobs.SEMANTIC_TABLES[profile]} WHERE frame IN (""" + frames + "))", params)
         if affected and action == "clear":
             # Prevent restoring a pre-clear AI snapshot against the new core.
-            protection.advance(db, protection.epoch(db))
+            previous = protection.epoch(db)
+            if profile == jobs.GEMMA_PROFILE:
+                # A returning Mac must discard pre-clear vectors even after
+                # the queue was resumed while the Mac was disconnected.
+                db.execute("""
+                    INSERT INTO public.ai_gemma_invalidations(frame,epoch)
+                    SELECT DISTINCT frame,%s FROM (""" + frames + """) cleared
+                    ON CONFLICT(frame) DO UPDATE SET epoch=excluded.epoch
+                """, (previous + 1, *params))
+            protection.advance(db, previous)
     else:
         raise ValueError
 

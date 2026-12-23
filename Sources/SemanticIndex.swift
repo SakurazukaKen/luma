@@ -100,6 +100,7 @@ final class SemanticIndex {
             if profile.supportsMirror {
                 try execute("""
                     CREATE TABLE IF NOT EXISTS mirror_\(profile.mirrorSuffix)(path TEXT PRIMARY KEY, source TEXT NOT NULL, vector BLOB NOT NULL);
+                    CREATE INDEX IF NOT EXISTS mirror_source_\(profile.mirrorSuffix) ON mirror_\(profile.mirrorSuffix)(source);
                     CREATE TABLE IF NOT EXISTS mirror_checkpoint_\(profile.mirrorSuffix)(id INTEGER PRIMARY KEY, state BLOB NOT NULL);
                     """)
             }
@@ -231,6 +232,14 @@ final class SemanticIndex {
         try statement("SELECT 1 FROM \(frames) WHERE source=?") { try row($0, source) }
     }
 
+    func hasVector(for shot: Shot) throws -> Bool {
+        guard let source = shot.frameVersion else { return false }
+        return try statement(lookup("1")) { q in
+            sqlite3_bind_text(q, 2, shot.id, -1, transient)
+            return try row(q, source)
+        }
+    }
+
     // A missing scan row does not revoke a copy. Keep its last verified
     // frame until a positive replacement or recycle record supersedes it.
     func origins(_ photos: [Shot]) throws -> (known: [String: String], replaced: [String: Set<String>]) {
@@ -345,7 +354,7 @@ final class SemanticIndex {
               try policyToken() == access.token else {
             throw fault("未获准分析或照片身份未核验")
         }
-        if try contains(source) { return }
+        if try hasVector(for: shot) { return }
         // Require the approved digest even on a local volume. An external writer,
         // a replaced JPG or a stale snapshot must not poison this version.
         let stamps = try access.stamps(shot)
@@ -983,6 +992,22 @@ extension SemanticIndex {
                 let source = String(cString: sqlite3_column_text(q, 1))
                 if current[path] == source { frames.insert(source) }
                 offset += 1
+            }
+        }
+    }
+
+    func mirroredVector(_ source: String, allowed: [String: String]) throws -> Data? {
+        try statement("SELECT path,vector FROM \(mirror) WHERE source=?") { q in
+            sqlite3_bind_text(q, 1, source, -1, transient)
+            while true {
+                let step = sqlite3_step(q)
+                if step == SQLITE_DONE { return nil }
+                try check(step == SQLITE_ROW)
+                guard allowed[String(cString: sqlite3_column_text(q, 0))] == source,
+                      sqlite3_column_bytes(q, 1) == profile.byteCount,
+                      let bytes = sqlite3_column_blob(q, 1) else { continue }
+                let data = Data(bytes: bytes, count: profile.byteCount)
+                if profile.validUnitVector(data) { return data }
             }
         }
     }

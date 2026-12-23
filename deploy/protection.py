@@ -23,6 +23,7 @@ def install(db):
         ALTER TABLE public.ai_deletions ADD COLUMN IF NOT EXISTS revision bigint;
         ALTER TABLE public.ai_deletions ADD COLUMN IF NOT EXISTS stamps jsonb;
         CREATE INDEX IF NOT EXISTS ai_removed ON public.ai_deletions(location) WHERE action <> 'restore';
+        CREATE TABLE IF NOT EXISTS public.ai_gemma_invalidations(frame text PRIMARY KEY, epoch bigint NOT NULL);
         CREATE TABLE IF NOT EXISTS public.ai_receipts(device uuid PRIMARY KEY, token uuid NOT NULL)
     """)
 
@@ -175,7 +176,7 @@ def sync(db, device, payload):
         if changed:
             advance(db, current)
             current, token = head(db)
-    folders, history, deletions = [], {}, []
+    folders, history, deletions, invalid = [], {}, [], {}
     offset = int(payload.get("after", 0))
     # Sizes include escaped Unicode. Leave room for envelope and separators.
     more = None
@@ -192,12 +193,14 @@ def sync(db, device, payload):
                     'id',id, 'location',location, 'frame',frame, 'files',files,
                     'action',action, 'purgedAt',purged, 'revision',revision)
                 FROM public.ai_deletions WHERE action <> 'restore'
+                UNION ALL
+                SELECT 3, frame, jsonb_build_array(frame,epoch) FROM public.ai_gemma_invalidations
             ) AS entries ORDER BY kind, key OFFSET %s
         """, (offset,))
         for kind, item in rows:
             size = len(json.dumps(item)) + 4
             if size > budget or len(deletions) == 200:
-                if not (folders or history or deletions):
+                if not (folders or history or deletions or invalid):
                     raise ValueError("Protection record exceeds transport budget")
                 more = offset
                 break
@@ -207,8 +210,10 @@ def sync(db, device, payload):
                 folders.append(item)
             elif kind == 1:
                 history[item[0]] = item[1]
-            else:
+            elif kind == 2:
                 deletions.append(item)
+            else:
+                invalid[item[0]] = item[1]
     cleared, = db.execute("SELECT coalesce(max(epoch),0) FROM public.ai_policy WHERE clearing IS NOT NULL").fetchone()
     # A new credential can belong to an existing library restored from an
     # offline backup. Its verified policy, not the pairing date, dates the
@@ -218,7 +223,7 @@ def sync(db, device, payload):
         if cleared <= joined:
             cleared = 0
     return dict(epoch=current, token=token, folders=folders, history=history, cleared=cleared,
-                deletions=deletions, more=more, surfacePublish=1, gemmaPublish=1)
+                deletions=deletions, invalidGemma=invalid, more=more, surfacePublish=1, gemmaPublish=1)
 
 
 def clear(db, device, payload):
@@ -261,6 +266,7 @@ def check(db, device, payload):
             reply["surfacePublish"] = 1
         if gemma:
             reply["gemmaPublish"] = 1
+            reply["gemmaManifest"] = 1
     return reply
 
 

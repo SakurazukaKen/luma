@@ -38,6 +38,7 @@ struct ProtectionPage: Codable {
     let cleared: Int
     var deletions: [SharedRemoval]
     var more: Int?
+    var invalidGemma: [String: Int]?
     var stamp: [String: Any] { ["token": token, "epoch": epoch] }
 }
 
@@ -167,6 +168,9 @@ extension SharedLibrary {
                 existing.folders += page.folders
                 existing.history.merge(page.history, uniquingKeysWith: max)
                 existing.deletions += page.deletions
+                if let invalid = page.invalidGemma {
+                    existing.invalidGemma = (existing.invalidGemma ?? [:]).merging(invalid, uniquingKeysWith: max)
+                }
                 existing.more = page.more
                 policy = existing
             } else { policy = page }
@@ -191,6 +195,9 @@ extension SharedLibrary {
             try revokeMeshFollowing(service: device.serviceID)
             #endif
             try service.pauseAndClear()
+        } else if let invalid = page.invalidGemma {
+            let cleared = Set(invalid.compactMap { frame, epoch in epoch > applied ? frame : nil })
+            try index.remove(.semantic, sources: cleared)
         }
         value.pending = false
         value.initialSync = false

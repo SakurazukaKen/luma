@@ -18,6 +18,8 @@ private final class ResultDevice: MacRatingDevice {
     var revoked = false
     var disconnected = false
     var blocked = ["private"]
+    var invalidGemma = [String: Int]()
+    var manifest = false
     var digest = Data(repeating: 7, count: 32).base64EncodedString()
 
     func call(_ operation: String, _ input: [String: Any]) throws -> [String: Any] {
@@ -48,7 +50,7 @@ private final class ResultDevice: MacRatingDevice {
                 throw fault("仅同步 AI 时不上传本机回收记录")
             }
             return ["epoch": epoch, "token": token, "folders": blocked, "history": [:],
-                    "cleared": cleared, "deletions": []]
+                    "cleared": cleared, "deletions": [], "invalidGemma": invalidGemma]
         case "protection.ack":
             guard input["token"] as? String == token, input["epoch"] as? Int == epoch,
                   input.count == 2 else { throw fault("只能确认当前授权") }
@@ -75,9 +77,31 @@ private final class ResultDevice: MacRatingDevice {
             }
             guard input["token"] as? String == token, input["capabilities"] as? Bool == true,
                   input.count == 2 else { throw fault("未核对同步授权") }
-            return ["current": true, "gemmaPublish": 1, "surfacePublish": 1,
+            return ["current": true, "gemmaPublish": 1, "gemmaManifest": manifest ? 1 : 0, "surfacePublish": 1,
                     "gemmaApproved": true, "surfaceApproved": true]
         case "semantic.sync":
+            if manifest {
+                guard input["token"] as? String == token, input["inventory"] as? String == "done",
+                      input["dimensions"] as? Int == 768,
+                      input["profile"] as? String == SemanticProfile.gemma560.remoteID else {
+                    throw fault("缺少已核对的清单或版本")
+                }
+                var reply: [String: Any] = ["state": "ok", "token": token, "dimensions": 768,
+                                            "profile": SemanticProfile.gemma560.remoteID]
+                if let fetch = input["fetch"] as? [[String: String]] {
+                    guard fetch == [["location": "album/a", "frame": digest]], !blocked.contains("album")
+                    else { throw fault("不能请求已排除的向量") }
+                    let vector = (Data(count: 3068) + Data([0, 0, 128, 63])).base64EncodedString()
+                    reply["rows"] = [["location": "album/a", "frame": digest, "vector": vector]]
+                } else {
+                    guard input["manifest"] as? Bool == true else { throw fault("必须先核对索引") }
+                    reply["complete"] = true
+                    reply["cursor"] = "received"
+                    reply["reset"] = input["cursor"] == nil
+                    reply["rows"] = input["cursor"] == nil ? [["location": "album/a", "frame": digest]] : []
+                }
+                return reply
+            }
             guard input["token"] as? String == token, input["inventory"] as? String == "done",
                   let profile = input["profile"] as? String, profile == SemanticProfile.gemma560.remoteID,
                   input.count == 3 || input["cursor"] as? String == "received" else { throw fault("只能请求所选 Gemma 向量") }
@@ -281,6 +305,7 @@ func checkAutomaticLibrary(_ directory: URL) throws {
     _ = try earlier.receive(device, root: paired.source)
     try db.set("升级前操作", 3)
     let mac = Browser(db)
+    device.manifest = true
     device.annotationsUnavailable = true
     device.backgroundOnly = true
     mac.ratingPeer = { device }
@@ -309,11 +334,22 @@ func checkAutomaticLibrary(_ directory: URL) throws {
           people.source == .local, !people.blocked else {
         throw fault("人脸不可用应回到本机，Gemma 无需额外启用即可取得兼容向量 " + mac.sharedRatingStatus + people.issue)
     }
+    guard mac.resultProgress.contains("接收 1"), (try? mac.semantic.progress()) == nil else {
+        throw fault("自动向量交换必须独立显示进度，不产生推理任务 " + mac.resultProgress)
+    }
     print("PASS · 人脸故障独立回退本机，SMB 离线仍可取得 Gemma 结果")
 
     // The mount and the device service have independent lifetimes.
     device.annotationsUnavailable = false
     device.disconnected = true
+    mac.applySearch(PhotoSearch(), semantic: .reference(id: publicPhoto.id, frame: device.digest))
+    guard until({ !mac.searching }), mac.resultCounts.coverage == 1, mac.list.map(\.id) == [publicPhoto.id],
+          mac.resultCounts.offline == 1 else {
+        throw fault("离线时图库参考可直接检索已同步范围，无需安装编码器 " + mac.notice)
+    }
+    mac.applySearch(PhotoSearch())
+    guard until({ !mac.searching }) else { throw fault("退出离线检索超时") }
+    print("PASS · 原片与设备服务均离线，按图库参考检索已覆盖画面")
     let original = URL(fileURLWithPath: publicPhoto.path(publicPhoto.main))
     try fm.createDirectory(at: original.deletingLastPathComponent(), withIntermediateDirectories: true)
     try fileData.write(to: original)
@@ -379,4 +415,23 @@ func checkAutomaticLibrary(_ directory: URL) throws {
         throw fault("已撤销的设备在重启后不得再次连接或暴露共享清单，保留已有文件和本机记录")
     }
     print("PASS · 撤销后停止共享访问，重启不再重试，保留本机数据")
+}
+
+func checkGemmaClear(_ db: Ratings, root: String, local: Shot) throws {
+    let index = try SemanticIndex(directory: db.directory)
+    let library = try SharedLibrary(db.url)
+    guard let before = try library.protection(),
+          (try? index.reference(local, access: before.access(local: []))) != nil else {
+        throw fault("缺少离线设备的本机结果")
+    }
+    let device = ResultDevice()
+    device.epoch = 2
+    device.token = "after-web-gemma-clear"
+    device.invalidGemma = [local.frameVersion!:2]
+    _ = try library.reconcileProtection(device, root: root)
+    guard let current = try library.protection(),
+          (try? index.reference(local, access: current.access(local: []))) == nil else {
+        throw fault("Web 清理后的本机旧向量不可离线检索或重新上传")
+    }
+    print("PASS · Web 按画面清理后，先移除离线 Mac 的旧向量")
 }

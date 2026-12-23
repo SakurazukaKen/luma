@@ -107,9 +107,14 @@ struct SharedResults {
         var targets = [String: Shot](), duplicates = Set<String>()
         for shot in remote {
             guard let frame = shot.frameVersion else { continue }
-            if targets.updateValue(shot, forKey: frame) != nil { duplicates.insert(frame) }
+            if let existing = targets[frame] {
+                duplicates.insert(frame)
+                if existing.id < shot.id { continue }
+            }
+            targets[frame] = shot
         }
-        for frame in duplicates { targets[frame] = nil }
+        let manifest = capabilities["gemmaManifest"] as? Int == 1
+        if !manifest { for frame in duplicates { targets[frame] = nil } }
         let inventory = SharedSnapshot(state: state, photos: remote)
         if selection.gemma {
             if capabilities["gemmaApproved"] as? Bool != true {
@@ -119,15 +124,21 @@ struct SharedResults {
                     let sources = try index.gemmaSources(flag: flag)
                     exchange.report.vectors.total = sources.count
                     exchange.notify()
-                    try index.receiveMirror(snapshot: inventory, policy: policy, access: access, flag: flag, check: verify,
-                                            call: call) { exchange.report.received += $0; exchange.notify() }
                     let allowed = try index.authorizedOrigins(permitted, remote: remote, flag: flag)
-                    try publishVectors(index, sources: sources.intersection(allowed), targets: targets,
+                    let publishable = sources.intersection(allowed)
+                    try index.receiveMirror(snapshot: inventory, policy: policy, access: access, flag: flag, check: verify,
+                                            call: call, localFrames: manifest ? publishable : nil) {
+                        exchange.report.received += $0
+                        exchange.notify()
+                    }
+                    try publishVectors(index, sources: publishable, targets: targets,
                                        exchange: &exchange)
                 } catch SharedResultFailure.disabled { exchange.report.issues.append("Gemma 尚未获服务端批准") }
             } else { exchange.report.issues.append("服务器不支持 Gemma 同步") }
         }
         if selection.meshes {
+            // Pose publication still requires a unique camera and target.
+            for frame in duplicates { targets[frame] = nil }
             if capabilities["surfaceApproved"] as? Bool != true {
                 exchange.report.issues.append("姿态模块尚未获服务端批准")
             } else if capabilities["surfacePublish"] as? Int == 1 {

@@ -265,7 +265,7 @@ final class SemanticService {
                 guard authorized() else { return }
                 progress.state = "正在分析"
                 try publish()
-                if let source = shot.frameVersion, try index.contains(source) {
+                if try index.hasVector(for: shot) {
                     progress.reused += 1
                     progress.completed += 1
                 } else if work.offline.contains(shot.id) {

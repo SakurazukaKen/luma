@@ -100,6 +100,7 @@ extension Browser {
         guard pairedRetry == nil else { return }
         transfers.rated.cursor = nil
         checkingProtection = true
+        resultProgress = ""
         pairedSync = flag
         DispatchQueue.global(qos: .utility).async { [self] in
             var message = "", retry = false, denied = false

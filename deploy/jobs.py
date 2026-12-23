@@ -248,6 +248,8 @@ def scanned(db):
     if not snapshot_current(db):
         return
     for profile, inputs in stores(db):
+        if profile == GEMMA_PROFILE:
+            mirror.reuse_copies(db)
         db.execute(f"""
             DELETE FROM {inputs} i USING public.nas_groups g
             WHERE g.location=i.location AND g.revision<>i.revision AND (
