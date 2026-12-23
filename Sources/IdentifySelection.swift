@@ -114,14 +114,20 @@ extension Browser {
         return identified
     }
 
-    func prepareSharedEdits(_ remote: Set<String>, flag: StopFlag, includePrevious: Bool = false) throws {
-        guard !remote.isEmpty else { return }
+    func prepareSharedEdits(_ remote: Set<String>, flag: StopFlag, includePrevious: Bool = false,
+                            includeManaged: Bool = false) throws {
+        guard includeManaged || !remote.isEmpty else { return }
         let scope = db.owner { (root, macGeneration, [root] + LibrarySettings().localRoots) }
         let edits = try verifiedRatingEdits(flag: flag, includePrevious: includePrevious)
         try db.owner {
             guard scope.0 == root, scope.1 == macGeneration,
                   [root] + LibrarySettings().localRoots == scope.2, !flag.value else { throw CancellationError() }
-            try promoteRatingEdits(edits, matching: remote)
+            var eligible = remote
+            if includeManaged && !edits.isEmpty {
+                let managed = Set(mac.managedPhotos.map(\.id))
+                eligible.formUnion(edits.filter { managed.contains($0.id) }.compactMap(db.identities.corrections.sharedDigest))
+            }
+            try promoteRatingEdits(edits, matching: eligible)
         }
     }
 

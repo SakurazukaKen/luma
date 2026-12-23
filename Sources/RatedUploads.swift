@@ -1,0 +1,114 @@
+#if LUMA2
+import Foundation
+
+extension Browser {
+    // Only user-managed roots participate. A prior-version receipt,
+    // catalog path or detached identity never authorizes a new upload.
+    func localRatingPhotos(excluding remote: Set<String>, flag: StopFlag) throws -> [String: Shot] {
+        let (local, snapshot) = db.owner { (mac, RatingSnapshot(db)) }
+        let roots = Set(LibrarySettings().localRoots.filter { !$0.isEmpty && $0 != "/" }.map(BrowseDirectory.pinnedPath))
+        var result = [String: Shot]()
+        for var shot in local.managedPhotos {
+            try flag.checkpoint()
+            guard let proof = snapshot.cached[shot.id], !remote.contains(proof.digest),
+                  result[proof.digest] == nil, snapshot.current[proof.digest] != nil,
+                  roots.excludingFolder(BrowseDirectory.pinnedPath(shot.folder)) != nil,
+                  shot.browseVersion?.primary.matches(proof) == true || shot.evidence == proof else { continue }
+            shot.evidence = proof
+            guard let digest = snapshot.corrections.sharedDigest(shot) else { continue }
+            result[digest] = shot
+        }
+        return result
+    }
+
+    func ratedUploadsEdited(_ edits: [RatingChange]) {
+        let manager = transfers
+        let deadline = manager.clock().addingTimeInterval(10)
+        // A verified browse edit is later promoted with the same operation
+        // ID. Neither promotion nor a receipt restarts its ten-second wait.
+        for edit in edits where edit.field == nil && manager.ratingDeadlines[edit.id] == nil {
+            manager.ratingDeadlines[edit.id] = deadline
+        }
+        if let id = manager.active, let job = manager.jobs.first(where: { $0.id == id }),
+           job.route == .backup, job.automatic == true, let item = job.items.first,
+           db.knownStars(item.photo) == 0 { copying?.stop() }
+    }
+
+    func canUpload(_ item: BatchInput, destination: String) -> Bool {
+        guard !singlePhoto, root == destination, sharedRatingMode == .automatic,
+              sharedCheckpoint?.revoked != true, let digest = db.identities.corrections.sharedDigest(item.photo),
+              let versions = transfers.uploadHeads[digest]?.versions, db.identities.version[digest] == versions,
+              let rating = db.knownStars(item.photo), (1...5).contains(rating) else { return false }
+        return true
+    }
+
+    // Called only after a protected paired exchange, including on wake and
+    // reconnect. The wakeup asks for another merge before touching originals.
+    func uploadRatedOriginals(_ photos: [String: Shot]) {
+        let manager = transfers
+        manager.uploadWakeup?.cancel()
+        let now = manager.clock()
+        for var job in manager.jobs where job.route == .backup && job.automatic == true &&
+                job.destination == root && job.resumePending == true && manager.active != job.id {
+            guard let item = job.items.first, db.knownStars(item.photo) == 0 else { continue }
+            job.resumePending = false
+            job.ratingWithdrawn = true
+            do {
+                try job.save()
+                manager.jobs = manager.jobs.map { $0.id == job.id ? job : $0 }
+                manager.waiting.removeAll { $0.id == job.id }
+                manager.retries[job.id] = nil
+            } catch { manager.status = "取消同步待重试 · " + error.localizedDescription }
+        }
+        var next = [String: (versions: Set<UUID>, ready: Date)]()
+        var earliest: Date?
+        var candidates = [(BatchInput, Bool)]()
+        for (photo, shot) in photos {
+            guard let versions = db.identities.version[photo], let stars = db.knownStars(shot),
+                  (1...5).contains(stars) else { continue }
+            let prior = manager.uploadHeads[photo].flatMap { $0.versions == versions ? $0.ready : nil }
+            let ready = prior ?? versions.compactMap { manager.ratingDeadlines[$0] }.max() ?? now.addingTimeInterval(10)
+            next[photo] = (versions, ready)
+            if ready > now {
+                earliest = min(earliest ?? ready, ready)
+                continue
+            }
+            let historical = (try? db.identities.ratingOrigins(photo).allSatisfy { $0.initial }) ?? true
+            candidates.append((BatchInput(photo: shot, rating: stars, catalogDate: mac.catalogData[shot.id]?.main(shot)?.date),
+                               historical))
+        }
+        manager.ratingDeadlines = manager.ratingDeadlines.filter { $0.value > now }
+        manager.uploadHeads = next
+        if let earliest {
+            let work = DispatchWorkItem { [weak self] in self?.pollPairedLibrary() }
+            manager.uploadWakeup = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + earliest.timeIntervalSince(now), execute: work)
+        }
+        guard !candidates.isEmpty, !manager.busy, manager.waiting.isEmpty, copying == nil,
+              !singlePhoto, online, LibrarySettings().source == root, sharedCheckpoint?.revoked != true else { return }
+        var previous = [String: TransferJob]()
+        for job in manager.jobs where job.route == .backup && job.destination == root {
+            for item in job.items {
+                guard let digest = item.photo.evidence?.digest, previous[digest] == nil,
+                      job.photoProof(for: item.photo) != nil || job.resumePending == true || job.automatic == true else { continue }
+                previous[digest] = job
+            }
+        }
+        for (item, _) in candidates.sorted(by: { !$0.1 && $1.1 }) {
+            guard canUpload(item, destination: root), let id = item.photo.evidence?.digest else { continue }
+            if var job = previous[id] {
+                guard job.automatic == true, job.resumePending == true || job.ratingWithdrawn == true,
+                      manager.retries[job.id, default: 0] < 3, job.source == target.path,
+                      job.items.first?.photo.id == item.photo.id, job.items.first?.photo.files == item.photo.files,
+                      job.items.first?.photo.frameVersion == item.photo.frameVersion else { continue }
+                job.items = [item]
+                job.ratingWithdrawn = nil
+                enqueue(job)
+            } else {
+                enqueue(TransferJob(route: .backup, source: target.path, destination: root, items: [item], automatic: true))
+            }
+            return
+        }
+    }
+}
+#endif

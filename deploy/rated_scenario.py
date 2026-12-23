@@ -1,6 +1,7 @@
 """Run only with a new, empty Luma PG cluster on a private Unix socket."""
 import base64
 import hashlib
+import json
 import os
 from pathlib import Path
 import struct
@@ -90,7 +91,7 @@ assert panel() == dict(state="disabled")
 assert devices.dispatch(dict(token="win", op="jobs.rated", payload={})) == {"error": "forbidden"}
 root.mkdir()
 (root / "blocked").mkdir()
-for n, key in enumerate(("a", "b", "c", "blocked/other", "unrated", "conflict", "late", "retry")):
+for n, key in enumerate(("a", "b", "c", "blocked/other", "unrated", "conflict", "late", "retry", "historical", "fresh", "overlap")):
     (root / (key + ".png")).write_bytes(pixel(n))
 (root / "copy.png").write_bytes(pixel(0))
 (root / "duplicate.png").write_bytes(pixel(2))
@@ -210,6 +211,79 @@ assert claim(sam)["state"] == claim(gemma)["state"] == "waiting"
 assert demand(sam, gemma)["state"] == "waiting"
 settle()
 assert panel()["rated"] == 0
+
+# One protected Mac can rate an identified local group before NAS readback.
+# Ordinary edits still need a verified primary in the NAS inventory.
+policy = call("owner", "protection.sync")
+assert call("owner", "protection.ack", token=policy["token"], epoch=policy["epoch"])["accepted"]
+stamp = dict(epoch=policy["epoch"], token=policy["token"])
+local = base64.b64encode(hashlib.sha256(pixel(90)).digest()).decode()
+one = dict(id=str(uuid.uuid4()).upper(), field="rating", photo=local, base=[], initial=False,
+           source="Mac", before=dict(choices={}), after=dict(choices={"Mac": 1}))
+four = dict(one, id=str(uuid.uuid4()).upper(), base=[one["id"]], before=one["after"], after=dict(choices={"Mac": 4}))
+assert call("owner", "ratings.sync", edits=[one])["receipts"][0]["status"] == "unavailable"
+request = dict(protection=stamp, library=scope, localOriginals=[local], edits=[one, four])
+for _ in range(2):
+    assert [r["status"] for r in call("owner", "ratings.sync", **request)["receipts"]] == ["accepted"] * 2
+settle()
+assert panel()["rated"] == 1
+assert all(row["waiting"] == row["originals"] == 1 for row in panel()["modules"])
+assert demand(sam, gemma, face)["state"] == "waiting"
+clear = dict(four, id=str(uuid.uuid4()).upper(), base=[four["id"]], after=dict(choices={"Mac": 0}))
+assert call("owner", "ratings.sync", **dict(request, edits=[clear]))["receipts"][0]["status"] == "accepted"
+settle()
+assert panel()["rated"] == 0
+print("PASS protected local-only rating, shared original dependency, replay and clear")
+
+# Transfer two full groups but publish readback for just one. The NAS
+# inventory, not file presence or Mac download progress, releases leases.
+pending = []
+for number in (91, 92):
+    key = f"upload{number}"
+    data = pixel(number)
+    digest = base64.b64encode(hashlib.sha256(data).digest()).decode()
+    photo = dict(one, photo=digest, id=str(uuid.uuid4()).upper())
+    payload = dict(request, localOriginals=[digest], edits=[photo])
+    assert call("owner", "ratings.sync", **payload)["receipts"][0]["status"] == "accepted"
+    marker = root / (".luma-transfer-" + hashlib.sha256(key.encode()).hexdigest()[:32])
+    marker.write_text(json.dumps(dict(complete=False)))
+    (root / (key + ".png")).write_bytes(data)
+    pending.append((key, marker, photo))
+assert ingest.scan(root) and ingest.scan(root, settle=0)
+settle()
+assert demand(sam, gemma, face)["state"] == "waiting"
+with patch("time.time", return_value=time.time() - 150) as clock:
+    call("owner", "jobs.selection", active=True)
+    clock.return_value += 121
+    for index, (key, marker, photo) in enumerate(pending):
+        marker.write_text(json.dumps(dict(complete=True, sha256={key+".png": photo["photo"]})))
+        assert ingest.scan(root)
+        settle()
+        if not index:
+            assert all(row["originals"] == row["originalsVerified"] == 1 for row in panel()["modules"])
+        leases = {model: claim(model) for model in (gemma, sam, face)}
+        assert all(lease["frame"] == photo["photo"] for lease in leases.values())
+        assert all(claim(model, "apple")["state"] == "waiting" for model in leases)
+    for _, _, photo in pending:
+        cancel = dict(clear, photo=photo["photo"], id=str(uuid.uuid4()).upper(), base=[photo["id"]])
+        assert call("owner", "ratings.sync", edits=[cancel])["receipts"][0]["status"] == "accepted"
+    for model, lease in leases.items():
+        assert call("win", "jobs.input", profile=model, lease=lease["lease"], offset=0)["state"] == "stale"
+settle()
+assert panel()["rated"] == 0
+print("PASS independent readback, one lease per module, clear stops outstanding input")
+
+historical = dict(one, id=str(uuid.uuid4()).upper(), photo=ratings.identity(groups["historical"]["files"]), initial=True)
+assert call("owner", "ratings.sync", edits=[historical])["receipts"][0]["status"] == "accepted"
+settle()
+fresh = rate("fresh", 1)
+settle()
+for model in (gemma, sam, face):
+    assert claim(model)["frame"] == ratings.identity(groups["fresh"]["files"])
+rate("historical", 0, historical["id"])
+rate("fresh", 0, fresh)
+settle()
+print("PASS new rating precedes the initial backlog for every module")
 
 # Publish a synthetic, selected Mac body after its automatic request was
 # created. Neither the reviewed revision nor an identical duplicate may
@@ -429,6 +503,17 @@ assert not panel(paused=False, policy=pause["policy"])["paused"]
 assert configure_faces(None)["schedule"]["sample"] is None
 assert module("face")["completed"] == 1 and module("face")["waiting"] == 2
 print("PASS bounded rated leases, direct confirmation and replay, pauses and returned unused leases")
+
+overlap = rate("overlap", 1)
+settle()
+assert jobs.auto_enqueue() == "ok"
+rate("overlap", 0, overlap)
+settle()
+assert selected("status", "overlap", "gemma")["tasks"][0]["state"] == "waiting"
+with patch("time.time", return_value=time.time() - 121):
+    analysis_admin.selection_activity(dict(active=True))
+    assert claim(gemma)["state"] == "waiting"
+print("PASS a separate automatic Gemma backfill survives clearing the rating and respects selection")
 
 with database() as db:
     protection.exclude(db, "blocked", True)
