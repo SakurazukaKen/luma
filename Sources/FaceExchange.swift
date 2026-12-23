@@ -6,6 +6,7 @@ import Foundation
 struct FaceExchange: Codable {
     let service: String
     var version: String?
+    var head: Int64?
     var after: String?
     var previous: Set<String>?
     var received = Set<String>()
@@ -14,15 +15,17 @@ struct FaceExchange: Codable {
     var aliases = [String: [String]]()
     var previousCovers = [String: Set<String>]()
     var review = Set<String>()
+    var decisionReview: Set<String>?
 
     struct Edit: Codable {
         let id: String
         let result: String
         let fields: Data
+        let at, offset, base: Int64?
     }
     var pending = [Edit]()
 
-    mutating func enqueue(_ edit: PeopleChange, target: String, replacement: String?) throws {
+    mutating func enqueue(_ edit: PeopleChange, target: String, replacement: String?, offset: Int64?) throws {
         var fields: [String: Any]
         // Only send confirmed NAS identities. Purely local choices migrate
         // with the corresponding detections once their frame is verified.
@@ -68,7 +71,8 @@ struct FaceExchange: Codable {
             fields = ["action":"merge", "groups":selected]
         }
         pending.append(Edit(id: UUID().uuidString.lowercased(), result: target,
-                            fields: try JSONSerialization.data(withJSONObject: fields)))
+                            fields: try JSONSerialization.data(withJSONObject: fields),
+                            at: RatingChange.now, offset: offset, base: head ?? 0))
     }
 
     struct Correction: Codable {
@@ -100,11 +104,13 @@ struct FaceExchange: Codable {
         let faces: Features
         let members: [Member]
         let review: Int?
+        let decisionReview: Bool?
     }
 
     struct Page: Decodable {
         let token, version, profile: String
         let complete: Bool
+        let head: Int64?
         let rows: [Frame]
     }
 }

@@ -9,6 +9,7 @@
 !jobs.py
 !dispatch_jobs.py
 !face_groups.py
+!face_history.py
 !rated_jobs.py
 !scheduler.py
 !analysis_admin.py
