@@ -59,7 +59,8 @@ extension Ratings {
                     guard present != (before.stars == 1) else { continue }
                     edits.append(RatingChange(id: UUID(), photo: photo, base: identities.version[key] ?? [],
                                               source: source, before: before,
-                                              after: RatingState(choices: [source: present ? 1 : 0]), undoOf: nil, field: field))
+                                              after: RatingState(choices: [source: present ? 1 : 0]), undoOf: nil, field: field,
+                                              at: RatingChange.now, offset: identities.clockOffset))
                     details.append((present ? "＋" : "−") + name)
                 }
             }
@@ -70,7 +71,14 @@ extension Ratings {
 
     func applyBatch(_ rows: [BatchRow]) throws -> [UndoEntry] {
         let batch = UUID()
-        let entries = rows.flatMap { row in row.edits.map { UndoEntry(row.shot, $0, batch: batch) } }
+        // A preview may stay open while another device is selecting photos.
+        let at = RatingChange.now
+        let entries = rows.flatMap { row in row.edits.map { draft in
+            var edit = draft
+            edit.at = at
+            edit.offset = identities.clockOffset
+            return UndoEntry(row.shot, edit, batch: batch)
+        }}
         try identities.appendBatch(entries.map(\.edit))
         return entries
     }
@@ -83,6 +91,7 @@ extension Ratings {
             let photo = identities.corrections.confirmed[edit.photo] ?? edit.photo
             return RatingChange(id: UUID(), photo: photo, base: [expected], source: edit.source,
                          before: edit.after, after: edit.before, undoOf: edit.id, field: edit.field,
+                         at: RatingChange.now, offset: identities.clockOffset,
                          localFiles: photo == edit.photo ? edit.localFiles : nil)
         }
         let skipped = try identities.appendBatch(inverses)

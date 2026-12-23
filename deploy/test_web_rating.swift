@@ -61,6 +61,21 @@ enum TestWebRating {
         let db = try Ratings(URL(fileURLWithPath: args[3]))
         try db.index([shot], receipts: [:])
         try db.identities.prepareSharing([shot.evidence!.digest], legacy: [:])
+        if args.count > 4, args[4].hasPrefix("delayed-") {
+            let photos = Set([shot.evidence!.digest])
+            if args[4] == "delayed-offline" {
+                try db.exchange(device, photos: photos)
+                try db.set(shot, 3)
+                guard try Ratings(db.url).knownStars(shot) == 3 else { throw fault("离线评分未落盘") }
+                return
+            }
+            try db.exchange(device, photos: photos)
+            try db.exchange(device, photos: photos)
+            let saved = try Ratings(db.url)
+            guard saved.knownStars(shot) == Int(args[5]), try saved.history(shot).count == 2
+            else { throw fault("重启补传应保留双方历史并显示较晚的 Web 评分") }
+            return
+        }
         if args.count > 4, args[4].hasPrefix("views-") {
             let copy = db.directory.appendingPathComponent("A选.jpg")
             try Data("private".utf8).write(to: copy)

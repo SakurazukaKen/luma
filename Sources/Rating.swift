@@ -46,6 +46,12 @@ struct RatingChange: Codable, Equatable {
     // Original rating rows have no field. The SQLite journal indexes each
     // independent membership under its own key, keeping legacy keys intact.
     var field: String? = nil
+    // UTC milliseconds at the gesture. Missing on old imports and Lightroom
+    // observations that do not tell us when the user actually changed a star.
+    var at: Int64? = nil
+    var offset: Int64? = nil
+    var device: UUID? = nil
+    static var now: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
     // Only browse_change retains a folder and member names for later
     // verification. Both assigned(to:) and shared construct path-free events.
     var localFiles: [String]? = nil
@@ -61,7 +67,8 @@ struct RatingChange: Codable, Equatable {
 
     func assigned(to photo: String) -> Self {
         let parents = observed.flatMap { base.isEmpty && $0.photo == photo ? $0.versions : nil } ?? base
-        return Self(id: id, photo: photo, base: parents, source: source, before: before, after: after, undoOf: undoOf, field: field)
+        return Self(id: id, photo: photo, base: parents, source: source, before: before, after: after, undoOf: undoOf, field: field,
+                    at: at, offset: offset, device: device)
     }
     static func key(_ photo: String, _ field: String?) -> String {
         field.map { photo + "\u{1f}" + $0 } ?? photo
@@ -169,6 +176,8 @@ extension Ratings {
         var edit = RatingChange(id: UUID(), photo: digest, base: identities.version[digest] ?? [],
                             source: source, before: rating(shot),
                             after: RatingState(choices: [source: stars]), undoOf: nil,
+                            at: source.hasPrefix("Mac") ? RatingChange.now : nil,
+                            offset: source.hasPrefix("Mac") ? identities.clockOffset : nil,
                             localFiles: digest.hasPrefix("local:") ? localFiles ?? [shot.folder] + shot.files : nil)
         #if LUMA2
         let photo = identity(shot)
@@ -206,6 +215,7 @@ extension Ratings {
         let photo = identities.corrections.confirmed[edit.photo] ?? edit.photo
         let undo = RatingChange(id: UUID(), photo: photo, base: [version], source: "Mac",
                                 before: edit.after, after: edit.before, undoOf: edit.id, field: edit.field,
+                                at: RatingChange.now, offset: identities.clockOffset,
                                 localFiles: photo == edit.photo ? edit.localFiles : nil)
         try apply(undo)
         return undo

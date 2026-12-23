@@ -78,7 +78,7 @@ extension Ratings {
         var base = prior?.version
         func append(_ value: Occurrence?) throws {
             let revision = PeopleEdit(id: edit.id, version: UUID(), base: base,
-                                      profile: edit.profile, person: value, source: "Mac")
+                                      profile: edit.profile, person: value, source: "Mac", at: RatingChange.now, offset: identities.clockOffset)
             try appendPeople(revision, pending: true)
             base = revision.version
         }
@@ -142,6 +142,7 @@ extension Ratings {
             guard try journal.peopleCheckpoint() == prior else { throw fault("人物同步进度已变化，请重试") }
             var request = [String: Any]()
             request["cursor"] = cursor
+            request["library"] = owner { identities.ratingLibrary?.uuidString.lowercased() }
             request["edits"] = try batch.map {
                 try $0.person?.cos?.validate(in: catalog)
                 try $0.person?.proposal?.cos.validate(in: catalog)

@@ -94,6 +94,9 @@ struct PeopleEdit: Codable, Identifiable, Equatable {
     let profile: ModelProfile?
     let person: Occurrence?
     let source: String
+    var at: Int64? = nil
+    var offset: Int64? = nil
+    var device: UUID? = nil
 }
 
 extension Ratings {
@@ -238,7 +241,7 @@ extension Ratings {
             else { throw fault("已在其他位置修改，请重新打开核对") }
         }
         let edit = PeopleEdit(id: prior?.id ?? UUID(), version: UUID(), base: prior?.version,
-                              profile: profile, person: person, source: "Mac")
+                              profile: profile, person: person, source: "Mac", at: RatingChange.now, offset: identities.clockOffset)
         try appendPeople(edit, pending: true)
         return edit
     }
@@ -248,6 +251,7 @@ extension Ratings {
         try peopleSQL("INSERT OR REPLACE INTO people_event(entity,version,frame,model,pending,payload) VALUES (?,?,?,?,?,?)",
                       [edit.id.uuidString, edit.version.uuidString, edit.person?.frame, edit.person?.model,
                        pending ? "1" : "0", payload])
+        if pending { identities.localPeopleCommitted?() }
     }
 }
 
