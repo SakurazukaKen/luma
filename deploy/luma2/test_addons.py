@@ -260,9 +260,9 @@ class Archives(unittest.TestCase):
             files = shared | {*DESKTOP, "WINDOWS_DESKTOP.md", "Luma.ico"}
             self.assertCountEqual(cli.namelist(), shared | {"manifest.json"})
             self.assertCountEqual(kit.namelist(), files | {"manifest.json"})
-            self.assertEqual(len(json.loads(cli.read("manifest.json"))["sha256"]), 14)
+            self.assertEqual(len(json.loads(cli.read("manifest.json"))["sha256"]), len(shared))
             manifest = json.loads(kit.read("manifest.json"))
-            self.assertEqual(len(manifest["sha256"]), 22)
+            self.assertEqual(len(manifest["sha256"]), len(files))
             self.assertEqual(manifest["commit"], self.revision)
             self.assertEqual(manifest["sha256"], {
                 name: hashlib.sha256(kit.read(name)).hexdigest() for name in files})

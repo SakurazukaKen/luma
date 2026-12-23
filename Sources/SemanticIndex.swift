@@ -16,9 +16,14 @@ private extension SemanticProfile {
         }
     }
 
-    var mirrorSuffix: String { "eg2_560" }
+    // A new recipe must declare a fresh storage namespace before it can build.
+    var mirrorSuffix: String {
+        switch self {
+        case .gemma560: return "eg2_560"
+        }
+    }
     var tables: (images: String, frames: String, byPixel: String) {
-        ("image_eg2_560", "frame_eg2_560", "by_pixel_eg2_560")
+        ("image_\(mirrorSuffix)", "frame_\(mirrorSuffix)", "by_pixel_\(mirrorSuffix)")
     }
 }
 
@@ -102,6 +107,41 @@ final class SemanticIndex {
                 CREATE TABLE IF NOT EXISTS \(names.images)(pixel TEXT PRIMARY KEY, vector BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS \(names.frames)(source TEXT PRIMARY KEY, pixel TEXT NOT NULL, version BLOB NOT NULL);
                 CREATE INDEX IF NOT EXISTS \(names.byPixel) ON \(names.frames)(pixel);
+                """)
+        }
+    }
+
+    // Only compiled Gemma versions can participate in a handover. A partially
+    // built index must leave the last complete version (including offline
+    // copies) searchable. Never promote a legacy SigLIP index.
+    func replace(_ prior: SemanticProfile, activate: () throws -> Void) throws {
+        guard profile != prior, profile.mirrorSuffix != prior.mirrorSuffix else {
+            throw fault("不同语义版本必须使用独立索引")
+        }
+        let previousMirror = "mirror_" + prior.mirrorSuffix
+        try transaction {
+            let missing = try statement("""
+                SELECT EXISTS(
+                    SELECT source,pixel FROM \(prior.tables.frames)
+                    EXCEPT SELECT source,pixel FROM \(frames) JOIN \(images) USING(pixel)
+                    WHERE length(vector)=\(profile.byteCount)
+                ) OR EXISTS(
+                    SELECT path,source FROM \(previousMirror)
+                    EXCEPT SELECT path,source FROM \(mirror) WHERE length(vector)=\(profile.byteCount)
+                )
+                """) { q in
+                    try check(sqlite3_step(q) == SQLITE_ROW)
+                    return sqlite3_column_int(q, 0) != 0
+                }
+            guard !missing, try mirrorState()?.complete != false else {
+                throw fault("新版 Gemma 尚未覆盖已有画面，继续使用当前版本")
+            }
+            try activate()
+            try execute("""
+                DELETE FROM \(prior.tables.frames);
+                DELETE FROM \(prior.tables.images);
+                DELETE FROM \(previousMirror);
+                DELETE FROM mirror_checkpoint_\(prior.mirrorSuffix);
                 """)
         }
     }

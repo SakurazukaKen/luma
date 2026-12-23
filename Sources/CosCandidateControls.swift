@@ -92,7 +92,7 @@ struct CosCandidateControls: View {
                 if reason == .rankOnly { Text(reason.rawValue).foregroundStyle(.secondary) }
                 else { Text("建议保留未知 · " + reason.rawValue).foregroundStyle(.orange) }
             }
-            ForEach(rank.unknown == .rankOnly ? rank.matches : rank.matches.sorted { $0.focused && !$1.focused }) { hit in
+            ForEach(rank.matches) { hit in
                 if let item = catalog.first(where: { $0.id == hit.id }) {
                     HStack {
                         Image(decorative: hit.image, scale: 1).resizable().scaledToFit().frame(width: 80, height: 80)
@@ -103,7 +103,6 @@ struct CosCandidateControls: View {
                                 person.cos = selection
                             }
                             Text(hit.reference.kind.rawValue + String(format: " · %.3f", hit.score))
-                            if rank.unknown != .rankOnly, hit.score < 0.45 { Text("低分，仅供核对").foregroundStyle(.orange) }
                             if let edit, edit.person?.box == person.box, edit.person?.cos?[keyPath: field] != item.id {
                                 Button("否决此候选") { reject(item.id, for: edit, enabled: true) }
                             }

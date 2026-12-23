@@ -283,8 +283,7 @@ async def search(request):
         # A bare legacy search implied the retired Large recipe. Only strict
         # (non-semantic) filters can omit the exact wire profile.
         profile = data.get("profile", jobs.PROFILE if data.get("strictOnly") is True else None)
-        if (profile != jobs.GEMMA_PROFILE or "version" in data or
-                ("dimensions" in data and data["dimensions"] != query_cpu.DIMENSIONS)):
+        if profile != jobs.GEMMA_PROFILE or not query_cpu.consistent_metadata(data):
             raise ValueError
         if "screenshot" in data:
             pixels = data.pop("screenshot")

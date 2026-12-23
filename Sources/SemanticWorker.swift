@@ -124,7 +124,14 @@ final class SemanticService {
     func configure(_ value: SemanticSettings?) throws {
         cancel()
         if let value {
-            try JSONEncoder().encode(value).write(to: config, options: .atomic)
+            let data = try JSONEncoder().encode(value)
+            if let prior = settings?.profile, value.profile != prior {
+                try SemanticIndex(directory: directory, profile: value.profile).replace(prior) {
+                    try data.write(to: config, options: .atomic)
+                }
+            } else {
+                try data.write(to: config, options: .atomic)
+            }
         } else if fm.fileExists(atPath: config.path) {
             try fm.removeItem(at: config)
         }

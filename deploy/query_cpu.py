@@ -16,6 +16,13 @@ PIXELS = IMAGE_SIZE * IMAGE_SIZE * 3
 GEMMA_SOCKET = os.getenv("LUMA_GEMMA_ENCODER", "/encoder/gemma.sock")
 
 
+def consistent_metadata(data):
+    # The protocol pins both checkpoint and recipe version in the profile.
+    # Do not let a second field reinterpret a known profile.
+    width = data.get("dimensions", DIMENSIONS)
+    return "version" not in data and type(width) is int and width == DIMENSIONS
+
+
 def socket_path(profile):
     return {GEMMA_PROFILE: GEMMA_SOCKET}[profile]
 

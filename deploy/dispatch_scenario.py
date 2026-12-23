@@ -40,7 +40,7 @@ op = sys.argv[1]
 with database() as db:
     worker, = db.execute("SELECT id::text FROM public.devices WHERE name=%s",
                          ("apple" if op == "blocked" else "win",)).fetchone()
-    payload = dict(profile=jobs.PROFILE if op == "blocked" else jobs.GEMMA_PROFILE,
+    payload = dict(profile=jobs.GEMMA_PROFILE,
                    backend="cuda",extensions=["png"])
     if op == "install":
         for profile in jobs.PROFILES.values():
@@ -110,8 +110,8 @@ assert demand("apple", GEMMA)["state"] == "disabled"
 assert devices.dispatch(dict(token="owner", op="jobs.demand", payload={})) == {"error":"forbidden"}
 assert devices.dispatch(dict(token="win", op="jobs.enqueue", payload={})) == {"error":"forbidden"}
 root.mkdir()
-for name in ("a", "b", "c", "d", "prior"):
-    (root / (name + ".png")).write_bytes(pixel(ord(name)))
+for name in ("a", "b", "c", "d", "prior", "earlier"):
+    (root / (name + ".png")).write_bytes(pixel(ord(name[0])))
 (root / "raw.nef").write_bytes(b"synthetic RAW")
 (root / "pair.nef").write_bytes(b"paired RAW")
 (root / "pair.JPG").write_bytes(pixel(11))
@@ -207,9 +207,16 @@ assert mac("gemma", "b", "private/same", **write) == dict(state="stale")
 assert mac("gemma", "b", **dict(write, policy="-1")) == dict(state="stale")
 assert mac("gemma", "b", **dict(write, target=call("owner", "status")["id"])) == dict(state="unavailable")
 assert mac("gemma", "b")["tasks"][0]["state"] == "missing"
+if legacy:
+    assert dispatch("gemma", "earlier", target=None)["tasks"][0]["state"] == "waiting"
+    prior = old_queue("automatic")
+    assert prior["state"] == "leased"
+    assert call("win", "jobs.submit", profile=GEMMA, lease=prior["lease"],
+                vector=base64.b64encode(struct.pack("<f",1.) + bytes(3068)).decode())["state"] == "accepted"
 b = mac("gemma", "b", **write)
 assert b["tasks"][0]["target"] == win and b["tasks"][0]["state"] == "waiting"
 if legacy:
+    assert old_queue("blocked") == dict(state="blocked")
     # The old service may not find a retired schedule, and its Large data
     # is never allowed to enter the current queue after restart.
     assert call("win", "jobs.check", profile="semantic/Siglip2-787800c8-sRGB2560-v1")["state"] == "incompatible"
@@ -217,7 +224,7 @@ assert mac("gemma", "a", **write)["tasks"][0] == review["tasks"][0]  # live, imm
 c = dispatch("gemma", "c", target=apple)
 assert c["tasks"][0]["target"] == apple and c["tasks"][0]["state"] == "waiting"
 assert dispatch("gemma", "copy", target=win)["tasks"][0]["device"] == apple
-assert panel("status")["total"] == 3 + int(bool(legacy))
+assert panel("status")["total"] == 3 + 2 * int(bool(legacy))
 print("PASS device-bound approved revisions, active lease preserved, explicit Web and Mac routes")
 
 
@@ -271,7 +278,7 @@ takeover = claim("win", GEMMA)
 assert takeover["frame"] == lease["frame"] and takeover["lease"] != lease["lease"]
 assert vector("apple", lease) == "stale"
 assert vector("win", takeover) == "accepted"
-assert panel("status")["completed"] == 3 + int(bool(legacy))
+assert panel("status")["completed"] == 3 + 2 * int(bool(legacy))
 print("PASS named jobs override profile preference, editing four times costs no failures, progress and handover")
 
 configure("gemma")

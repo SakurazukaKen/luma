@@ -93,6 +93,23 @@ class Search(unittest.IsolatedAsyncioTestCase):
 
 
 class Ranking(unittest.TestCase):
+    def test_legacy_only_and_unpublished_frames_are_missing(self):
+        import retrieval
+
+        db = SearchFixture()
+        self.addCleanup(db.connection.close)
+        self.addCleanup(retrieval.discard)
+        candidates = "SELECT photo, location, revision FROM public.nas_groups"
+        db.connection.execute("DELETE FROM luma_ai.jobs WHERE profile=? AND frame='c'", (GEMMA,))
+        future = GEMMA.replace("-v1", "-v2")
+        db.connection.execute("INSERT INTO luma_ai.jobs VALUES (?, 'c', ?)", (future, LAST))
+        with self.assertRaises(ValueError):
+            retrieval.ranked(db, candidates, (), None, 0, 5, reference=1, profile=future)
+        rows, count, coverage = retrieval.ranked(db, candidates, (), None, 0, 5, reference=1, profile=GEMMA)
+        self.assertEqual(([item[1] for item in rows], count, coverage["coverage"]), ([1, 2], 2, 2))
+        rows, count, _ = retrieval.ranked(db, candidates, (), None, 0, 5, profile=GEMMA)
+        self.assertEqual(([item[1] for item in rows], count), ([3], 1))
+
     def test_cached_and_streaming_image_search_keep_opposite_rankings_and_all_pages(self):
         import os
         from unittest.mock import patch

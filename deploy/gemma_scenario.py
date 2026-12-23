@@ -75,7 +75,7 @@ except ValueError:
 assert call("worker", "jobs.check", profile=GEMMA)["state"] == "ready"
 assert call("worker", "jobs.claim", profile=GEMMA, backend="cuda")["state"] == "waiting"
 assert panel("status")["total"] == 0
-print("PASS independent opt-in does not enroll the gallery or change Large")
+print("PASS independent opt-in does not enroll the gallery or accept the retired module")
 
 
 def b64(raw):
@@ -112,6 +112,15 @@ assert large == dict(state="incompatible")
 assert not call("mac", "semantic.sync", **auth, cursor=delta["cursor"])["reset"]
 print("PASS the current mirror rejects a retired cursor request")
 
+async def search(**params):
+    from unittest.mock import MagicMock, AsyncMock
+    import retrieval
+    req = MagicMock(content_type="application/json")
+    req.__getitem__.return_value = "session"
+    req.clone.return_value.json = AsyncMock(return_value=params)
+    return json.loads((await retrieval.search(req)).body)
+
+
 # Simulate restoring a mixed pre-upgrade snapshot. Both copies used to be
 # covered by Large, only a has a current Gemma result.
 for restore in range(2):
@@ -132,6 +141,9 @@ for restore in range(2):
         assert call("worker", "jobs.claim", profile=GEMMA, backend="cuda")["state"] == "waiting"
         assert call("mac", "semantic.sync", **auth)["rows"] == delta["rows"]
         assert panel("status")["completed"] == 1
+        hits = asyncio.run(search(profile=GEMMA, reference=rev))
+        assert hits["coverage"] == 1 and [hit["revision"] for hit in hits["items"]] == [rev]
+        assert asyncio.run(search(profile=GEMMA, pending=True))["count"] == 1
 print("PASS repeated upgrade and restore leave only the Gemma result and no additional work")
 
 
@@ -160,15 +172,8 @@ print("PASS matching Mac results are insert-only, no implicit jobs or replay del
 
 async def check_web():
     import struct
-    from unittest.mock import MagicMock, AsyncMock
     from aiohttp import web
     import retrieval
-
-    async def search(**params):
-        req = MagicMock(content_type="application/json")
-        req.__getitem__.return_value = "session"
-        req.clone.return_value.json = AsyncMock(return_value=params)
-        return json.loads((await retrieval.search(req)).body)
 
     hits = await search(profile=GEMMA, reference=rev)
     assert hits["profile"] == GEMMA and hits["coverage"] == 2 and hits["items"][0]["revision"] == rev

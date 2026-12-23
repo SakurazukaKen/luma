@@ -13,3 +13,18 @@ class RetiredModels(unittest.TestCase):
                 raw = bytes(4 * (width - 1)) + struct.pack("<f", 1.)
                 job_results.encode(dict(profile=f"semantic/Siglip2-{revision}-sRGB2560-v1",
                                         lease="example", vector=base64.b64encode(raw)))
+
+    def test_contradictory_profile_metadata_cannot_reconnect(self):
+        import jobs
+        import mirror
+        import analysis_admin
+        from unittest.mock import patch
+        for fields in ({"version": "v2"}, {"dimensions": 1024}, {"dimensions": 768.0}):
+            with patch.object(analysis_admin, "database", side_effect=AssertionError("unexpected access")):
+                with self.assertRaises(ValueError):
+                    analysis_admin.panel(dict(action="retry", module="gemma", profile=jobs.GEMMA_PROFILE,
+                                              folder=".", **fields))
+            for call in (jobs.check, jobs.claim, mirror.sync):
+                with self.subTest(fields=fields, call=call):
+                    request = dict(profile=jobs.GEMMA_PROFILE, **fields)
+                    self.assertEqual(call(None, "device", request), {"state": "incompatible"})

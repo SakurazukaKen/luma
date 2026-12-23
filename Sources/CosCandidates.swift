@@ -158,16 +158,9 @@ struct CosRanking {
     let matches: [CosMatch]
     let profile: SemanticProfile
 
-    // #30's score and margin gates only apply to the original SigLIP recipes.
-    var accepted: [CosMatch] { unknown == nil ? matches.filter { $0.score >= 0.45 } : [] }
-
-    var unknown: Unknown? {
-        guard let first = matches.first else { return .missing }
-        if profile == .gemma560 { return .rankOnly }
-        if first.score < 0.45 { return .low }
-        if matches.count > 1 && first.score - matches[1].score < 0.02 { return .tie }
-        return nil
-    }
+    // Gemma ranks candidates. Confirmation is always an explicit user action.
+    var accepted: [CosMatch] { [] }
+    var unknown: Unknown? { matches.isEmpty ? .missing : .rankOnly }
 }
 
 struct CosCandidates {

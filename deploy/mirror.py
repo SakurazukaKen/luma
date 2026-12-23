@@ -3,6 +3,7 @@ import base64
 
 from job_results import PROFILE, GEMMA_PROFILE, SEMANTIC_TABLES, SEMANTIC_DELTAS, SEMANTIC_REVISIONS, decode_vector
 import protection
+from query_cpu import consistent_metadata
 
 
 def install(db, profile=PROFILE):
@@ -31,7 +32,7 @@ def install(db, profile=PROFILE):
 def authorization(db, device, payload):
     import jobs
     profile = payload.get("profile")
-    if not isinstance(profile, str) or profile not in SEMANTIC_TABLES:
+    if profile != GEMMA_PROFILE or not consistent_metadata(payload):
         return "incompatible"
     if not protection.check(db, device, payload)["current"]:
         return "changed"

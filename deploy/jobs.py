@@ -16,6 +16,7 @@ from job_results import FACE_PROFILE, validate_guide
 from job_results import PROFILE, POSE_PROFILE, POSE_FORMATS, WORKER_FORMATS, PROFILES, RESULT, encode, validate_pose
 import mirror
 import protection
+from query_cpu import consistent_metadata
 import scheduler
 import surface_store
 from server import database
@@ -365,7 +366,7 @@ def retry(db, profile=PROFILE):
 def check(db, device, payload):
     # Credential and scheduler preflight only. No model, capability or lease.
     profile = payload.get("profile")
-    if policy_profile(profile) not in PROFILES.values():
+    if policy_profile(profile) not in PROFILES.values() or (profile == GEMMA_PROFILE and not consistent_metadata(payload)):
         return dict(state="incompatible")
     if not enabled(db, profile) or not scheduler.available(db):
         return dict(state="disabled")
@@ -512,7 +513,8 @@ def claim(db, device, payload, *, offer=None):
             or ("direct" in payload and payload["direct"] != "smb-v1")
             or (("batch" in payload or "direct" in payload) and requested not in scheduler.AUTOMATIC)):
         return dict(state="incompatible")
-    if not isinstance(requested, str) or requested not in RESULT:
+    if (not isinstance(requested, str) or requested not in RESULT
+            or (requested == GEMMA_PROFILE and not consistent_metadata(payload))):
         return dict(state="incompatible")
     profile = requested
     if not enabled(db, profile):
@@ -604,7 +606,7 @@ def issue(db, device, profile, frame, location, revision, epoch, *, direct, capt
 
 def leased(db, device, payload, replay=None, *, smb_size=None):
     profile = payload.get("profile")
-    if not enabled(db, profile):
+    if (profile == GEMMA_PROFILE and not consistent_metadata(payload)) or not enabled(db, profile):
         return None
     try:
         lease = uuid.UUID(payload["lease"])

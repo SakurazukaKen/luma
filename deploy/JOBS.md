@@ -2,15 +2,12 @@
 
 首次使用需要管理员逐项批准。管理员先按 [ARCHIVES.md](ARCHIVES.md) 在 luma 库创建由 luma 拥有的
 `luma_ai` schema，完成 AI 排除设置并扫描原片。先用小型隔离图库检查质量、速度和空间。
-在 deploy 目录执行命令。Large、Gemma、人体姿态与人脸候选分别授权。`jobs.py enqueue` 会纳入该模块下
+在 deploy 目录执行命令。Gemma、人体姿态与人脸候选分别授权。`jobs.py enqueue` 会纳入该模块下
 全库当前获准的画面。首次授权后，可在 [Web 分析管理](#分析管理64) 只选当前照片或当前页入队。
 
-默认语义模型为 SigLIP 2 Large patch16 256，可独立启用 Gemma 2 · 560。
-Base 224 试用实例保留原有模型、数据库和任务，须与正式实例分开部署和配对。
-请给正式实例设置独立的模型根目录、数据库、缓存、设备身份、备份和 Web 状态目录。
-旧版授权和向量不能用于 Large，需要管理员重新核对范围并显式排队。
+只支持 `semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1` 的 768 维单位向量。启动新版服务或恢复后重新启动时，清除已废弃语义版本的任务、审批、节点报告、向量、索引和同步游标。旧版审批不会授权 Gemma。
 
-**首次启用共享姿态**　已有 Large 语义队列且权限有效时，可在 Unraid 的 Luma Compose
+**首次启用共享姿态**　已有 Gemma 语义队列且权限有效时，可在 Unraid 的 Luma Compose
 项目目录执行以下命令。它只初始化姿态模块，保留语义任务、调度策略和 AI 排除设置。
 
 ```sh
@@ -22,7 +19,7 @@ docker compose exec -T server python3 -B jobs.py status --module pose
 或在「照片转白模」确认当前照片。返回 `unchanged` 表示姿态模块已启用，原有任务和暂停状态保持不变。
 若权限快照失效、旧姿态授权已清除或有遗留姿态记录，命令会拒绝初始化。先核对旧档和权限范围。
 
-**单独启用 Gemma 2 · 560**　已有 `luma_ai` 且授权快照有效时，在 Unraid 项目执行以下命令。初始化只建模块和索引，不登记副本或创建任务。已有 Large 和姿态模块保持原状。批准后会自动补齐已评分照片的 Gemma 任务。
+**单独启用 Gemma 2 · 560**　已有 `luma_ai` 且授权快照有效时，在 Unraid 项目执行以下命令。初始化只建模块和索引，不登记副本或创建任务。已有姿态模块保持原状。批准后会自动补齐已评分照片的 Gemma 任务。
 
 ```sh
 docker compose exec -T server python3 -B jobs.py init-gemma --experimental
@@ -31,7 +28,7 @@ docker compose exec -T server python3 -B jobs.py status --module gemma
 
 Gemma 使用 `semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1`。Web 分析用 `module=gemma`，搜索指定该 profile。Unraid 的 `--gemma` 或通用 Compose 的 `-f gemma.yaml` 只提供 Web 文字和截图查询，支持单独启用。详见[部署与同步](luma2/UNRAID.md#分别启用共享结果)。Mac 通过 `semantic.publish` 上传向量、`semantic.sync` 接收向量，按模型独立存游标。通过 `surface.publish` 单独上传已选人物的 SAM 网格。两种上传都要求当前保护版本和已完成的配对设备清单，只登记已核验的完成结果。需要整库排 Gemma 任务时才用 `jobs.py enqueue --module gemma --experimental`。
 
-**全库入队**　仅在确实要处理全库时使用以下命令。省略 `--module` 等同于 `--module semantic`。
+**全库入队**　仅在确实要处理全库时使用以下命令。省略 `--module` 等同于 `--module gemma`。
 
 ```sh
 docker compose exec server python /jobs.py enqueue --experimental
@@ -67,7 +64,7 @@ docker compose exec -T server python3 -B jobs.py status --module face
 ```
 
 - **范围**。处理 NAS 已核验、允许分析且当前有一致 1–5 星的照片，包括之前的评分以及 [Mac 补发的星级](../README.md#mac-与-web-共享评分)。按照片身份计数，按画面版本复用结果。清分或评分冲突后停止发放对应的新自动任务，保留已完成结果和手动派单。手动清理结果后，仍符合条件的照片可能再次排队。
-- **模型**。白模用 SAM v4 和 MHR，不回退到 Vision。语义用 Gemma 2 · 560 的 768 维向量，与 Large 256 的 1024 维索引独立。人脸用 [SCRFD-10GF 与 LVFace-B Glint360K](../Benchmarks/Faces/README.md#准备模型)，两套公开权重仅供非商业研究，需另备权重和许可文件。旧人脸特征丢弃，不回退。只提供相似候选，保留原有模特、角色、人工标注和手工样本关联。
+- **模型**。白模用 SAM v4 和 MHR，不回退到 Vision。语义用 Gemma 2 · 560 的 768 维向量。人脸用 [SCRFD-10GF 与 LVFace-B Glint360K](../Benchmarks/Faces/README.md#准备模型)，两套公开权重仅供非商业研究，需另备权重和许可文件。旧人脸特征丢弃，不回退。只提供相似候选，保留原有模特、角色、人工标注和手工样本关联。
 - **进度**。Web「任务 → 自动任务」和已配对 Mac 的「任务 → NAS 分析 · 派单与进度 → 已评分照片」可看排队、领取节点、完成与失败情况。未检出人脸或人体也计完成。「暂停全部」停止自动及手动领单，当前单张可完成。「继续全部」保留各模块的时段、采样和暂停设置。Web「手动派单与调度」可按范围调整或重试。
 - **权限**。`invite mac` 用于同步、查询和管理。计算需另用 `invite worker` 配对。节点按需加载模型，读取任务指定的整张原片和元数据，完成后回传结果。计算权限不授予图库管理、人物搜索或评分权限。
 
@@ -75,7 +72,7 @@ docker compose exec -T server python3 -B jobs.py status --module face
 
 在「均衡」或「全速」模式下，空闲节点可一次领取最多四张同模型的已评分自动任务。采样按实际发出的租约逐张扣减。「均衡」的间隔每批只等一次。单张派单、指定节点的任务和临时网格请求分别处理。暂停时节点完成当前张，收到暂停反馈后归还尚未开始的任务。已发出的采样额度不返还。
 
-Windows 托盘仅对 Gemma 2 · 560 的已评分自动任务合并向量推理。人脸和 SAM 仍逐张推理。Large 256 不进入已评分自动队列，手动派单和独立的全库队列均逐张领取、逐张推理。
+Windows 托盘仅对 Gemma 2 · 560 的已评分自动任务合并向量推理。人脸和 SAM 仍逐张推理。
 
 Mac 遇到本机 AI 排除的直读副本时，单独归还该张，继续处理同批允许的照片。该副本不经 SMB 读取，也不改走设备 TLS 取图。新版 Server 允许本机在后续两分钟内跳过该副本，其他副本和节点仍按原授权调度。跳过的副本不再发新租约，不额外扣采样。
 
@@ -94,9 +91,9 @@ SMB 根目录应对应 Server 内的 `/originals`。共享权限由操作系统�
 
 ## 自动排队
 
-以下设置只控制 Large 的全库自动排队，与已评分照片的三类自动任务独立。
-默认 `LUMA_AUTO_ENQUEUE=off`。如需实验性自动排队，先核对允许分析的范围并按上文初始化语义队列，
-再在 `.env` 同时设置 `LUMA_AUTO_ENQUEUE=experimental` 和[自动入库间隔](README.md#自动检查新备份)，
+以下设置只控制 Gemma 的全库自动排队，与已评分照片的三类自动任务独立。
+默认 `LUMA_GEMMA_AUTO_ENQUEUE=off`。如需实验性自动排队，先核对允许分析的范围并按上文初始化语义队列，
+再在 `.env` 同时设置 `LUMA_GEMMA_AUTO_ENQUEUE=experimental` 和[自动入库间隔](README.md#自动检查新备份)，
 用原有 Compose 文件组合重建 Server。每轮自动入库成功后，Server 分批检查就绪且获准的副本，
 同一画面只排一次。此设置不会创建 AI 库、启用模型或启动计算节点。
 
@@ -110,12 +107,12 @@ SMB 根目录应对应 Server 内的 `/originals`。共享权限由操作系统�
 
 Luma 2 中打开「设置 → 设备 → 空闲计算节点」，用计算节点码「配对并开启空闲接单」。接电且停止选片 15 秒后按需接单，使用电池或恢复选片时让出。只用当前 Mac 已安装的模型。点「暂停接单」只停止本机接单。独立命令行节点和应用内节点不要同时运行。
 
-以下为独立命令行节点使用方法，适用于手动 Large 与早期 Vision 任务。
+以下为独立命令行节点使用方法，适用于手动 Gemma 与早期 Vision 任务。
 
 从可信源码的 deploy 目录编译独立命令行程序。保留源码路径，程序使用这里的
-`Semantic/encoder.py` 和 `Benchmarks/Search`，不会从任务下载模型或代码。
-准备与本机语义搜索相同的 Large 256 可信离线环境，目录含 `.venv/bin/python` 和 `model`。
-程序在禁网子进程中核对依赖和六份模型文件的哈希，成功编码后才领取任务。
+`Semantic/encoder.py` 和 `Semantic/embedding_gemma.py`，不会从任务下载模型或代码。
+准备与本机语义搜索相同的 Gemma 2 · 560 可信离线环境，目录含 `.venv/bin/python` 和 `model`。
+程序在禁网子进程中核对依赖和 14 份模型文件的哈希，成功编码后才领取任务。
 
 ```sh
 sh build_worker.sh "$HOME/luma-worker"
@@ -206,7 +203,7 @@ python3 -I -B build_windows_worker.py ../windows-worker.zip
 ```
 
 命令从本地 HEAD 提取十份已提交的 Python 源码、[硬件预检入口](precheck.cmd)、[中文说明](WINDOWS_WORKER.md)和
-[Large](requirements-windows.txt) 与 [Gemma](requirements-windows-gemma.txt) 离线依赖清单，生成逐文件 SHA-256 清单 `manifest.json`。
+[Gemma](requirements-windows-gemma.txt) 离线依赖清单，生成逐文件 SHA-256 清单 `manifest.json`。
 其中 `Semantic/rtmpose.py`、`Semantic/sam_body.py` 和 `Semantic/sam_surface.py` 供[姿态命令行选项](WINDOWS_WORKER.md#5-可选的姿态任务)使用。默认语义任务无需安装姿态依赖。
 不打包工作区修改、Git 历史、服务端、模型、wheel、密钥或照片。相同文件生成相同 ZIP。
 将终端输出的 ZIP SHA-256 通过独立可信渠道交给节点用户。按包内 README.md 先校验再解压，
@@ -243,10 +240,10 @@ Set-Location deploy
 
 要执行实验任务，另备齐 Windows Python 3.11 对应的可信离线 wheel 及其依赖。目录中只放与驱动匹配的
 torch 2.11.0 CUDA 构建。Windows 语义任务只生成向量，无需安装 USearch。按[离线模型和推理预检](WINDOWS_WORKER.md#离线模型和推理预检)
-准备并校验 Large 256 六份模型文件。不要将 Mac 的虚拟环境直接复制到 Windows。
+准备并校验 Gemma 2 · 560 的 14 份模型文件。不要将 Mac 的虚拟环境直接复制到 Windows。
 
 ```powershell
-& $python -I -m pip install --no-index --only-binary=:all: --find-links C:\Luma\wheels torch==2.11.0 transformers==4.57.6 tokenizers==0.22.2 safetensors==0.8.0 numpy==2.3.5 pillow==13.0.0 sentencepiece==0.2.3
+& $python -I -m pip install --no-index --only-binary=:all: --find-links C:\Luma\wheels -r requirements-windows-gemma.txt
 & $python -I -m pip check
 & $python -I windows_worker.py --check-runtime
 & $python -I windows_worker.py --check-node
@@ -302,9 +299,7 @@ mesh 表示 SAM 网格未补齐，仍可查看已保存的姿态和网格。只�
 ## 设备接口
 
 下表任务接口使用设备 TLS，仅授权 worker。配对的 mac 设备另用 `jobs.rated` 管理队列，用 `faces.read` 和 `faces.groups` 核对与管理 NAS 人物。
-Large 使用 `semantic/Siglip2-787800c8-sRGB2560-v1`，对应 `google/siglip2-large-patch16-256`
-修订 `787800c8990e6f058423089178e718139608408c`。六个文件的 SHA-256 见 [NAS 清单](query_cpu.py)
-与 [Mac 和 Windows 清单](../Semantic/encoder.py) 中的 `MODELS[LARGE_256]`。
+Gemma 2 · 560 的模型标识包含修订、视觉 token 数、预处理版本和协议版本。校验清单见 [embedding_gemma.py](../Semantic/embedding_gemma.py)。
 人体姿态的基础版本是 `pose/Vision-body1-sRGB2560-v1`。v1、v2 由 `backend="mac"` 的节点领取，
 v3 由 CUDA 节点领取。[v4](RTMPOSE.md)、Gemma 和人脸支持 Mac 与 Windows CUDA 节点。
 领取时声明支持的 jpg、jpeg、png。新版 v4、Gemma 和人脸还可声明 tif、tiff，处理单页 TIFF。RAW 配对 JPG 可分析，
@@ -318,7 +313,7 @@ v3 由 CUDA 节点领取。[v4](RTMPOSE.md)、Gemma 和人脸支持 Mac 与 Wind
 | jobs.check | profile | ready、paused、disabled 或 incompatible，仅供预检，不领取任务、不刷新计算心跳 |
 | jobs.claim | profile、可选 extensions（可解码的小写扩展名数组，按实际输入匹配） | leased 返回 profile、frame、lease（随机 UUID）、delay（间隔秒数）。waiting 暂无可领任务，paused 暂停，disabled 尚未启用或快照不匹配，incompatible 版本不兼容，stale 表示输入已变化，服务端读取失败时返回 retry 或 failed |
 | jobs.input | profile、lease、offset、可选 encoding | 从 0 开始，ok 默认给出 data（Base64，解码后至多 2 MiB）、size（总字节数）、digest、extension。按实际字节数推进，完整核对摘要等于 frame 最后一段后才解码。配对只传 JPG，否则传主文件 |
-| jobs.submit（语义） | profile、lease、vector | Large 1024 维（4096 字节）或 Gemma 768 维（3072 字节），小端 Float32 单位向量转 Base64。accepted 表示已保存，授权未变时相同提交重放仍返回 accepted，invalid 表示格式不合格 |
+| jobs.submit（语义） | profile、lease、vector | Gemma 768 维（3072 字节），小端 Float32 单位向量转 Base64。accepted 表示已保存，授权未变时相同提交重放仍返回 accepted，invalid 表示格式不合格 |
 | jobs.submit（姿态） | profile、lease、pose | 严格校验下方字段。accepted 可重放，invalid 拒绝非法格式，stale 拒绝失效租约或同一租约改交其他结果 |
 | jobs.submit（人脸） | profile、lease、faces | 正向画面宽高及摘要，最多 64 个候选，含归一化框、眼位、置信度和 512 维单位向量。未检出时 detections 为空数组 |
 | jobs.mesh | profile、lease、guide、mesh | 仅按本次 v4 提交获准的引导逐人提交。返回 accepted、stale 或 invalid |
@@ -381,80 +376,17 @@ Windows 系统、DPAPI、CUDA 正反例用替代 SDK 运行。另备可在 Pytho
 从独立目录配对回环设备接口，接手另一节点中断的多块 PNG，核对权限拒绝、解码和提交。
 仅以固定向量替代编码，退出并撤销后验证迟到结果无效、原片未变和已有向量仍可同步。
 
-### Windows 直连 Unraid
-
-以下为 Base 224 试用版的历史记录。Large 256 正式版的向量格式、模型体积与硬件需求已变化。
-
-2026-12-20 在 RTX 4080 SUPER 和双盘 Unraid 上验证了任务接续。设备端和服务端取自 `7a52d96`，
-使用独立测试入口、全新 PostgreSQL 15.17 集群、只读挂载的合成原片和一次性配对码。
-Windows 直接连接设备 TLS，Mac 没有中转任务，测试栈未启动 Caddy。Windows x64 的 PowerShell 5.1
-预检通过 DPAPI 随机数据往返，显卡驱动 621.01，显存 16,376 MiB。
-
-| 检查 | 实测结果 |
-| --- | --- |
-| SMB 链路 | 到 NAS 的路由与已建立的 TCP 445 连接使用同一张 10 Gbps 网卡。独立测试文件权限为 `0444`，Windows 只读流的 `CanWrite` 为 false。读出 69 字节，前后两端 SHA-256 一致。 |
-| 设备权限 | 同一台 Windows 上两个进程分别使用独立配对身份。错误的证书指纹和重复邀请码均被拒。读取清单、同步评分、写原片、管理数据库、Web 登录和同步语义镜像共六类操作均返回 `forbidden`。 |
-| 受限输入 | Worker 只按租约经 TLS 获取图像。请求中附带 AI 排除目录的文件名，返回的仍是获准的 69 字节 PNG。另一身份借用这份租约读取时返回 `stale`。 |
-| 中断与接续 | 第一个进程读取后直接退出。第二个身份在 5 秒测试租约有效时无法领取，到期后由另一个进程接手。旧租约读取和迟到提交均返回 `stale`。 |
-| CUDA 校准 | Python 3.10.7 通过 NVIDIA 驱动在一个 GPU 线程上将已核准像素的红、绿分量 3、4 分别除以 5，生成前两维为 0.6、0.8 的 768 维单位向量。其余维度为零。服务端逐字节核对了全部 3,072 字节。此轮未加载模型。 |
-| 离线查询 | 两个进程退出、节点均离线并撤权后，NAS 只有 1 项已完成任务，运行中和等待中均为 0。参考图查询命中获准的 1 张，排除副本无法作为参考。两份合成文件和未评分状态保持不变。 |
-
-另外，从 NAS 经 SMB 各复制一次运行包和公开模型包到 Windows 本地 NVMe。用 PowerShell 5.1 的
-`Measure-Command` 只计 `[IO.File]::Copy(source, destination, false)`，包含本地落盘，不含另行核验和解压。
-
-| 测试文件 | 字节数 | 复制耗时（ms） | 有效吞吐（MB/s） |
-| --- | ---: | ---: | ---: |
-| 运行包 | 2,922,638,514 | 4,034.9532 | 724.33 |
-| 固定版本的公开模型包 | 1,535,213,088 | 2,042.3690 | 751.68 |
-| 合计 | 4,457,851,602 | 6,077.3222 | 733.52 |
-
-按总字节数除以总时间得到 **5.87 Gbit/s**。两个文件各自在三端的 SHA-256 一致。NAS 此前做过校验，
-这次复制可能命中缓存。这个数值只描述两次大文件复制，无法推算 Worker 任务吞吐或全库建库速度。
-
-SMB 读回与任务领取分别验证。只读流无法证明账号无写权限，也无法证明 SMB 会随租约或 AI 排除变化收紧授权。
-计算节点继续只通过设备接口取得任务输入。
-这次用两个 Windows 进程模拟节点离开和接手，未实际关闭 Mac 或 Windows 主机。测试向量只用于传输与接续核对，
-不能用来评估检索质量或建库速度。测试结束后已核实临时容器、镜像标签和测试网络移除。
-
-#### SigLIP 2 实机推理
-
-2026-12-20 UTC 15:52:20 至 15:53:14，Windows RTX 4080 SUPER 用[离线运行库](WINDOWS_RUNTIME.md#实机核验)
-和[固定模型](../Benchmarks/Search/semantic.py)完成一次 Unraid 任务。
-本轮调用 `windows_worker.prepare` 和 `windows_worker.run`，模型为
-`google/siglip2-base-patch16-224`（`75de2d55`），输入是 114 字节的 32×32 合成 RGB 棋盘 PNG。
-测试入口只允许该图片的摘要，Worker 经设备 TLS 收取图像并返回 768 维向量。
-
-| 阶段 | 启动至预热完成 | PyTorch 峰值显存分配 | 结果 |
-| --- | ---: | ---: | --- |
-| Windows 离线预检 | 14.235 秒 | 1,448 MiB | 临时测试凭据经 DPAPI 加密、读回并移除，模型输出通过维度与范数检查 |
-| Windows 直连 Unraid | 13.360 秒 | 1,448 MiB | 服务端接收 1 份 3,072 字节结果，节点依次报告 `accepted`、`waiting` |
-
-两个临时身份分别用于提交结果和传递摘要。两者离线并撤权后，NAS 从语义镜像读回向量，
-完整 SHA-256 与 Windows 对本次任务输出计算的摘要一致。预检屏幕只核对了摘要前缀。
-NAS 队列中 1 项已完成，运行中和等待中均为 0。参考图查询命中获准的 1 张，
-AI 排除副本无法用作参考。两份合成原片与未评分状态保持不变。已复查容器、镜像标签、
-临时网络及两个存储池的测试目录均已清除。
-
-启动计时包含依赖和模型核验、加载及首次预热。显存按 `torch.cuda.max_memory_allocated()` 统计。
-本次单图验证覆盖真实编码、传输和离线查询，未测批量建库速度或真实照片的检索质量。
-
 ## Web 画面搜索（实验）
 
-仅使用本机网络内的授权设备。按前文先完成 AI 排除设置、扫描和显式排队。
-在正式实例首次执行 `jobs.py enqueue --experimental` 后，Large 才有独立的授权副本和增量记录。
-将已获授权的六个 Large 256 文件放入新实例的 `MODELS/semantic-65`，按 [NAS 清单](query_cpu.py) 核对。
-CPU 容器将该目录只读挂载到 `/model`。保留试用实例原有的模型目录。
-给 WEB_UID 只读权限，预建 `WEB_STATE/encoder`，由 WEB_UID 拥有且权限为 0700。
-模型和套接字均不放在 Caddy 目录。使用支持 additional_contexts 的 Compose 和 Linux x86_64 构建机。
-
+需要文字或截图检索时，按 [Unraid 说明](luma2/UNRAID.md) 在 `MODELS/gemma-560` 准备已授权的 14 份模型文件，并确保编码器有独占套接字目录。
 ```sh
-docker compose -f compose.yaml -f web.yaml -f semantic.yaml up -d --build
+docker compose -f compose.yaml -f web.yaml -f gemma.yaml up -d --build
 ```
 
 构建时需访问依赖源。运行时 CPU 编码器禁网，不能读取原片、数据库或设备凭据。
 Web 进程通过私有 Unix 套接字传递查询词或临时截图像素，用相同版本的 NAS 结果在 CPU 上做精确相似度排序。
-在「筛选 → 语义模型」中选择 Large 或 Gemma，可先选择相册或智能相册。勾选「整句作为画面描述」时，
-输入文字不再拆成标签，仍应用现有筛选条件。切换模型不会重发描述、参考照片或截图。
+可先选择相册或智能相册。勾选「整句作为画面描述」时，
+输入文字不再拆成标签，仍应用现有筛选条件。
 覆盖数与「未分析」只统计所选模型。已有向量以图搜图、查看缺口不需要 CPU 编码服务。
 点击「未分析」单列缺口，
 点击「清除」回到当前范围。查询词仅经已登录的同源 POST 发送，不进 URL、智能相册或 PWA 离线页。
@@ -483,28 +415,7 @@ Web 可在内存中复用同一登录会话、同一 PostgreSQL 可见快照和�
 
 ## Mac 离线索引（实验）
 
-先按前文准备本机可信的 .venv。模型可在本机离线导入，也可选择从配对服务同步。
-只有确认可向所有已配对 Mac 分发这些模型文件后，才为 Server 增加 `-f share-model.yaml`，
-并让 LUMA_UID 可读同一份模型。以下示例同时启用 Web 搜索和模型分发。
-
-```sh
-docker compose -f compose.yaml -f web.yaml -f semantic.yaml -f share-model.yaml up -d --build
-```
-
-在 Mac「离线语义搜索」选择「导入离线模型」。所选本机目录已有 model 时，直接验证。
-若缺少 model，确认后通过设备 TLS 获取约 3.56 GB 权重、分词器及配置数据。
-Server 启动后在后台核验六个文件的 SHA-256，校验完成前暂不可下载。文件变更后需重启 Server 重新核验。
-`semantic.model` 每次按 profile、name、offset 读取至多 2 MiB，按原始字节推进偏移。
-权重 `model.safetensors` 共 3,526,204,360 字节，客户端须支持大于 2 GiB 的偏移。
-使用本机代码验证文件清单、固定摘要和依赖，校验成功后才发布整个目录。
-不会替换已有模型。模型下载中断需重新开始。已有模型的用户手动勾选「同步 NAS 语义索引」。
-未勾选时不收取新向量，已有结果可继续搜索。用「清除本机分析」删除本机派生索引。
-
-在「共享图库」执行同步或续传。首次全量传输每个已分析副本有 5464 字节 Base64 向量，另计协议开销。
-后续按增量分页，每页与游标一起落盘，保护版本、根目录或排除范围变更可触发重新下载。
-语义面板显示上次完整同步时间。暂停分析也暂停索引收取。查询本地执行，
-无需 Caddy、设备服务或 SMB 在线。搜索结果显示覆盖、未分析和离线数量。
-在同步完成前，缺口可能包含仍待传输的结果。Mac 本机额外分析的照片也可能已能命中。
+Luma 2 配对后自动交换获准的 Gemma 向量。参见[本机模型管理](../docs/models.md)。模型权重由用户在本机准备。
 
 ## 双端隔离验证
 
@@ -641,10 +552,10 @@ Mac 核对 Windows 节点已完成一项且已报告暂停，关闭临时入口�
 ## 分析管理（#64）
 
 重新构建 server、web、archives 并更新计算节点。首次启用前先核对 AI 排除和模型使用权。
-在 NAS 上按本文开头的命令显式启用所需模块。Large 不继承 Base 的任务、节点能力或调度配置。
-请等待新版计算节点报告能力后再指定节点。对同一 Large 版本重复入队会保留已完成结果、暂停状态和调度设置。
+在 NAS 上按本文开头的命令显式启用所需模块。
+请等待新版计算节点报告能力后再指定节点。对同一 Gemma 版本重复入队会保留已完成结果、暂停状态和调度设置。
 
-Web「任务 → 手动派单与调度 → 分析模块」提供 Large、Gemma、人体姿态和人脸识别。切换模块只核对进度和能力，
+Web「任务 → 手动派单与调度 → 分析模块」提供 Gemma、人体姿态和人脸识别。切换模块只核对进度和能力，
 不会触发排队。每个模块独立设置暂停、采样、时段、优先范围和节点。同一节点可分别报告多种能力，
 其中一个模块的心跳不会维持另一个模块的在线状态。姿态任务未检出人体也计为已完成。
 本机独立任务、Mac 人物候选和人工纠正不受这里的清理、节点选择或时段控制。
@@ -662,7 +573,7 @@ Web「任务 → 手动派单与调度 → 分析模块」提供 Large、Gemma�
    节点离线时可在 Server 自动排队。指定任务会等待该节点恢复，也可在领取前重新派发为自动。
    浏览器或 NAS 离线时无法提交，重连后请先刷新进度。面板仅在所选范围有任务等待或处理时自动刷新。
 
-全库 Large 自动排队默认关闭。已评分照片的自动任务只需对应模块的有效批准。共享清理后应重新核对权限。
+全库 Gemma 自动排队默认关闭。已评分照片的自动任务只需对应模块的有效批准。共享清理后应重新核对权限。
 若恢复的分析快照与主库权限不匹配，先按 [归档与恢复](ARCHIVES.md) 隔离旧档。
 
 ### 在「照片转白模」中分析单张照片

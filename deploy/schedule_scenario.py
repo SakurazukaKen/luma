@@ -123,6 +123,9 @@ class Schedule(Browser):
         self.assertEqual(peer.call("jobs.input", dict(takeover, offset=0))["state"], "stale")
         self.assertEqual((await self.panel())["active"], 0)
         self.assertEqual(mac.call("jobs.claim", {"profile": "old"})["state"], "incompatible")
+        # An unrecognized profile must not overwrite the last Gemma report.
+        # An invalid capability for the current profile invalidates that report.
+        self.assertEqual(claim(extensions=[])["state"], "incompatible")
         changed = next(n for n in (await self.panel())["nodes"] if n["name"] == "Mac")
         self.assertTrue(changed["online"])
         self.assertFalse(changed["compatible"])
@@ -144,7 +147,7 @@ class Schedule(Browser):
         def change(action, **fields):
             return self.panel(action, profile=profile, **fields)
         def submit(lease):
-            return mac.call("jobs.submit", dict(lease, vector=vector))["state"]
+            return mac.call("jobs.submit", dict(profile=lease["profile"], lease=lease["lease"], vector=vector))["state"]
         def failed(lease):
             return mac.call("jobs.fail", dict(lease, reason="decode"))["state"]
 
@@ -264,7 +267,7 @@ class Schedule(Browser):
         await self.panel("configure", profile=profile, mode="full", start=0, end=0)
         takeover = claim()
         self.assertEqual(takeover["frame"], leased["frame"])
-        self.assertEqual(peer.call("jobs.submit", dict(leased, vector=vector))["state"], "stale")
+        self.assertEqual(peer.call("jobs.submit", dict(profile=leased["profile"], lease=leased["lease"], vector=vector))["state"], "stale")
         self.assertEqual(submit(takeover), "accepted")
         await change("unfocus", folder="night")
         await change("rebuild", folder="night")
