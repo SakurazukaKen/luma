@@ -375,7 +375,7 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
     if (!target || !others.length) return;
     const groups = [target.id, ...others.map(group => group.id)];
     const name = target.name ? "「" + target.name + "」" : "未命名组";
-    ask("将另外 " + others.length + " 组合并到" + name + "？保留该组的名字和封面，其他组名不保留。人工标注不变。",
+    ask("将另外 " + others.length + " 组合并到" + name + "？保留该组的名字和封面，其他组名保留为可搜索别名。人工标注不变。",
       () => save({ action:"merge", groups }, "已合并"));
     get("face-question").prepend(portrait(target.cover));
   }

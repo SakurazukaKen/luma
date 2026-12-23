@@ -99,13 +99,49 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     private(set) var listing = false
     var locked: Bool { busy && !listing }
 
-    init(_ browser: Browser, make: Factory? = nil) {
+    let managing: Bool
+    @Published var wallSize: CGFloat = 72
+    @Published private var keeperID: String?
+
+    var keeper: PeopleGroup? {
+        selection.groups.first { $0.id == keeperID } ?? selection.groups.first
+    }
+
+    func keep(_ group: PeopleGroup) {
+        guard selection.groups.contains(where: { $0.id == group.id }) else { return }
+        keeperID = group.id
+    }
+
+    var mergeBlock: String? {
+        for (index, first) in selection.groups.enumerated() {
+            for other in selection.groups.dropFirst(index + 1) {
+                if let reason = first.mergeBlock(with: other) { return reason }
+            }
+        }
+        return nil
+    }
+
+    func denySelected() {
+        guard managing, selection.groups.count == 2, mergeBlock == nil else { return }
+        edit(.deny(groups: selection.groups.map(\.id)), message: "已标记为不同的人") { state, _ in
+            state.clearSelection()
+            state.list()
+        }
+    }
+
+    func mergeSelected() {
+        guard managing, !busy, let keeper, selection.groups.count > 1, mergeBlock == nil else { return }
+        performMerge(MergeDraft(target: keeper, selected: selection.groups.filter { $0.id != keeper.id }))
+    }
+
+    init(_ browser: Browser, managing: Bool = false, make: Factory? = nil) {
+        self.managing = managing
         self.browser = browser
         if make == nil {
             cache = browser.peopleCache ?? PeopleCache()
             browser.peopleCache = cache
         } else { cache = PeopleCache() }
-        let saved = browser.peopleFilter
+        let saved = managing ? nil : browser.peopleFilter
         source = saved?.source ?? (browser.sharedCheckpoint == nil ? .local : .nas)
         if let saved {
             if saved.matches != nil { version = saved.version }
@@ -236,7 +272,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                     self.loaded = (service, portraits)
                     if source == .local { self.cache.remember((service, portraits), for: generation) }
                     then(self, response)
-                case .failure(PeopleDirectoryError.conflict) where self.mergeDraft != nil:
+                case .failure(PeopleDirectoryError.conflict) where self.mergeDraft != nil || self.managing:
                     self.issue = PeopleDirectoryError.conflict.localizedDescription
                 case .failure(let error):
                     // Falling back is safe for a new listing only. Never reinterpret
@@ -264,7 +300,8 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         checked = []
         mergeDraft = nil
         notice = ""
-        if !selection.groups.isEmpty { blocked = true }
+        keeperID = nil
+        if !managing && !selection.groups.isEmpty { blocked = true }
         selection = PeopleSelection()
     }
 
@@ -396,6 +433,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         guard !busy else { return }
         if let position = selection.groups.firstIndex(where: { $0.id == group.id }) {
             selection.groups.remove(at: position)
+            if keeperID == group.id { keeperID = nil }
         } else {
             guard selection.groups.count < 12 else { issue = "一次最多选择 12 组人脸。"; return }
             selection.groups.append(group)
@@ -405,6 +443,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     }
 
     func clearSelection() {
+        keeperID = nil
         selection = PeopleSelection()
         blocked = false
         if !groups.isEmpty { issue = "" }
@@ -490,6 +529,14 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             state.version = update.version
             state.checked = []
             state.notice = message
+            if state.managing, state.browser?.sharedCheckpoint != nil { state.browser?.scheduleRatingCheck() }
+            if state.managing, let draft = state.browser?.searchSession?.people,
+               draft.source == state.source, draft.version == version {
+                // Refresh the available choices without altering the draft or submitting it.
+                draft.loaded = state.loaded
+                draft.version = update.version
+                draft.list()
+            }
             saved(state, update.group)
         }
     }
@@ -514,8 +561,10 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         guard value != group.name else { return }
         guard (1...48).contains(value.unicodeScalars.count) else { issue = "请填写 1 到 48 字的组名。"; return }
         edit(.rename(group: group.id, name: value), message: "已更改组名") { state, id in
-            state.replace(group.id, with: PeopleGroup(id: id, name: value, count: group.count, cover: group.cover,
-                                                       number: group.number))
+            var updated = group
+            updated.id = id
+            updated.name = value
+            state.replace(group.id, with: updated)
             if !state.query.isEmpty { state.list() }
         }
     }
@@ -523,8 +572,10 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     func cover(_ face: PeopleFace) {
         guard let group = detail, face.id != group.cover.id else { return }
         edit(.cover(group: group.id, member: face.id), message: "已设为封面") { state, id in
-            state.replace(group.id, with: PeopleGroup(id: id, name: group.name, count: group.count, cover: face,
-                                                       number: group.number))
+            var updated = group
+            updated.id = id
+            updated.cover = face
+            state.replace(group.id, with: updated)
         }
     }
 
@@ -537,12 +588,20 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     }
 
     func merge() {
-        guard let version, let draft = mergeDraft, let target = draft.target, (1...11).contains(draft.selected.count) else { return }
+        if let draft = mergeDraft { performMerge(draft) }
+    }
+
+    private func performMerge(_ draft: MergeDraft) {
+        guard let version, let target = draft.target, (1...11).contains(draft.selected.count) else { return }
         let ids = [target.id] + draft.selected.map(\.id)
         let affected = Set(ids)
         guard affected.count == ids.count else { return }
         edit(.merge(groups: ids), message: "已将 \(ids.count) 组合并到「\(target.title)」") { state, _ in
             state.mergeDraft = nil
+            if state.managing {
+                state.afterRegrouping()
+                return
+            }
             // A NAS merge returns the latest member horizon. New arrivals
             // can change counts and matches even outside the merged groups.
             if state.source == .nas, let updated = state.version,
@@ -575,7 +634,8 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         back()
         if browser?.peopleFilter?.source == source { browser?.invalidatePeople() }
         selection = PeopleSelection()
-        blocked = browser?.peopleFilter != nil
+        keeperID = nil
+        blocked = !managing && browser?.peopleFilter != nil
         if query.isEmpty { list() } else { query = "" }
     }
 }
