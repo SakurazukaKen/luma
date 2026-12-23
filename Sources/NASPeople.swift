@@ -300,6 +300,10 @@ final class NASPeople: PeopleDirectory {
             }
             target = nil
             fields = ["action": "split", "group": group, "members": members]
+        case let .deny(groups):
+            guard groups.count == 2, groups[0] != groups[1] else { throw PeopleDirectoryError.changed }
+            target = groups.first
+            fields = ["action": "deny", "groups": groups]
         case let .merge(groups):
             guard (2...12).contains(groups.count), Set(groups).count == groups.count else {
                 throw fault("请选择 2 到 12 个不同的人物分组。")

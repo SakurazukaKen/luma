@@ -270,7 +270,10 @@ def run(service, root):
     assert queue("status")["completed"] == 0
     mac.call("protection.sync", {"records":[dict(soft,action="restore")]})
     assert ingest.scan(root) and ingest.scan(root, settle=0)
-    assert queue(*enqueue)["completed"] == 1
+    assert queue(*enqueue)["waiting"] == 1 and queue("status")["completed"] == 0
+    assert worker.call("jobs.submit", result(job))["state"] == "stale"
+    job = worker.call("jobs.claim", {"profile": profile})
+    assert worker.call("jobs.submit", result(job))["state"] == "accepted"
     (root / "night/a.jpg").unlink()
     (root / "day/extra.jpg").write_bytes(original.read_bytes())
     assert ingest.scan(root) and ingest.scan(root, settle=0)
@@ -283,7 +286,7 @@ def run(service, root):
     assert ingest.scan(root) and ingest.scan(root, settle=0)
     assert queue(*enqueue)["waiting"] == 1
     (root / "day/b.jpg").unlink()
-    print("PASS · soft delete hides, restore reuses, last permanent deletion expires")
+    print("PASS · last-copy deletion rejects stale vectors, verified siblings preserve coverage")
 
     raw = root / "day/raw.arw"
     jpg = root / "day/raw.jpg"
@@ -309,7 +312,7 @@ def run(service, root):
     assert queue(*enqueue)["waiting"] == 1
     formats = dict(profile=profile, extensions=["jpg", "jpeg", "png"])
     assert peer.call("jobs.claim", formats)["state"] == "waiting"
-    assert worker.call("jobs.claim", {"profile": profile})["state"] == "leased"
+    assert worker.call("jobs.claim", {"profile": profile, "extensions": ["arw"]})["state"] == "leased"
     jpg.write_bytes(b"pair")
     assert ingest.scan(root) and ingest.scan(root, settle=0)
     assert queue(*enqueue)["waiting"] == 1
@@ -327,7 +330,7 @@ def run(service, root):
     raw = raw.rename(root / "day/reappeared.arw")
     jpg = jpg.rename(root / "day/reappeared.jpg")
     assert ingest.scan(root) and ingest.scan(root, settle=0)
-    assert queue(*enqueue)["completed"] == 1, "Another paired version is still recoverable"
+    assert queue(*enqueue)["waiting"] == 1 and queue("status")["completed"] == 0, "A different JPEG cannot preserve this frame"
     raw.unlink()
     jpg.unlink()
     print("PASS · limited decoders leave RAW for compatible nodes and receive paired JPEG")

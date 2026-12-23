@@ -38,6 +38,8 @@ struct ProtectionPage: Codable {
     let cleared: Int
     var deletions: [SharedRemoval]
     var more: Int?
+    var invalidGemma: [String: Int]?
+    var restored: [SharedRemoval]?
     var stamp: [String: Any] { ["token": token, "epoch": epoch] }
 }
 
@@ -167,6 +169,12 @@ extension SharedLibrary {
                 existing.folders += page.folders
                 existing.history.merge(page.history, uniquingKeysWith: max)
                 existing.deletions += page.deletions
+                if let restored = page.restored {
+                    existing.restored = (existing.restored ?? []) + restored
+                }
+                if let invalid = page.invalidGemma {
+                    existing.invalidGemma = (existing.invalidGemma ?? [:]).merging(invalid, uniquingKeysWith: max)
+                }
                 existing.more = page.more
                 policy = existing
             } else { policy = page }
@@ -191,11 +199,21 @@ extension SharedLibrary {
             try revokeMeshFollowing(service: device.serviceID)
             #endif
             try service.pauseAndClear()
+        } else if let invalid = page.invalidGemma {
+            let cleared = Set(invalid.compactMap { frame, epoch in epoch > applied ? frame : nil })
+            try index.remove(.semantic, sources: cleared)
         }
         value.pending = false
         value.initialSync = false
         let local = Set(LibrarySettings().aiExclusions)
-        try lifecycle.reconcile(previous, access: value.access(local: local, since: applied), protection: value)
+        // Offline clients may have missed both deletion and restoration.
+        // Fence the old revision during cleanup only. A verified replacement
+        // remains readable in the following inventory.
+        var historical = page
+        if page.epoch > applied { historical.deletions += page.restored ?? [] }
+        let cleanup = SharedProtection(root: root, service: device.serviceID, page: historical,
+                                       pending: false, previousRoots: value.previousRoots)
+        try lifecycle.reconcile(previous, access: cleanup.access(local: local, since: applied), protection: cleanup)
         try index.commitPolicy(page.token, epoch: page.epoch)
         try persist(value)
         guard try device.call("protection.ack", page.stamp)["accepted"] as? Bool == true else {

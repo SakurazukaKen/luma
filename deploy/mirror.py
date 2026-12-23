@@ -3,7 +3,7 @@ import base64
 
 from job_results import PROFILE, GEMMA_PROFILE, SEMANTIC_TABLES, SEMANTIC_DELTAS, SEMANTIC_REVISIONS, decode_vector
 import protection
-from query_cpu import consistent_metadata
+from query_cpu import DIMENSIONS, consistent_metadata
 
 
 def install(db, profile=PROFILE):
@@ -29,6 +29,34 @@ def install(db, profile=PROFILE):
     """)
 
 
+def reuse_copies(db, frames=None):
+    """Link verified copies to completed Gemma frames without creating jobs."""
+    import jobs
+    if not jobs.serving(db, GEMMA_PROFILE):
+        return
+    inputs = SEMANTIC_TABLES[GEMMA_PROFILE]
+    scope = "AND j.frame=ANY(%s::text[])" if frames is not None else ""
+    args = (GEMMA_PROFILE, DIMENSIONS * 4) + ((list(frames),) if scope else ())
+    blocked = jobs.exclusions(db)
+    with db.cursor(name="gemma_existing") as rows:
+        rows.execute(f"""
+            SELECT g.location,g.revision,g.photo,g.files,j.frame
+            FROM public.nas_groups g
+            JOIN luma_ai.jobs j ON g.photo=split_part(j.frame,'.',1)
+            LEFT JOIN {inputs} i ON i.location=g.location
+            WHERE j.profile=%s AND octet_length(j.vector)=%s {scope}
+              AND g.state='ready' AND g.revision IS DISTINCT FROM i.revision
+              AND EXISTS (SELECT FROM {inputs} old WHERE old.frame=j.frame
+                          AND NOT EXISTS (SELECT FROM public.ai_deletions d
+                              WHERE d.location=old.location AND d.revision=old.revision AND d.action<>'restore'))
+        """, args)
+        while batch := rows.fetchmany(500):
+            exact = [(path, revision, photo, files) for path, revision, photo, files, frame in batch
+                     if protection.frame(photo, files) == frame]
+            if exact:
+                jobs.register_inputs(db, jobs.eligible_inputs(db, exact, blocked), GEMMA_PROFILE)
+
+
 def authorization(db, device, payload):
     import jobs
     profile = payload.get("profile")
@@ -42,11 +70,39 @@ def authorization(db, device, payload):
         return "inventory"
 
 
+def fetch(db, payload):
+    """Fetch only missing frames. A fetch never consumes the page cursor."""
+    import jobs
+    requested = payload["fetch"]
+    if not isinstance(requested, list) or not 1 <= len(requested) <= 200:
+        return dict(state="invalid")
+    targets = {}
+    for row in requested:
+        if (not isinstance(row, dict) or row.keys() != {"location", "frame"}
+                or not isinstance(row["location"], str) or "\0" in row["location"]
+                or not isinstance(row["frame"], str) or row["location"] in targets):
+            return dict(state="invalid")
+        targets[row["location"]] = row["frame"]
+    profile = payload["profile"]
+    rows = db.execute(f"""
+        SELECT location,frame,vector FROM ({jobs.visible(profile)}) v
+        WHERE location=ANY(%s::text[])
+    """, (list(targets),)).fetchall()
+    if len(rows) != len(targets) or any(targets[path] != frame for path, frame, _ in rows):
+        return dict(state="inventory")
+    return dict(state="ok", profile=profile, dimensions=DIMENSIONS, token=payload["token"],
+                rows=[dict(location=path, frame=frame, vector=base64.b64encode(vector).decode())
+                      for path, frame, vector in rows])
+
+
 def sync(db, device, payload):
     import jobs
     if error := authorization(db, device, payload):
         return dict(state=error)
     profile = payload["profile"]
+    if "fetch" in payload:
+        return fetch(db, payload)
+    manifest = payload.get("manifest") is True
     delta = SEMANTIC_DELTAS[profile]
     # Wait for outstanding sequence allocations to commit before advancing.
     db.execute(f"LOCK TABLE {delta} IN SHARE MODE")
@@ -60,15 +116,17 @@ def sync(db, device, payload):
     """, (device, cursor, profile, token)).fetchone()
     after = prior[0] if prior else 0
     result = db.execute(f"""
-        SELECT d.seq,d.location,v.frame,v.vector FROM
+        SELECT d.seq,d.location,v.frame,{"NULL" if manifest else "v.vector"} FROM
             (SELECT seq,location FROM {delta} WHERE seq>%s ORDER BY seq LIMIT 201) d
         LEFT JOIN ({jobs.visible(profile)}) v ON v.location=d.location AND v.profile=%s
         ORDER BY d.seq
     """, (after, profile)).fetchall()
     rows = []
     for after, path, frame, vector in result[:200]:
-        if vector is None:
+        if frame is None:
             rows.append(dict(location=path))
+        elif manifest:
+            rows.append(dict(location=path, frame=frame))
         else:
             rows.append(dict(location=path, frame=frame, vector=base64.b64encode(vector).decode()))
     db.execute("DELETE FROM luma_ai.cursors WHERE device=%s AND profile=%s AND cursor::text IS DISTINCT FROM %s",
@@ -76,7 +134,7 @@ def sync(db, device, payload):
     next_id, = db.execute("""
         INSERT INTO luma_ai.cursors(device,profile,policy,seq) VALUES (%s,%s,%s,%s) RETURNING cursor
     """, (device, profile, token, after)).fetchone()
-    return dict(state="ok", profile=profile, token=token, cursor=str(next_id),
+    return dict(state="ok", profile=profile, token=token, cursor=str(next_id), dimensions=DIMENSIONS,
                 complete=len(result) <= 200, reset=not prior, rows=rows)
 
 
@@ -169,5 +227,6 @@ def publish(db, device, payload):
         db.execute(f"""UPDATE {SEMANTIC_DELTAS[GEMMA_PROFILE]} SET seq=DEFAULT WHERE location IN
                        (SELECT location FROM {SEMANTIC_TABLES[GEMMA_PROFILE]} WHERE frame=ANY(%s::text[]))""",
                    (list(additions),))
+        reuse_copies(db, additions)
     return dict(state="ok", profile=GEMMA_PROFILE, token=payload["token"],
                 accepted=len(accepted), skipped=len(copies)-len(accepted))

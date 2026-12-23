@@ -69,6 +69,7 @@ func checkPublication(_ directory: URL) throws {
         return ["state": "ok", "profile": profile, "token": token, "accepted": 1, "skipped": 0]
     }
     let selection = SharedResultSelection(gemma: true)
+    try checkMissingOnly(transfer, selection: selection, localBytes: vector)
     let first = try transfer.run(selection, service: "paired", flag: StopFlag(), check: {}, call: device)
     guard acknowledged, first.vectors.accepted == 1, try index.mirrorState()?.complete == true,
           try index.reference(local, access: policy.access(local: [])).bytes == vector,
@@ -338,4 +339,106 @@ func checkPublication(_ directory: URL) throws {
     try Data("replaced".utf8).write(to: rawURL)
     guard try verify(false) == 0, try verify(true) == 0 else { throw fault("仅替换 RAW 也必须拒绝") }
     print("PASS · 39 read-only cache without receipt needs one-shot consent, exact primary, JPEG and lens")
+    try checkGemmaClear(ratings, root: root, local: local)
+
+    // The second frame was not part of the Web clear. Only this copy
+    // remains and the next protection page reports a soft deletion.
+    let previous = try shared.protection()!
+    guard (try? index.reference(target, access: previous.access(local: []))) != nil else {
+        throw fault("其他画面不应受局部清理影响")
+    }
+    _ = try index.origins([target])
+    try checkMissedGemmaDeletion(ratings, root: root, target: target)
+}
+
+// No encoder or original is available. The Mac holds album/a, the NAS
+// holds album/b. Lose the second page and reopen the same index offline.
+private func checkMissingOnly(_ transfer: SharedResults, selection: SharedResultSelection, localBytes: Data) throws {
+    let state = transfer.snapshot.state
+    let remote = transfer.snapshot.photos[0]
+    let source = Data(repeating: 8, count: 32).base64EncodedString()
+    let bytes = Data([0, 0, 128, 63]) + Data(count: 3068)
+    var second = assemble([["", "b.jpg"]], root: remote.folder)[0]
+    second.evidence = PhotoEvidence(digest: source, stamp: nil, changeSeconds: 0, changeNanos: 0)
+    second.sharedDigests = ["b.jpg": source]
+    second.sharedRevision = 13
+    func duplicate(_ shot: Shot, name: String, revision: Int) -> Shot {
+        var copy = assemble([["", name + ".jpg"]], root: remote.folder)[0]
+        copy.evidence = shot.evidence
+        copy.sharedDigests = [name + ".jpg": shot.frameVersion!]
+        copy.sharedRevision = revision
+        return copy
+    }
+    let other = duplicate(second, name: "c", revision: 14)
+    let photos = [remote, second, other, duplicate(remote, name: "d", revision: 15)]
+    let request = SharedResults(directory: transfer.directory, snapshot: .init(state: state, photos: photos),
+                                policy: transfer.policy, local: transfer.local, corrections: .init(), exclusions: [])
+    let profile = "semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1"
+    let token = transfer.policy.page!.token
+    var offline = false, uploaded = false
+    func call(_ op: String, _ input: [String:Any]) throws -> [String:Any] {
+        if op == "protection.check" {
+            return ["current":true, "gemmaPublish":1, "gemmaManifest":1, "gemmaApproved":true]
+        }
+        guard input["token"] as? String == token, input["inventory"] as? String == state.cursor,
+              input["profile"] as? String == profile else { throw fault("未核对画面清单和授权") }
+        if op == "semantic.publish" {
+            guard !uploaded, let rows = input["rows"] as? [[String:String]],
+                  rows == [["location":"album/a", "frame":remote.frameVersion!, "vector":localBytes.base64EncodedString()]]
+            else { throw fault("不能重复提交或上传 NAS 镜像") }
+            uploaded = true
+            return ["state":"ok", "profile":profile, "token":token, "accepted":1, "skipped":0]
+        }
+        guard op == "semantic.sync", input["dimensions"] as? Int == 768 else {
+            throw fault("必须先核对 Gemma 维度和缺失画面")
+        }
+        var result: [String:Any] = ["state":"ok", "token":token, "profile":profile, "dimensions":768]
+        if let requested = input["fetch"] as? [[String:String]] {
+            guard requested == [["location":"album/b", "frame":source]], !offline else {
+                throw fault("只应接收本机缺少的画面")
+            }
+            result["rows"] = [["location":"album/b", "frame":source, "vector":bytes.base64EncodedString()]]
+            return result
+        }
+        guard input["manifest"] as? Bool == true else { throw fault("不应下载完整镜像") }
+        let cursor = input["cursor"] as? String
+        result["reset"] = cursor == nil
+        result["complete"] = cursor != nil
+        if cursor == nil {
+            guard !offline else { throw fault("重连应从已接收页继续") }
+            result["cursor"] = "next"
+            result["rows"] = [["location":"album/b", "frame":source]]
+        } else if !offline {
+            offline = true
+            throw DeviceFailure.connection
+        } else {
+            result["cursor"] = "done"
+            result["rows"] = uploaded ? [["location":"album/a", "frame":remote.frameVersion!]]
+                : [["location":"album/c", "frame":source]]
+        }
+        return result
+    }
+    func exchange() throws -> SharedResultReport {
+        try request.run(selection, service: "paired", flag: StopFlag(), following: true, check: {}, call: call)
+    }
+    do { _ = try exchange(); throw fault("未模拟断线") } catch DeviceFailure.connection {}
+    let reopened = try SemanticIndex(directory: transfer.directory)
+    let query = SemanticVector(profile: .gemma560, bytes: bytes)
+    let hits = try reopened.rank([remote, second], query: query, flag: StopFlag())
+    guard hits.coverage == 2, hits.photos.map(\.id) == [second.id, remote.id], !uploaded else {
+        throw fault("离线重启应能按向量检索已接收的未评分画面")
+    }
+    let absent = transfer.directory.appendingPathComponent("no-encoder")
+    let encoder = SemanticEncoder(runtime: absent, resources: absent)
+    let access = transfer.policy.access(local: [])
+    try reopened.analyze(second, access: access, encoder: encoder, authorized: { true })
+    guard try reopened.reference(second, access: access) == query else { throw fault("已同步结果不可重算") }
+    let resumed = try exchange()
+    let replay = try exchange()
+    guard resumed.vectors.accepted == 1, resumed.received == 0, replay.vectors.present == 1,
+          replay.received == 0, try reopened.reference(other, access: access) == query else {
+        throw fault("只传缺项，重放不能重复计数")
+    }
+    try reopened.dropMirror()
+    print("PASS · 本机与 NAS 各有部分未评分画面，断线离线检索，续传只补缺项")
 }

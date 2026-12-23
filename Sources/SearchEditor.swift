@@ -229,6 +229,7 @@ final class SearchSession: ObservableObject {
     @Published private(set) var profile: SemanticProfile?
     @Published var wholeDescription = false
     var enabled: Bool { profile != nil }
+    var canSearchIndex: Bool { enabled || browser?.sharedCheckpoint?.protected == true }
     var canUseDescription: Bool { profile == .gemma560 && !pending && reference == nil }
     var usesDescription: Bool { canUseDescription && wholeDescription }
 
@@ -394,6 +395,7 @@ struct SearchEditor: View {
                 panel.message = "仅在本机临时处理，不加入图库。请勿选择排除内容。"
                 if panel.runModal() == .OK, let url = panel.url { session.reference = .temporary(url) }
             }
+            .disabled(!session.enabled)
         }.disabled(session.pending)
         if let reference = session.reference {
             HStack {
@@ -401,7 +403,7 @@ struct SearchEditor: View {
                 Button("取消参考") { session.reference = nil }
             }
         }
-        if session.draft.candidates {
+        if session.enabled && session.draft.candidates {
             Toggle("重查本机 AI 候选", isOn: Binding(get: { session.reference == .personCandidates }, set: { value in
                 session.reference = value ? .personCandidates : nil
                 session.pending = false
@@ -493,7 +495,7 @@ struct SearchEditor: View {
                         Divider()
                         addConditions
                         Divider()
-                        if session.enabled { semantic }
+                        if session.canSearchIndex { semantic }
                         Button(action: session.openPhotography) {
                             Label("摄影相似检索", systemImage: "viewfinder")
                         }.help("比较当前结果的构图、光影、机位或动作")
