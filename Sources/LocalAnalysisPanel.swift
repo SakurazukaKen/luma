@@ -90,7 +90,7 @@ struct LocalAnalysisPanel: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("本机模块管理 · 实验").font(.headline)
             #if LUMA2
-            Text("这里的任务仅在本机运行。要给计算节点派单，请打开「任务 → NAS 分析」。")
+            Text("这里的任务仅在本机运行。要给计算节点派单，请打开「后台任务 → NAS 分析与派单」。")
             #else
             Text("仅在此 Mac 运行。NAS 与工作节点只派发语义任务，进度和重试请在 Web 查看。")
             #endif

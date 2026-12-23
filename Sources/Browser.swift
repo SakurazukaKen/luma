@@ -136,8 +136,14 @@ final class Browser: NSView {
     var resultSync: StopFlag? { didSet { needsDisplay = true } }
     var resultProgress = "" { didSet { needsDisplay = true } }
     var resultSummary = ""
+    var remoteBadge = (running: 0, issues: false)
+    var badgeLoading = false
+    var indexExchange: (root: String, report: SharedResultReport)?
+    var faceExchange: (root: String, frames: Set<String>, review: Set<String>)?
+    var faceSync: StopFlag?
+    var indexSync: StopFlag?
+    var syncingRatings: StopFlag?
     var dispatchSession: NASDispatchSession?
-    var dispatchView: NSView?
     var peopleFilter: PeopleFilter?
     var peopleCache: PeopleCache?
     #endif
@@ -997,6 +1003,13 @@ final class Browser: NSView {
         #endif
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        #if LUMA2
+        if event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command,
+           event.charactersIgnoringModifiers == "t" {
+            if !event.isARepeat { toggleTasks() }
+            return true
+        }
+        #endif
         #if !LUMA_PREVIEW
         if workspace == nil, event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command {
             #if LUMA2
@@ -1123,9 +1136,6 @@ final class Browser: NSView {
         super.layout()
         workspace?.content.frame = workspaceFrame
         inspectorView?.frame = inspectorBody
-        #if LUMA2
-        dispatchView?.frame = inspectorBody
-        #endif
         searchField.frame = searchFrame
     }
     override func viewWillMove(toWindow newWindow: NSWindow?) {

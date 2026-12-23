@@ -1,0 +1,273 @@
+#if LUMA2
+import SwiftUI
+
+final class TaskWorkspace: ObservableObject, WorkspaceTool {
+    weak var browser: Browser?
+    @Published var dispatch: NASDispatchSession?
+
+    @Published private(set) var overview = TaskOverview([])
+    @Published private(set) var connection = ""
+    private var remote = [GalleryTask]()
+    private var local = [GalleryTask]()
+    private var flag: StopFlag?
+    private var timer: Timer?
+    private var localTimer: Timer?
+
+    init(_ browser: Browser) { self.browser = browser }
+
+    func update(force: Bool = false) {
+        guard let browser else { return }
+        let next = browser.localTasks()
+        guard force || browser.transfers.active != nil || next != local else { return }
+        local = next
+        overview = TaskOverview(remote + local)
+    }
+
+    func start() {
+        update()
+        refresh()
+        localTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.update() }
+        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refresh() }
+    }
+
+    func refresh() {
+        guard let browser, !browser.singlePhoto, flag == nil else { return }
+        let paired = browser.ratingPeer, request = StopFlag()
+        flag = request
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let result = Result { () throws -> [GalleryTask]? in
+                guard let device = try paired() else { return nil }
+                let tasks = try NASOverview.read(device, flag: request)
+                guard try paired()?.pairingID == device.pairingID else { throw DeviceFailure.identity }
+                return tasks
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.flag === request else { return }
+                self.flag = nil
+                switch result {
+                case .success(let tasks):
+                    self.remote = tasks ?? []
+                    let status = TaskOverview(self.remote)
+                    self.browser?.remoteBadge = (status.running, status.issues > 0)
+                    self.connection = tasks == nil ? "未配对" : "NAS 已连接"
+                case .failure(let error):
+                    self.connection = error.localizedDescription
+                    self.remote = []
+                }
+                self.update(force: true)
+            }
+        }
+    }
+
+    func stop() {
+        timer?.invalidate()
+        localTimer?.invalidate()
+        flag?.stop()
+        flag = nil
+        browser?.closeNASDispatch()
+    }
+}
+
+struct TaskPage: View {
+    @ObservedObject var page: TaskWorkspace
+    @State private var category: TaskCategory?
+    @State private var showIdle = false
+    @State private var issues = false
+    private var overview: TaskOverview { page.overview }
+    private var scope: [TaskQueue] {
+        TaskQueue.allCases.filter { category == nil || $0.category == category }
+    }
+
+    private func destination(_ text: String, _ icon: String, count: Int? = nil, selected: Bool = false,
+                             action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Image(systemName: icon).frame(width: 20)
+                Text(text)
+                Spacer()
+                if let count { Text("\(count)").font(.callout.monospacedDigit()) }
+            }
+            .padding(10)
+            .foregroundStyle(selected ? Color(nsColor: accent) : Color.primary)
+            .background(selected ? Color(nsColor: active) : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            destination("队列总览", "square.grid.2x2", count: overview.tasks.count - overview.completed,
+                        selected: category == nil && !issues) { category = nil; issues = false }
+            destination("待处理", "exclamationmark.circle", count: overview.issues,
+                        selected: issues) { category = nil; issues = true }
+            destination("传输记录与回收站", "clock") { page.browser?.transfers.show() }
+            if page.browser?.singlePhoto == false {
+                destination("NAS 分析与派单", "network") { page.browser?.showNASDispatch() }
+            }
+            Divider().padding(.vertical, 8)
+            Text("队列分类").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12)
+            ForEach(TaskCategory.allCases, id: \.self) { group in
+                let count = overview.tasks.lazy.filter { $0.queue.category == group && $0.state != .completed }.count
+                destination(group.rawValue, TaskQueue.allCases.first { $0.category == group }!.icon,
+                            count: count, selected: category == group) {
+                    category = group
+                    issues = false
+                }
+            }
+            Spacer()
+            Text(page.connection).font(.callout).foregroundStyle(.secondary).padding(10)
+        }
+        .padding(14).frame(width: 210)
+    }
+
+    private func stat(_ title: String, _ number: Int, _ color: Color) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(title).foregroundStyle(.secondary)
+            Text("\(number)").bold()
+        }
+    }
+
+    private var summary: some View {
+        HStack(spacing: 16) {
+            Text("\(overview.photos) 组照片  ·  \(overview.tasks.count) 项任务").font(.headline)
+            Spacer()
+            stat("运行", overview.running, Color(nsColor: accent))
+            stat("等待", overview.waiting, .blue)
+            stat("暂停", overview.paused, .orange)
+            stat("待处理", overview.issues, .red)
+            stat("完成", overview.completed, .secondary)
+        }
+        .monospacedDigit().padding(16)
+        .background(Color(nsColor: panelColor), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func cards(_ group: TaskCategory) -> some View {
+        let visible = scope.filter { queue in
+            guard queue.category == group else { return false }
+            let work = overview.queues[queue] ?? []
+            if issues { return work.contains { $0.state.issue } }
+            return showIdle || category != nil || !work.isEmpty
+        }
+        return Group {
+            if !visible.isEmpty {
+                Text(group.rawValue).font(.title3.bold()).padding(.top, 6)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 318), spacing: 14)], spacing: 14) {
+                    ForEach(visible, id: \.self) { queue in
+                        QueueCard(queue: queue, items: overview.queues[queue] ?? [], browser: page.browser)
+                    }
+                }
+            }
+        }
+    }
+
+    private var content: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text(issues ? "待处理" : category?.rawValue ?? "队列总览").font(.title2.bold())
+                    Spacer()
+                    Button { page.refresh() } label: { Label("刷新", systemImage: "arrow.clockwise") }
+                }
+                summary
+                ForEach(TaskCategory.allCases, id: \.self) { group in cards(group) }
+                if issues && overview.issues == 0 { Text("暂无待处理的任务").foregroundStyle(.secondary) }
+                if !issues && category == nil {
+                    let idle = scope.filter { overview.queues[$0] == nil }.count
+                    if idle > 0 {
+                        Button { showIdle.toggle() } label: {
+                            Label((showIdle ? "收起" : "显示") + "空闲队列 · \(idle)",
+                                  systemImage: showIdle ? "chevron.down" : "chevron.right")
+                        }.buttonStyle(.plain).foregroundStyle(.secondary).padding(.vertical, 8)
+                    }
+                }
+            }.padding(24)
+        }.background(Color(nsColor: bg))
+    }
+
+    var body: some View {
+        if let session = page.dispatch {
+            NASDispatchPanel(session: session, rated: session.rated) { page.browser?.closeNASDispatch() }
+                .frame(maxWidth: 680)
+        } else {
+            HStack(spacing: 0) { sidebar; Divider(); content }
+        }
+    }
+}
+
+private struct QueueCard: View {
+    let queue: TaskQueue
+    let items: [GalleryTask]
+    weak var browser: Browser?
+
+    private var prominent: GalleryTask? {
+        items.first { $0.state.issue } ?? items.first { $0.state == .active } ??
+            items.first { $0.state != .completed } ?? items.first
+    }
+
+    private var detail: String {
+        guard let item = prominent else { return "暂无任务" }
+        if queue.category == .files, let manager = browser?.transfers,
+           let active = manager.active, items.contains(where: { $0.id.hasPrefix(active.uuidString) }) {
+            return manager.status + "\n" + manager.details
+        }
+        return [item.node ?? "", item.detail].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    @ViewBuilder private var controls: some View {
+        if queue.category == .files, let browser, let active = browser.transfers.active,
+           items.contains(where: { $0.id.hasPrefix(active.uuidString) }) {
+            Button(browser.transfers.paused ? "继续" : "暂停") {
+                browser.copying?.togglePause()
+                browser.transfers.paused.toggle()
+            }
+            Button("停止") { browser.copying?.stop() }
+        } else if queue == .preview && browser?.warming != nil {
+            Button("停止预读") { browser?.cancelWarm() }
+        } else if queue == .pose && browser?.convertingPose == true {
+            Button("停止打开白模") { browser?.cancelPhotoPose() }
+        } else if queue == .verify && browser?.resultSync != nil {
+            Button("停止同步") { browser?.resultSync?.stop() }
+        }
+    }
+
+    var body: some View {
+        let tally = TaskOverview(items)
+        let percent = Double(tally.completed) / Double(max(1, items.count))
+        let color: Color = tally.issues > 0 ? .red : tally.paused > 0 ? .orange : Color(nsColor: accent)
+        VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Label(queue.title, systemImage: queue.icon).font(.headline)
+                Spacer()
+                Text(prominent?.state.title ?? "空闲").foregroundStyle(items.isEmpty ? Color.secondary : color)
+                    .font(.callout.weight(.medium))
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text("\(tally.completed)").font(.title2.bold())
+                Text("/ \(items.count) " + (queue.category == .files ? "组已核验" : "项完成")).foregroundStyle(.secondary)
+                Spacer()
+                Text("\(Int(percent * 100))%")
+            }
+            GeometryReader { area in
+                Capsule().fill(Color(nsColor: line))
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(color).frame(width: area.size.width * percent)
+                    }
+            }.frame(height: 6).accessibilityLabel("完成进度").accessibilityValue("\(Int(percent * 100))%")
+            Text(detail).font(.callout).foregroundStyle(.secondary).lineLimit(4).help(detail)
+            Spacer(minLength: 0)
+            HStack {
+                Text("\(tally.running) 运行　\(tally.waiting) 等待")
+                if tally.paused > 0 { Text("\(tally.paused) 暂停") }
+                if tally.issues > 0 { Text("\(tally.issues) 异常").foregroundStyle(.red) }
+                Spacer()
+                controls
+            }.font(.callout).controlSize(.small)
+        }
+        .monospacedDigit().padding(16)
+        .frame(maxWidth: .infinity, minHeight: queue.category == .files ? 218 : 166, alignment: .topLeading)
+        .background(Color(nsColor: panelColor), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(tally.issues > 0 ? .red.opacity(0.6) : Color(nsColor: line)))
+    }
+}
+#endif

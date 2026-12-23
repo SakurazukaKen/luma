@@ -7,6 +7,7 @@ final class RatedDownloads {
     struct Request {
         let versions: Set<UUID>
         var ready: Date
+        var historical: Bool = false
     }
     static func hasSpace(_ target: URL, minimumGB: Int) -> Bool {
         var volume = target
@@ -17,6 +18,7 @@ final class RatedDownloads {
     }
 
     var requests = [String: Request]()
+    var spaceRequired: Int?
     var archives = [String: Set<UUID>]()
     var cursor: String?
     var pairing: String?
@@ -58,7 +60,8 @@ extension Browser {
                   queue.archives[id] != versions, complete[id] != shot.sharedDigests, next[id] == nil else { continue }
             let request = queue.requests[id].flatMap { $0.versions == versions ? $0 : nil }
                 ?? RatedDownloads.Request(versions: versions, ready:
-                    versions.compactMap { transfers.ratingDeadlines[$0] }.max() ?? now.addingTimeInterval(10))
+                    versions.compactMap { transfers.ratingDeadlines[$0] }.max() ?? now.addingTimeInterval(10),
+                    historical: (try? db.identities.ratingOrigins(id).allSatisfy { $0.initial }) == true)
             next[id] = request
             if request.ready > now {
                 earliest = min(earliest ?? request.ready, request.ready)
@@ -67,6 +70,7 @@ extension Browser {
             }
         }
         queue.requests = next
+        queue.spaceRequired = nil
         queue.wakeup?.cancel()
         if let earliest {
             let work = DispatchWorkItem { [weak self] in self?.pollPairedLibrary() }
@@ -75,11 +79,13 @@ extension Browser {
         }
         guard let candidate, let id = candidate.photo.evidence?.digest, let request = next[id] else { return }
         guard RatedDownloads.hasSpace(target, minimumGB: settings.minimumFreeGB) else {
+            queue.spaceRequired = settings.minimumFreeGB
             transfers.status = "自动接收已暂停 · 本机可用空间不足 " + String(settings.minimumFreeGB) + " GB"
             return
         }
         var job = TransferJob(route: .download, source: root, destination: target.path, items: [candidate])
         job.automatic = true
+        job.historical = request.historical
         job.ratingVersions = request.versions
         if let retry = transfers.jobs.first(where: { $0.route == .download && $0.automatic == true && !$0.complete &&
             $0.source == root && $0.destination == target.path && $0.items.first?.photo.evidence?.digest == id }) {

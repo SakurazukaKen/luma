@@ -84,7 +84,7 @@ extension SemanticIndex {
     // cached Gemma data never launches an encoder or changes the active model.
     func receiveMirror(snapshot: SharedSnapshot, policy: SharedProtection, access: AnalysisAccess, flag: StopFlag,
                        check: () throws -> Void, call: (String, [String: Any]) throws -> [String: Any],
-                       localFrames: Set<String>? = nil, received: (Int) -> Void = { _ in }) throws {
+                       localFrames: Set<String>? = nil, received: ([String]) -> Void = { _ in }) throws {
         guard profile.supportsMirror, let page = policy.page, !policy.pending, snapshot.state.complete,
               policy.root == snapshot.state.root, page.token == access.token else { throw SharedResultFailure.changed }
         var state = MirrorState(service: policy.service, root: policy.root, profile: profile.remoteID,
@@ -116,13 +116,15 @@ extension SemanticIndex {
                   !delta.cursor.isEmpty, delta.complete || delta.cursor != state.cursor else {
                 throw SharedResultFailure.incompatible
             }
-            var count = delta.rows.filter { $0.frame != nil && allowed[policy.root + "/" + $0.location] == $0.frame }.count
+            var frames = delta.rows.compactMap { row -> String? in
+                allowed[policy.root + "/" + row.location] == row.frame ? row.frame : nil
+            }
             #if LUMA2
             if let localFrames {
                 guard response["dimensions"] as? Int == profile.dimensions, response["version"] == nil else {
                     throw SharedResultFailure.incompatible
                 }
-                count = try resolve(&delta, root: policy.root, inventory: snapshot.state.cursor,
+                frames = try resolve(&delta, root: policy.root, inventory: snapshot.state.cursor,
                                     allowed: allowed, local: localFrames, check: check, call: call)
                 try flag.checkpoint()
                 try check()
@@ -134,7 +136,7 @@ extension SemanticIndex {
             if state.complete { state.lastSync = Date() }
             try apply(delta, state: state, replacing: prior, allowed: allowed)
             prior = state
-            received(count)
+            received(frames)
         } while !state.complete
     }
 }
@@ -143,10 +145,10 @@ extension SemanticIndex {
 private extension SemanticIndex {
     // Keep the page and its cursor together until every missing frame has
     // been fetched and validated. A disconnect replays only this page.
-    func resolve(_ page: inout MirrorPage, root: String, inventory: String, allowed: [String:String],
+    func resolve(_ page: inout MirrorPage, root: String, inventory: String, allowed: [String: String],
                  local: Set<String>, check: () throws -> Void,
-                 call: (String, [String:Any]) throws -> [String:Any]) throws -> Int {
-        var missing = [String:String](), vectors = [String:Data]()
+                 call: (String, [String: Any]) throws -> [String: Any]) throws -> [String] {
+        var missing = [String: String](), vectors = [String: Data]()
         guard page.rows.count <= 200 else { throw SharedResultFailure.incompatible }
         for row in page.rows {
             guard let frame = row.frame, allowed[root + "/" + row.location] == frame,
@@ -159,7 +161,7 @@ private extension SemanticIndex {
                 missing[frame] = row.location
             }
         }
-        let count = missing.count
+        let requested = Array(missing.keys)
         if !missing.isEmpty {
             let fetch = missing.map { ["location": $0.value, "frame": $0.key] }
             try check()
@@ -168,7 +170,7 @@ private extension SemanticIndex {
             try SharedResultFailure.requireOK(result)
             guard result["token"] as? String == page.token, result["profile"] as? String == profile.remoteID,
                   result["dimensions"] as? Int == profile.dimensions, result["version"] == nil,
-                  let rows = result["rows"] as? [[String:String]] else { throw SharedResultFailure.incompatible }
+                  let rows = result["rows"] as? [[String: String]] else { throw SharedResultFailure.incompatible }
             for row in rows {
                 guard let frame = row["frame"], let location = row["location"],
                       missing.removeValue(forKey: frame) == location,
@@ -181,7 +183,7 @@ private extension SemanticIndex {
         page.rows = page.rows.map { row in
             .init(location: row.location, frame: row.frame, vector: row.frame.flatMap { vectors[$0] })
         }
-        return count
+        return requested
     }
 }
 #endif

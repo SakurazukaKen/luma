@@ -150,6 +150,10 @@ extension Browser {
                 !following || !selection.meshes || current.resultSelection?.meshes == true,
                 Set(LibrarySettings().aiExclusions) == exclusions else { throw SharedResultFailure.inventory }
         }
+        if selection.gemma {
+            db.owner { indexSync = flag }
+        }
+        defer { db.owner { if indexSync === flag { indexSync = nil } } }
         do {
             let report = try transfer.run(selection, service: device.serviceID, flag: flag, following: following,
                                           verifyLegacy: verifyLegacy, check: verify, call: device.call) { update in
@@ -163,6 +167,9 @@ extension Browser {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.root == state.root else { return }
                 self.resultSummary = report.summary(selection)
+                if selection.gemma && (!report.exchanged.isEmpty || !report.unconfirmed.isEmpty) {
+                    self.indexExchange = (state.root, report)
+                }
             }
         } catch DeviceFailure.unauthorized {
             try library.quarantine(root: state.root, device: device)

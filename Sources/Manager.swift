@@ -18,6 +18,9 @@ final class Manager: ObservableObject {
     var volumes = TransferVolumes()
 
     #if LUMA2
+    var activePhoto = ""
+    var verifiedPhotos = [String: String]()
+    var groupErrors = [String: String]()
     let rated = RatedDownloads()
     var clock: () -> Date = Date.init
     var uploadWakeup: DispatchWorkItem?
@@ -263,6 +266,19 @@ extension Browser {
                 self.needsDisplay = true
             }
         }
+        #if LUMA2
+        m.activePhoto = ""
+        m.verifiedPhotos.removeAll()
+        m.groupErrors.removeAll()
+        meter.progress = { id, proof, error in
+            DispatchQueue.main.async {
+                guard m.active == task.id else { return }
+                if let proof { m.verifiedPhotos[id] = proof }
+                else if let error { m.groupErrors[id] = error }
+                else { m.activePhoto = id }
+            }
+        }
+        #endif
         let volumes = m.volumes
         DispatchQueue.global(qos: task.automatic == true ? .background : .userInitiated).async { [self] in
             var run = task

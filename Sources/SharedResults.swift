@@ -20,6 +20,8 @@ struct SharedResultReport {
     }
     var vectors = Counts(), meshes = Counts()
     var received = 0
+    var exchanged = Set<String>()
+    var unconfirmed = Set<String>()
     var issues = [String]()
 
     func summary(_ selection: SharedResultSelection) -> String {
@@ -127,8 +129,9 @@ struct SharedResults {
                     let allowed = try index.authorizedOrigins(permitted, remote: remote, flag: flag)
                     let publishable = sources.intersection(allowed)
                     try index.receiveMirror(snapshot: inventory, policy: policy, access: access, flag: flag, check: verify,
-                                            call: call, localFrames: manifest ? publishable : nil) {
-                        exchange.report.received += $0
+                                            call: call, localFrames: manifest ? publishable : nil) { frames in
+                        exchange.report.received += frames.count
+                        exchange.report.exchanged.formUnion(frames)
                         exchange.notify()
                     }
                     try publishVectors(index, sources: publishable, targets: targets,
@@ -240,6 +243,11 @@ struct SharedResults {
                   let accepted = response["accepted"] as? Int, (0...rows.count).contains(accepted),
                   let skipped = response["skipped"] as? Int, skipped == rows.count - accepted
             else { throw SharedResultFailure.incompatible }
+            // Older NAS releases acknowledge the batch as a count. Never
+            // guess which individual rows succeeded after a partial response.
+            let sent = rows.compactMap { $0["frame"] }
+            if accepted == sent.count { exchange.report.exchanged.formUnion(sent) }
+            else { exchange.report.unconfirmed.formUnion(sent) }
             exchange.report.vectors.accepted += accepted
             exchange.report.vectors.skipped += skipped
             rows.removeAll(keepingCapacity: true)
