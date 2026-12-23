@@ -255,6 +255,9 @@ final class Browser: NSView {
     }
     var inspectorView: NSView?
     var beforeTasks: InspectorMode?
+    #if LUMA2
+    var pathSession: PathPreview?
+    #endif
     var workspace: Workspace?
     var requestedPerson: (photo: String, id: UUID?, box: [Double])?
     var searchSession: SearchSession?
@@ -322,7 +325,7 @@ final class Browser: NSView {
     var toastID = 0
     var sidebar: CGFloat {
         #if LUMA2
-        if !singlePhoto { return side ? 214 : 0 }
+        if !singlePhoto { return side ? (bounds.width <= 1120 ? 214 : bounds.width < 1300 ? 245 : 274) : 0 }
         #endif
         return side && (inspectorWidth == 0 || bounds.width >= 1390 || keepBothSidebars) ? 214 : 0
     }

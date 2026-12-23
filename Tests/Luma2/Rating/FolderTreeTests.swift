@@ -83,7 +83,7 @@ func checkFolderTree(_ parent: URL, jpeg: Data) throws {
     let checkPhoto = NSPoint(x: view.sidebar + 15, y: view.media.maxY + 28)
     mouse(.leftMouseDown, at: checkPhoto)
     expect(view.accessibilityLabel()!.contains("已勾选 1"), "在单张模式勾选当前照片")
-    mouse(.leftMouseDown, at: NSPoint(x: 47, y: 306))
+    mouse(.leftMouseDown, at: NSPoint(x: view.searchEntry.midX, y: view.searchEntry.midY))
     expect(view.searchSession != nil, "左栏打开全库搜索")
 
     expect(view.width == photoWidth, "悬浮搜索不压缩照片区")

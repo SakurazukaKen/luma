@@ -31,6 +31,7 @@ final class PathIndex {
     private var jobs = [UUID: TransferJob]()
     private var byPath = [String: Set<UUID>]()
     private var updates = [String: Shot]()
+    private lazy var analysis = try? SemanticIndex(directory: browser.db.directory)
     private lazy var shared = try? SharedLibrary(browser.db.url)
 
     init(_ browser: Browser) {
@@ -56,9 +57,15 @@ final class PathIndex {
               !isRecyclePath(move.destination.path) else { throw fault("整理清单无效") }
         let destination = move.output
         let cached = try browser.db.owner {
-            guard browser.exclusion(source.folder) == browser.exclusion(destination.folder),
-                  browser.aiExclusion(source.folder) == browser.aiExclusion(destination.folder) else {
-                throw fault("跨越排除规则，保留原位置")
+            if let rule = move.rules, !undo, browser.pathRules(source.folder) == rule {
+                try browser.preserveRules(rule, at: move.destination)
+            }
+            guard browser.pathRules(source.folder) == browser.pathRules(destination.folder) else {
+                let ai = browser.aiExclusion(source.folder) ?? browser.aiExclusion(destination.folder)
+                let kept = browser.exclusion(source.folder) ?? browser.exclusion(destination.folder)
+                let reason = [ai.map { "AI 排除目录 " + $0 }, kept.map { "保留本机副本目录 " + $0 }]
+                    .compactMap { $0 }.joined(separator: "、")
+                throw fault(reason + " 与另一端保护设置不同，请重新扫描")
             }
             if browser.hasNAS, source.folder == browser.root || source.folder.hasPrefix(browser.root + "/") {
                 guard browser.sharedCheckpoint?.revoked != true else { throw fault("设备已撤销") }
@@ -83,7 +90,7 @@ final class PathIndex {
     }
 
     func identify(_ move: PathMove, flag: StopFlag) throws {
-        guard !move.shot.isVideo else { return }
+        guard !move.shot.isVideo, move.renameOnly != true else { return }
         let source = move.reversing ? move.output : move.shot
         let checked = source.browsed(nil).identified(nil, checkGroup: true, flag: flag)
         guard checked.matches(move.reversing ? move.publishedMembers : move.originals) else {
@@ -100,8 +107,26 @@ final class PathIndex {
         let old = move.reversing ? move.output : move.shot
         var new = move.reversing ? move.shot : move.output
         if !new.isVideo {
-            new = new.browsed(nil).identified(nil, checkGroup: true)
-            guard new.matches(after) else { throw fault("复核整理后的照片身份失败") }
+            if move.renameOnly == true {
+                let sourceVersions = move.reversing ? move.renamedVersions ?? [] : move.versions
+                guard sourceVersions.count == before.count else { throw fault("缺少原路径版本") }
+                let versions = Dictionary(uniqueKeysWithValues: zip(before.map { $0.original.lastPathComponent }, sourceVersions))
+                let prior = browser.db.owner { browser.db.identities.cached[old.id] }
+                let priorShot = old.browsed(prior, onSMB: { _ in false }, member: { versions[$0] })
+                new = new.browsed(nil)
+                if let proof = priorShot.evidence {
+                    new.evidence = try move.rebased(proof, before: before, after: after, source: old)
+                }
+                if let from = priorShot.browseVersion?.key, let to = new.browseVersion?.key {
+                    try browser.db.owner {
+                        try browser.db.identities.renameLocalSelection(from, to: to, files: [new.folder] + new.files)
+                    }
+                }
+            } else {
+                new = new.browsed(nil).identified(nil, checkGroup: true)
+                guard new.matches(after) else { throw fault("复核整理后的照片身份失败") }
+            }
+            if let frame = new.frameVersion { try analysis?.renameOrigin(from: old.id, to: new.id, frame: frame) }
             new.inheritedAIExclusion = move.aiExcluded
             if move.shot.sharedDigests != nil {
                 guard let shared else { throw fault("无法打开离线图库") }
@@ -122,7 +147,7 @@ final class PathIndex {
         let affected = Set(before.flatMap { byPath[$0.original.path] ?? [] })
         for id in affected {
             guard var job = jobs[id] else { continue }
-            if job.relocate(old: old, new: new, members: Array(zip(before, after))) {
+            if job.relocate(old: old, new: new, sameInode: move.renameOnly == true, members: Array(zip(before, after))) {
                 try job.save()
                 jobs[id] = job
             }
@@ -158,6 +183,27 @@ final class PathIndex {
 }
 
 extension PathMove {
+    func rebased(_ proof: PhotoEvidence, before: [BinMember], after: [BinMember], source: Shot) throws -> PhotoEvidence {
+        var primary: PhotoEvidence?
+        var others = [String: PhotoEvidence]()
+        for (prior, next) in zip(before, after) {
+            let name = prior.original.lastPathComponent
+            let main = name == source.photoName
+            var info = stat()
+            guard let p = main ? proof : proof.companions?[name], p.stamp == prior.stamp,
+                  lstat(next.original.path, &info) == 0, let v = BrowseVersion.Member(info), v.stamp == prior.stamp else {
+                throw fault("移动后的文件身份已变化")
+            }
+            let updated = PhotoEvidence(digest: p.digest, stamp: p.stamp, changeSeconds: v.seconds,
+                                        changeNanos: v.nanos, capture: p.capture, jpegFrame: p.jpegFrame,
+                                        discrepancy: p.discrepancy, sharedSize: p.sharedSize)
+            if main { primary = updated } else { others[next.original.lastPathComponent] = updated }
+        }
+        guard var result = primary else { throw fault("缺少主照片") }
+        if !others.isEmpty { result.companions = others }
+        return result
+    }
+
     var output: Shot {
         let names = targets.map(\.lastPathComponent)
         if shot.isVideo {
@@ -178,9 +224,12 @@ extension PathMove {
 private extension TransferJob {
     // Rebind only exact verified copies. A different inode at the historical
     // path must never acquire old import, download or card-cleanup authority.
-    mutating func relocate(old: Shot, new: Shot, members: [(BinMember, BinMember)]) -> Bool {
+    mutating func relocate(old: Shot, new: Shot, sameInode: Bool, members: [(BinMember, BinMember)]) -> Bool {
         func moved(_ member: BinMember) -> BinMember {
-            members.first { $0.0 == member }?.1 ?? member
+            if sameInode, let pair = members.first(where: { $0.0.original == member.original && $0.0.stamp == member.stamp }) {
+                return BinMember(original: pair.1.original, stamp: member.stamp, digest: member.digest)
+            }
+            return members.first { $0.0 == member }?.1 ?? member
         }
         var changed = false
         for i in items.indices {

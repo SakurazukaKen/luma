@@ -174,7 +174,7 @@ extension Browser {
                 let expected = try OriginalMount.verified(device, path: path)
                 if !known {
                     let actual = mount(path)
-                    guard let expected, expected == actual else {
+                    guard let expected, actual?.matchesPin(expected.identifier) == true else {
                         if actual != .local { message = "无法核对共享图库根目录，自动关联已暂停" }
                         return
                     }

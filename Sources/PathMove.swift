@@ -43,12 +43,18 @@ struct PathAnchor: Codable {
 }
 
 struct PathMove: Codable {
+    #if LUMA_TESTING
+    static var afterLocalRename: (() throws -> Void)?
+    #endif
     let input: BatchInput
     let destination: URL
     let anchor: PathAnchor
     let versions: [BrowseVersion.Member]
     var stamps: [FileStamp] { versions.map(\.stamp) }
     private(set) var originals = [BinMember]()
+    var rules: PathRules?
+    var renameOnly: Bool?
+    var renamedVersions: [BrowseVersion.Member]?
     var copying: Bool
     var network: NetworkCopies?
     var restored: [BinMember]?
@@ -71,6 +77,7 @@ struct PathMove: Codable {
               let anchor = item.anchor, item.versions.count == item.files.count else { return nil }
         copying = item.network || !sameVolume(item.versions[0].stamp.device, anchor.device)
         if item.network { network = NetworkCopies() }
+        self.rules = item.rules
         self.input = input
         self.destination = destination
         self.anchor = anchor
@@ -96,6 +103,8 @@ struct PathMove: Codable {
         guard originals.isEmpty else { return }
         guard stamps.allSatisfy({ $0.device == stamps[0].device }) else { throw fault("来源分属不同卷") }
         try checkMembers(in: dir(shot.folder), stem: shot.stem, expected: shot.files, source: true)
+        renameOnly = !copying && shot.sharedDigests == nil
+        previous = try TransferReceipt.read(sourceMarker)
         let group = try zip(shot.files, versions).map { name, version -> BinMember in
             let stamp = version.stamp
             let url = file(shot.path(name))
@@ -105,6 +114,10 @@ struct PathMove: Codable {
                 throw fault("预览后文件已变化 · " + url.path)
             }
             try pinned.check(stamp)
+            if renameOnly == true {
+                // No transfer proof is created for an unregistered file.
+                return BinMember(original: url, stamp: stamp, digest: previous?.sha256[name] ?? Data())
+            }
             let digest = try streamHash(url, traffic: { _, _ in try flag.checkpoint() })
             try pinned.check(stamp)
             try shot.validateShared(name, digest: digest)
@@ -120,10 +133,9 @@ struct PathMove: Codable {
             guard lstat(url.path, &info) != 0, errno == ENOENT else { throw fault("目标已占用 · " + url.path) }
         }
         guard try TransferReceipt.read(targetMarker) == nil else { throw fault("目标已有传输记录") }
-        previous = try TransferReceipt.read(sourceMarker)
         if let previous {
             guard previous.complete, Set(previous.files) == Set(shot.files),
-                  group.allSatisfy({ previous.sha256[$0.original.lastPathComponent] == $0.digest }) else {
+                  group.allSatisfy({ !$0.digest.isEmpty && previous.sha256[$0.original.lastPathComponent] == $0.digest }) else {
                 throw fault("原传输回执与文件不符")
             }
         }
@@ -133,7 +145,9 @@ struct PathMove: Codable {
     func checkUndo() throws {
         try checkMembers(in: destination, stem: input.destinationStem, expected: targets.map(\.lastPathComponent))
         try checkMembers(in: dir(shot.folder), stem: shot.stem, expected: shot.files, allowMissing: true)
-        for member in publishedMembers { try member.verify(at: member.original) }
+        for (i, member) in publishedMembers.enumerated() {
+            try verifyRename(member, at: member.original, expected: renamedVersions?[i])
+        }
         for member in originals {
             var info = stat()
             guard lstat(member.original.path, &info) != 0, errno == ENOENT else { throw fault("原位置已占用") }
@@ -141,6 +155,17 @@ struct PathMove: Codable {
         if let retired {
             guard retired.members.count == originals.count else { throw fault("原卷回收记录不完整") }
             for member in retired.members { try member.verify(at: member.location(retired.id)) }
+        }
+    }
+
+    func verifyRename(_ member: BinMember, at url: URL, expected: BrowseVersion.Member?) throws {
+        let file = try PinnedFile(url, allowVideo: shot.isVideo)
+        if renameOnly != true { try file.verify(member.stamp, member.digest); return }
+        try file.check(member.stamp)
+        if let expected {
+            var info = stat()
+            guard fstatat(file.fd, file.name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  BrowseVersion.Member(info) == expected else { throw fault("文件已被修改 · " + url.path) }
         }
     }
 
@@ -153,25 +178,25 @@ struct PathMove: Codable {
         try checkMembers(in: destination, stem: input.destinationStem, expected: targets.map(\.lastPathComponent), allowMissing: true)
         try checkMembers(in: dir(shot.folder), stem: shot.stem, expected: shot.files, allowMissing: true)
         var pending = [(PinnedFile, PinnedFile, FileStamp)]()
-        for (member, target) in zip(originals, targets) {
+        for (i, (member, target)) in zip(originals, targets).enumerated() {
             let from = try PinnedFile(undo ? target : member.original, allowVideo: shot.isVideo)
             let to = try PinnedFile(undo ? member.original : target, allowVideo: shot.isVideo)
             var info = stat()
             if fstatat(from.fd, from.name, &info, AT_SYMLINK_NOFOLLOW) == 0 {
-                try from.verify(member.stamp, member.digest)
+                try verifyRename(member, at: from.url, expected: undo ? renamedVersions?[i] : versions[i])
                 guard fstatat(to.fd, to.name, &info, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else {
                     throw fault("目标已占用 · " + to.url.path)
                 }
                 pending.append((from, to, member.stamp))
             } else {
                 guard errno == ENOENT else { throw fault("文件暂不可读") }
-                try to.verify(member.stamp, member.digest)
+                try verifyRename(member, at: to.url, expected: nil)
             }
         }
         try recheck()
         for (from, to, stamp) in pending { try from.move(stamp, to: to) }
         for (member, target) in zip(originals, targets) {
-            try PinnedFile(undo ? member.original : target, allowVideo: shot.isVideo).verify(member.stamp, member.digest)
+            try verifyRename(member, at: undo ? member.original : target, expected: nil)
         }
         try checkMembers(in: undo ? dir(shot.folder) : destination, stem: undo ? shot.stem : input.destinationStem,
                          expected: undo ? shot.files : targets.map(\.lastPathComponent))
@@ -216,7 +241,7 @@ struct PathBatch: Codable, Identifiable {
         }.sorted { $0.date > $1.date }
     }
 
-    mutating func run(in folder: URL, undo: Bool, limit: Int64, index: PathIndex, flag: StopFlag) throws {
+    mutating func run(in folder: URL, undo: Bool, limit: Int64, index: PathIndex, flag: StopFlag, report: (PathProgress) -> Void = { _ in }) throws {
         try requireLiveLibrary()
         try fm.createDirectory(at: folder.appendingPathComponent(id.uuidString), withIntermediateDirectories: true)
         let plan = folder.appendingPathComponent(id.uuidString + ".json")
@@ -224,6 +249,14 @@ struct PathBatch: Codable, Identifiable {
             guard let latest = Self.history(in: folder).first(where: { $0.id == id }) else { throw fault("整理记录不可读") }
             self = latest
         } else { try JSONEncoder().encode(self).write(to: plan, options: .withoutOverwriting) }
+        var status = PathProgress(self)
+        var lastReport = Date.distantPast
+        func send(_ phase: String) {
+            guard Date().timeIntervalSince(lastReport) >= 0.2 else { return }
+            status.phase = phase
+            report(status)
+            lastReport = Date()
+        }
         var start = 0
         while start < moves.count {
             var end = start
@@ -240,6 +273,12 @@ struct PathBatch: Codable, Identifiable {
                 let reverse = undo || moves[i].reversing
                 guard reverse ? (moves[i].complete && !moves[i].undone) : !moves[i].complete else { continue }
                 let record = checkpoint(folder, i)
+                let before = moves[i]
+                defer {
+                    status.count(before, -1)
+                    status.count(moves[i], 1)
+                    send(undo ? "正在撤销" : "正在整理")
+                }
                 do {
                     try index.check(moves[i], in: catalog, undo: reverse)
                     let initial = reverse ? !moves[i].reversing : moves[i].originals.isEmpty
@@ -277,13 +316,33 @@ struct PathBatch: Codable, Identifiable {
             for i in ready {
                 try flag.checkpoint()
                 let record = checkpoint(folder, i)
+                let before = moves[i]
+                defer {
+                    status.count(before, -1)
+                    status.count(moves[i], 1)
+                    send(undo ? "正在撤销" : "正在整理")
+                }
                 do {
                     let reverse = moves[i].reversing
                     let item = moves[i], plan = catalog
                     func recheck() throws { try index.check(item, in: plan, undo: reverse) }
                     try recheck()
                     if item.copying { try moves[i].readback(record, batch: id, flag: flag, recheck: recheck) }
-                    else { try item.move(undo: reverse, recheck: recheck) }
+                    else {
+                        try item.move(undo: reverse, recheck: recheck)
+                        #if LUMA_TESTING
+                        try PathMove.afterLocalRename?()
+                        #endif
+                        if item.renameOnly == true && !reverse {
+                            moves[i].renamedVersions = try item.targets.map { url in
+                                var info = stat()
+                                guard lstat(url.path, &info) == 0, let version = BrowseVersion.Member(info) else {
+                                    throw fault("移动后的文件已变化")
+                                }
+                                return version
+                            }
+                        }
+                    }
                     // A catalog edit during file verification must not acquire
                     // a successful receipt, or trigger a blind reverse rename.
                     try recheck()

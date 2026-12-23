@@ -292,6 +292,21 @@ final class SemanticIndex {
         }
     }
 
+    #if LUMA2
+    func renameOrigin(from old: String, to new: String, frame: String) throws {
+        try transaction {
+            for table in ["origin", "restricted_origin"] {
+                try statement("UPDATE OR REPLACE " + table + " SET path=? WHERE path=? AND source=?") { q in
+                    sqlite3_bind_text(q, 1, new, -1, transient)
+                    sqlite3_bind_text(q, 2, old, -1, transient)
+                    sqlite3_bind_text(q, 3, frame, -1, transient)
+                    try check(sqlite3_step(q) == SQLITE_DONE)
+                }
+            }
+        }
+    }
+    #endif
+
     func rememberPreview(_ shot: Shot) throws {
         if shot.inheritedAIExclusion == true, let source = shot.frameVersion {
             try rememberRestriction(shot.id, source)

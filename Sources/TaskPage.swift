@@ -59,16 +59,21 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
 
     init(_ browser: Browser) {
         self.browser = browser
-        paths = PathPreview(browser)
+        paths = browser.pathSession ?? PathPreview(browser)
+        browser.pathSession = paths
     }
 
     func update(force: Bool = false) {
         guard let browser else { return }
         var next = browser.localTasks()
-        if paths.running {
-            next.append(GalleryTask(id: "local:paths", queue: .paths,
-                                    state: browser.holds.holds(.paths) ? .held : .active,
-                                    node: "Mac", detail: paths.executing ? "路径整理" : "扫描预览"))
+        if paths.running || paths.progress != nil {
+            let state: GalleryTask.State
+            if paths.running { state = browser.holds.holds(.paths) ? .held : .active }
+            else if let progress = paths.progress, progress.review > 0 { state = .review }
+            else if let progress = paths.progress, progress.processed < progress.total { state = .held }
+            else { state = .completed }
+            next.append(GalleryTask(id: "local:paths", queue: .paths, state: state,
+                                    node: "Mac", detail: paths.progress?.summary ?? "扫描预览"))
         }
         guard force || browser.transfers.active != nil || next != local else { return }
         local = next
@@ -127,7 +132,7 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
     }
 
     func stop() {
-        paths.cancel()
+        // Closing the page detaches observers only. The library owns pathSession.
         timer?.invalidate()
         localTimer?.invalidate()
         flag?.stop()
@@ -321,7 +326,10 @@ private struct QueueCard: View {
 
     var body: some View {
         let tally = TaskOverview(items)
-        let percent = Double(tally.completed) / Double(max(1, items.count))
+        let progress = queue == .paths ? page.paths.progress : nil
+        let count = progress?.total ?? items.count
+        let completed = progress?.processed ?? tally.completed
+        let percent = Double(completed) / Double(max(1, count))
         let color: Color = tally.issues > 0 ? .red : tally.paused > 0 ? .orange : Color(nsColor: accent)
         VStack(alignment: .leading, spacing: 11) {
             HStack {
@@ -331,8 +339,8 @@ private struct QueueCard: View {
                     .font(.callout.weight(.medium))
             }
             HStack(alignment: .firstTextBaseline, spacing: 5) {
-                Text("\(tally.completed)").font(.title2.bold())
-                Text("/ \(items.count) " + (queue.category == .files ? "组已核验" : "项完成")).foregroundStyle(.secondary)
+                Text("\(completed)").font(.title2.bold())
+                Text("/ \(count) " + (progress != nil ? "组已处理" : queue.category == .files ? "组已核验" : "项完成")).foregroundStyle(.secondary)
                 Spacer()
                 Text("\(Int(percent * 100))%")
             }
@@ -351,7 +359,7 @@ private struct QueueCard: View {
                 Spacer()
                 controls
                 TaskActions(page: page, queue: queue)
-                Button(action: openPhotos) { Image(systemName: "chevron.right") }
+                Button(action: queue == .paths ? openPaths : openPhotos) { Image(systemName: "chevron.right") }
                     .accessibilityLabel("查看" + queue.title + "照片明细")
             }.font(.callout).controlSize(.small)
         }
@@ -360,7 +368,7 @@ private struct QueueCard: View {
         .background(Color(nsColor: panelColor), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(tally.issues > 0 ? .red.opacity(0.6) : Color(nsColor: line)))
         .contentShape(Rectangle())
-        .onTapGesture(perform: openPhotos)
+        .onTapGesture(perform: queue == .paths ? openPaths : openPhotos)
     }
 }
 #endif

@@ -55,7 +55,10 @@ struct PathPlanView: View {
                 TextField("YYYY-MM-DD", text: $fallback).frame(width: 120)
             }.disabled(preview.running)
             Divider()
-            if let batch {
+            if preview.executing, let p = preview.progress {
+                ProgressView(p.summary, value: Double(p.processed), total: Double(max(1, p.total)))
+            }
+            if let batch, !preview.executing {
                 HStack {
                     Picker("整理记录", selection: Binding(get: { batch.id }, set: { selectedBatch = $0 })) {
                         ForEach(preview.history) { Text($0.summary).tag($0.id) }
@@ -63,10 +66,20 @@ struct PathPlanView: View {
                     Button("继续") { preview.resume(batch) }.disabled(!batch.canResume)
                     Button("撤销本批") { preview.undo(batch) }.disabled(!batch.canUndo)
                 }.disabled(preview.running)
-                let issues = batch.moves.compactMap(\.issue)
+                let issues = batch.moves.filter { $0.issue != nil }
                 if !issues.isEmpty {
                     DisclosureGroup("待核对 \(issues.count) 组") {
-                        ScrollView { Text(issues.joined(separator: "\n")).textSelection(.enabled) }.frame(maxHeight: 96)
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 10) {
+                                ForEach(issues, id: \.token) { move in
+                                    Text(move.issue?.contains("跨越排除规则") == true
+                                        ? "旧批次未迁移文件夹保护规则。请重新扫描，可按原有 AI 或保留副本设置整理。"
+                                        : move.issue ?? "").foregroundStyle(.orange)
+                                    Text(move.shot.folder + "/" + move.shot.main + " → " + move.destination.path)
+                                        .font(.caption).textSelection(.enabled)
+                                }
+                            }
+                        }.frame(maxHeight: 180)
                     }
                 }
             }
@@ -92,6 +105,7 @@ struct PathPlanView: View {
                         set: { preview.set(item, selected: $0) }
                     )).toggleStyle(.checkbox).disabled(!item.safe).frame(width: 142, alignment: .leading)
                     VStack(alignment: .leading, spacing: 5) {
+                        if let rules = item.rules { Text("随组保留 · " + rules.label).foregroundStyle(.orange) }
                         let targets = item.targets
                         ForEach(item.files.indices, id: \.self) { index in
                             Text(item.files[index].path)

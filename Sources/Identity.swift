@@ -355,6 +355,38 @@ final class PhotoIdentities {
         }
     }
 
+    #if LUMA2
+    // A rename changes the provisional browse key. Keep its history local,
+    // including inactive parents, until normal content identification.
+    func renameLocalSelection(_ old: String, to new: String, files: [String]) throws {
+        guard ready, old != new, version[old] != nil else { return }
+        let edits = try history(old)
+        try execute("BEGIN IMMEDIATE")
+        do {
+            for edit in edits {
+                var next = edit.assigned(to: new)
+                next.localFiles = files
+                next.observed = edit.observed
+                try statement("UPDATE browse_change SET digest=?,payload=? WHERE id=? AND digest=?") { q in
+                    sqlite3_bind_text(q, 1, new, -1, transient)
+                    _ = try JSONEncoder().encode(next).withUnsafeBytes {
+                        sqlite3_bind_blob(q, 2, $0.baseAddress, Int32($0.count), transient)
+                    }
+                    sqlite3_bind_text(q, 3, edit.id.uuidString, -1, transient)
+                    sqlite3_bind_text(q, 4, old, -1, transient)
+                    try check(sqlite3_step(q) == SQLITE_DONE && sqlite3_changes(db) == 1)
+                }
+            }
+            try execute("COMMIT")
+        } catch { try? execute("ROLLBACK"); throw error }
+        pendingLocal[old] = nil
+        version[old] = nil
+        current[old] = nil
+        try changes(new, active: true).forEach(publish)
+        ratingRevision &+= 1
+    }
+    #endif
+
     private func saveMatches(_ bindings: [String: String]) throws {
         try statement("UPDATE rating SET legacy_digest=? WHERE id=? AND stars>0 AND legacy_digest IS NULL") { q in
             for (id, digest) in bindings {

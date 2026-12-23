@@ -121,8 +121,10 @@ func checkCopyScope(_ parent: URL, jpeg: Data) throws {
     }
     expect(resumed.folderRows.first?.1.title == "全部" && resumed.folderRows.first?.0.maxY ?? .infinity <= 370 &&
            resumed.folderRows.contains { $0.1.path == folder.path } && resumed.folderRows.contains { $0.1.path == localFolder.path },
-           "最小窗口在位置、评分与相册之后直接列出全部，同时可选来源和本机实际目录")
-    resumed.hits.last { $0.0.contains(NSPoint(x: 60, y: 140)) }?.1()
+           "最小窗口搜索入口之后直接列出全部，同时可选来源和本机实际目录")
+    guard let scope = resumed.sidebarMenu().item(withTitle: "位置与评分")?.submenu,
+          let unrated = scope.item(withTitle: Filter.unrated.title) else { throw TestError("侧栏筛选菜单缺少未评分") }
+    scope.performActionForItem(at: scope.index(of: unrated))
     expect(resumed.filter == .unrated && resumed.day == "260101" && resumed.list.map(\.id) == [other.id],
            "点侧栏未评分保留当前日期、位置和对应数量")
     print("PASS · 侧栏按当前日期与位置去重，评分和撤销同步更新")

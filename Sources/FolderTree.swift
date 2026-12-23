@@ -289,7 +289,7 @@ extension Browser {
                         needsDisplay = true
                     }
                 }
-                let symbol = path.isEmpty ? "square.grid.2x2" : branch && !fold ? "folder.open" : "folder"
+                let symbol = path.isEmpty ? "square.grid.2x2" : branch && !fold ? "folder.fill" : "folder"
                 icon(symbol, R(x: x + 16, y: y, width: 20, height: height), 12,
                      exclusion(path) != nil ? gold : selected ? accent : sub)
                 let progress = folderLabel(path)

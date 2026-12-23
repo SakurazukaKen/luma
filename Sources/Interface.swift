@@ -474,29 +474,21 @@ extension Browser: NSViewToolTipOwner {
             brandHeight = 36
             let value = progress.label.replacingOccurrences(of: " / ", with: "/")
             let shortDate = date.count == 10 ? String(date.suffix(5)) : date
-            label(shortDate + " · " + value, R(x: 76, y: 30, width: w - 83, height: 20), 11,
+            label(shortDate + " · " + value, R(x: 76, y: 30, width: w - 120, height: 20), 11,
                   accent, .medium, .center, mono: true)
         }
         #endif
-        icon("camera.aperture", R(x: 82, y: 0, width: 32, height: brandHeight), 19, accent)
+        icon("camera.aperture", R(x: 76, y: 0, width: 28, height: brandHeight), 19, accent)
         #if LUMA_PREVIEW
         label("Luma 试用", R(x: 115, y: 0, width: 92, height: 58), 16, gold, .bold)
         #else
-        label(applicationName, R(x: 117, y: 0, width: 85, height: brandHeight), 19, ink, .bold)
+        label(applicationName, R(x: 106, y: 0, width: 66, height: brandHeight), 19, ink, .bold)
         #endif
         box(R(x: 0, y: 57, width: w, height: 1), line)
         #if LUMA2
-        let tasks = sidebarTaskButton, running = taskCount
-        button(tasks, "list.bullet", "后台任务", running > 0) { [unowned self] in toggleTasks() }
-        label(number(running), R(x: 99, y: tasks.minY, width: 43, height: tasks.height),
-              12, running > 0 ? accent : sub, .semibold, .right, mono: true)
-        if taskIssue {
-            icon("exclamationmark.circle.fill", R(x: 144, y: tasks.minY, width: 18, height: tasks.height), 12, .systemRed)
-        }
-        label("⌘T", R(x: 162, y: tasks.minY, width: 34, height: tasks.height), 11, dim, .medium, .right)
+        drawLibrarySidebar()
         #else
         label("图库与筛选", R(x: 20, y: 65, width: 110, height: 25), 11, dim, .semibold)
-        #endif
         var rowY: CGFloat = 93
         func nextRow() -> R {
             defer { rowY += 33 }
@@ -514,39 +506,23 @@ extension Browser: NSViewToolTipOwner {
                 .right, mono: true)
             hit(r, action)
         }
-        #if LUMA2
-        let showFilters = searchSession == nil
-        #else
         let showFilters = true
-        #endif
         #if LUMA_PREVIEW
         row("当前图库", "photo.stack", combined.count, true) { [unowned self] in showUnifiedLibrary() }
         row("内置示例", "photo", nil, root == LibrarySettings.demo) { [unowned self] in openDemo() }
         row("共享图库…", "network", nil, sharedCheckpoint != nil) { [unowned self] in sharedDialog() }
         #else
-        #if !LUMA2
         row("全部照片", "photo.stack", combined.count, unified && day == nil) { [unowned self] in showUnifiedLibrary() }
         row("照片来源", "externaldrive.connected.to.line.below", library.count, !unified && !onMac) {
             [unowned self] in switchLibrary(false)
         }
-        #endif
         if !singlePhoto && showFilters {
             let position = nextRow()
             let choosePosition = { [unowned self] in
                 _ = self.filterOptions(locationsOnly: true).popUp(positioning: nil,
                     at: NSPoint(x: position.minX, y: position.maxY), in: self)
             }
-            #if LUMA2
-            let selected = locationFilter != .all
-            if selected || position.contains(hover) { box(position, selected ? active : over, 7) }
-            icon("mappin.and.ellipse", R(x: 16, y: position.minY, width: 30, height: 31), 13, selected ? accent : sub)
-            label("位置", R(x: 49, y: position.minY, width: 42, height: 31), 13, selected ? accent : ink, .medium)
-            label(selected ? locationTitle(locationFilter) : "全部", R(x: 91, y: position.minY, width: w - 128, height: 31),
-                  12, selected ? accent : sub, .medium, .right)
-            hit(position, choosePosition)
-            #else
             button(position, "mappin.and.ellipse", "位置 · " + locationFilter.title, locationFilter != .all, choosePosition)
-            #endif
             icon("chevron.down", R(x: position.maxX - 25, y: position.minY, width: 20, height: 30), 10, sub)
         }
         #endif
@@ -565,46 +541,12 @@ extension Browser: NSViewToolTipOwner {
                 setFilter(item.0)
             }
         }
-        #if LUMA2
-        let entry = nextRow()
-        button(R(x: 10, y: entry.minY, width: 84, height: 31), "magnifyingglass", "搜索",
-               editingSearch || !query.isEmpty) { [unowned self] in search() }
-        label("⌘F", R(x: 68, y: entry.minY, width: 22, height: 31), 11, dim, .medium, .right)
-        button(R(x: 96, y: entry.minY, width: 108, height: 31), "person.2", "全部人脸管理") {
-            [unowned self] in showFaceManagement()
-        }
-        if let searchSession { rowY = drawSearchTags(searchSession, at: rowY) }
-        #endif
-        #if LUMA2
-        let collections = nextRow(), saved = nextRow()
-        button(R(x: 10, y: collections.minY, width: 120, height: 31), "heart.text.square", "收藏与相册",
-               inspectorMode == .organize || photoSearch.hasCollections) { [unowned self] in showCollections() }
-        button(R(x: 10, y: saved.minY, width: 120, height: 31), "rectangle.stack.badge.play", "智能相册与续选",
-               inspectorMode == .albums) { [unowned self] in showSavedViews() }
-        if !singlePhoto && !list.isEmpty {
-            button(R(x: 130, y: collections.minY, width: 74, height: 31), "checkmark.square", "全选") {
-                [unowned self] in selectAll(nil)
-            }
-            if checkedPhotos.isEmpty {
-                label("⌘A 全选", R(x: 132, y: saved.minY, width: 64, height: 31), 11, dim, .medium, .right)
-            } else {
-                let count = R(x: 130, y: saved.minY, width: 51, height: 31)
-                box(count, active, 7)
-                label(number(checkedPhotos.count), count, 12, accent, .medium, .center)
-                hit(count) { [unowned self] in batchEdit() }
-                button(R(x: 181, y: saved.minY, width: 23, height: 31), "xmark") {
-                    [unowned self] in checkedPhotos = []; needsDisplay = true
-                }
-            }
-        }
-        #else
         row("收藏与相册", "heart.text.square", nil, inspectorMode == .organize || photoSearch.hasCollections) {
             [unowned self] in showCollections()
         }
         row("智能相册与续选", "rectangle.stack.badge.play", nil, inspectorMode == .albums) {
             [unowned self] in showSavedViews()
         }
-        #endif
         if !db.legacy.unmatched.isEmpty {
             row("未匹配旧评分", "star.bubble", db.legacy.unmatched.count, false) {
                 [unowned self] in reviewLegacyRatings()
@@ -612,24 +554,8 @@ extension Browser: NSViewToolTipOwner {
         }
         let start = rowY + 11
         box(R(x: 18, y: start, width: w - 36, height: 1), line)
-        #if LUMA2
-        label(indexCoverage == nil ? "文件夹" : "文件夹 · 部分索引",
-              R(x: 20, y: start + 7, width: 102, height: 24), 11, indexCoverage == nil ? dim : gold, .semibold)
-        label(query.isEmpty ? "已评分 / 总数" : "命中", R(x: 104, y: start + 7, width: w - 124, height: 24), 11, sub, .medium, .right)
-
-        #else
         label(unified ? "全部拍摄日期" : onMac ? "本机拍摄日期" : "来源拍摄日期", R(x: 20, y: start + 7, width: 160, height: 24), 11, dim, .semibold)
-        #endif
-        #if LUMA2
-        let syncHeight: CGFloat = sharedCheckpoint != nil ? 60 : macRatingGrant != nil ? 24 : 0
-        if sharedCheckpoint == nil, macRatingGrant != nil {
-            let rating = R(x: 16, y: h - 120, width: w - 30, height: 22)
-            label("评分 " + sharedRatingStatus, rating, 11, sub)
-            hit(rating) { [unowned self] in sharedDialog() }
-        }
-        #else
         let syncHeight: CGFloat = sharedCheckpoint == nil ? 0 : 60
-        #endif
         let clip = R(x: 0, y: start + 35, width: w, height: h - start - 35 - 98 - syncHeight)
         if let state = sharedCheckpoint {
             let sync = R(x: 12, y: h - 156, width: w - 24, height: 40)
@@ -642,16 +568,6 @@ extension Browser: NSViewToolTipOwner {
             label("评分 " + sharedRatingStatus, rating, 11, combined.sharedConflicts.isEmpty ? sub : gold)
             hit(rating) { [unowned self] in showSharedRatingSync() }
         }
-        #if LUMA2
-        let length = drawFolderTree(clip)
-        if showsSourceSidebar {
-            let visible = Set(folderRows.map { $0.1.path })
-            requestDateProgress(sourceSidebar.sections.values.joined().compactMap { row in
-                let path = row.path.isEmpty ? root : root + "/" + row.path
-                return visible.contains(path) ? row.datePath : nil
-            })
-        }
-        #else
         var dates = [String: [DateRow]]()
         if dates.isEmpty {
             for d in scopeDates {
@@ -704,7 +620,6 @@ extension Browser: NSViewToolTipOwner {
                 }
             }
         }
-        #endif
         if maxSide > 0 {
             let thumb = max(25, clip.height * clip.height / length)
             box(
@@ -712,13 +627,8 @@ extension Browser: NSViewToolTipOwner {
                 1.5)
         }
         box(R(x: 0, y: h - 91, width: w, height: 1), line)
-        #if LUMA2
-        let symbol = "photo.stack", title = libraryTitle, subtitle = librarySubtitle
-        let available = online || (root.isEmpty && !mac.photos.isEmpty)
-        #else
         let symbol = "externaldrive.connected.to.line.below", title = sourceTitle, subtitle = status
         let available = online
-        #endif
         icon(symbol, R(x: 14, y: h - 82, width: 32, height: 36), 16, sub)
         label(title, R(x: 50, y: h - 85, width: w - 95, height: 26), 13, ink, .semibold)
         box(R(x: 51, y: h - 55, width: 6, height: 6), available ? accent : gold, 3)
@@ -731,12 +641,9 @@ extension Browser: NSViewToolTipOwner {
         button(R(x: 11, y: h - 36, width: 90, height: 28), "photo", "打开照片") { [unowned self] in source() }
         button(R(x: 104, y: h - 36, width: 100, height: 28), "network", "配对设备") { [unowned self] in pairPreview() }
         #else
-        #if LUMA2
-        button(R(x: 11, y: h - 36, width: 90, height: 28), "folder", "打开…") { [unowned self] in source() }
-        #else
         button(R(x: 11, y: h - 36, width: 90, height: 28), "folder", "换目录") { [unowned self] in source() }
-        #endif
         button(R(x: 104, y: h - 36, width: 100, height: 28), "network", "连接 NAS") { [unowned self] in connect() }
+        #endif
         #endif
         box(R(x: w - 1, y: 0, width: 1, height: h), line)
     }

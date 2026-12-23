@@ -433,6 +433,27 @@ func testAutomaticReception(_ base: URL) throws {
 }
 
 func testUnverifiedNAS(_ base: URL) throws {
+    let mount = "/Volumes/media"
+    let report = """
+    {"/Volumes/media":{"multi_channel_status":{
+      "1":{"flags":["main"],"state":"session active","port":"445","server_inet":"192.0.2.4"},
+      "2":{"flags":[],"state":"session active","port":"445","server_inet":"192.0.2.5"}}}}
+    """
+    let endpoint = OriginalMount.primaryAddress(Data(report.utf8), mount: mount)
+    let server = OriginalMount.smb(host: "192.0.2.4", root: "media/photos")
+    let alias = OriginalMount.smb(host: "nas._smb._tcp.local", root: "media/photos", endpoint: endpoint)
+    expect(alias.matchesPin(server.identifier) && alias.matchesPin(alias.identifier),
+           "Finder 的 Bonjour 挂载通过活动主连接匹配相同 IP 和共享根")
+    expect(!alias.matchesPin(OriginalMount.smb(host: "192.0.2.5", root: "media/photos").identifier) &&
+           !alias.matchesPin(OriginalMount.smb(host: "192.0.2.4", root: "media/other").identifier) &&
+           !OriginalMount.smb(host: "nas._smb._tcp.local", root: "media/photos").matchesPin(server.identifier),
+           "其他服务器、不同共享目录或缺失的会话不能替代配对地址")
+    expect(OriginalMount.primaryAddress(Data(report.utf8), mount: mount + "-1") == nil, "重名挂载不能借用会话")
+    for (before, after) in [("active", "closed"), ("445", "1445"), ("192.0.2.4", "nas.local"), ("[]", "[\"main\"]")] {
+        let invalid = report.replacingOccurrences(of: before, with: after)
+        expect(OriginalMount.primaryAddress(Data(invalid.utf8), mount: mount) == nil,
+               "无法确认唯一活动 SMB 主连接时保留离线")
+    }
     LibrarySettings.reset()
     defer { LibrarySettings.reset() }
     let root = base.appendingPathComponent("UnrelatedSMB")

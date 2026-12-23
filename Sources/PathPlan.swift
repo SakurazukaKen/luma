@@ -10,6 +10,8 @@ enum PathScope: Hashable {
 private struct PathRoots {
     let local: Set<String>
     let nas: String?
+    let excluded: Set<String>
+    let ai: Set<String>
     let target: String
     let catalog: [String: CatalogGroup]
     let cached: [String: PhotoEvidence]
@@ -19,6 +21,8 @@ private struct PathRoots {
         let source = browser.singlePhoto || browser.root.isEmpty ? nil : browser.root
         nas = browser.hasNAS ? source : nil
         target = browser.target.path
+        excluded = browser.effectiveExclusions
+        ai = browser.localAIExcluded.union(browser.sharedAIExcluded)
         catalog = browser.mac.catalogData
         cached = browser.db.identities.cached
         shared = Dictionary(browser.library.lazy.filter { $0.sharedDigests != nil }.map { ($0.id, $0) },
@@ -67,6 +71,20 @@ private struct PathRoots {
                 try request.checkpoint()
                 var item = PathSuggestion(group, archive: archive, options: options, request: request)
                 item.network = owner == nas
+                if owner != nas, let folder = item.destination, item.safe {
+                    let rule = PathRules(ai: ai.excludingFolder(group.photo.folder) != nil,
+                                         keep: excluded.excludingFolder(group.photo.folder) != nil)
+                    let targetRule = PathRules(ai: ai.excludingFolder(folder.path) != nil,
+                                               keep: excluded.excludingFolder(folder.path) != nil)
+                    if rule != targetRule {
+                        if rule.active && !targetRule.active {
+                            let protected = folder.appendingPathComponent(rule.folder, isDirectory: true)
+                            item.destination = protected
+                            item.rules = rule
+                            if group.photo.folder == protected.path { item.category = .standard }
+                        } else { item.category = .conflict }
+                    }
+                }
                 items.append(item)
             }
             items += videos.review.map { PathSuggestion(unassigned: file($0)) }
@@ -94,7 +112,8 @@ struct PathSuggestion: Identifiable {
     var network = false
     var id: String { files[0].path }
     let files: [URL]
-    let destination: URL?
+    var destination: URL?
+    var rules: PathRules?
     var versions = [BrowseVersion.Member]()
     var anchor: PathAnchor?
     var category: Category
@@ -176,12 +195,14 @@ final class PathPreview: ObservableObject {
     private var flag: StopFlag?
     private var catalog: PathCatalog?
 
+    @Published private(set) var progress: PathProgress?
     @Published private(set) var history: [PathBatch]
     private let sameVolume: (dev_t, dev_t) -> Bool
     init(_ browser: Browser, sameVolume: @escaping (dev_t, dev_t) -> Bool = (==)) {
         self.sameVolume = sameVolume
         self.browser = browser
         history = PathBatch.history(in: browser.db.directory.appendingPathComponent("PathBatches"))
+        progress = history.first.map { PathProgress($0) }
     }
 
     func resume(_ batch: PathBatch) {
@@ -206,6 +227,7 @@ final class PathPreview: ObservableObject {
         let folder = browser.db.directory.appendingPathComponent("PathBatches")
         let request = browser.holds.flag(.paths)
         flag = request
+        progress = PathProgress(batch, phase: undo ? "准备撤销" : "准备整理")
         executing = true
         running = true
         notice = ""
@@ -217,19 +239,23 @@ final class PathPreview: ObservableObject {
         DispatchQueue.global(qos: .utility).async { [self] in
             let index = PathIndex(browser)
             var record = batch
-            let result = Result { try record.run(in: folder, undo: undo, limit: limit, index: index, flag: request) }
+            let result = Result { try record.run(in: folder, undo: undo, limit: limit, index: index, flag: request) { update in
+                DispatchQueue.main.async { self.progress = update }
+            } }
             let saved = PathBatch.history(in: folder)
             let issues = record.moves.compactMap(\.issue)
             DispatchQueue.main.async { [self] in
                 index.finish()
                 history = saved
+                progress = PathProgress(record, phase: request.value ? "已暂停" : "整理记录")
+                browser.needsDisplay = true
                 browser.transfers.busy = false
                 executing = false
                 running = false
                 invalidate()
                 do {
                     try result.get()
-                    notice = issues.joined(separator: " · ")
+                    notice = issues.count <= 8 ? issues.joined(separator: " · ") : "有 \(issues.count) 组未处理，请展开待核对查看原因。"
                 } catch { notice = error.localizedDescription }
                 if resumeAnalysis { browser.scheduleSemanticAnalysis() }
                 browser.nextTask()
@@ -258,6 +284,7 @@ final class PathPreview: ObservableObject {
         let request = browser.holds.flag(.paths)
         invalidate()
         flag = request
+        progress = nil
         running = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard (try? request.checkpoint()) != nil else { return }
@@ -267,6 +294,7 @@ final class PathPreview: ObservableObject {
                 guard let self, self.flag === request else { return }
                 self.flag = nil
                 self.running = false
+                self.progress = self.history.first.map { PathProgress($0) }
                 self.catalog = catalog
                 do { self.items = try result.get() }
                 catch { self.notice = error.localizedDescription }

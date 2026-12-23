@@ -108,8 +108,7 @@ func checkPathCatalog(in base: URL, jpeg: Data) throws {
     }
     print("PASS · 更换同名目录后不能续跑，恢复后保留修图及后来登记的主照片")
 
-    // Commit an external catalog change as soon as the renamed photo
-    // appears, while the application is verifying the full group.
+    // Inject the concurrent edit after rename, independent of disk speed.
     let late = source.appendingPathComponent("Late.JPG")
     let moved = target.appendingPathComponent("Late.JPG")
     try (jpeg + Data("new".utf8)).write(to: late)
@@ -118,16 +117,15 @@ func checkPathCatalog(in base: URL, jpeg: Data) throws {
     page.clearSelection()
     guard let item = page.items.first(where: { $0.id == late.path }) else { throw fault("缺少并发整理样本") }
     page.set(item, selected: true)
-    page.execute()
-    let deadline = Date().addingTimeInterval(10)
-    while page.running && !fm.fileExists(atPath: moved.path) && Date() < deadline {
-        RunLoop.main.run(until: Date().addingTimeInterval(0.001))
+    PathMove.afterLocalRename = {
+        guard fm.fileExists(atPath: moved.path) else { throw fault("未到达目标路径") }
+        try update("""
+            INSERT INTO AgLibraryFile VALUES (6,2,'Late.JPG');
+            INSERT INTO Adobe_images VALUES (6,NULL,4,61,NULL);
+            """)
     }
-    guard fm.fileExists(atPath: moved.path) else { throw fault("未到达目标路径 · " + page.notice) }
-    try update("""
-        INSERT INTO AgLibraryFile VALUES (6,2,'Late.JPG');
-        INSERT INTO Adobe_images VALUES (6,NULL,4,61,NULL);
-        """)
+    defer { PathMove.afterLocalRename = nil }
+    page.execute()
     try wait()
     expect(page.history.first?.canUndo == false && page.history.first?.canResume == true &&
            page.notice.contains("Lightroom") && fm.fileExists(atPath: moved.path),

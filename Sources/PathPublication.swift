@@ -81,7 +81,8 @@ extension PathMove {
     var aiExcluded: Bool { shot.isVideo || shot.inheritedAIExclusion == true || previous?.aiExcluded == true }
     var sourceMarker: URL { dir(shot.folder).appendingPathComponent(TransferReceipt.name(shot.stem)) }
     var targetMarker: URL { destination.appendingPathComponent(TransferReceipt.name(input.destinationStem)) }
-    private var destinationReceipt: TransferReceipt {
+    private var destinationReceipt: TransferReceipt? {
+        if renameOnly == true && previous == nil { return nil }
         let day = shot.isVideo ? destination.deletingLastPathComponent().lastPathComponent : nil
         var receipt = TransferReceipt(files: targets.map(\.lastPathComponent), complete: true, attempt: token,
                                       aiExcluded: aiExcluded, videoDay: day)
@@ -102,7 +103,7 @@ extension PathMove {
         guard originals.count == shot.files.count else { throw fault("缺少原件核验记录") }
         try checkMembers(in: dir(shot.folder), stem: shot.stem, expected: shot.files, source: true)
         guard atOrigin.count == originals.count else { throw fault("原件恢复不完整") }
-        for member in atOrigin { try member.verify(at: member.original) }
+        for member in atOrigin { try verifyRename(member, at: member.original, expected: nil) }
         for url in targets {
             let pinned = try PinnedFile(url, allowVideo: shot.isVideo)
             var info = stat()

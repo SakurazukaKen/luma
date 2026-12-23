@@ -315,8 +315,21 @@ while browsing.current.flatMap({ browsing.pipe.get($0, .view) }) == nil && Date(
 expect(browsing.current.flatMap { browsing.pipe.get($0, .view) } != nil, "冷启动可直接看到预览")
 print("PASS · 沿用来源启动即打开最新日期首张，不扫描全库或等待内容摘要")
 let beforeTasks = browsing.current?.id
+let tasksButton = browsing.sidebarTaskButton
+expect(browsing.bounds.contains(tasksButton) && tasksButton.minY > browsing.searchEntry.maxY &&
+       browsing.folderRows.allSatisfy { $0.0.maxY < tasksButton.minY },
+       "后台任务固定在文件夹树下方，不挤占顶部搜索和目录")
+if let path = ProcessInfo.processInfo.environment["LUMA_TEST_SIDEBAR_PNG"] {
+    let saved = browsing.remoteBadge
+    defer { browsing.remoteBadge = saved }
+    browsing.remoteBadge = (running: 2, issues: false)
+    let rect = R(x: 0, y: 0, width: browsing.sidebar, height: browsing.bounds.height)
+    let sidebar = browsing.bitmapImageRepForCachingDisplay(in: rect)!
+    browsing.cacheDisplay(in: rect, to: sidebar)
+    try sidebar.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
+}
 browsing.mouseDown(with: NSEvent.mouseEvent(with: .leftMouseDown,
-    location: browsing.convert(NSPoint(x: 64, y: 76), to: nil), modifierFlags: [], timestamp: 0,
+    location: browsing.convert(NSPoint(x: tasksButton.midX, y: tasksButton.midY), to: nil), modifierFlags: [], timestamp: 0,
     windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
 drawBrowser()
 expect(browsing.workspace?.title == "后台任务", "最小窗口左栏常驻后台任务，打开独立主页面")

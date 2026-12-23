@@ -11,17 +11,17 @@ extension Browser {
 
     #if LUMA2
     var sidebarTaskButton: R {
-        sidebar > 0 ? R(x: 10, y: 61, width: sidebar - 20, height: 30) : .zero
+        sidebar > 0 ? R(x: 10, y: bounds.height - 108, width: sidebar - 20, height: 34) : .zero
     }
 
     var taskCount: Int {
         let local = liveTasks().lazy.filter { $0.state == .active }.count
         let running = transfers.active != nil && !transfers.paused ? 1 : 0
-        return local + running + (singlePhoto ? 0 : remoteBadge.running)
+        return local + running + (pathSession?.running == true && !holds.holds(.paths) ? 1 : 0) + (singlePhoto ? 0 : remoteBadge.running)
     }
 
     var taskIssue: Bool {
-        (!singlePhoto && remoteBadge.issues) || !combined.sharedConflicts.isEmpty ||
+        (pathSession?.progress?.review ?? 0) > 0 || (!singlePhoto && remoteBadge.issues) || !combined.sharedConflicts.isEmpty ||
             (faceExchange?.root == root && faceExchange?.review.isEmpty == false) ||
             (indexExchange?.root == root && indexExchange?.report.unconfirmed.isEmpty == false) ||
             (transfers.active != nil && !transfers.groupErrors.isEmpty) || transfers.jobs.contains { job in

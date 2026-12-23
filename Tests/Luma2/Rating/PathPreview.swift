@@ -170,8 +170,19 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
     guard firstBackup.complete else { throw fault("整理前的同名样本缺少备份回执") }
     client.mac.photos = [rated]
     preview.set(planned, selected: true)
+    page.perform(.pause, queue: .paths)
     preview.execute()
+    client.closeWorkspace()
+    client.toggleTasks()
+    guard let other = client.workspace?.tool as? TaskWorkspace, other.paths === preview,
+          other.paths.running, other.paths.progress?.total == 1 else { throw fault("关闭页面不应取消整理") }
+    other.perform(.resume, queue: .paths)
     try wait()
+    other.update(force: true)
+    expect(other.overview.queues[.paths]?.first?.state == .completed &&
+           preview.history.first?.moves.first?.renameOnly == true &&
+           preview.history.first?.moves.first?.originals.allSatisfy { $0.digest.isEmpty } == true,
+           "同卷改名不读原片生成摘要，退出后保留处理进度")
     guard try FileStamp.read(planned.targets[0]) == oldStamp,
           try Data(contentsOf: planned.targets[1]) == Data("edits".utf8),
           !fm.fileExists(atPath: planned.id),
@@ -186,6 +197,24 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
     }
     print("PASS · 执行所选照片组，同卷保留文件身份及未选范围")
 
+    let savedSettings = LibrarySettings()
+    let protectedFolder = try folder(local.appendingPathComponent("Private"))
+    try photo(protectedFolder.appendingPathComponent("Limited.JPG"), "2025:06:03 14:12:00")
+    client.excluded.insert(protectedFolder.path)
+    client.localAIExcluded.insert(protectedFolder.path)
+    preview.start(.folder(protectedFolder))
+    try wait()
+    guard let protected = preview.items.first, let target = protected.destination,
+          protected.rules == PathRules(ai: true, keep: true) else { throw fault("预览应保留排除规则") }
+    preview.selectSafe()
+    preview.execute()
+    try wait()
+    expect(fm.fileExists(atPath: target.path + "/Limited.JPG") &&
+           client.pathRules(target.path) == client.pathRules(protectedFolder.path) &&
+           !client.pathRules(target.deletingLastPathComponent().path).active, "保护设置只跟随所选文件")
+    savedSettings.saveExclusions()
+    prefs.set(savedSettings.aiExclusions, forKey: "aiExcludedFolders")
+    print("PASS · 关闭任务页保留进度，同卷直接改名，AI 和批量迁移保护跟随原组")
     let videos = try folder(local.appendingPathComponent("Clips"))
     for name in ["One.MPG", "One.MPG.SRT", "Two.MPG", "Two.xml", "Three.MPG", "Three.xml"] {
         try Data(name.utf8).write(to: videos.appendingPathComponent(name))
