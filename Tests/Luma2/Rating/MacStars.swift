@@ -7,6 +7,7 @@ private final class StarPeer: MacRatingDevice {
     let pairingID = "test-mac"
     let page = ProtectionPage(epoch: 2, token: "approved", folders: [], history: [:], cleared: 0, deletions: [])
     var known = Set<String>()
+    var groups = [[String: Any]]()
     var history = [[String: Any]]()
     var sent = [[String: Any]]()
     var disconnect = false
@@ -26,7 +27,7 @@ private final class StarPeer: MacRatingDevice {
         if operation == "protection.ack" { return ["accepted": true] }
         if operation == "protection.check" { return ["current": true] }
         if operation == "library.sync" {
-            return ["online": true, "count": 0, "groups": [], "invalidate": [], "complete": payload["cursor"] != nil,
+            return ["online": true, "count": groups.count, "groups": groups, "invalidate": [], "complete": payload["cursor"] != nil,
                     "reset": payload["cursor"] == nil, "cursor": UUID().uuidString, "excluded": [], "aiExcluded": []]
         }
         guard let stamp = payload["protection"] as? [String: Any], stamp["token"] as? String == page.token,
@@ -200,4 +201,49 @@ func testRatingPages(_ source: Browser) throws {
            RatingSnapshot(view.db).rating(identity: selected).conflict != nil && view.db.identities.cached.isEmpty,
            "拉完所有历史页才分批补旧星，保留末页已有清分与正星冲突")
     print("PASS · 跨百条回放和提交，末页已有冲突不会被旧回执覆盖")
+}
+
+func checkOfflineCopies(_ root: URL, jpeg: Data) throws {
+    let base = root.appendingPathComponent("共享核验")
+    let local = base.appendingPathComponent("Mac")
+    let nas = base.appendingPathComponent("尚未挂载")
+    try fm.createDirectory(at: local, withIntermediateDirectories: true)
+    let image = local.appendingPathComponent("A.JPG")
+    try jpeg.write(to: image)
+    try (jpeg + Data([1])).write(to: local.appendingPathComponent("独有.JPG"))
+    let db = try Ratings(base.appendingPathComponent("ratings.sqlite"))
+    let browser = Browser(db)
+    browser.root = nas.path
+    browser.onMac = true
+    browser.loadMac(catalog: nil, roots: [local])
+    waitForPhotos(browser)
+    guard let a = browser.list.firstIndex(where: { $0.main == "A.JPG" }) else { throw TestError("未找到 Mac 原片") }
+    browser.select(a)
+    browser.rate(3)
+    let peer = StarPeer()
+    let digest = try streamHash(image).base64EncodedString()
+    peer.groups = [["revision": 1, "location": "renamed",
+                    "files": [["path": "renamed.JPG", "size": jpeg.count, "sha256": digest]]]]
+    let library = try SharedLibrary(db.url)
+    _ = try library.receive(peer, root: nas.path)
+    _ = try library.receive(peer, root: nas.path)
+    browser.onMac = false
+    browser.load(checkShared: false)
+    waitForPhotos(browser)
+    let deadline = Date().addingTimeInterval(5)
+    while browser.list.count != 2 && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    browser.setFilter(.rated)
+    waitForPhotos(browser)
+    guard let shot = browser.current else { throw TestError("共享索引覆盖了本机修改") }
+    expect(browser.copies(of: shot).count == 2 && shot.main == "A.JPG" && browser.offlineCount == 0 &&
+           render(Request(shot: shot, quality: .detail)) != nil,
+           "NAS 未挂载时也能用共享清单核验本机副本，从本机读取原片")
+    browser.setFilter(.all)
+    browser.setLocationFilter(.localOnly)
+    waitForPhotos(browser)
+    expect(browser.list.map(\.main) == ["独有.JPG"] && browser.current?.browseID != nil,
+           "共享清单排除不可能相同的本机独有照片，无须打开整库原片")
+    print("PASS · 已配对的共享索引离线去重，不读取无关本机原片")
 }

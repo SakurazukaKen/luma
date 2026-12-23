@@ -12,6 +12,7 @@ struct PhotoEvidence: Codable, Equatable {
     var jpegFrame: String?
     var discrepancy: String?
     var companions: [String: PhotoEvidence]?
+    var sharedSize: Int64? // Candidate selection only, never evidence of a mounted original.
 
     static func read(_ url: URL, cached: Self?, paired: Bool = false, flag: StopFlag? = nil) throws -> Self {
         var info = stat()

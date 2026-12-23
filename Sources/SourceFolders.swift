@@ -308,6 +308,7 @@ extension Browser {
         else { refreshBackupStates(source.firstScreen ? .firstScreen : .folder) }
         recount(reusingLocal: true)
         rebuild(keep, at: preserving ? index : 0, preserveView: sameFolder)
+        if !source.firstScreen { reconcileCopies() }
         if let pendingFrame, pendingFrame != current?.cacheID, !searching {
             // The listing superseded a hint. Do not wait for a paint or an
             // obsolete decode to deliver the newly selected version.
