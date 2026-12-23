@@ -96,7 +96,7 @@ def authorize(db, location, revision, expected_epoch):
         WHERE location=%s AND revision=%s AND state='ready'
         AND (SELECT online FROM public.nas_volume) FOR SHARE
     """, (location, revision)).fetchone()
-    if not row:
+    if not row or any(f.get("aiExcluded") for f in row[0]):
         return None
     parents = set(ai_paths.parents(location))
     if any(ai_paths.folded(folder) in parents

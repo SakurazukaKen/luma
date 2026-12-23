@@ -11,7 +11,8 @@ struct BackupReceipt {
     let folder: URL
     let existing: Bool
     var relativeFolder: String { folder.pathComponents.suffix(2).joined(separator: "/") }
-    var row: [String] { [relativeFolder] + item.photo.files }
+    var names: [String]?
+    var row: [String] { [relativeFolder] + (names ?? item.photo.files) }
 }
 
 func requireNAS(_ root: String) throws -> URL {
@@ -36,7 +37,7 @@ func extendIndex(_ root: String, receipts: [BackupReceipt]) throws {
     guard fm.fileExists(atPath: url.path) else { return }
     var rows = try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: url))
     var additions = [String: Set<String>]()
-    for receipt in receipts { additions[receipt.relativeFolder, default: []].formUnion(receipt.item.photo.files) }
+    for receipt in receipts { additions[receipt.relativeFolder, default: []].formUnion(receipt.row.dropFirst()) }
     for i in rows.indices {
         guard let rel = rows[i].first, let names = additions.removeValue(forKey: rel) else { continue }
         rows[i] = [rel] + Set(rows[i].dropFirst()).union(names).sorted()
@@ -74,7 +75,7 @@ extension Browser {
         groups[1] = Candidates(photos: managed.filter { max(db.value($0), db.catalogStars[$0.id] ?? 0) > 0 })
         let a = NSAlert()
         a.messageText = "同步到 NAS"
-        a.informativeText = "按拍摄日期分文件夹，整组复制并校验。已有文件内容相同则复用，不同则跳过整组。包含已排除文件夹。同步后可单独回收未评分的本机副本。补同步覆盖全部本机扫描目录。"
+        a.informativeText = "按拍摄日期分文件夹，整组复制并校验。同内容复用，同名异片为整组追加后缀，归属不明时待核对。包含已排除文件夹。同步后可单独回收未评分的本机副本。补同步覆盖全部本机扫描目录。"
         let view = NSView(frame: R(x: 0, y: 0, width: 550, height: 119))
         let title = NSTextField(labelWithString: "同步范围")
         title.frame = R(x: 0, y: 91, width: 90, height: 22)
