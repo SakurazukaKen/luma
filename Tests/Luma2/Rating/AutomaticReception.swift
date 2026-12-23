@@ -459,4 +459,16 @@ func testUnverifiedNAS(_ base: URL) throws {
                "仅配对服务声明的准确 SMB 图库根可自动绑定")
     }
     waitForPhotos(client)
+    for declared in ["library/moved", ""] {
+        let previous = peer.smbChecks
+        peer.smbRoot = declared
+        client.online = true
+        client.resumePairedLibrary()
+        let deadline = Date().addingTimeInterval(5)
+        while (client.checkingProtection || client.checkingMount || client.scanning != nil) && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        expect(peer.smbChecks > previous && !client.online, "服务声明的 SMB 根已变更或缺失，旧挂载必须暂停原片访问")
+    }
+    waitForPhotos(client)
 }

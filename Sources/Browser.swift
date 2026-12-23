@@ -444,6 +444,7 @@ final class Browser: NSView {
         let jobs = transfers.jobs
         #if LUMA2
         let browse = !singlePhoto
+        let mount = transfers.volumes.mount
         let relative = picker ? folder ?? "" : ""
         #endif
         #if LUMA_PREVIEW
@@ -489,13 +490,16 @@ final class Browser: NSView {
                     #endif
                     // Never block cold browsing on an unresponsive SMB mount.
                     #if LUMA2
-                    let mounted = OriginalMount.matches(OriginalMount.read(path), service: snapshot.state.ratingService, path: path)
+                    let actual = mount(path)
                     #else
                     let mounted = access(path, R_OK) == 0
                     #endif
                     DispatchQueue.main.async { [self] in
                         guard sharedCheckpoint?.cursor == snapshot.state.cursor, root == path,
                               scanning == nil, !flag.value else { return }
+                        #if LUMA2
+                        let mounted = OriginalMount.matches(actual, service: snapshot.state.ratingService, path: path)
+                        #endif
                         if mounted { sharedSourceConnected() }
                         else if online {
                             online = false

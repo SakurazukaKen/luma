@@ -6,6 +6,8 @@ final class StarPeer: MacRatingDevice {
     let serviceID = "test-rating-service"
     let pairingID = "test-mac"
     var smbHost: String?
+    var smbRoot = "library/photos"
+    var smbChecks = 0
     let page = ProtectionPage(epoch: 2, token: "approved", folders: [], history: [:], cleared: 0, deletions: [])
     var known = Set<String>()
     var local: String?
@@ -31,7 +33,7 @@ final class StarPeer: MacRatingDevice {
     }
 
     func call(_ operation: String, _ payload: [String: Any]) throws -> [String: Any] {
-        if operation == "status", smbHost != nil { return ["smbRoot": "library/photos"] }
+        if operation == "status", smbHost != nil { smbChecks += 1; return ["smbRoot": smbRoot] }
         if operation == "ratings.watch" {
             watched?(payload)
             throw DeviceFailure.connection

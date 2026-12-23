@@ -509,6 +509,17 @@ func checkAutomaticFaces(_ directory: URL) throws {
     guard try SemanticIndex(directory: directory).faceFrame(on: original, access: access) == nil else {
         throw fault("离线的继承排除副本不能保留旧人脸")
     }
+    let cached = try detect("known-restriction", [5])
+    var unverified = assemble([["ordinary", "known-restriction.jpg"]], root: directory.path)[0]
+    unverified.evidence = cached.evidence
+    try lifecycle.reconcile([cached, unverified], access: access)
+    unverified.inheritedAIExclusion = true
+    unverified.evidence = nil
+    try lifecycle.reconcile([cached, unverified], access: access)
+    try lifecycle.reconcile([cached], access: AnalysisAccess(folders: [cached.folder]))
+    guard try SemanticIndex(directory: directory).faceFrame(on: cached, access: access) == nil else {
+        throw fault("仅有浏览元数据的继承排除也必须限制已记住的画面")
+    }
     let pair = try detect("pair", [0,1]), solo = try detect("private", [2])
     let originals = [pair, solo]
     device.digest = pair.frameVersion!

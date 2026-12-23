@@ -260,7 +260,10 @@ final class SemanticIndex {
         try transaction {
             try statement("INSERT OR REPLACE INTO origin VALUES (?,?)") { q in
                 for shot in photos {
-                    guard let source = shot.frameVersion else { continue }
+                    // A receipt can carry an inherited exclusion before
+                    // browsing has verified the current file again.
+                    guard let source = shot.frameVersion ??
+                        (shot.inheritedAIExclusion == true ? known[shot.id] : nil) else { continue }
                     let changed = known[shot.id] != source
                     if shot.inheritedAIExclusion == true {
                         if restricted.insert(shot.id).inserted || changed {

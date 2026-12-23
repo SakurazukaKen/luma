@@ -75,10 +75,11 @@ extension Browser {
         let path = root, mount = transfers.volumes.mount, service = sharedCheckpoint?.ratingService
         // A stale SMB mount can block access(2) for longer than a sync cycle.
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let readable = OriginalMount.matches(mount(path), service: service, path: path)
+            let actual = mount(path)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.checkingMount = false
+                let readable = OriginalMount.matches(actual, service: service, path: path)
                 guard self.root == path, self.sharedCheckpoint != nil, self.sharedCheckpoint?.revoked != true, self.online != readable else { return }
                 self.online = readable
                 self.status = readable ? "来源已连接" : "原片离线"
@@ -165,21 +166,28 @@ extension Browser {
                 }
                 // A grant from the earlier stars-only client identifies this
                 // exact database, source and device even when SMB is absent.
-                let known = saved != nil || state != nil || grant?.pairing == device.pairingID
+                let known = saved?.service == device.serviceID || state?.ratingService == device.serviceID ||
+                    grant?.pairing == device.pairingID
                 let key = OriginalMount.key(device.serviceID, path: path)
-                if !known || prefs.string(forKey: key) == nil {
-                    // A known library can finish metadata exchange without
-                    // waiting for a disconnected mount to respond.
-                    let actual = known ? nil : mount(path)
-                    if actual != .local, let expected = try OriginalMount.verified(device, path: path) {
-                        guard known || expected == actual else {
-                            message = "原片目录与配对 NAS 不一致，请核对共享和图库根目录"
-                            return
-                        }
-                        prefs.set(expected.identifier, forKey: key)
-                    } else if !known {
+                // A service may change its original root without changing its
+                // certificate. Refresh that declaration on every paired pull.
+                let expected = try OriginalMount.verified(device, path: path)
+                if !known {
+                    let actual = mount(path)
+                    guard let expected, expected == actual else {
                         if actual != .local { message = "无法核对共享图库根目录，自动关联已暂停" }
                         return
+                    }
+                }
+                if device.smbHost != nil || prefs.string(forKey: key) != nil {
+                    let pin = expected?.identifier ?? "unverified"
+                    if prefs.string(forKey: key) != pin {
+                        prefs.set(pin, forKey: key)
+                        db.owner {
+                            guard root == path else { return }
+                            online = false
+                            checkOriginals()
+                        }
                     }
                 }
                 if !db.owner({ pairedBackupChecked }) {
