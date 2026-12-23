@@ -59,6 +59,18 @@ def family(name):
     return fold(member_stem(name))
 
 
+def video_members(video, names):
+    for name in names:
+        if name == video:
+            continue
+        base, _, ext = name.rpartition(".")
+        if ext.lower() not in SIDE or family(name) != family(video):
+            return False
+        if base.rpartition(".")[2].lower() in VIDEO and fold(base) != fold(video):
+            return False
+    return True
+
+
 def renamed(name, stem, target_stem):
     """Only insert/remove the collision suffix. Preserve case and sidecar spelling."""
     if stem == target_stem:
@@ -165,7 +177,7 @@ class Disks:
         self.cache = {}
 
     def listing(self, folder):
-        children, files = set(), {}
+        children, files, other = set(), {}, False
         for disk, root in self.roots.items():
             with directory(root, folder) as fd:
                 if fd is None:
@@ -182,7 +194,9 @@ class Disks:
                                 files[name] = [disk, value] if value and name not in files else None
                             except Review:
                                 files[name] = None
-        return dict(children=sorted(children), files=files)
+                        else:
+                            other = True
+        return dict(children=sorted(children), files=files, other=other)
 
     def siblings(self, fd, key):
         if fd is None:
@@ -246,6 +260,10 @@ class Disks:
             require(name == receipt or safe(name) and family(name) == key and safe(target)
                     and family(target) == target_key and name.rpartition(".")[2].lower() in PHOTO | VIDEO | SIDE,
                     "非本组成员")
+        members = files.keys() - {receipt}
+        for name in members:
+            if name.rpartition(".")[2].lower() in VIDEO:
+                require(video_members(name, members), "伴随文件归属待核对")
         target_names = set(names.values())
         with ExitStack() as stack:
             def dirs(folder, create):

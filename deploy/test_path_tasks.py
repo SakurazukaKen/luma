@@ -106,12 +106,18 @@ async def test_queue():
         assert (await client.post("/api/paths", headers=headers, cookies=cookies, json={})).status == 403
         headers["X-Luma-Site"] = "2"
         batch = ""
+        version = None
 
         async def send(action, status=200, **params):
+            nonlocal version
+            params.setdefault("version", version)
             response = await client.post("/api/paths", headers=headers, cookies=cookies,
                                          json=dict(action=action, id=batch, **params))
             assert response.status == status, (action, response.status, await response.text())
-            return await response.json()
+            result = await response.json()
+            if status == 200:
+                version = result["version"]
+            return result
 
         async def wait(state):
             for _ in range(160):
@@ -132,6 +138,7 @@ async def test_queue():
         assert one["dst"] == DAY and set(one["disks"]) == set(FIXTURE.values())
         assert two["dst"].startswith(DAY + "/") and two["rule"]
         assert (await send("select", n=one["n"], checked=True))["selected"] == 1
+        await send("run", status=409, confirmed=True, version=preview["version"])
         assert (await send("clear"))["selected"] == 0
         assert (await send("all"))["selected"] == 3
         await send("run", status=409)

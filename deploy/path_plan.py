@@ -8,7 +8,7 @@ import zlib
 import re
 
 from ai_paths import parents
-from path_disk import (VIDEO, PHOTO, renamed, call, fold, family, marker, directory, parts,
+from path_disk import (VIDEO, PHOTO, video_members, renamed, call, fold, family, marker, directory, parts,
                        Review, require, shared)
 import ingest
 
@@ -110,6 +110,7 @@ def candidates(db, scope="", fallback="", zone=""):
                 item = dict(src=folder, stem=stem, dst="", names=names, disks=[], rule=policy(rules, folder))
                 try:
                     require(not (photo and video) and (photo or len(video) == 1), "伴随文件归属待核对")
+                    require(not video or video_members(video[0], names), "伴随文件归属待核对")
                     require(not photo or all(n.rpartition(".")[2].lower() in PHOTO for n in names), "伴随文件归属待核对")
                     location = join(folder, stem)
                     if photo:
@@ -143,7 +144,8 @@ def candidates(db, scope="", fallback="", zone=""):
                     require(dest != folder, "已规范")
                     if dest not in targets:
                         listing = call(list=dest)
-                        targets[dest] = ({family(n) for n in listing["files"]}, set(listing["files"]), listing["children"])
+                        targets[dest] = ({family(n) for n in listing["files"]}, set(listing["files"]),
+                                         listing["children"] or listing.get("other", True))
                     stems, existing, children = targets[dest]
                     require(key not in stems and receipt not in existing, "目标已存在同名组")
                     if (dest, key) in reserved:
