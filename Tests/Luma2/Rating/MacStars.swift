@@ -8,6 +8,7 @@ final class StarPeer: MacRatingDevice {
     let page = ProtectionPage(epoch: 2, token: "approved", folders: [], history: [:], cleared: 0, deletions: [])
     var known = Set<String>()
     var local: String?
+    var earlyFrames = [String]()
     let library = UUID().uuidString.lowercased()
     var groups = [[String: Any]]()
     var history = [[String: Any]]()
@@ -36,7 +37,20 @@ final class StarPeer: MacRatingDevice {
             return try JSONSerialization.jsonObject(with: JSONEncoder().encode(page)) as! [String:Any]
         }
         if operation == "protection.ack" { return ["accepted": true] }
-        if operation == "protection.check" { return ["current": true] }
+        if operation == "jobs.early" {
+            guard payload["token"] as? String == page.token, payload["module"] as? String == "pose",
+                  let frames = payload["frames"] as? [String], payload.count == 3 else {
+                throw TestError("手动请求只能发送核准的模块和画面版本")
+            }
+            earlyFrames = frames
+            return ["state": "ok"]
+        }
+        if operation == "protection.check" {
+            if payload["capabilities"] as? Bool == true && !earlyFrames.isEmpty {
+                throw DeviceFailure.connection // independent index exchange is unavailable
+            }
+            return payload["early"] as? Bool == true ? ["current": true, "early": earlyFrames] : ["current": true]
+        }
         if operation == "library.sync" {
             return ["online": true, "count": groups.count, "groups": groups, "invalidate": [], "complete": payload["cursor"] != nil,
                     "reset": payload["cursor"] == nil, "cursor": UUID().uuidString, "excluded": [], "aiExcluded": []]
@@ -271,8 +285,8 @@ func checkOfflineCopies(_ root: URL, jpeg: Data) throws {
     print("PASS · 已配对的共享索引离线去重，不读取无关本机原片")
 }
 
-func testRatedUpload(_ parent: URL, image: CGImage) throws {
-    let base = parent.appendingPathComponent("RatedUpload")
+func testRatedUpload(_ parent: URL, image: CGImage, early: Bool = false) throws {
+    let base = parent.appendingPathComponent(early ? "EarlyUpload" : "RatedUpload")
     let local = base.appendingPathComponent("Mac"), nas = base.appendingPathComponent("NAS")
     for folder in [local, nas] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
     let raw = local.appendingPathComponent("Local.ARW")
@@ -312,6 +326,24 @@ func testRatedUpload(_ parent: URL, image: CGImage) throws {
     }
     var now = Date()
     client.transfers.clock = { now }
+    if early {
+        client.transfers.volumes.writableNAS = { dir($0) }
+        client.runEarly([shot], module: .pose)
+        let end = Date().addingTimeInterval(8)
+        while Date() < end && !client.transfers.jobs.contains(where: { $0.destination == nas.path && $0.complete }) {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        let frame = try digest + "." + streamHash(jpg).base64EncodedString()
+        guard peer.earlyFrames == [frame], peer.sent.isEmpty,
+              let job = client.transfers.jobs.first(where: { $0.destination == nas.path }),
+              job.proofs[shot.id]?.count == 2, job.complete,
+              try Data(contentsOf: nas.appendingPathComponent("2025/2025-11-01/Local.ARW")) == Data(contentsOf: raw),
+              try Data(contentsOf: nas.appendingPathComponent("2025/2025-11-01/Local.JPG")) == Data(contentsOf: jpg)
+        else { throw TestError("手动白模未立即上传所选未评分照片组 " + client.transfers.status + client.transfers.details + client.sharedRatingStatus) }
+        try fm.removeItem(at: job.url)
+        print("PASS · 手动白模独立于评分，整组回读后保留本机原片")
+        return
+    }
     client.transfers.volumes.writableNAS = { _ in throw DeviceFailure.connection }
     _ = try client.db.set(shot, 1)
     sync()

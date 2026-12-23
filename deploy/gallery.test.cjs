@@ -5316,6 +5316,25 @@ test("rated results distinguish missing meshes from unfinished work without gues
   assert.doesNotMatch(get("#analysis-modules").textContent,/网格|未生成|已有人脸结果/);
 });
 
+test("early dispatch snapshots a single waiting module or all without resuming paused jobs", async t => {
+  const {get} = await openGallery(t);
+  const changes = [];
+  global.fetch = async (_,options) => {
+    const body = JSON.parse(options.body);
+    if (body.action === "rated") return Response.json(ratedStatus({selectionWait:95}));
+    changes.push(body);
+    return Response.json({state:"ok",changed:1});
+  };
+  get("#analysis").click();
+  await tick();
+  get("#analysis-modules button").click();
+  await tick();
+  get("#analysis-early").click();
+  await tick();
+  assert.deepEqual(changes,[{action:"early",module:"pose"},{action:"early",module:"all"}]);
+  assert.match(get("#analysis-rated-status").textContent,/提前执行.*1/);
+});
+
 test("pausing all jobs is one click and continuing uses the confirmed policy without resubmitting work", async t => {
   const {get,window} = await openGallery(t);
   const calls = [], receipt = Promise.withResolvers();

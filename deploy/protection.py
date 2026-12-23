@@ -247,6 +247,14 @@ def check(db, device, payload):
     done = db.execute("SELECT 1 FROM public.ai_receipts WHERE device=%s AND token=%s",
                       (device, token)).fetchone()
     reply = dict(current=bool(done) and token == payload.get("token"))
+    if reply["current"] and payload.get("early") is True:
+        import rated_jobs
+        import jobs
+        models = list(rated_jobs.profiles(jobs.approvals(db)).values())
+        reply["early"] = [frame for frame, in db.execute("""
+            SELECT DISTINCT frame FROM luma_ai.early_originals
+            WHERE device=%s AND profile=ANY(%s::text[]) ORDER BY frame LIMIT 1000
+        """, (device, models))] if models else []
     if reply["current"] and "checkInventory" in payload:
         # A no-op poll must not rotate the cursor underlying active face
         # selections and task submissions.

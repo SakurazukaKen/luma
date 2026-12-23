@@ -102,7 +102,7 @@ function ratedReport(data) {
         typeof n.online === "boolean" && typeof n.compatible === "boolean" && count(n.active)));
 }
 
-function ratedRow(row, paused) {
+function ratedRow(row, paused, expedite) {
   const item = document.createElement("li");
   const title = document.createElement("strong");
   title.textContent = ratedModules[row.module];
@@ -110,6 +110,12 @@ function ratedRow(row, paused) {
   completion.textContent = !row.enabled ? "未启用" : row.total ? "处理完成 "+row.completed+" / "+row.total : "暂无任务";
   item.append(title,completion);
   if (!row.enabled) return item;
+  if (expedite && row.waiting > (row.originals || 0)) {
+    const run = document.createElement("button");
+    run.textContent = "提前执行选片等待项";
+    run.onclick = () => expedite(row.module);
+    item.append(run);
+  }
   const bar = document.createElement("progress");
   bar.max = Math.max(1,row.total);
   bar.value = row.completed;
@@ -186,15 +192,19 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
     byId("task-count").textContent = "";
     get("rated-status").textContent = text;
   }
+  function expedite(module) { refreshRated(undefined, false, module); }
+  get("early").onclick = () => expedite("all");
   function showRated(data) {
+    const waiting = !data.paused && data.selectionWait > 0;
+    get("early").hidden = !waiting;
     // Idle reads should leave the selection, scroll position and live message alone.
-    if (rated?.paused !== data.paused || JSON.stringify(rated?.modules) !== JSON.stringify(data.modules)) {
+    if (rated?.paused !== data.paused || (rated?.selectionWait > 0) !== (data.selectionWait > 0) || JSON.stringify(rated?.modules) !== JSON.stringify(data.modules)) {
       const rows = Object.keys(ratedModules).map(key=>data.modules.find(row=>row.module===key));
-      get("modules").replaceChildren(...rows.map(row=>ratedRow(row,data.paused)));
+      get("modules").replaceChildren(...rows.map(row=>ratedRow(row,data.paused,waiting && expedite)));
     }
     if (rated?.rated !== data.rated) get("count").textContent = data.rated.toLocaleString("zh-CN");
     win.clearInterval(countdown);
-    const waiting = !data.paused && data.selectionWait > 0;
+    toggle.textContent = data.paused ? "继续全部" : "暂停全部";
     if (waiting) {
       const until = Date.now() + data.selectionWait * 1000;
       const show = () => {
@@ -207,7 +217,6 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
       get("rated-note").textContent = data.paused ?
         "已暂停领取。当前这张仍可完成，继续后不重跑已完成项。" :
         "空闲节点自动领取。暂停后可完成当前这张，继续时不重跑已完成项。";
-      toggle.textContent = data.paused ? "继续全部" : "暂停全部";
     }
     const badge = byId("task-count");
     const total = field => data.modules.reduce((sum,row)=>sum+row[field],0);
@@ -220,23 +229,30 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
     const delay = waiting ? Math.min(5, data.selectionWait) : active ? 5 : 15;
     ratedTimer = win.setTimeout(()=>refreshRated(undefined,true), delay*1000);
   }
-  async function refreshRated(paused, polling=false) {
+  async function refreshRated(paused, polling=false, early) {
     if (changing || !visible()) return;
     win.clearTimeout(ratedTimer);
     if (gallery().offline) return ratedError(offline);
     overview?.abort();
     const {signal} = overview = new AbortController();
     const message = get("rated-status");
-    get("manage").disabled = changing = paused !== undefined;
+    get("manage").disabled = changing = paused !== undefined || !!early;
     if (!polling) {
       get("refresh").disabled = toggle.disabled = true;
-      message.textContent = changing ? (paused ? "正在暂停…" : "正在继续…") : "正在读取自动任务…";
+      message.textContent = early ? "正在提前执行…" : changing ? (paused ? "正在暂停…" : "正在继续…") : "正在读取自动任务…";
     }
     try {
-      const body = changing ? {action:"rated",paused,policy:rated.policy} : {action:"rated"};
+      const body = early ? {action:"early",module:early} : changing ? {action:"rated",paused,policy:rated.policy} : {action:"rated"};
       const load = payload => request(payload,AbortSignal.any([signal,AbortSignal.timeout(15000)]),expireSession);
       let data = await load(body);
       if (signal.aborted || !visible()) return;
+      let notice = "";
+      if (early) {
+        if (data.state !== "ok" || !Number.isSafeInteger(data.changed) || data.changed < 0) throw Error();
+        notice = "已提前执行 "+data.changed+" 项，保留暂停与节点限制。";
+        data = await load({action:"rated"});
+        if (signal.aborted || !visible()) return;
+      }
       const conflict = changing && data.state === "stale";
       // The other device's decision wins. Refresh the view, never replay a write.
       if (conflict) data = await load({action:"rated"});
@@ -245,7 +261,7 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
         data?.state === "disabled" ? "自动任务未启用。请在 NAS 核对 AI 排除并启用分析模块。" :
         "无法核对任务状态，请刷新进度或检查服务端版本。");
       showRated(data);
-      message.textContent = conflict ? "任务状态已变化，本次未修改。已显示最新进度。" : "";
+      message.textContent = conflict ? "任务状态已变化，本次未修改。已显示最新进度。" : notice;
     } catch {
       if (signal.aborted) return;
       ratedError(changing ? "操作未确认，请刷新进度后核对。" : "无法读取自动任务，请联网刷新进度。");

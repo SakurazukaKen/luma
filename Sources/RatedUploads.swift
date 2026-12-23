@@ -4,18 +4,19 @@ import Foundation
 extension Browser {
     // Only user-managed roots participate. A prior-version receipt,
     // catalog path or detached identity never authorizes a new upload.
-    func localRatingPhotos(excluding remote: Set<String>, flag: StopFlag) throws -> [String: Shot] {
+    func localRatingPhotos(excluding remote: Set<String>, flag: StopFlag, early: Set<String> = []) throws -> [String: Shot] {
         let (local, snapshot) = db.owner { (mac, RatingSnapshot(db)) }
         let roots = Set(LibrarySettings().localRoots.filter { !$0.isEmpty && $0 != "/" }.map(BrowseDirectory.pinnedPath))
         var result = [String: Shot]()
         for var shot in local.managedPhotos {
             try flag.checkpoint()
             guard let proof = snapshot.cached[shot.id], !remote.contains(proof.digest),
-                  result[proof.digest] == nil, snapshot.current[proof.digest] != nil,
+                  result[proof.digest] == nil,
                   roots.excludingFolder(BrowseDirectory.pinnedPath(shot.folder)) != nil,
                   shot.browseVersion?.primary.matches(proof) == true || shot.evidence == proof else { continue }
             shot.evidence = proof
-            guard let digest = snapshot.corrections.sharedDigest(shot) else { continue }
+            guard let digest = snapshot.corrections.sharedDigest(shot),
+                  snapshot.current[digest] != nil || early.contains(shot.frameVersion ?? "") else { continue }
             result[digest] = shot
         }
         return result
@@ -31,26 +32,34 @@ extension Browser {
         }
         if let id = manager.active, let job = manager.jobs.first(where: { $0.id == id }),
            job.automatic == true, let item = job.items.first,
-           db.knownStars(item.photo) == 0 { copying?.stop() }
+           db.knownStars(item.photo) == 0, !isEarlyUpload(item.photo) { copying?.stop() }
     }
 
-    func canUpload(_ item: BatchInput, destination: String) -> Bool {
+    func isEarlyUpload(_ photo: Shot, policy: AnalysisAccess? = nil) -> Bool {
+        guard let frame = photo.frameVersion, transfers.earlyFrames.contains(frame),
+              let access = policy ?? (try? currentAnalysisAccess()) else { return false }
+        return access.allows(photo)
+    }
+
+    func canUpload(_ item: BatchInput, destination: String, policy: AnalysisAccess? = nil) -> Bool {
         guard !singlePhoto, root == destination, sharedRatingMode == .automatic,
-              sharedCheckpoint?.revoked != true, let digest = db.identities.corrections.sharedDigest(item.photo),
-              let versions = transfers.uploadHeads[digest]?.versions, db.identities.version[digest] == versions,
+              sharedCheckpoint?.revoked != true, let digest = db.identities.corrections.sharedDigest(item.photo)
+        else { return false }
+        if isEarlyUpload(item.photo, policy: policy) { return true }
+        guard let versions = transfers.uploadHeads[digest]?.versions, db.identities.version[digest] == versions,
               let rating = db.knownStars(item.photo), (1...5).contains(rating) else { return false }
         return true
     }
 
     // Called only after a protected paired exchange, including on wake and
     // reconnect. The wakeup asks for another merge before touching originals.
-    func uploadRatedOriginals(_ photos: [String: Shot]) {
+    func readyUpload(_ photos: [String: Shot], policy: AnalysisAccess? = nil) -> TransferJob? {
         let manager = transfers
         manager.uploadWakeup?.cancel()
         let now = manager.clock()
         for var job in manager.jobs where job.automatic == true && job.resumePending == true &&
                 manager.active != job.id && (job.route == .backup ? job.destination : job.source) == root {
-            guard let item = job.items.first, db.knownStars(item.photo) == 0 else { continue }
+            guard let item = job.items.first, db.knownStars(item.photo) == 0, !isEarlyUpload(item.photo, policy: policy) else { continue }
             job.resumePending = false
             job.ratingWithdrawn = true
             do {
@@ -62,8 +71,13 @@ extension Browser {
         }
         var next = [String: (versions: Set<UUID>, ready: Date)]()
         var earliest: Date?
-        var candidates = [(BatchInput, Bool)]()
+        var candidates = [(BatchInput, Int)]()
         for (photo, shot) in photos {
+            if isEarlyUpload(shot, policy: policy) {
+                candidates.append((BatchInput(photo: shot, rating: db.knownStars(shot) ?? 0,
+                                              catalogDate: mac.catalogData[shot.id]?.main(shot)?.date), 0))
+                continue
+            }
             guard let versions = db.identities.version[photo], let stars = db.knownStars(shot),
                   (1...5).contains(stars) else { continue }
             let prior = manager.uploadHeads[photo].flatMap { $0.versions == versions ? $0.ready : nil }
@@ -75,7 +89,7 @@ extension Browser {
             }
             let historical = (try? db.identities.ratingOrigins(photo).allSatisfy { $0.initial }) ?? true
             candidates.append((BatchInput(photo: shot, rating: stars, catalogDate: mac.catalogData[shot.id]?.main(shot)?.date),
-                               historical))
+                               historical ? 2 : 1))
         }
         manager.ratingDeadlines = manager.ratingDeadlines.filter { $0.value > now }
         manager.uploadHeads = next
@@ -85,7 +99,7 @@ extension Browser {
             DispatchQueue.main.asyncAfter(deadline: .now() + earliest.timeIntervalSince(now), execute: work)
         }
         guard !candidates.isEmpty, !manager.busy, manager.waiting.isEmpty, copying == nil,
-              !singlePhoto, online, LibrarySettings().source == root, sharedCheckpoint?.revoked != true else { return }
+              !singlePhoto, online, LibrarySettings().source == root, sharedCheckpoint?.revoked != true else { return nil }
         var previous = [String: TransferJob]()
         for job in manager.jobs where job.route == .backup && job.destination == root {
             for item in job.items {
@@ -94,8 +108,8 @@ extension Browser {
                 previous[digest] = job
             }
         }
-        for (item, _) in candidates.sorted(by: { !$0.1 && $1.1 }) {
-            guard canUpload(item, destination: root), let id = item.photo.evidence?.digest else { continue }
+        for (item, priority) in candidates.sorted(by: { $0.1 < $1.1 }) {
+            guard canUpload(item, destination: root, policy: policy), let id = item.photo.evidence?.digest else { continue }
             if var job = previous[id] {
                 guard job.automatic == true, job.resumePending == true || job.ratingWithdrawn == true,
                       manager.retries[job.id, default: 0] < 3, job.source == target.path,
@@ -103,12 +117,13 @@ extension Browser {
                       job.items.first?.photo.frameVersion == item.photo.frameVersion else { continue }
                 job.items = [item]
                 job.ratingWithdrawn = nil
-                enqueue(job)
-            } else {
-                enqueue(TransferJob(route: .backup, source: target.path, destination: root, items: [item], automatic: true))
+                job.historical = priority == 2
+                return job
             }
-            return
+            return TransferJob(route: .backup, source: target.path, destination: root, items: [item],
+                               automatic: true, historical: priority == 2)
         }
+        return nil
     }
 }
 #endif

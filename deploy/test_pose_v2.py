@@ -42,7 +42,7 @@ class Queue(unittest.TestCase):
             ATTACH ':memory:' AS public;
             CREATE TABLE public.nas_groups(location, revision, state);
             CREATE TABLE luma_ai.pose_inputs(location, revision, frame);
-            CREATE TABLE luma_ai.jobs(profile, frame, pose, held DEFAULT false, rated DEFAULT false, backfill DEFAULT false, attempts DEFAULT 0,
+            CREATE TABLE luma_ai.jobs(profile, frame, pose, held DEFAULT false, rated DEFAULT false, backfill DEFAULT false, early DEFAULT false, attempts DEFAULT 0,
                 lease, expires, device, started, seconds, location, revision, epoch, transferred,
                 input_bytes, reason, focus, PRIMARY KEY(profile,frame));
             INSERT INTO public.nas_groups VALUES ('a',7,'ready'),('b',8,'ready');
