@@ -724,7 +724,7 @@ func photoReceipts(_ jobs: [TransferJob]) -> [String: BinMember] {
         for item in job.items {
             guard let proof = job.photoProof(for: item.photo) else { continue }
             if job.route != .card { record(item.photo.id, proof.localSource) }
-            let dst = proof.destination.deletingLastPathComponent().path + "/" + item.photo.stem.lowercased()
+            let dst = proof.destinationID
             record(dst, proof.savedCopy)
         }
     }

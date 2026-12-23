@@ -283,6 +283,9 @@ extension Browser {
         // matching historical copies. The worker checks that scope off-main.
         loadMac { [weak self] in
             if hasLocal, let self { catalogSync.run(self) }
+            #if LUMA2
+            self?.resumeTransfers()
+            #endif
         }
         pipe.source = onMac ? "" : root
         if root.isEmpty {

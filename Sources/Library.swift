@@ -26,6 +26,7 @@ struct Shot: Codable {
     var date: String
     var evidence: PhotoEvidence?
     var sharedRevision: Int?
+    var inheritedAIExclusion: Bool?
     var sharedDigests: [String: String]?
     var unidentified: Bool?
     #if LUMA2

@@ -104,6 +104,7 @@ struct BatchInput: Codable {
     let rating: Int
     var catalogDate: String? = nil
     var bytes: Int64 = 0
+    var outputStem: String?
 }
 
 // On SMB a destination can be visible before readback. Leave pending
@@ -113,6 +114,7 @@ struct TransferReceipt: Codable {
     var complete = false
     var sha256 = [String: Data]()
     var attempt: UUID?
+    var aiExcluded: Bool?
 
     static func name(_ stem: String) -> String {
         ".luma-transfer-" + hashName(stem.lowercased().precomposedStringWithCanonicalMapping)
@@ -162,6 +164,7 @@ struct TransferReceipt: Codable {
         let stamp: FileStamp
         let data: Data
         let expected: [String: Data]
+        let aiExcluded: Bool?
         let previous: (record: TransferReceipt, data: Data, stamps: [String: FileStamp])?
 
         func owns(_ url: URL) -> Bool {
@@ -201,6 +204,7 @@ struct TransferReceipt: Codable {
             // A missing member of an earlier verified group still has a
             // known digest. Carry it through retries, without marking it ready.
             pending.sha256 = prior.record.sha256
+            if prior.record.aiExcluded == true { pending.aiExcluded = true }
             guard try FileStamp.read(url) == prior.stamp else { throw fault("传输记录已变化") }
         } else {
             if !adding { return nil }
@@ -208,7 +212,8 @@ struct TransferReceipt: Codable {
         pending.attempt = UUID()
         let data = try JSONEncoder().encode(pending)
         try data.write(to: url, options: .atomic)
-        return try Publication(stamp: FileStamp.read(url), data: data, expected: pending.sha256, previous: previous)
+        return try Publication(stamp: FileStamp.read(url), data: data, expected: pending.sha256,
+                               aiExcluded: pending.aiExcluded, previous: previous)
     }
 }
 
@@ -230,11 +235,21 @@ final class StagedGroup {
     private let direct: Bool
     private let receipt: URL
     private let nas: Bool
+    var excludeAI = false
     private var publishing: TransferReceipt.Publication?
     private var reused = [String: FileStamp]()
+    private var localEdits = [String]()
     private var pending = [URL: FileStamp]()
     var existing: Bool { parts.allSatisfy { $0.temp == nil } }
-    init(_ input: BatchInput, base: URL, nas: Bool, direct: Bool = false) throws {
+    let reuseOnly: Bool
+    private let preserveEdits: Bool
+    private var keepPending = false
+    private let resumable: Bool
+    init(_ input: BatchInput, base: URL, nas: Bool, direct: Bool = false, plan: TransferDestination? = nil,
+         preserveEdits: Bool = false) throws {
+        self.preserveEdits = preserveEdits
+        resumable = plan != nil && direct && nas
+        reuseOnly = plan?.reuseOnly ?? false
         try requireLiveLibrary()
         self.nas = nas
         self.direct = nas && direct
@@ -244,6 +259,17 @@ final class StagedGroup {
               s.id == s.folder + "/" + s.stem.lowercased(), !isRecyclePath(s.folder),
               [s.raw, s.jpg].compactMap({ $0 }).allSatisfy(s.files.contains)
         else { throw fault("无效照片组") }
+        guard s.files.allSatisfy({ validMember(input.destinationName($0), stem: input.destinationStem) }) else {
+            throw fault("目标组名无效")
+        }
+        let path = try plan?.folder ?? Self.directory(input, base: base)
+        receipt = path.appendingPathComponent(TransferReceipt.name(input.destinationStem), isDirectory: false)
+        folder = path
+        stage = path.appendingPathComponent(".transfer-" + UUID().uuidString, isDirectory: true)
+    }
+
+    static func directory(_ input: BatchInput, base: URL) throws -> URL {
+        let s = input.photo
         let day = try captureDay(input)
         let components = [String(day.prefix(4)), day]
         var path = base
@@ -253,9 +279,7 @@ final class StagedGroup {
             if !fm.fileExists(atPath: path.path) { try fm.createDirectory(at: path, withIntermediateDirectories: false) }
         }
         guard path.path != dir(s.folder).resolvingSymlinksInPath().path else { throw fault("来源和目标相同") }
-        receipt = path.appendingPathComponent(TransferReceipt.name(s.stem), isDirectory: false)
-        folder = path
-        stage = path.appendingPathComponent(".transfer-" + UUID().uuidString, isDirectory: true)
+        return path
     }
 
     func write(editRating: Bool, traffic: Traffic) throws {
@@ -265,24 +289,47 @@ final class StagedGroup {
         try checkMembers(in: dir(s.folder), stem: s.stem, expected: s.files)
         let edit = !nas && editRating && input.rating > 0 && s.raw.map { ext($0) != "dng" } == true
         var names = s.files
-        if edit && !names.contains(where: {ext($0) == "xmp"}) { names.append(s.stem + ".xmp") }
-        try checkMembers(in: folder, stem: s.stem, expected: names, allowMissing: true)
-        for name in names {
+        if preserveEdits {
+            // Local-only edits belong to the destination. Verify them and
+            // include them in its marker without inventing a source file.
+            let types = Set(names.map(ext))
+            localEdits = try fm.contentsOfDirectory(atPath: folder.path).filter {
+                validMember($0, stem: input.destinationStem) && ["xmp", "acr"].contains(ext($0)) && !types.contains(ext($0))
+            }
+        }
+        if edit && !(names + localEdits).contains(where: { ext($0) == "xmp" }) { names.append(s.stem + ".xmp") }
+        let destinations = names.map(input.destinationName) + localEdits
+        try checkMembers(in: folder, stem: input.destinationStem, expected: destinations, allowMissing: true)
+        for name in destinations {
             let dst = folder.appendingPathComponent(name, isDirectory: false)
             var st = stat()
             if lstat(dst.path, &st) == 0 {
                 reused[name] = try FileStamp(st)
             } else if errno != ENOENT { throw fault("无效目标 · " + dst.path) }
         }
+        if !reused.isEmpty && !reused.keys.contains(where: { rawTypes.contains(ext($0)) || otherTypes.contains(ext($0)) }) {
+            // A sidecar alone cannot identify a photo. Only a surviving receipt
+            // can still establish which original is missing.
+            let name = input.destinationName(s.main)
+            guard let prior = try TransferReceipt.read(receipt), let expected = prior.sha256[name],
+                  try streamHash(file(s.path(s.main)), traffic: traffic) == expected else {
+                throw ImportConflict(message: "附属文件归属待核对 · " + folder.path)
+            }
+        }
+        if reuseOnly {
+            guard reused.count == destinations.count, try TransferReceipt.read(receipt)?.complete != false else {
+                throw ImportConflict(message: "本机副本待核对")
+            }
+        }
         if nas {
             // Reuse of a fully present external group does not make it a new transfer.
-            publishing = try TransferReceipt(files: names).begin(at: receipt, existing: reused)
+            publishing = try TransferReceipt(files: destinations, aiExcluded: excludeAI).begin(at: receipt, existing: reused)
         }
         for name in names {
             let src = file(s.path(name))
-            let dst = folder.appendingPathComponent(name, isDirectory: false)
-            let found = reused[name] != nil
-            let modify = edit && ext(name) == "xmp"
+            let dst = folder.appendingPathComponent(input.destinationName(name), isDirectory: false)
+            var found = reused[dst.lastPathComponent] != nil
+            let modify = edit && ext(name) == "xmp" && (!preserveEdits || !found || !s.files.contains(name))
             let tmp = direct ? dst : stage.appendingPathComponent(name, isDirectory: false)
             if !found {
                 guard !nas || publishing != nil else { throw fault("目标文件发生变化，请重试") }
@@ -305,7 +352,15 @@ final class StagedGroup {
                 }
                 try traffic(s.files.contains(name) ? original.size : 0, found ? 0 : Int64(data.count))
             } else {
-                hash = try streamHash(src, to: found ? nil : tmp, created: { pending[tmp] = $0 }, traffic: traffic)
+                do {
+                    hash = try streamHash(src, to: found ? nil : tmp, created: { pending[tmp] = $0 }, traffic: traffic)
+                } catch is ImportConflict where direct && !found {
+                    // Another SMB client won O_EXCL. Never open their file for
+                    // writing or rollback. Let normal batch readback decide.
+                    reused[dst.lastPathComponent] = try FileStamp.read(dst)
+                    found = true
+                    hash = try streamHash(src, traffic: traffic)
+                }
                 try s.validateShared(name, digest: hash)
                 if name == s.photoName, let evidence = s.evidence, evidence.digest != hash.base64EncodedString() {
                     throw ImportConflict(message: "来源照片已更换，请刷新图库 · " + src.path)
@@ -314,10 +369,21 @@ final class StagedGroup {
             parts.append(Part(source: src, stamp: original, digest: hash, sourceDigest: sourceDigest, temp: found ? nil : tmp, target: dst))
         }
         written = true
+        // An interrupted readback is recoverable. The files are hidden by
+        // their pending marker, and retry must read them all from disk.
+        keepPending = resumable
     }
 
     func verify(traffic: Traffic) throws -> [Proof] {
-        defer { if publishing != nil { rollback() } }
+        do { return try readback(traffic) }
+        catch let error as ImportConflict {
+            keepPending = false
+            rollback()
+            throw error
+        }
+    }
+
+    private func readback(_ traffic: Traffic) throws -> [Proof] {
         var proofs = [Proof]()
         for part in parts {
             let path = part.temp ?? part.target
@@ -325,27 +391,37 @@ final class StagedGroup {
             guard (part.temp == nil ? reused[path.lastPathComponent] : pending[path]) == stamp else {
                 throw ImportConflict(message: "写入后目标文件已替换 · " + path.path)
             }
-            guard try streamHash(path, traffic: traffic) == part.digest else {
+            let digest = try streamHash(path, traffic: traffic)
+            let newerEdit = preserveEdits && !nas && part.temp == nil && ["xmp", "acr"].contains(ext(path.path)) &&
+                (stamp.seconds, stamp.nanos) > (part.stamp.seconds, part.stamp.nanos)
+            guard digest == part.digest || newerEdit else {
                 if part.temp == nil { throw ImportConflict(message: "同名内容不同 · " + path.path) }
                 throw fault("SHA-256 校验失败 · " + path.path)
             }
-            if let known = publishing?.expected[part.target.lastPathComponent], known != part.digest {
+            if let known = publishing?.expected[part.target.lastPathComponent], known != digest && !newerEdit {
                 throw ImportConflict(message: "与原备份的内容不同 · " + part.target.path)
             }
-            proofs.append(Proof(source: part.source, destination: part.target, original: part.stamp, copy: stamp, digest: part.digest, sourceDigest: part.sourceDigest))
+            proofs.append(Proof(source: part.source, destination: part.target, original: part.stamp, copy: stamp, digest: digest,
+                                sourceDigest: digest == part.digest ? part.sourceDigest : part.sourceDigest ?? part.digest))
         }
         for part in parts where input.photo.files.contains(part.source.lastPathComponent) {
             guard try FileStamp.read(part.source) == part.stamp else { throw fault("来源在回读期间已变化") }
         }
-        let names = parts.map { $0.target.lastPathComponent }
-        guard !names.isEmpty, Set(input.photo.files).isSubset(of: Set(names)) else { throw fault("照片组未完整校验") }
+        var edits = [String: Data]()
+        for name in localEdits {
+            let path = folder.appendingPathComponent(name, isDirectory: false)
+            edits[name] = try streamHash(path, traffic: traffic)
+            guard try FileStamp.read(path) == reused[name] else { throw ImportConflict(message: "修图文件已改变") }
+        }
+        let names = parts.map { $0.target.lastPathComponent } + localEdits
+        guard !names.isEmpty, Set(input.photo.files.map(input.destinationName)).isSubset(of: Set(names)) else { throw fault("照片组未完整校验") }
         let shot = input.photo
         try checkMembers(in: dir(shot.folder), stem: shot.stem, expected: shot.files)
-        try checkMembers(in: folder, stem: shot.stem, expected: names, allowMissing: !direct && !existing)
-        if !nas {
+        try checkMembers(in: folder, stem: input.destinationStem, expected: names, allowMissing: !direct && !existing)
+        if !nas && !reuseOnly {
             // Each individual rename is exclusive, but a crash between two
             // renames must not publish a partial RAW/JPG group.
-            publishing = try TransferReceipt(files: names).begin(at: receipt, existing: reused)
+            publishing = try TransferReceipt(files: names, aiExcluded: excludeAI).begin(at: receipt, existing: reused)
         }
         for (part, proof) in zip(parts, proofs) {
             if let temp = part.temp, !direct {
@@ -356,10 +432,11 @@ final class StagedGroup {
             guard try FileStamp.read(part.target) == proof.copy else { throw fault("目标文件发生变化") }
         }
         if !direct && !existing {
-            try checkMembers(in: folder, stem: shot.stem, expected: names)
+            try checkMembers(in: folder, stem: input.destinationStem, expected: names)
         }
         if let publishing {
-            var record = TransferReceipt(files: names, complete: true)
+            var record = TransferReceipt(files: names, complete: true, aiExcluded: publishing.aiExcluded)
+            record.sha256 = edits
             for proof in proofs { record.sha256[proof.destination.lastPathComponent] = proof.digest }
             let data = try JSONEncoder().encode(record)
             guard publishing.owns(receipt) else { throw fault("待核验记录已变化") }
@@ -375,6 +452,7 @@ final class StagedGroup {
 
     private func rollback() {
         defer { publishing = nil; pending.removeAll() }
+        guard !keepPending else { return }
         // A retry can already have verified our exclusive writes. Only files
         // inside the private staging directory are ours regardless of marker.
         var clean = true
@@ -384,7 +462,7 @@ final class StagedGroup {
             catch { clean = false }
         }
         if !direct && rmdir(stage.path) != 0 && errno != ENOENT { clean = false }
-        if clean && nas { try? publishing?.restore(at: receipt, stem: input.photo.stem) }
+        if clean && nas { try? publishing?.restore(at: receipt, stem: input.destinationStem) }
     }
 
     deinit { rollback() }

@@ -76,13 +76,27 @@ def run(service, root):
         (root / folder).mkdir(parents=True)
         (root / folder / "a.jpg").write_bytes(b"same frame")
         (root / folder / "a.xmp").write_bytes(b"metadata")
+    # A copy of an AI-excluded original shares its capture day with an
+    # ordinary photo. The browser must see both, the worker only the latter.
+    private = root / "day/private.jpg"
+    private.write_bytes(b"restricted original")
+    marker = private.with_name(".luma-transfer-" + hashlib.sha256(b"private").hexdigest()[:32])
+    digest = base64.b64encode(hashlib.sha256(private.read_bytes()).digest()).decode()
+    marker.write_text(json.dumps(dict(complete=True, files=[private.name],
+                                      sha256={private.name: digest}, aiExcluded=True)))
     assert ingest.scan(root) and ingest.scan(root, settle=0)
+    reader = DeviceClient.pair(service.host, service.port, admin("invite", "mac"), "transfer reader")
+    assert "day/private" in {g["location"] for g in reader.call("library.sync")["groups"]}
     worker = DeviceClient.pair(service.host, service.port, admin("invite", "worker"), "Mac node")
     from worker_scenario import check_framing
     check_framing(worker)
     enqueue = ("enqueue", "--experimental")
     plan = queue(*enqueue)
     assert plan["waiting"] == 1 and plan["active"] == 0
+    private.unlink()
+    marker.unlink()
+    assert ingest.scan(root)
+    print("PASS · AI-excluded transfer remains browseable without creating a worker job")
     profile = plan["profile"]
     if os.getenv("LUMA_TEST_WORKER") == "1":
         probe = [os.path.join(os.environ["PGHOST"], "node"), "check", service.host, str(service.port), "Swift"]

@@ -270,17 +270,24 @@ extension TransferJob {
         guard let group = proofs[s.id], let first = group.first, let name = s.photoName,
               s.files.contains(name), failures[s.id] == nil else { throw fault("无法确认整组副本 · " + s.main) }
         let folder = first.destination.deletingLastPathComponent().path
+        let localCopy = route == .download && reused.contains(s.id) && localCopies?[s.id] == first.destinationID
+        guard let primary = group.first(where: { $0.source.lastPathComponent == name }),
+              localCopy || primary.destinationStem == s.stem ||
+              primary.destinationStem == BatchInput.disambiguate(s.stem, digest: primary.digest) else {
+            throw fault("目标组名待核对")
+        }
+        let target = BatchInput(photo: s, rating: 0, outputStem: primary.destinationStem == s.stem ? nil : primary.destinationStem)
         var expected = Set(s.files.map(s.path))
         // A rated download can create one XMP without a corresponding source file.
         if route == .download, group.count == s.files.count + 1, !s.files.contains(where: { ext($0) == "xmp" }) {
             expected.insert(s.path(s.stem + ".xmp"))
         }
         guard group.count == expected.count, Set(group.map { $0.source.path }) == expected,
-              folder.hasPrefix(destination + "/"), !isRecyclePath(folder), group.allSatisfy({
+              (localCopy || folder.hasPrefix(destination + "/")), !isRecyclePath(folder), group.allSatisfy({
                   let name = $0.source.lastPathComponent
-                  return validMember(name, stem: s.stem) && $0.destination.path == folder + "/" + name &&
+                  return validMember(name, stem: s.stem) && $0.destination.path == folder + "/" + target.destinationName(name) &&
                       $0.digest.count == 32 && ($0.sourceDigest == nil ||
-                          (route == .download && ext(name) == "xmp" && $0.sourceDigest?.count == 32))
+                          (route == .download && ["xmp", "acr"].contains(ext(name)) && $0.sourceDigest?.count == 32))
               }) else { throw fault("无法确认整组副本 · " + s.main) }
         return group
     }
@@ -315,7 +322,8 @@ extension TransferJob {
             let shot = item.photo
             let group = try verifiedMembers(shot)
             try checkMembers(in: dir(shot.folder), stem: shot.stem, expected: shot.files)
-            try checkMembers(in: group[0].destination.deletingLastPathComponent(), stem: shot.stem, expected: shot.files)
+            try checkMembers(in: group[0].destination.deletingLastPathComponent(), stem: group[0].destinationStem,
+                             expected: group.map { $0.destination.lastPathComponent })
         }
         for item in items {
             for proof in try verifiedMembers(item.photo) {

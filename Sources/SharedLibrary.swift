@@ -44,6 +44,7 @@ private struct LibraryPage: Decodable {
     struct Member: Decodable {
         let path: String
         let sha256: String
+        let aiExcluded: Bool?
         let size: Int64?
         let frame: String?
     }
@@ -65,6 +66,7 @@ private struct LibraryPage: Decodable {
                 let name = shot.photoName,
                 let main = files.first(where: { $0.path == (folder.isEmpty ? "" : folder + "/") + name })
             else { throw fault("共享照片组路径或身份异常，请重新核对") }
+            shot.inheritedAIExclusion = files.contains { $0.aiExcluded == true }
             shot.sharedRevision = revision
             shot.sharedDigests = Dictionary(uniqueKeysWithValues: zip(names, files.map(\.sha256)))
             shot.evidence = PhotoEvidence(digest: main.sha256, stamp: nil, changeSeconds: -1, changeNanos: -1, capture: capture, sharedSize: main.size)

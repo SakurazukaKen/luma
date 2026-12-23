@@ -13,6 +13,17 @@ final class Manager: ObservableObject {
     @Published var trash = [BinEntry]()
     @Published var selected: UUID?
     @Published var busy = false
+    var retries = [UUID: Int]()
+    private var recovery: DispatchWorkItem?
+
+    #if LUMA2
+    func resumeAfterScan() {
+        recovery?.cancel()
+        let retry = DispatchWorkItem { [weak self] in self?.browser.resumeTransfers() }
+        recovery = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(1), execute: retry)
+    }
+    #endif
     var current: TransferJob? { jobs.first { $0.id == selected } }
     init(_ browser: Browser) { self.browser = browser }
     func label(_ job: TransferJob) -> String {
@@ -146,7 +157,35 @@ extension Browser {
         } else { backupDialog() }
     }
 
-    func enqueue(_ task: TransferJob) {
+    #if LUMA2
+    // A journal from a different source or destination cannot grant access.
+    // Keep paused, manually stopped and review-only jobs out of this queue.
+    func resumeTransfers() {
+        let manager = transfers
+        guard !singlePhoto, !manager.busy else { return }
+        // The opening scan supplies both the selected local copies and the
+        // paired library checkpoint. Never race it on relaunch.
+        if scanning != nil || macLoading {
+            if manager.jobs.contains(where: { $0.resumePending == true }) { manager.resumeAfterScan() }
+            return
+        }
+        for job in manager.jobs.reversed() where job.resumePending == true && job.automatic != true && !job.finished && !job.cleared {
+            guard manager.active != job.id, !manager.waiting.contains(where: { $0.id == job.id }),
+                  !job.items.contains(where: { mac.previousOnly.contains($0.photo.id) }) else { continue }
+            switch job.route {
+            case .backup: guard !root.isEmpty, job.destination == root, job.source == target.path else { continue }
+            case .download: guard !root.isEmpty, job.source == root, job.destination == target.path else { continue }
+            case .card: guard job.destination == target.path else { continue }
+            }
+            manager.waiting.append(job)
+        }
+        nextTask()
+    }
+    #endif
+
+    func enqueue(_ request: TransferJob) {
+        var task = request
+        task.resumePending = true
         guard !task.items.contains(where: { mac.previousOnly.contains($0.photo.id) }) else {
             toast(LocalIndex.readOnlyNotice); return
         }
@@ -154,6 +193,7 @@ extension Browser {
         if m.busy { toast("请等待清理或恢复完成"); return }
         guard m.active != task.id && !m.waiting.contains(where: { $0.id == task.id }) else { return }
         do { try task.save() } catch { alert("无法保存任务", error.localizedDescription); return }
+        m.retries[task.id] = nil
         m.show()
         m.waiting.append(task)
         m.jobs.removeAll { $0.id == task.id }
@@ -167,7 +207,7 @@ extension Browser {
         #if LUMA2
         if let task = m.waiting.first, task.route != .card, sharedCheckpoint != nil,
            task.source == root || task.destination == root {
-            guard online, sharedSync == nil, pairedSync == nil, pairedRetry == nil else {
+            guard online, sharedCheckpoint?.revoked != true, sharedSync == nil, pairedSync == nil, pairedRetry == nil else {
                 m.status = online ? "等待共享保护记录" : "等待原片连接"
                 return
             }
@@ -184,6 +224,7 @@ extension Browser {
         m.paused = false
         m.fraction = 0
         m.details = "准备传输…"
+        let local = task.route == .download ? mac.managedPhotos : []
         let gb = prefs.integer(forKey: "batchGB")
         let limit = Int64([8,16,32,64,128].contains(gb) ? gb : 32) * 1_000_000_000
         let meter = TransferMeter(flag) { title, detail, value in
@@ -202,7 +243,7 @@ extension Browser {
             var checked = Date.distantPast
             do {
                 let access = try DispatchQueue.main.sync { try self.currentAnalysisAccess() }
-                try run.execute(meter, limit: limit, access: access, confirmAI: { source, destination in
+                try run.execute(meter, limit: limit, localPhotos: local, access: access, confirmAI: { source, destination in
                     DispatchQueue.main.sync {
                         let panel = NSAlert()
                         panel.messageText = "目标副本可能进入 AI 分析范围"
@@ -225,7 +266,7 @@ extension Browser {
                     }
                 }, accepted: { item, folder in
                     let s = item.photo
-                    let dst = folder.path + "/" + s.stem.lowercased()
+                    let dst = folder.path + "/" + item.destinationStem.lowercased()
                     try DispatchQueue.main.sync {
                         switch task.route {
                         case .backup:
@@ -243,9 +284,10 @@ extension Browser {
                 _ = try run.log()
                 if task.route == .backup {
                     let receipts = run.items.compactMap { item -> BackupReceipt? in
-                        guard let folder = run.proofs[item.photo.id]?.first?.destination.deletingLastPathComponent() else { return nil }
+                        guard let group = try? run.verifiedMembers(item.photo), let folder = group.first?.destination.deletingLastPathComponent() else { return nil }
                         return BackupReceipt(item: BackupItem(photo: item.photo, value: item.rating, catalogDate: item.catalogDate,
-                            bytes: item.bytes), folder: folder, existing: run.reused.contains(item.photo.id))
+                            bytes: item.bytes), folder: folder, existing: run.reused.contains(item.photo.id),
+                            names: group.map { $0.destination.lastPathComponent })
                     }
                     try extendIndex(task.destination, receipts: receipts)
                 }
@@ -266,6 +308,15 @@ extension Browser {
                     + (result.failures.values.first ?? "") + message
                 m.refresh()
                 #if LUMA2
+                if result.resumePending == true {
+                    let count = m.retries[result.id, default: 0]
+                    if count < 3 {
+                        m.retries[result.id] = count + 1
+                        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(2 << count)) { [weak self] in
+                            self?.resumeTransfers()
+                        }
+                    }
+                } else { m.retries[result.id] = nil }
                 if result.route != .backup, !result.proofs.isEmpty, result.destination == target.path {
                     prefs.set(result.destination, forKey: "target")
                 }

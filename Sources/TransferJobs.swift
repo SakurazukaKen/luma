@@ -14,6 +14,7 @@ struct TransferJob: Codable {
     var items: [BatchInput]
     var catalog: URL?
     var cardID: String?
+    var automatic: Bool?
     var requireZero = false
     var requireCatalogued: Bool? = nil
     var proofs = [String: [Proof]]()
@@ -26,13 +27,16 @@ struct TransferJob: Codable {
     private(set) var submitted: Set<UUID>?
 
     mutating func queueDownloads(in box: URL = Lightroom.folder, records: URL? = nil) throws -> (job: URL, count: Int)? {
-        guard route == .download, let catalog else { return nil }
+        guard route == .download, automatic != true, let catalog else { return nil }
         var requests = bridgeRequests ?? [:]
         var imports = [ImportItem]()
         let next = UUID()
         for item in items {
             guard let proof = photoProof(for: item.photo) else { continue }
-            let entry = ImportItem(shot: item.photo, folder: proof.destination.deletingLastPathComponent(), rating: item.rating)
+            guard let group = try? verifiedMembers(item.photo),
+                  let copy = assemble([[""] + group.map { $0.destination.lastPathComponent }],
+                                      root: proof.destination.deletingLastPathComponent().path).first else { continue }
+            let entry = ImportItem(shot: copy, folder: dir(copy.folder), rating: item.rating)
             if let id = requests[entry.path] {
                 if submitted?.contains(id) == true { continue }
                 let job = box.appendingPathComponent(id.uuidString + ".job")
@@ -61,6 +65,8 @@ struct TransferJob: Codable {
 
     var failures = [String: String]()
     var reused = Set<String>()
+    var localCopies: [String: String]?
+    var resumePending: Bool?
     var finished = false
     var cleared = false
     var date = Date()
@@ -105,12 +111,15 @@ struct TransferJob: Codable {
 
 func batches(_ items: [BatchInput], limit: Int64) -> [[BatchInput]] {
     var result = [[BatchInput]]()
+    var stems = Set<String>()
     var size: Int64 = 0
     for item in items {
-        if result.isEmpty || size + item.bytes > limit {
+        if result.isEmpty || size + item.bytes > limit || stems.contains(item.photo.stem.lowercased()) {
             result.append([])
             size = 0
+            stems.removeAll()
         }
+        stems.insert(item.photo.stem.lowercased())
         result[result.count - 1].append(item)
         size += item.bytes
     }
@@ -153,6 +162,8 @@ final class TransferMeter {
     private var read: Int64 = 0, write: Int64 = 0
     private let process: ProcessInfo
     private var activity: NSObjectProtocol?
+    private var sleepObserver: NSObjectProtocol?
+    private let sleeping = StopFlag()
     private var last: TimeInterval
 
     init(_ flag: StopFlag, process: ProcessInfo = .processInfo, publish: @escaping (String, String, Double) -> Void) {
@@ -160,6 +171,15 @@ final class TransferMeter {
         last = process.systemUptime
         self.flag = flag
         self.publish = publish
+        #if LUMA2
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: nil
+        ) { [sleeping] _ in sleeping.stop() }
+        #endif
+    }
+
+    deinit {
+        if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
     }
 
     func start(_ route: Route) {
@@ -182,6 +202,7 @@ final class TransferMeter {
     }
 
     func update(_ r: Int64 = 0, _ w: Int64 = 0, force: Bool = false) throws {
+        if sleeping.value { throw fault("休眠中断传输，唤醒后重新核验") }
         if flag.isPaused || flag.value {
             let pause = process.systemUptime
             finish()
@@ -222,6 +243,7 @@ extension TransferJob {
 
     mutating func execute(_ meter: TransferMeter, limit: Int64, records: URL? = nil,
                           volumes: TransferVolumes = TransferVolumes(),
+                          localPhotos: [Shot] = [],
                           access: AnalysisAccess = AnalysisAccess(folders: Set(LibrarySettings().aiExclusions)),
                           confirmAI: (String, String) -> Bool = { _,_ in false },
                           validate: (BatchInput) throws -> Void,
@@ -236,24 +258,28 @@ extension TransferJob {
         previousProofs = (previousProofs ?? [:]).merging(proofs) { _, latest in latest }
         proofs.removeAll()
         reused.removeAll()
+        localCopies = [:]
         failures.removeAll()
         finished = false
+        resumePending = true
         guard Set(items.map { $0.photo.id }).count == items.count else { throw fault("传输清单重复") }
         try save(in: records)
         do {
             try transferBatches(meter, limit: limit, records: records, volumes: volumes,
-                                access: access, confirmAI: confirmAI, validate: validate, accepted: accepted)
+                                localPhotos: localPhotos, access: access, confirmAI: confirmAI, validate: validate, accepted: accepted)
         } catch {
+            if meter.flag.value { resumePending = false }
             // A stop can arrive between two groups in the same readback pass.
             try save(in: records)
             throw error
         }
         finished = true
+        resumePending = false
         try save(in: records)
     }
 
     private mutating func transferBatches(_ meter: TransferMeter, limit: Int64, records: URL?,
-                                          volumes: TransferVolumes, access: AnalysisAccess,
+                                          volumes: TransferVolumes, localPhotos: [Shot], access: AnalysisAccess,
                                           confirmAI: (String, String) -> Bool, validate: (BatchInput) throws -> Void,
                                           accepted: (BatchInput, URL) throws -> Void) throws {
         let nas = route == .backup
@@ -269,28 +295,56 @@ extension TransferJob {
             try meter.update()
             let s = items[i].photo
             if route != .backup && !(s.folder == source || s.folder.hasPrefix(source + "/")) { throw fault("来源已切换") }
+            guard s.photoName != nil, s.files.allSatisfy({ validMember($0, stem: s.stem) }),
+                  s.id == s.folder + "/" + s.stem.lowercased(), !isRecyclePath(s.folder),
+                  items[i].outputStem == nil else { throw fault("无效照片组") }
             // Reuse bytes, never a previous verification. Size and mtime
             // can both survive in-place corruption or a remounted volume.
             items[i].bytes = try s.files.reduce(Int64(0)) { try $0 + FileStamp.read(file(s.path($1))).size }
             meter.volume += items[i].bytes
             pending.append(items[i])
         }
+        let candidates = Dictionary(grouping: route == .download ? localPhotos : [], by: \.transferSize)
         let groups = batches(pending, limit: limit)
+        #if !LUMA2
         // Scope consent to one run and one concrete source/destination pair.
         var decisions = [String: [String: Bool]]()
+        #endif
         for (index, group) in groups.enumerated() {
             let part = "第 \(index+1)/\(groups.count) 批"
+            var planned = [TransferDestination]()
+            for item in group {
+                do {
+                    try meter.update()
+                    let size = try FileStamp.read(file(item.photo.path(item.photo.main))).size
+                    let local = (candidates[size] ?? []) + (candidates[nil] ?? [])
+                    planned.append(try TransferDestination.plan(item, base: base, local: local) { _,_ in try meter.update() })
+                } catch let error as ImportConflict { failures[item.photo.id] = error.message }
+            }
             try meter.beginPass(part, checking: false)
             var staged = [StagedGroup]()
             var targets = Set<String>()
-            for item in group {
+            for plan in planned {
+                let item = plan.item
                 let s = item.photo
                 meter.name = s.main
                 try meter.update()
                 do {
                     try validate(item)
-                    let stage = try autoreleasepool { try StagedGroup(item, base: base, nas: nas, direct: nas) }
+                    let stage = try autoreleasepool {
+                        try StagedGroup(item, base: base, nas: nas, direct: nas, plan: plan,
+                                        preserveEdits: route == .download)
+                    }
                     let destination = stage.folder.path
+                    #if LUMA2
+                    let marker = dir(s.folder).appendingPathComponent(TransferReceipt.name(s.stem))
+                    let receipt = try TransferReceipt.read(marker)
+                    guard access.visible(s), receipt?.complete != false else {
+                        throw ImportConflict(message: "来源已删除或尚未核验")
+                    }
+                    stage.excludeAI = receipt?.aiExcluded == true || s.inheritedAIExclusion == true ||
+                        access.exclusion(s.folder) != nil || access.exclusion(dir(s.folder).resolvingSymlinksInPath().path) != nil
+                    #else
                     if !access.folders.isEmpty {
                         let agreed: Bool
                         if let previous = decisions[s.folder]?[destination] {
@@ -303,10 +357,12 @@ extension TransferJob {
                         }
                         guard agreed else { throw ImportConflict(message: "目标允许 AI 分析，已按选择跳过") }
                     }
-                    guard targets.insert(destination + "/" + s.stem.lowercased()).inserted else {
+                    #endif
+                    guard targets.insert(destination + "/" + item.destinationStem.lowercased()).inserted else {
                         throw ImportConflict(message: "本批次内目标重名，请核对后重试")
                     }
-                    try autoreleasepool { try stage.write(editRating: route == .download) { try meter.update($0, $1) } }
+                    let editRating = route == .download && !plan.reuseOnly && automatic != true
+                    try autoreleasepool { try stage.write(editRating: editRating) { try meter.update($0, $1) } }
                     staged.append(stage)
                     meter.written += 1
                 } catch let e as ImportConflict { failures[s.id] = e.message }
@@ -318,10 +374,14 @@ extension TransferJob {
                 try meter.update()
                 do {
                     let result = try autoreleasepool { try stage.verify { try meter.update($0, $1) } }
+                    try meter.update()
                     if previousProofs?[s.id] != result { try accepted(stage.input, stage.folder) }
                     previousProofs?[s.id] = nil
                     proofs[s.id] = result
-                    if stage.existing { reused.insert(s.id) }
+                    if stage.existing {
+                        reused.insert(s.id)
+                        if stage.reuseOnly { localCopies?[s.id] = result.first?.destinationID }
+                    }
                     meter.verified += 1
                 } catch let e as ImportConflict { failures[s.id] = e.message }
             }

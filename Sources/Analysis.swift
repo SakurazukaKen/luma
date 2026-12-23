@@ -100,7 +100,7 @@ struct AnalysisAccess: Equatable {
     var browseOnly = Set<String>()
 
     func allows(_ shot: Shot) -> Bool {
-        exclusion(shot.folder) == nil && visible(shot)
+        shot.inheritedAIExclusion != true && exclusion(shot.folder) == nil && visible(shot)
     }
 
     func visible(_ shot: Shot) -> Bool {
@@ -185,7 +185,7 @@ struct AnalysisAccess: Equatable {
             defer { try? handle.close() }
             guard let bytes = try handle.read(upToCount: 1024 * 1024), bytes.count < 1024 * 1024,
                   let receipt = try? JSONDecoder().decode(TransferReceipt.self, from: bytes),
-                  receipt.complete, !receipt.files.isEmpty, receipt.files.allSatisfy({ validMember($0, stem: stem) }),
+                  receipt.complete, receipt.aiExcluded != true, !receipt.files.isEmpty, receipt.files.allSatisfy({ validMember($0, stem: stem) }),
                   accepts(Set(receipt.files)),
                   Set(receipt.files) == Set(receipt.sha256.keys),
                   receipt.sha256.values.allSatisfy({ $0.count == 32 }) else { throw fault("传输尚未核验") }
@@ -213,6 +213,7 @@ struct AnalysisAccess: Equatable {
     func input(_ shot: Shot, forPhotoPose: Bool = false) throws -> AnalysisInput {
         guard allows(shot) else { throw fault("该副本已删除或排除") }
         try checkFolder(shot.folder)
+        try verifyTransfer(dir(shot.folder), stem: shot.stem) { $0.isSubset(of: shot.files) }
         var names = [String]()
         if let jpg = shot.jpg { names.append(jpg) }
         if let main = shot.photoName, main != shot.jpg { names.append(main) }
@@ -299,6 +300,7 @@ extension AnalysisAccess {
               shot.sharedDigests == nil, shot.sharedRevision == nil, allows(shot) else {
             throw fault("原片暂不可用，请检查连接和分析权限")
         }
+        try verifyTransfer(dir(shot.folder), stem: shot.stem) { $0.isSubset(of: shot.files) }
         let display = shot.jpg ?? main
         var bytes = Data()
         let jpeg = shot.paired ? JPEGFrame() : nil
