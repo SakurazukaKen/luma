@@ -122,6 +122,12 @@ function ratedRow(row, paused) {
     stats.append(count);
   }
   if (row.total) item.append(bar,stats);
+  if (row.originals > 0 && Number.isSafeInteger(row.originalsVerified)) {
+    const waiting = document.createElement("small");
+    waiting.textContent = "等待原片同步 · 已核验 " + row.originalsVerified + " / " +
+      (row.originalsVerified + row.originals) + " 组";
+    item.append(waiting);
+  }
   const {completed,outputs} = row;
   if (completed && Number.isSafeInteger(outputs) && outputs >= 0 && outputs <= completed && row.module !== "gemma") {
     const result = document.createElement("small");

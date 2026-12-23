@@ -15,6 +15,7 @@ struct TransferJob: Codable {
     var catalog: URL?
     var cardID: String?
     var automatic: Bool?
+    var ratingWithdrawn: Bool?
     var requireZero = false
     var requireCatalogued: Bool? = nil
     var proofs = [String: [Proof]]()
