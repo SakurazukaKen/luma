@@ -5,6 +5,7 @@ import math
 import re
 import struct
 import uuid
+from collections import defaultdict
 from itertools import groupby
 from operator import mul
 from typing import NamedTuple
@@ -53,6 +54,7 @@ FIELDS = {
     "list": set(), "members": {"group"}, "search": {"groups"}, "similar": {"group"},
     "cover": {"group", "member"}, "rename": {"group", "name"},
     "move": {"group", "members", "target"},
+    "ignore": {"group"}, "restore": {"group"}, "link": {"group", "model"},
     "merge": {"groups"}, "deny": {"groups"}, "split": {"group", "members"},
 }
 HANDLE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -71,11 +73,15 @@ def valid(data, *, native=False):
     if action != "list":
         required.add("version")
     else:
-        optional.update(("q", "version"))
+        optional.update(("q", "version", "ignored"))
+        if type(data.get("ignored", False)) is not bool:
+            return False
         if native and "version" in data:
             optional.add("moveFrom")
     if action in PAGES:
         optional.update(("limit", "offset"))
+    if action in ("ignore", "restore"):
+        optional.add("members")
     if action == "split":
         optional.add("name")
         if native:
@@ -96,7 +102,7 @@ def valid(data, *, native=False):
         if key in data and not (isinstance(data[key], str) and len(data[key].strip()) <= 48
                                 and (data[key].strip() or key == "q") and data[key].strip().isprintable()):
             return False
-    for key in ("group", "member", "target", "replacement", "newGroup", "moveFrom"):
+    for key in ("group", "member", "target", "replacement", "newGroup", "moveFrom", "model"):
         if key in data and not (isinstance(data[key], str) and HANDLE.fullmatch(data[key])):
             return False
     for key, low, high in (("groups", 2 if action == "merge" else 1, 12), ("members", 1, 1000)):
@@ -135,10 +141,15 @@ def install(db):
             CREATE INDEX face_redirect_target ON luma_ai.face_redirects(target);
             CREATE TABLE luma_ai.face_denials(source uuid, other uuid, PRIMARY KEY(source,other));
         """)
-    if db.execute("SELECT to_regclass('luma_ai.face_links')").fetchone()[0]:
-        return
     if not db.execute("SELECT to_regclass('luma_ai.face_state')").fetchone()[0]:
         install_directory(db)
+    db.execute("""
+        ALTER TABLE luma_ai.face_clusters ADD COLUMN IF NOT EXISTS ignored boolean NOT NULL DEFAULT false;
+        ALTER TABLE luma_ai.face_clusters ADD COLUMN IF NOT EXISTS profile uuid;
+        ALTER TABLE luma_ai.face_members ADD COLUMN IF NOT EXISTS ignored boolean NOT NULL DEFAULT false;
+    """)
+    if db.execute("SELECT to_regclass('luma_ai.face_links')").fetchone()[0]:
+        return
     db.execute("""
         ALTER TABLE luma_ai.face_clusters ADD COLUMN aliases text[] NOT NULL DEFAULT '{}',
             ADD COLUMN previous_covers uuid[] NOT NULL DEFAULT '{}';
@@ -279,14 +290,25 @@ def index(db, frame, result):
     if not detections:
         return
     reseed(db)
-    if not pending:
+    if prior or not pending:
         return
     # Exact restorations still compete for the reverse match. Only unplaced
     # detections can consume an assignment, indexed by this run's slot.
     groups = assign([face["vector"] for face in detections], representatives(db, frame))
+    annotations = db.execute("""
+        SELECT model::text,edit->'person' FROM public.people_events
+        WHERE frame=%s AND active AND model IS NOT NULL AND edit->'person'->>'role' IN ('primary','secondary')
+    """, (frame,)).fetchall()
+    if annotations:
+        decisions = model_decisions(db, [str(group) for group in groups if group])
     for slot, tag in pending:
         group = groups[slot]
         face = detections[slot]
+        if group and annotations:
+            models = {model for model, person in annotations if owns(face["box"], person)}
+            confirmed, rejected = decisions[str(group)]
+            if len(models | confirmed) > 1 or models & rejected:
+                group = None
         member = uuid.uuid4()
         if group is None:
             group, = db.execute("""
@@ -327,8 +349,9 @@ def advance():
 class Refused(Exception):
     """A rejected group filter must never be replaced with an unrestricted search."""
 
-    def __init__(self, state):
+    def __init__(self, state, reason=None):
         self.state = state
+        self.reason = reason
 
 
 def snapshot(db, version=None, *, write=False, horizon=None):
@@ -376,7 +399,7 @@ def member(row, native):
     return dict(id=str(identifier), box=box, revision=str(revision), **({"frame": frame} if native else {}))
 
 
-def visible(db, horizon, groups=None):
+def visible(db, horizon, groups=None, *, ignored=False):
     allowed, params = copies(db)
     selector = " AND m.cluster=ANY(%s::uuid[])" if groups else ""
     return (f"""
@@ -384,13 +407,14 @@ def visible(db, horizon, groups=None):
         FROM luma_ai.face_members m
         JOIN LATERAL (SELECT location,revision FROM ({allowed}) x
                       WHERE x.frame=m.frame ORDER BY revision LIMIT 1) a ON true
-        WHERE m.slot IS NOT NULL AND m.seq<=%s{selector}
+        JOIN luma_ai.face_clusters g ON g.id=m.cluster
+        WHERE m.slot IS NOT NULL AND m.seq<=%s{selector} AND (g.ignored OR m.ignored) IS {str(ignored).upper()}
     """, [*params, horizon] + ([groups] if groups else []))
 
 
 def page(db, data, horizon, native):
     single = data.get("group")
-    rows, params = visible(db, horizon, [single] if single else None)
+    rows, params = visible(db, horizon, [single] if single else None, ignored=data.get("ignored", False))
     result = db.execute(f"""
         WITH records AS MATERIALIZED ({rows}), counts AS (
             SELECT c.id,c.name,count(*) AS size,min(r.seq) AS first_seen,
@@ -408,6 +432,13 @@ def page(db, data, horizon, native):
     verify(db, [row[-3:] for row in result if row[1]])
     groups = [dict(id=str(group), name=name, count=size, cover=member(cover, native))
               for _, group, name, size, *cover in result if group]
+    if groups:
+        by_id = {group["id"]: group for group in groups}
+        for key, profile in db.execute("""
+                SELECT id::text,profile::text FROM luma_ai.face_clusters
+                WHERE id=ANY(%s::uuid[]) AND profile IS NOT NULL
+        """, (list(by_id),)):
+            by_id[key]["profile"] = profile
     if origin := data.get("moveFrom"):
         # Return only intersections, scoped to this page and snapshot. A
         # cover alone cannot rule out another face in the same rendering.
@@ -430,7 +461,14 @@ def page(db, data, horizon, native):
         SELECT id,box,location,revision,frame FROM ({rows}) v ORDER BY seq LIMIT %s OFFSET %s
     """, (*params, data.get("limit", 48), data.get("offset", 0))).fetchall()
     verify(db, [row[-3:] for row in items])
-    return dict(total=groups[0]["count"], group=groups[0], members=[member(row, native) for row in items])
+    members = [member(row, native) for row in items]
+    if profile := groups[0].get("profile"):
+        decisions = model_decisions(db, [], [m["id"] for m in members], per_member=True)
+        for item in members:
+            confirmed, rejected = decisions[item["id"]]
+            if not confirmed and profile not in rejected:
+                item["candidate"] = profile
+    return dict(total=groups[0]["count"], group=groups[0], members=members)
 
 
 def review_rows(db):
@@ -461,12 +499,12 @@ def similar(db, data, horizon, native):
     rows, params = review_rows(db)
     result = db.execute(f"""
         WITH records AS MATERIALIZED ({rows}), choices AS (
-            SELECT c.id,count(*) FILTER (WHERE r.seq<=%s) AS size,min(r.seq) AS first_seen,
-                   coalesce(min(r.seq) FILTER (WHERE r.id=c.cover AND r.seq<=%s),min(r.seq)) AS chosen,
+            SELECT c.id,count(*) FILTER (WHERE r.seq<=%s AND NOT r.ignored) AS size,min(r.seq) AS first_seen,
+                   coalesce(min(r.seq) FILTER (WHERE r.id=c.cover AND r.seq<=%s AND NOT r.ignored),min(r.seq) FILTER (WHERE NOT r.ignored)) AS chosen,
                    coalesce(min(r.seq) FILTER (WHERE r.id=c.seed AND r.seq<=%s),min(r.seq)) AS exemplar
             FROM luma_ai.face_clusters c JOIN records r ON r.cluster=c.id
             WHERE c.id=%s OR strpos(lower(concat_ws(' ',c.name,array_to_string(c.aliases,' '))),lower(%s))>0
-            GROUP BY c.id HAVING bool_and(r.ready) AND min(r.seq)<=%s
+            GROUP BY c.id HAVING NOT c.ignored AND bool_and(r.ready) AND min(r.seq) FILTER (WHERE NOT r.ignored)<=%s
         ), conflicts AS (
             SELECT b.cluster FROM luma_ai.face_members a
             JOIN luma_ai.face_members b ON b.frame=a.frame AND b.cluster<>a.cluster
@@ -498,6 +536,8 @@ def similar(db, data, horizon, native):
             yield key, vector
 
     ordered = rank_similar(target, exemplars())
+    decisions = model_decisions(db, list(cards))
+    ordered = [key for key in ordered if not model_conflict(decisions, [target, key])]
     start = data.get("offset", 0)
     page_ids = ordered[start:start + data.get("limit", 48)]
     verify(db, [cards[key][2][-3:] for key in [target, *page_ids]])
@@ -579,7 +619,9 @@ def consolidation_inputs(db):
             WITH records AS MATERIALIZED ({rows}), counts AS (
                 SELECT c.id,count(*) AS size,min(r.seq) AS first_seen,
                        NOT c.managed AND c.name='' AND c.sample IS NOT NULL
-                       AND bool_or(r.id=c.seed) AND bool_and(r.ready) AS eligible
+                       AND bool_or(r.id=c.seed) AND bool_and(r.ready)
+                       AND NOT bool_or(EXISTS(SELECT FROM public.people_events e
+                                              WHERE e.frame=r.frame AND e.active AND e.model IS NOT NULL)) AS eligible
                 FROM luma_ai.face_clusters c JOIN records r ON r.cluster=c.id
                 GROUP BY c.id
             )
@@ -693,8 +735,9 @@ def matching_frames(db, data, horizon):
     # co-occurrence test. Never combine different renderings of one RAW.
     threshold = 1 if data.get("mode") == "any" else len(groups)
     return ("""
-        SELECT frame,min(seq) AS chosen FROM luma_ai.face_members
-        WHERE cluster=ANY(%s::uuid[]) AND slot IS NOT NULL AND seq<=%s
+        SELECT frame,min(seq) AS chosen FROM luma_ai.face_members m
+        JOIN luma_ai.face_clusters c ON c.id=m.cluster
+        WHERE cluster=ANY(%s::uuid[]) AND slot IS NOT NULL AND seq<=%s AND NOT m.ignored AND NOT c.ignored
         GROUP BY frame HAVING count(*)>=%s
     """, [groups, horizon, threshold])
 
@@ -739,33 +782,53 @@ def request(db, data, *, native=False):
             result = dict(group=str(group))
         return dict(state="ok", version=version, **result)
     except Refused as error:
-        return dict(state=error.state)
+        return dict(state=error.state, reason=error.reason) if error.reason else dict(state=error.state)
+
+
+def model_decisions(db, groups, members=(), *, per_member=False):
+    """Batch the same confirmed annotations and rejections for ranking and edits."""
+    decisions = defaultdict(lambda: (set(), set()))
+    key = "m.id" if per_member else "m.cluster"
+    for group, box, model, person in db.execute(f"""
+        SELECT {key},m.box,e.model,e.edit->'person' FROM luma_ai.face_members m
+        JOIN public.people_events e ON e.frame=m.frame AND e.active AND e.model IS NOT NULL
+        WHERE (m.cluster=ANY(%s::uuid[]) OR m.id=ANY(%s::uuid[])) AND m.slot IS NOT NULL
+          AND e.edit->'person'->>'role' IN ('primary','secondary')
+    """, (groups, list(members))):
+        if owns(box, person):
+            decisions[str(group)][0].add(str(model))
+    for group, model in db.execute(f"""
+        SELECT {key},lower(c.action->'reject'->>'_0')
+        FROM luma_ai.face_members m JOIN luma_ai.face_corrections c ON c.member=m.id
+        WHERE (m.cluster=ANY(%s::uuid[]) OR m.id=ANY(%s::uuid[])) AND c.action ? 'reject'
+    """, (groups, list(members))):
+        decisions[str(group)][1].add(model)
+    return decisions
+
+
+def owns(box, person):
+    x, y, u, v = box
+    a, b, c, d = person["box"]
+    overlap = max(0, min(u, c) - max(x, a)) * max(0, min(v, d) - max(y, b))
+    return overlap >= .65 * (u - x) * (v - y)
+
+
+def model_conflict(decisions, groups):
+    confirmed, rejected = set(), set()
+    for group in groups:
+        models, denials = decisions[group]
+        confirmed.update(models)
+        rejected.update(denials)
+    if len(confirmed) > 1:
+        return "models"
+    if confirmed & rejected:
+        return "denied"
 
 
 def conflicting_models(db, groups, members=()):
-    """Use confirmed subject boxes only. A proposal is not a confirmation."""
     db.execute("SELECT pg_advisory_xact_lock(260069)")
-    confirmed = set()
-    for box, model, person in db.execute("""
-        SELECT m.box,e.model,e.edit->'person' FROM luma_ai.face_members m
-        JOIN public.people_events e ON e.frame=m.frame AND e.active AND e.model IS NOT NULL
-        WHERE (m.cluster=ANY(%s::uuid[]) OR m.id=ANY(%s::uuid[])) AND e.edit->'person'->>'role' IN ('primary','secondary')
-    """, (groups, list(members))):
-        # Same ownership threshold as FaceReview.locate. When an annotation
-        # covers multiple faces, err on the side of keeping groups separate.
-        x, y, u, v = box
-        a, b, c, d = person["box"]
-        overlap = max(0, min(u, c) - max(x, a)) * max(0, min(v, d) - max(y, b))
-        if overlap >= .65 * (u - x) * (v - y):
-            confirmed.add(str(model))
-    if len(confirmed) > 1:
-        return True
-    if not confirmed:
-        return False
-    return bool(db.execute("""
-        SELECT 1 FROM luma_ai.face_members m JOIN luma_ai.face_corrections c ON c.member=m.id
-        WHERE (m.cluster=ANY(%s::uuid[]) OR m.id=ANY(%s::uuid[])) AND lower(c.action->'reject'->>'_0')=ANY(%s) LIMIT 1
-    """, (groups, list(members), list(confirmed))).fetchone())
+    decisions = model_decisions(db, groups, members)
+    return model_conflict(decisions, decisions)
 
 
 def edit(db, data, horizon):
@@ -774,6 +837,31 @@ def edit(db, data, horizon):
     groups = data["groups"] if action in ("merge", "deny") else [data["group"]]
     target = groups[0]
     require_groups(db, groups, horizon)
+    if action == "link":
+        if not db.execute("SELECT 1 FROM public.people_events WHERE active AND frame IS NULL AND entity=%s",
+                          (data["model"],)).fetchone():
+            raise Refused("invalid")
+        db.execute("UPDATE luma_ai.face_clusters SET managed=true,profile=%s WHERE id=%s", (data["model"], target))
+        return target
+    if action in ("ignore", "restore"):
+        ignoring = action == "ignore"
+        selected = data.get("members")
+        if selected:
+            rows, params = visible(db, horizon, groups, ignored=not ignoring)
+            found = db.execute(f"""
+                SELECT location,revision,frame FROM ({rows}) v WHERE id=ANY(%s::uuid[])
+            """, (*params, selected)).fetchall()
+            if len(found) != len(selected):
+                raise Refused("invalid")
+            verify(db, found)
+            db.execute("UPDATE luma_ai.face_members SET ignored=%s WHERE id=ANY(%s::uuid[])", (ignoring, selected))
+        elif not ignoring and not db.execute("SELECT ignored FROM luma_ai.face_clusters WHERE id=%s", (target,)).fetchone()[0]:
+            rows, params = visible(db, horizon, groups, ignored=True)
+            db.execute(f"UPDATE luma_ai.face_members SET ignored=false WHERE id IN (SELECT id FROM ({rows}) v)", params)
+        else:
+            db.execute("UPDATE luma_ai.face_clusters SET ignored=%s WHERE id=%s", (ignoring, target))
+        db.execute("UPDATE luma_ai.face_clusters SET managed=true WHERE id=%s", (target,))
+        return target
     if action == "deny":
         db.execute("INSERT INTO luma_ai.face_denials VALUES (%s,%s),(%s,%s) ON CONFLICT DO NOTHING",
                    (*groups, *reversed(groups)))
@@ -792,10 +880,14 @@ def edit(db, data, horizon):
         """, (groups, *params)).fetchone()
         if unavailable:
             raise Refused("stale")
-        if conflict or conflicting_models(db, groups) or db.execute("""
+        if conflict:
+            raise Refused("invalid", "frame")
+        if db.execute("""
             SELECT 1 FROM luma_ai.face_denials WHERE source=ANY(%s::uuid[]) AND other=ANY(%s::uuid[])
         """, (groups, groups)).fetchone():
-            raise Refused("invalid")
+            raise Refused("invalid", "denied")
+        if reason := conflicting_models(db, groups):
+            raise Refused("invalid", reason)
         db.execute("""
             WITH moved AS (
                 DELETE FROM luma_ai.face_denials WHERE source=ANY(%s::uuid[]) OR other=ANY(%s::uuid[])
@@ -856,11 +948,15 @@ def edit(db, data, horizon):
     if action == "move":
         group = data["target"]
         require_groups(db, [group], horizon)
-        if group == target or db.execute("""
-            SELECT 1 FROM luma_ai.face_members WHERE cluster=%s AND frame=ANY(%s)
-            UNION ALL SELECT 1 FROM luma_ai.face_denials WHERE source=%s AND other=%s
-        """, (group, [item[-1] for item in found], target, group)).fetchone() or conflicting_models(db, [group], selected):
+        if group == target:
             raise Refused("invalid")
+        if db.execute("SELECT 1 FROM luma_ai.face_members WHERE cluster=%s AND frame=ANY(%s)",
+                      (group, [item[-1] for item in found])).fetchone():
+            raise Refused("invalid", "frame")
+        if db.execute("SELECT 1 FROM luma_ai.face_denials WHERE source=%s AND other=%s", (target, group)).fetchone():
+            raise Refused("invalid", "denied")
+        if reason := conflicting_models(db, [group], selected):
+            raise Refused("invalid", reason)
         # Keep the destination's visible cover, even if the moved faces
         # arrived earlier or the old explicit cover is no longer visible.
         allowed, scope = visible(db, horizon, [group])
@@ -950,13 +1046,13 @@ def sync(db, device, payload):
                 verify(db, [(location, revision, frame)])
                 members = [dict(id=str(member_id), group=str(group), name=name, cover=cover, box=box,
                                 aliases=aliases, previousCover=previous, managed=managed, corrections=records or [],
-                                redirects=redirects, denied=denied)
-                           for member_id, group, name, cover, box, managed, aliases, previous, records, redirects, denied in db.execute("""
+                                redirects=redirects, denied=denied, ignored=ignored, groupIgnored=hidden, profile=profile)
+                           for member_id, group, name, cover, box, managed, aliases, previous, records, redirects, denied, ignored, hidden, profile in db.execute("""
                     SELECT m.id,c.id,c.name,coalesce(m.id=c.cover,false),m.box,c.managed,c.aliases,m.id=ANY(c.previous_covers),
                            (SELECT jsonb_agg(jsonb_build_object('id',e.id,'action',e.action) ORDER BY e.seq)
                             FROM luma_ai.face_corrections e WHERE e.member=m.id),
                            ARRAY(SELECT source::text FROM luma_ai.face_redirects WHERE target=c.id),
-                           ARRAY(SELECT other::text FROM luma_ai.face_denials WHERE source=c.id)
+                           ARRAY(SELECT other::text FROM luma_ai.face_denials WHERE source=c.id),m.ignored,c.ignored,c.profile::text
                     FROM luma_ai.face_members m JOIN luma_ai.face_clusters c ON m.cluster=c.id
                     WHERE m.frame=%s AND m.slot IS NOT NULL AND m.seq<=%s
                 """, (frame, horizon))]
@@ -1008,7 +1104,13 @@ def publication(payload):
         raise ValueError
     seen = set()
     for choice in choices:
-        if (not isinstance(choice, dict) or choice.keys() != {"box", "local", "name", "cover"}
+        if (not isinstance(choice, dict)
+                or choice.keys() - {"ignored", "groupIgnored", "profile", "denied"} != {"box", "local", "name", "cover"}
+                or any(type(choice.get(k, False)) is not bool for k in ("ignored", "groupIgnored"))
+                or ("profile" in choice and (not isinstance(choice["profile"], str)
+                                             or not HANDLE.fullmatch(choice["profile"])))
+                or not isinstance(choice.get("denied", []), list)
+                or not all(isinstance(x, str) and re.fullmatch("[0-9a-f]{32}", x) for x in choice.get("denied", []))
                 or not isinstance(choice["local"], str) or not re.fullmatch("[0-9a-f]{32}", choice["local"])
                 or choice["local"] in seen or type(choice["cover"]) is not bool
                 or not isinstance(choice["name"], str) or len(choice["name"]) > 48
@@ -1098,6 +1200,32 @@ def import_choices(db, device, row, existing, new):
             changed = True
         if not link:
             db.execute("INSERT INTO luma_ai.face_links VALUES(%s,%s,%s)", (device, choice["local"], target))
+        if choice.get("ignored"):
+            changed |= bool(db.execute("UPDATE luma_ai.face_members SET ignored=true WHERE id=%s AND NOT ignored",
+                                       (member,)).rowcount)
+        if choice.get("groupIgnored"):
+            changed |= bool(db.execute("UPDATE luma_ai.face_clusters SET ignored=true WHERE id=%s AND NOT ignored",
+                                       (target,)).rowcount)
+        if model := choice.get("profile"):
+            if not db.execute("""
+                    UPDATE luma_ai.face_clusters SET profile=%s WHERE id=%s AND (profile IS NULL OR profile=%s)
+                    AND EXISTS(SELECT FROM public.people_events WHERE entity=%s AND active AND frame IS NULL)
+            """, (model, target, model, model)).rowcount:
+                review += 1
+            else:
+                changed = True
+        # Both endpoints submit their own denials, so the second publication
+        # can resolve the pair regardless of upload order.
+        if denied := choice.get("denied"):
+            for other, in db.execute("""
+                SELECT cluster FROM luma_ai.face_links WHERE device=%s AND local_id=ANY(%s)
+            """, (device, denied)):
+                if other == target:
+                    review += 1
+                    continue
+                changed |= bool(db.execute("""
+                    INSERT INTO luma_ai.face_denials VALUES (%s,%s),(%s,%s) ON CONFLICT DO NOTHING
+                """, (target, other, other, target)).rowcount)
         label = choice["name"]
         if label and label != name and label not in aliases:
             if name:
@@ -1172,7 +1300,7 @@ def apply(db, device, payload):
     identifier = payload.get("id")
     if (payload.keys() != {"token", "inventory", "id", "change"}
             or not isinstance(identifier, str) or not HANDLE.fullmatch(identifier)
-            or not isinstance(change, dict) or change.get("action") not in ("rename", "cover", "split", "move", "merge", "deny")
+            or not isinstance(change, dict) or change.get("action") not in ("rename", "cover", "split", "move", "merge", "deny", "ignore", "restore", "link")
             or "version" in change or "token" in change or "inventory" in change
             or not valid(dict(change, token=payload["token"], inventory=payload["inventory"], version="pending"),
                          native=True)):

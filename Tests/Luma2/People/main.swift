@@ -45,6 +45,9 @@ final class Directory: PeopleDirectory {
     init(_ first: PeopleGroup, extra: [PeopleGroup] = []) {
         groups = [first, PeopleGroup(id: "second", name: "绿", count: 1, cover: first.cover)] + extra
     }
+    func ignored(q: String, offset: Int, limit: Int, version: String?, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup> {
+        throw fault("意外查询已忽略的人脸")
+    }
     func list(q: String, offset: Int, limit: Int, version: String?, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup> {
         precondition(!Thread.isMainThread && (version == nil || version == current))
         let choices = groups.filter { q.isEmpty || $0.name.contains(q) }
