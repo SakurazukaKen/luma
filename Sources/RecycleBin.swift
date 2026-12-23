@@ -14,7 +14,7 @@ final class PinnedFile {
     init(_ url: URL, allowVideo: Bool = false) throws {
         self.url = url
         name = url.lastPathComponent
-        guard url.isFileURL, url.standardizedFileURL.path == url.path, !name.hasPrefix("."),
+        guard url.isFileURL, safeParentPath(url.standardizedFileURL.path) == safeParentPath(url.path), !name.hasPrefix("."),
             !name.contains("/"), !url.path.utf8.contains(0),
             validMember(name, stem: (name as NSString).deletingPathExtension) ||
                 (allowVideo && (VideoArchive.formats.contains(ext(name)) || VideoArchive.companions.contains(ext(name)))) else { throw fault("文件名无效") }
@@ -57,7 +57,7 @@ struct BinMember: Codable, Equatable {
         original.deletingLastPathComponent().appendingPathComponent(".luma-trash/\(id)", isDirectory: true)
             .appendingPathComponent(original.lastPathComponent, isDirectory: false)
     }
-    func verify(at url: URL) throws { try PinnedFile(url).verify(stamp, digest) }
+    func verify(at url: URL) throws { try PinnedFile(url, allowVideo: true).verify(stamp, digest) }
 }
 
 extension Shot {
@@ -82,13 +82,14 @@ struct BinEntry: Codable, Equatable {
     let members: [BinMember]
     let retained: [BinMember]
     var purgedAt: Date?
+    var pathBatch: UUID?
     struct ArchivedRating: Codable, Equatable {
         let digest: String
         let version: Set<UUID>
     }
     var archivedRating: ArchivedRating?
     var title: String {
-        (retained.isEmpty ? "删除照片" : "归档 · 仅 Mac") + "   " + (members.first?.original.lastPathComponent ?? "")
+        (pathBatch != nil ? "路径整理" : retained.isEmpty ? "删除照片" : "归档 · 仅 Mac") + "   " + (members.first?.original.lastPathComponent ?? "")
             + "   ·   \(members.count) 个文件"
     }
     static func deletion(_ photos: [Shot], expected: [String: BinMember]) throws -> Self {
@@ -159,14 +160,14 @@ struct BinEntry: Codable, Equatable {
                     if mkdir(path.path, 0o700) != 0 && errno != EEXIST { throw fault("无法创建回收站") }
                     guard try volumeDevice(path) == member.stamp.device else { throw fault("回收站必须位于原卷") }
                 }
-                try PinnedFile(member.original).move(member.stamp, to: PinnedFile(dest))
+                try PinnedFile(member.original, allowVideo: true).move(member.stamp, to: PinnedFile(dest, allowVideo: true))
                 done.append(member)
             }
             try afterMove()
         } catch {
             var rollback = true
             for member in done.reversed() {
-                do { try PinnedFile(member.location(id)).move(member.stamp, to: PinnedFile(member.original)) }
+                do { try PinnedFile(member.location(id), allowVideo: true).move(member.stamp, to: PinnedFile(member.original, allowVideo: true)) }
                 catch { rollback = false }
             }
             if rollback { unlink(manifest(directory).path) }
@@ -188,7 +189,7 @@ struct BinEntry: Codable, Equatable {
             } else { try member.verify(at: member.original) }
         }
         for member in pending {
-            try PinnedFile(member.location(id)).move(member.stamp, to: PinnedFile(member.original))
+            try PinnedFile(member.location(id), allowVideo: true).move(member.stamp, to: PinnedFile(member.original, allowVideo: true))
         }
         for member in members { try member.verify(at: member.original) }
         // A terminal receipt prevents an offline pre-restore manifest from winning later.
@@ -223,7 +224,7 @@ struct BinEntry: Codable, Equatable {
         } else { prior = nil }
         var next = 0
         for (i, member) in members.enumerated() {
-            let file = try PinnedFile(member.location(id))
+            let file = try PinnedFile(member.location(id), allowVideo: true)
             if let prior, i <= prior.index {
                 var st = stat()
                 guard fstat(file.fd, &st) == 0, st.st_dev == member.stamp.device else { throw fault("回收卷已改变") }
@@ -249,7 +250,7 @@ struct BinEntry: Codable, Equatable {
         for i in next..<members.count {
             var progress = Progress(entry: self, index: i)
             try JSONEncoder().encode(progress).write(to: journal, options: .atomic)
-            try PinnedFile(members[i].location(id)).remove(members[i].stamp)
+            try PinnedFile(members[i].location(id), allowVideo: true).remove(members[i].stamp)
             if i == members.count - 1 {
                 record.purgedAt = clock()
                 progress.completed = record.purgedAt
@@ -278,7 +279,7 @@ extension TransferJob {
         let folder = first.destination.deletingLastPathComponent().path
         let localCopy = route == .download && reused.contains(s.id) && localCopies?[s.id] == first.destinationID
         guard let primary = group.first(where: { $0.source.lastPathComponent == name }),
-              localCopy || primary.destinationStem == s.stem ||
+              localCopy || pathProofs?[s.id] == primary || primary.destinationStem == s.stem ||
               primary.destinationStem == BatchInput.disambiguate(s.stem, digest: primary.digest) else {
             throw fault("目标组名待核对")
         }
@@ -289,7 +290,7 @@ extension TransferJob {
             expected.insert(s.path(s.stem + ".xmp"))
         }
         guard group.count == expected.count, Set(group.map { $0.source.path }) == expected,
-              (localCopy || folder.hasPrefix(destination + "/")), !isRecyclePath(folder), group.allSatisfy({
+              (localCopy || pathProofs?[s.id] == primary || folder.hasPrefix(destination + "/")), !isRecyclePath(folder), group.allSatisfy({
                   let name = $0.source.lastPathComponent
                   return s.validTransferMember(name, stem: s.stem) && $0.destination.path == folder + "/" + target.destinationName(name) &&
                       $0.digest.count == 32 && ($0.sourceDigest == nil ||

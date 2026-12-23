@@ -6,6 +6,8 @@ struct PathPlanView: View {
     @State private var scope = PathScope.mac
     @State private var zone = ""
     @State private var fallback = ""
+    @State private var selectedBatch: UUID?
+    private var batch: PathBatch? { preview.history.first { $0.id == selectedBatch } ?? preview.history.first }
     let close: () -> Void
 
     private func choose() {
@@ -35,7 +37,7 @@ struct PathPlanView: View {
                 Spacer()
                 if preview.running {
                     ProgressView().controlSize(.small)
-                    Button("停止扫描") { preview.cancel() }
+                    Button(preview.executing ? "暂停整理" : "停止扫描") { preview.cancel() }
                 } else {
                     Button("扫描预览") {
                         preview.start(scope, options: VideoArchive(timeZone: TimeZone(identifier: zone), fallbackDay: fallback))
@@ -53,7 +55,22 @@ struct PathPlanView: View {
                 TextField("YYYY-MM-DD", text: $fallback).frame(width: 120)
             }.disabled(preview.running)
             Divider()
-            if !preview.notice.isEmpty { Text(preview.notice).foregroundStyle(.orange) }
+            if let batch {
+                HStack {
+                    Picker("整理记录", selection: Binding(get: { batch.id }, set: { selectedBatch = $0 })) {
+                        ForEach(preview.history) { Text($0.summary).tag($0.id) }
+                    }
+                    Button("继续") { preview.resume(batch) }.disabled(!batch.canResume)
+                    Button("撤销本批") { preview.undo(batch) }.disabled(!batch.canUndo)
+                }.disabled(preview.running)
+                let issues = batch.moves.compactMap(\.issue)
+                if !issues.isEmpty {
+                    DisclosureGroup("待核对 \(issues.count) 组") {
+                        ScrollView { Text(issues.joined(separator: "\n")).textSelection(.enabled) }.frame(maxHeight: 96)
+                    }
+                }
+            }
+            if !preview.notice.isEmpty { Text(preview.notice).lineLimit(2).foregroundStyle(.orange) }
             HStack {
                 Picker("分类", selection: $preview.filter) {
                     Text("全部").tag(PathSuggestion.Category?.none)
@@ -63,7 +80,11 @@ struct PathPlanView: View {
                 Spacer()
                 Button(preview.filter == nil ? "选择全部安全项" : "选择本类安全项") { preview.selectSafe() }
                 Button("清空选择") { preview.clearSelection() }.disabled(preview.selected.isEmpty)
-            }
+                Button("整理所选项") {
+                    selectedBatch = nil
+                    preview.execute()
+                }.buttonStyle(.borderedProminent).disabled(preview.selected.isEmpty)
+            }.disabled(preview.running)
             List(preview.visible) { item in
                 HStack(alignment: .top, spacing: 12) {
                     Toggle(item.category.rawValue, isOn: Binding(
@@ -80,7 +101,7 @@ struct PathPlanView: View {
                         }
                     }.textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 }.padding(.vertical, 6)
-            }
+            }.disabled(preview.running)
         }.padding(24)
         .onChange(of: scope) { preview.invalidate() }
         .onChange(of: zone) { preview.invalidate() }

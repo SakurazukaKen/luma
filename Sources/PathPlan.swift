@@ -13,6 +13,7 @@ private struct PathRoots {
     let target: String
     let catalog: [String: CatalogGroup]
     let cached: [String: PhotoEvidence]
+    let shared: [String: Shot]
 
     init(_ browser: Browser) {
         let source = browser.singlePhoto || browser.root.isEmpty ? nil : browser.root
@@ -20,6 +21,8 @@ private struct PathRoots {
         target = browser.target.path
         catalog = browser.mac.catalogData
         cached = browser.db.identities.cached
+        shared = Dictionary(browser.library.lazy.filter { $0.sharedDigests != nil }.map { ($0.id, $0) },
+                            uniquingKeysWith: { first, _ in first })
         var mac = Set(LibrarySettings().folders + retiredTargets + [target])
         if let source, nas == nil { mac.insert(source) }
         if let nas { mac.remove(nas) }
@@ -49,6 +52,11 @@ private struct PathRoots {
             let videos = options.groups(rows, root: root)
             let photos = assemble(rows, root: root).map { shot -> BatchInput in
                 var photo = shot
+                if let remote = shared[shot.id] {
+                    photo.sharedDigests = remote.sharedDigests
+                    photo.sharedRevision = remote.sharedRevision
+                    photo.inheritedAIExclusion = remote.inheritedAIExclusion
+                }
                 if let evidence = cached[shot.id], let name = shot.photoName,
                    let stamp = try? FileStamp.read(file(shot.path(name))), evidence.stamp == stamp {
                     photo.evidence = evidence
@@ -63,6 +71,13 @@ private struct PathRoots {
         }
         var conflicts = PathConflicts(request)
         try conflicts.resolve(&items)
+        for i in items.indices where items[i].safe {
+            try request.checkpoint()
+            do {
+                guard items[i].versions.count == items[i].files.count else { throw fault("无法核对源文件") }
+                items[i].anchor = try PathAnchor(items[i].destination!)
+            } catch { items[i].category = .conflict }
+        }
         return items
     }
 }
@@ -77,6 +92,8 @@ struct PathSuggestion: Identifiable {
     var id: String { files[0].path }
     let files: [URL]
     let destination: URL?
+    var versions = [BrowseVersion.Member]()
+    var anchor: PathAnchor?
     var category: Category
     var safe: Bool { [.layout, .date, .scattered].contains(category) }
     var targets: [URL] {
@@ -94,6 +111,11 @@ struct PathSuggestion: Identifiable {
     init(_ input: BatchInput, archive: String, options: VideoArchive, request: StopFlag) {
         let shot = input.photo
         files = shot.files.map { file(shot.path($0)) }
+        versions = files.compactMap { url in
+            var info = stat()
+            guard lstat(url.path, &info) == 0, info.st_nlink == 1 else { return nil }
+            return BrowseVersion.Member(info)
+        }
         var dated = input
         if shot.isVideo {
             let marker = dir(shot.folder).appendingPathComponent(TransferReceipt.name(shot.stem), isDirectory: false)
@@ -150,10 +172,70 @@ final class PathPreview: ObservableObject {
 
     private var flag: StopFlag?
 
-    init(_ browser: Browser) { self.browser = browser }
+    @Published private(set) var history: [PathBatch]
+    private let sameVolume: (dev_t, dev_t) -> Bool
+    init(_ browser: Browser, sameVolume: @escaping (dev_t, dev_t) -> Bool = (==)) {
+        self.sameVolume = sameVolume
+        self.browser = browser
+        history = PathBatch.history(in: browser.db.directory.appendingPathComponent("PathBatches"))
+    }
+
+    func resume(_ batch: PathBatch) {
+        if let latest = history.first(where: { $0.id == batch.id }), latest.canResume { run(latest) }
+    }
+
+    func undo(_ batch: PathBatch) {
+        if let latest = history.first(where: { $0.id == batch.id }), latest.canUndo { run(latest, undo: true) }
+    }
+
+    @Published private(set) var executing = false
+
+    func execute() {
+        let moves = items.filter { selected.contains($0.id) }.compactMap { PathMove($0, sameVolume: sameVolume) }
+        guard !moves.isEmpty else { return }
+        run(PathBatch(moves: moves))
+    }
+
+    private func run(_ batch: PathBatch, undo: Bool = false) {
+        guard let browser, !running else { return }
+        guard !browser.transfers.busy, browser.copying == nil else { notice = "请等待当前传输结束"; return }
+        let folder = browser.db.directory.appendingPathComponent("PathBatches")
+        let request = StopFlag()
+        flag = request
+        executing = true
+        running = true
+        notice = ""
+        browser.transfers.busy = true
+        let resumeAnalysis = browser.semanticTask != nil
+        browser.stopSemanticAnalysis()
+        let gb = prefs.integer(forKey: "batchGB")
+        let limit = Int64([8,16,32,64,128].contains(gb) ? gb : 32) * 1_000_000_000
+        DispatchQueue.global(qos: .utility).async { [self] in
+            let index = PathIndex(browser)
+            var record = batch
+            let result = Result { try record.run(in: folder, undo: undo, limit: limit, index: index, flag: request) }
+            let saved = PathBatch.history(in: folder)
+            let issues = record.moves.compactMap(\.issue)
+            DispatchQueue.main.async { [self] in
+                index.finish()
+                history = saved
+                browser.transfers.busy = false
+                executing = false
+                running = false
+                invalidate()
+                do {
+                    try result.get()
+                    notice = issues.joined(separator: " · ")
+                } catch { notice = error.localizedDescription }
+                if resumeAnalysis { browser.scheduleSemanticAnalysis() }
+                browser.nextTask()
+            }
+        }
+    }
 
     func cancel() {
         flag?.stop()
+        if executing { return }
         flag = nil
         running = false
     }

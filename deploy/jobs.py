@@ -9,7 +9,7 @@ import uuid
 from ai_paths import folded, parents
 import ingest
 import job_results
-from job_input import source
+from job_input import PendingTransfer, source
 from job_results import SEMANTIC_INPUTS, SEMANTIC_DELTA, REVISION, VECTOR
 from job_results import SEMANTIC_TABLES, SEMANTIC_DELTAS, SEMANTIC_REVISIONS, VECTORS, GEMMA_PROFILE
 from job_results import POSE_V2, POSE_V3, POSE_V4, POSE_PROFILES, policy_profile
@@ -711,6 +711,8 @@ def issue(db, device, profile, frame, location, revision, epoch, *, direct, capt
     try:
         with source(db, location, revision, frame, epoch) as (member, _):
             size = member["size"]
+    except PendingTransfer:
+        return dict(state="waiting")
     except ingest.Changed:
         db.execute(f"DELETE FROM {INPUTS[profile]} WHERE location=%s AND revision=%s", (location, revision))
         return dict(state="stale")
