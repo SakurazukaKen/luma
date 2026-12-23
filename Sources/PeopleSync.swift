@@ -127,7 +127,7 @@ extension Ratings {
         }
     }
 
-    func exchangePeople(_ device: MacDevice, frames: Set<String>, flag: StopFlag = StopFlag()) throws {
+    func exchangePeople(_ device: LibraryDevice, frames: Set<String>, flag: StopFlag = StopFlag()) throws {
         let catalog = try cosLibrary.exchange(device, flag: flag).indexed
         let service = device.serviceID
         let journal = try SyncJournal(url, access: .people)

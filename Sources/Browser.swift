@@ -117,7 +117,11 @@ final class Browser: NSView {
     var sharedDevice: () throws -> MacDevice? = { try MacDevice.saved() }
     #if LUMA2
     lazy var ratingPeer: () throws -> MacRatingDevice? = { [weak self] in try self?.sharedDevice() }
-    var ratingBackupChecked = false
+    var pairedRetry: DispatchWorkItem?
+    var pairedFailures = 0
+    var pairedBackupChecked = false
+    var pairedSync: StopFlag?
+    var checkingMount = false
     var resultSync: StopFlag? { didSet { needsDisplay = true } }
     var resultProgress = "" { didSet { needsDisplay = true } }
     var resultSummary = ""
@@ -295,6 +299,12 @@ final class Browser: NSView {
         super.init(frame: NSRect(x: 0, y: 0, width: 1330, height: 840))
         NotificationCenter.default.addObserver(self, selector: #selector(refreshCandidateSearch),
             name: .cosHistoryInvalidated, object: nil)
+        #if LUMA2
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            workspace.addObserver(self, selector: #selector(resumePairedLibrary), name: name, object: nil)
+        }
+        #endif
         wantsLayer = true
         addSubview(searchField)
         if let depth = prefs.object(forKey: "depth") as? Int, [0, 4, 8, 16].contains(depth) {
@@ -337,6 +347,9 @@ final class Browser: NSView {
         a.runModal()
     }
     func sharedSourceConnected() {
+        #if LUMA2
+        guard sharedCheckpoint?.revoked != true else { return }
+        #endif
         online = true
         scheduleSemanticAnalysis()
         status = "来源已连接"
@@ -411,6 +424,9 @@ final class Browser: NSView {
                         needsDisplay = true
                         if report { sharedDialog(completed: true) }
                     }
+                    #if LUMA2
+                    if snapshot.state.revoked == true { return }
+                    #endif
                     // Never block cold browsing on an unresponsive SMB mount.
                     if access(path, R_OK) == 0 {
                         DispatchQueue.main.async { [self] in
@@ -435,7 +451,7 @@ final class Browser: NSView {
                         if refreshFolderPreviews { pipe.reset(path) }
                         sourceFolder = listing
                         if relative.isEmpty { networkFolder = network }
-                        if checkShared, relative.isEmpty, macRatingGrant?.mode == .automatic { pollProtection() }
+                        if checkShared, relative.isEmpty { pollProtection() }
                         if firstOpen && !onMac && (!afterMount || current == nil) { unified = false }
                         firstOpen = false
                         online = true
@@ -595,11 +611,11 @@ final class Browser: NSView {
                     // Let a local index arriving on either side of this
                     // failure supply the dates until the source is mounted.
                     if firstOpen && sourceFolder == nil && !onMac { unified = true }
-                    if checkShared, macRatingGrant?.mode == .automatic { pollProtection() }
+                    if checkShared { pollProtection() }
                     #endif
                     if !onMac { rebuild(current?.id, at: index) }
                     status = library.isEmpty ? "离线或不可读" : "离线 · 使用缓存"
-                    if !onMac && !awaitsConnection { toast("请连接 NAS 或更换照片目录，也可筛选 Mac 副本") }
+                    if !onMac && !awaitsConnection && !checkingProtection { toast("请连接 NAS 或更换照片目录，也可筛选 Mac 副本") }
                     needsDisplay = true
                 }
             }

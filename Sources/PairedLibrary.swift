@@ -1,0 +1,168 @@
+#if LUMA2
+import Foundation
+
+private struct PairedDevice: LibraryDevice {
+    let peer: MacRatingDevice
+    let validate: () throws -> Void
+    var serviceID: String { peer.serviceID }
+    func call(_ operation: String, _ payload: [String: Any]) throws -> [String: Any] {
+        try validate()
+        let result = try peer.call(operation, payload)
+        try validate()
+        return result
+    }
+}
+
+extension Browser {
+    @objc func resumePairedLibrary() {
+        pairedRetry?.cancel()
+        pairedRetry = nil
+        pairedFailures = 0
+        pollPairedLibrary()
+    }
+
+    private func retryPairedLibrary() {
+        let retry = DispatchWorkItem { [weak self] in
+            self?.pairedRetry = nil
+            self?.pollPairedLibrary()
+        }
+        pairedRetry = retry
+        let delay = min(30, 1 << min(5, pairedFailures))
+        pairedFailures += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay), execute: retry)
+    }
+
+    private func checkOriginals() {
+        guard !checkingMount, sharedCheckpoint != nil, sharedCheckpoint?.revoked != true else { return }
+        checkingMount = true
+        let path = root
+        // A stale SMB mount can block access(2) for longer than a sync cycle.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let readable = access(path, R_OK) == 0
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.checkingMount = false
+                guard self.root == path, self.sharedCheckpoint != nil, self.sharedCheckpoint?.revoked != true, self.online != readable else { return }
+                self.online = readable
+                self.status = readable ? "来源已连接" : "原片离线"
+                if !self.searching { self.updateAvailability() }
+                self.needsDisplay = true
+                if readable { self.nextTask() }
+            }
+        }
+    }
+
+    // Keep the current browser usable while the paired service catches up.
+    // Original availability is checked separately by the file reader.
+    func pollPairedLibrary() {
+        guard !singlePhoto, !root.isEmpty, LibrarySettings().source == root, !macLoading,
+              !checkingProtection, sharedSync == nil, resultSync == nil, scanning == nil,
+              ratingExchange == nil, copying == nil, !clearingAnalysis, !clearingPoseCache else { return }
+        let path = root, peer = ratingPeer, grant = macRatingGrant, flag = StopFlag()
+        let network = networkFolder || LibrarySettings().share.map {
+            let mount = "/Volumes/" + String($0.path.split(separator: "/").first ?? "")
+            return root == mount || root.hasPrefix(mount + "/")
+        } == true
+        checkOriginals()
+        guard pairedRetry == nil else { return }
+        checkingProtection = true
+        pairedSync = flag
+        DispatchQueue.global(qos: .utility).async { [self] in
+            var message = "", retry = false, denied = false
+            var paired: MacRatingDevice?
+            defer {
+                DispatchQueue.main.async { [self] in
+                    checkingProtection = false
+                    pairedSync = nil
+                    let refresh = sharedSync === flag
+                    if refresh { sharedSync = nil }
+                    guard root == path else { return }
+                    if denied {
+                        online = false
+                        stopSemanticAnalysis()
+                        peopleAccessChanged()
+                    }
+                    if refresh || denied { load(checkShared: false) }
+                    if retry { retryPairedLibrary() }
+                    else { pairedFailures = 0 }
+                    if !message.isEmpty || refresh || sharedRatingMessage.contains("待重试") { sharedRatingMessage = message }
+                    nextTask()
+                }
+            }
+            do {
+                guard let device = try peer() else { return }
+                let shared = try SharedLibrary(db.url)
+                let saved = try shared.protection(), state = try shared.checkpoint()
+                guard saved?.revokedPairing != device.pairingID else {
+                    message = "设备已撤销，请重新配对"
+                    return
+                }
+                paired = device
+                guard saved == nil || saved?.service == device.serviceID && saved?.root == path,
+                      state == nil || state?.root == path &&
+                        (state?.ratingService == nil || state?.ratingService == device.serviceID) else {
+                    throw DeviceFailure.identity
+                }
+                // A grant from the earlier stars-only client identifies this
+                // exact database, source and device even when SMB is absent.
+                guard network || saved != nil || state != nil || grant?.pairing == device.pairingID else { return }
+                if !db.owner({ pairedBackupChecked }) {
+                    try shared.prepare(automatic: true)
+                    db.owner { pairedBackupChecked = true }
+                }
+                let connection = PairedDevice(peer: device) { [self] in
+                    guard !flag.value, try peer()?.pairingID == device.pairingID,
+                          db.owner({ root == path && !singlePhoto && pairedSync === flag && scanning == nil &&
+                              resultSync == nil && (sharedSync == nil || sharedSync === flag) &&
+                              copying == nil && !clearingAnalysis && !clearingPoseCache })
+                    else { throw CancellationError() }
+                }
+                let mode: SharedRatingMode = (state?.ratingMode ?? grant?.mode) == .off ? .off : .automatic
+                var unchanged = false
+                if let state, state.complete, state.ratingMode == mode,
+                   mode == .off || state.ratingsReconciled == true,
+                   let saved, !saved.pending, let page = saved.page,
+                   !saved.hasLocalChanges(directory: db.directory),
+                   db.owner({ sharedCheckpoint?.cursor == state.cursor }) {
+                    var check = page.stamp
+                    check["checkInventory"] = state.cursor
+                    let response = try connection.call("protection.check", check)
+                    unchanged = response["current"] as? Bool == true && response["inventoryCurrent"] as? Bool == true
+                }
+                if !unchanged {
+                    try db.owner {
+                        guard root == path, !singlePhoto, sharedSync == nil, resultSync == nil,
+                              scanning == nil, copying == nil else { throw CancellationError() }
+                        sharedSync = flag
+                        stopSemanticAnalysis()
+                    }
+                    while try !shared.receive(connection, root: path, flag: flag, firstRatingMode: mode).complete {
+                        try flag.checkpoint()
+                    }
+                }
+                guard let snapshot = try shared.snapshot(root: path), let policy = try shared.protection(),
+                      !policy.pending, let page = policy.page else { throw SharedResultFailure.changed }
+                let deferred = try syncRatings(connection, snapshot: snapshot, flag: flag, mode: mode,
+                                               protection: page, incremental: unchanged)
+                if !deferred.isEmpty { message = deferred.joined(separator: " · ") }
+                try flag.checkpoint()
+                if !unchanged { try shared.finishRatings(cursor: snapshot.state.cursor, mode: mode) }
+                let selection = SharedResultSelection(gemma: true, meshes: snapshot.state.resultSelection?.meshes == true)
+                try exchangeResults(shared, device: connection, snapshot: snapshot, selection: selection,
+                                    flag: flag, following: true, verifyLegacy: false)
+            } catch DeviceFailure.unauthorized {
+                denied = true
+                if let paired {
+                    try? SharedLibrary(db.url).quarantine(root: path, device: paired, revokedPairing: paired.pairingID)
+                }
+                message = "设备已撤销，请重新配对"
+            } catch is CancellationError {
+                return
+            } catch {
+                retry = !flag.value
+                message = "待重试 · " + error.localizedDescription
+            }
+        }
+    }
+}
+#endif

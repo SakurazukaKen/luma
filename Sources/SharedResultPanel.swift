@@ -23,71 +23,10 @@ extension Browser {
         guard !singlePhoto else { return toast("请先用 ⌘O 选择与 NAS 原片根目录对应的文件夹") }
         guard !root.isEmpty else { return settings() }
         guard readyToSyncResults else { return toast("请等图库更新或清理完成") }
-        if let state = sharedInventory { return chooseResults(state) }
-
-        // Read only local preferences here. Do not access a credential until Sync is pressed.
-        let path = root, url = db.url, flag = StopFlag()
-        resultSync = flag
-        resultProgress = "读取本机同步设置"
-        DispatchQueue.global(qos: .utility).async {
-            let saved = Result { try SharedLibrary(url, inventory: .results).checkpoint() }
-            DispatchQueue.main.async { [self] in
-                guard resultSync === flag else { return }
-                resultSync = nil
-                guard !flag.value, root == path, readyToSyncResults, sharedInventory == nil else { return }
-                do {
-                    let state = try saved.get()
-                    chooseResults(state?.root == path ? state : nil)
-                } catch { alert("无法读取本机同步设置", error.localizedDescription) }
-            }
-        }
-    }
-
-    private func chooseResults(_ state: LibraryCheckpoint?) {
-        let standalone = sharedInventory == nil, path = root
-        let intro = standalone
-            ? "请核对来源与 NAS 原片根目录对应。先获取授权和照片索引，再同步所选结果。保留当前浏览方式，不同步评分、收藏、相册或人工标注。\n" + root
-            : "仅与已配对的 NAS 同步获准且摘要一致的结果。"
-        let panel = NSAlert()
-        panel.messageText = "同步本机 AI 结果"
-        panel.informativeText = """
-            \(intro)
-
-            网格包含估计体形、整张照片的人体关节、相机参数与画面摘要。不会发送原片、查询或 Mac 路径。已上传内容需在 NAS 单独清理。
-
-            \(resultSummary.isEmpty ? "在「任务」中查看进度或停止同步。" : resultSummary)
-            """
-        func option(_ title: String, _ selected: Bool) -> NSButton {
-            let button = NSButton(checkboxWithTitle: title, target: nil, action: nil)
-            button.state = selected ? .on : .off
-            return button
-        }
-        let gemma = option("Gemma 2 · 560 向量（上传并接收，768 维）", state?.resultSelection?.gemma == true)
-        let meshes = option("上传照片转白模的 SAM 原生网格和识别结果", state?.resultSelection?.meshes == true)
-        let legacy = option("仅本次允许读取匹配旧网格的 Mac 原片，核验画面和焦距", false)
-        let follow = option("以后手动同步此共享图库时也同步所选结果", state?.resultSelection != nil)
-        let stack = NSStackView(views: [gemma, meshes, legacy, follow])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 9
-        stack.setFrameSize(stack.fittingSize)
-        panel.accessoryView = stack
-        panel.addButton(withTitle: "同步所选")
-        let canSave = state?.complete == true || state?.resultSelection != nil
-        if canSave { panel.addButton(withTitle: "仅保存设置") }
-        panel.addButton(withTitle: "取消")
-        let action = panel.runModal()
-        guard action == .alertFirstButtonReturn || (canSave && action == .alertSecondButtonReturn) else { return }
-        let selected = SharedResultSelection(gemma: gemma.state == .on, meshes: meshes.state == .on)
-        let now = action == .alertFirstButtonReturn
-        guard !selected.isEmpty || (!now && follow.state == .off) else { return toast("请先勾选要同步的结果") }
-        if !now && follow.state == .on && state?.complete != true {
-            return toast("索引尚未完成，请点「同步所选」继续，或取消跟随")
-        }
-        guard readyToSyncResults, root == path, standalone == (sharedInventory == nil),
-              standalone || sharedInventory?.cursor == state?.cursor else { return toast("图库已变化，请重试") }
-        syncResults(using: sharedDevice, selection: selected, follow: follow.state == .on,
-                    verifyLegacy: legacy.state == .on, saveOnly: !now, displayed: state)
+        guard let state = sharedInventory else { return toast("请等待共享清单同步完成") }
+        guard confirm("核验旧白模缓存", "读取与旧网格匹配的 Mac 原片，核验画面和焦距后向已配对 NAS 发送人体网格、相机参数和画面摘要。", "核验并同步") else { return }
+        syncResults(using: sharedDevice, selection: .init(meshes: true), follow: state.resultSelection?.meshes == true,
+                    verifyLegacy: true, displayed: state)
     }
 
     func syncResults(using paired: @escaping () throws -> LibraryDevice?, selection: SharedResultSelection,
@@ -174,7 +113,7 @@ extension Browser {
                     var reason = error.localizedDescription
                     if standalone, let failure = error as? SharedResultFailure,
                        failure == .inventory || failure == .changed {
-                        reason = "索引或授权已变化，请重试「同步本机 AI 结果」"
+                        reason = "索引或授权已变化，请重新核对图库"
                     }
                     resultSummary = (flag.value ? "同步已停止" : "同步中断 · " + reason) + "\n" + resultProgress
                 case .success:
@@ -206,9 +145,9 @@ extension Browser {
                 self.root == state.root && self.macGeneration == generation && self.localAIExcluded == exclusions &&
                 self.db.identities.corrections.events.count == corrections.events.count &&
                 !self.clearingAnalysis && !self.clearingPoseCache && self.copying == nil &&
-                (following ? self.sharedSync === flag : (self.resultSync === flag && (self.sharedSync == nil || self.sharedSync === flag)))
+                (following ? self.sharedSync === flag || self.pairedSync === flag : (self.resultSync === flag && (self.sharedSync == nil || self.sharedSync === flag)))
             }), let current = try library.checkpoint(), current.cursor == state.cursor,
-                !following || current.resultSelection == selection,
+                !following || !selection.meshes || current.resultSelection?.meshes == true,
                 Set(LibrarySettings().aiExclusions) == exclusions else { throw SharedResultFailure.inventory }
         }
         do {

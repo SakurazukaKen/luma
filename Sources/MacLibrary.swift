@@ -340,7 +340,7 @@ extension Browser {
                 do { try db.index(result.photos, receipts: receipts) } catch { alert("身份索引未保存", error.localizedDescription); return }
                 #if LUMA2
                 db.identities.installPreviousCopies(previous, source: library, local: result.photos)
-                if sharedCheckpoint == nil, macRatingGrant?.mode == .automatic { pollProtection() }
+                if scanning == nil { pollProtection() }
                 #endif
                 db.catalogStars = result.ratings
                 mac = result
