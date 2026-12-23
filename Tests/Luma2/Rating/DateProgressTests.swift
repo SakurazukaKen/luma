@@ -5,9 +5,10 @@ func checkDateProgress(_ root: URL, jpeg: Data) throws {
     let day = "260301"
     let folder = source.appendingPathComponent(day, isDirectory: true)
     try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-    try jpeg.write(to: source.appendingPathComponent("根目录.jpg"))
+    // Only B and its two named copies below share the same content.
+    try (jpeg + Data("root".utf8)).write(to: source.appendingPathComponent("根目录.jpg"))
     for name in ["A.jpg", "A.arw", "B.jpg"] {
-        try jpeg.write(to: folder.appendingPathComponent(name))
+        try (name == "B.jpg" ? jpeg : jpeg + Data(name.utf8)).write(to: folder.appendingPathComponent(name))
     }
     let browser = Browser(try Ratings(root.appendingPathComponent("date-progress.sqlite")))
     try browser.openSource(source)
@@ -39,7 +40,7 @@ func checkDateProgress(_ root: URL, jpeg: Data) throws {
         let files = earlier.appendingPathComponent(session, isDirectory: true)
         try fm.createDirectory(at: files, withIntermediateDirectories: true)
         for i in 0..<(session == "早场" ? 35 : 2) {
-            try jpeg.write(to: files.appendingPathComponent("P\(i).jpg"))
+            try (jpeg + Data("\(session)-\(i)".utf8)).write(to: files.appendingPathComponent("P\(i).jpg"))
         }
     }
     let indexed = source.appendingPathComponent("260127", isDirectory: true)

@@ -43,6 +43,7 @@ private struct LibraryPage: Decodable {
     struct Member: Decodable {
         let path: String
         let sha256: String
+        let size: Int64?
         let frame: String?
     }
     struct Group: Decodable {
@@ -65,7 +66,7 @@ private struct LibraryPage: Decodable {
             else { throw fault("共享照片组路径或身份异常，请重新核对") }
             shot.sharedRevision = revision
             shot.sharedDigests = Dictionary(uniqueKeysWithValues: zip(names, files.map(\.sha256)))
-            shot.evidence = PhotoEvidence(digest: main.sha256, stamp: nil, changeSeconds: -1, changeNanos: -1, capture: capture)
+            shot.evidence = PhotoEvidence(digest: main.sha256, stamp: nil, changeSeconds: -1, changeNanos: -1, capture: capture, sharedSize: main.size)
             if shot.paired, let jpg = shot.jpg {
                 shot.evidence?.jpegFrame = files.first { ($0.path as NSString).lastPathComponent == jpg }?.frame
             }
