@@ -1,6 +1,7 @@
 """NAS enrollment and controls for the rated photos queue."""
 import os
 
+import dispatch_jobs
 import jobs
 import people
 import protection
@@ -113,6 +114,7 @@ def upgrade(db):
     db.execute("""
         ALTER TABLE luma_ai.jobs ADD COLUMN IF NOT EXISTS rerun boolean NOT NULL DEFAULT false;
         ALTER TABLE luma_ai.jobs ADD COLUMN IF NOT EXISTS archived boolean NOT NULL DEFAULT false;
+        CREATE INDEX IF NOT EXISTS active_node_leases ON luma_ai.jobs(device,expires) WHERE expires IS NOT NULL;
         CREATE TABLE IF NOT EXISTS luma_ai.task_pauses(
             queue text NOT NULL, frame text NOT NULL, PRIMARY KEY(queue,frame));
         REVOKE ALL ON luma_ai.task_pauses FROM PUBLIC;
@@ -613,7 +615,18 @@ def recover(db, device, model, frames, action):
 def manage(db, device, payload):
     queue, action = payload.get("queue"), payload.get("action")
     frames = payload.get("frames", [""])
-    if (payload.keys() - {"queue", "action", "frames", "policy"} or queue not in (*MODULES, "cluster", "all")
+    if queue == "node" or action == "prefer":
+        node = payload.get("node")
+        if (payload.keys() != {"queue", "action", "node", "policy"}
+                or not dispatch_jobs.valid_target(node)):
+            return dict(state="invalid")
+        if queue == "node":
+            if action not in ("pause", "resume") or node is None:
+                return dict(state="invalid")
+            frames = [node]
+        elif queue not in MODULES:
+            return dict(state="invalid")
+    elif (payload.keys() - {"queue", "action", "frames", "policy"} or queue not in (*MODULES, "cluster", "all")
             or action not in ("pause", "resume", "retry", "history", "missing", "rerun", "clear", "rebuild", "cancel")
             or (action in ("clear", "rebuild") and "frames" not in payload)
             or (queue in ("all", "cluster") and action not in ("pause", "resume"))
@@ -626,7 +639,7 @@ def manage(db, device, payload):
         return dict(state="changed")
     enabled = profiles(jobs.approvals(db))
     module = "face" if queue == "cluster" else queue
-    if not enabled or (queue != "all" and module not in enabled):
+    if not enabled or (queue not in ("all", "node") and module not in enabled):
         return dict(state="disabled")
     # Same lock order as jobs.rated. A claim either commits first or sees
     # the new intent, even when its worker prefetched a demand response.
@@ -634,7 +647,18 @@ def manage(db, device, payload):
     generation, = db.execute("SELECT generation FROM luma_ai.rated_queue FOR UPDATE").fetchone()
     if payload.get("policy") != f"{epoch}.{generation}":
         return dict(state="stale")
-    if action not in ("pause", "resume"):
+    if queue == "node" and not db.execute("""
+        SELECT 1 FROM public.devices WHERE role='worker' AND revoked IS NULL AND id::text=%s
+    """, (node,)).fetchone():
+        return dict(state="invalid")
+    if action == "prefer":
+        model = enabled[module]
+        if node is not None and not scheduler.preferred(db, node, model):
+            return dict(state="invalid")
+        changed = db.execute("""
+            UPDATE luma_ai.schedules SET node=%s WHERE profile=%s AND node IS DISTINCT FROM %s::uuid
+        """, (node, jobs.policy_profile(model), node)).rowcount
+    elif action not in ("pause", "resume"):
         if db.execute("SELECT online FROM public.nas_volume").fetchone() != (True,):
             return dict(state="offline")
         changed = recover(db, device, enabled[module], payload.get("frames"), action)
@@ -648,6 +672,44 @@ def manage(db, device, payload):
     if changed:
         db.execute("UPDATE luma_ai.rated_queue SET generation=generation+1")
     return dict(state="ok", changed=changed)
+
+
+def routing(db, enabled, holds):
+    """One entry per worker pairing, never the Mac's shared-library credential."""
+    workers = {key: dict(id=key, name=name, seen=seen, online=online, models=[], pressures=[],
+                         paused=("node", key) in holds, recent=0, seconds=None)
+               for key, name, seen, online in db.execute("""
+        SELECT id::text,name,extract(epoch FROM worker_seen)::bigint,
+               coalesce(worker_seen>now() - %s * interval '1 second',false)
+        FROM public.devices WHERE role='worker' AND revoked IS NULL ORDER BY name,id
+    """, (scheduler.WORKER_TTL,))}
+    preferred = {}
+    for module, model in enabled.items():
+        target = scheduler.read(db, jobs.policy_profile(model))["node"]
+        if target in workers:
+            preferred[module] = target
+        for report in scheduler.nodes(db, model, include_holds=False):
+            node = workers.get(report["id"])
+            if not node:
+                continue
+            if report["compatible"] and (report["online"] or not node["online"]):
+                node["models"].append(module)
+            pressure = report["pressure"]
+            if pressure and pressure not in node["pressures"]:
+                node["pressures"].append(pressure)
+    # Count only retained results with a measured, completed lease. Replaying
+    # a submission cannot increase the count or reset its completion time.
+    completed = " OR ".join(f"(profile='{model}' AND {jobs.RESULT[model]} IS NOT NULL)"
+                            for model in enabled.values())
+    for key, count, seconds in db.execute(f"""
+        SELECT device::text,count(*),avg(seconds) FROM luma_ai.jobs
+        WHERE expires IS NULL AND NOT rerun AND NOT held AND ({completed})
+          AND started + seconds * interval '1 second' >= now() - interval '24 hours'
+        GROUP BY device
+    """):
+        if key in workers:
+            workers[key].update(recent=count, seconds=seconds)
+    return dict(modules=list(enabled), preferred=preferred, nodes=list(workers.values()))
 
 
 def overview(db, device, payload):
@@ -716,7 +778,8 @@ def overview(db, device, payload):
         records = db.execute(query + " ORDER BY j.frame LIMIT 501", params).fetchall()
         schedule = scheduler.read(db, jobs.policy_profile(model))
         nodes = scheduler.nodes(db, model)
-        available = any(node["online"] and node["compatible"] for node in nodes)
+        available = any(node["online"] and node["compatible"] and node["pressure"] not in scheduler.STOP
+                        for node in nodes)
         names = {node["id"]: node["name"] for node in nodes}
         pending = set()
         cluster = module == "face" and db.execute("SELECT to_regclass('luma_ai.face_pending')").fetchone()[0]
@@ -778,4 +841,5 @@ def overview(db, device, payload):
                                      early=model in requests, paused=independent))
         if len(pending) > 500:
             more = "since:" + pending[499][0]
-    return dict(state="ok", policy=f"{epoch}.{generation}", paused=paused, tasks=rows, after=more, selectionWait=wait)
+    return dict(state="ok", policy=f"{epoch}.{generation}", paused=paused, tasks=rows, after=more,
+                selectionWait=wait, routing=None if cursor else routing(db, enabled, holds))

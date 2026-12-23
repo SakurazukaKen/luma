@@ -153,7 +153,7 @@ class Queue(unittest.TestCase):
             for backend, state in [("cpu", "incompatible"), ("mac", "paused")]:
                 payload = dict(profile=wire.POSE_V2, backend=backend, extensions=["jpg"])
                 self.assertEqual(scheduler.admit(self, "node", payload, wire.POSE_V2)["state"], state)
-            read.assert_called_once_with(self, wire.POSE_PROFILE, dispatch=True)
+            read.assert_called_once_with(self, wire.POSE_PROFILE, dispatch=True, worker="node")
 
     def test_only_exhausted_unheld_single_task_can_restart(self):
         j = self.jobs
