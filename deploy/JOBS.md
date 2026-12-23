@@ -28,7 +28,7 @@ docker compose exec -T server python3 -B jobs.py status --module gemma
 
 Gemma 使用 `semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1`。Web 分析用 `module=gemma`，搜索指定该 profile。Unraid 的 `--gemma` 或通用 Compose 的 `-f gemma.yaml` 提供 Web 文字查询与配对 Mac 的文字编码回退，支持单独启用。详见[部署与同步](luma2/UNRAID.md#分别启用共享结果)。Mac 通过 `semantic.publish` 上传向量、`semantic.sync` 接收向量，按模型独立存游标。通过 `surface.publish` 单独上传已选人物的 SAM 网格。两种上传都要求当前保护版本和已完成的配对设备清单，只登记已核验的完成结果。需要整库排 Gemma 任务时才用 `jobs.py enqueue --module gemma --experimental`。
 
-配对同步先处理删除、AI 排除和 Web 按画面清理的记录。支持 `gemmaManifest` 的服务在 `semantic.sync` 返回每页至多 200 个位置和画面版本。Mac 对本机缺少的画面用 `fetch` 取回 768 维向量。整页校验后一起保存向量和增量游标。重复副本共用一个画面版本，未评分照片同样参与交换。此步骤不需要读取 Mac 原片或启动编码器，不创建计算任务。可用 `sh deploy/test_gemma_pg.sh` 和 `bash Tests/Luma2/ResultSync/test.sh` 在临时图库验证。
+配对同步先处理删除、AI 排除和 Web 按画面清理的记录。支持 `gemmaManifest` 的服务在 `semantic.sync` 返回每页至多 200 个位置和画面版本。Mac 对本机缺少的画面用 `fetch` 取回 768 维向量。整页校验后一起保存向量和增量游标。重复副本共用一个画面版本，未评分照片同样参与交换。此步骤不需要读取 Mac 原片或启动编码器，不创建计算任务。在仓库根目录可用 `sh deploy/test_gemma_pg.sh` 和 `bash Tests/Luma2/ResultSync/test.sh` 在临时图库验证。
 
 **后续 Gemma 升级**　首次安装当前版本不需要切换。以后发布新版本时，在 `job_results.py` 的 `GEMMA_PREDECESSOR` 固定上一版标识与索引后缀，为新版指定不同的模型标识和 SQL 后缀。不要从请求、环境变量或备份自动选择前一版。保留当前 Web、设备读取服务及对应编码器，自新版本运行 `init-gemma` 并按批准范围派单。新版计算使用独立的任务、输入、镜像和游标。准备期间只由旧版对外检索、同步，不向用户发布半成品。
 
@@ -62,7 +62,7 @@ docker compose exec server python /devices.py invite worker
 
 ## 已评分照片的自动任务
 
-构建 41 的 Server 按已有授权和 NAS 评分持续补齐三类任务。已批准的模块无需再次启动。未批准的模块不工作。人脸模型升级后需另行批准。在 Unraid 项目目录核对模型用途、AI 排除和当前权限快照后执行以下命令。
+Server 按已有授权和 NAS 评分持续补齐三类任务。已批准的模块无需再次启动。未批准的模块不工作。人脸模型升级后需另行批准。在 Unraid 项目目录核对模型用途、AI 排除和当前权限快照后执行以下命令。
 
 ```sh
 docker compose exec -T server python3 -B jobs.py init-face --experimental
@@ -71,7 +71,7 @@ docker compose exec -T server python3 -B jobs.py status --module face
 
 - **范围**。处理 NAS 已核验、允许分析且当前有一致 1–5 星的照片，包括之前的评分以及 [Mac 补发的星级](../README.md#mac-与-web-共享评分)。按照片身份计数，按画面版本复用结果。清分或评分冲突后停止发放对应的新自动任务，保留已完成结果和手动派单。手动清理结果后，仍符合条件的照片可能再次排队。
 - **模型**。白模用 SAM v4 和 MHR，不回退到 Vision。语义用 Gemma 2 · 560 的 768 维向量。人脸用 [SCRFD-10GF 与 LVFace-B Glint360K](../Benchmarks/Faces/README.md#准备模型)，两套公开权重仅供非商业研究，需另备权重和许可文件。旧人脸特征丢弃，不回退。只提供相似候选，保留原有模特、角色、人工标注和手工样本关联。
-- **进度**。Web「任务 → 自动任务」和已配对 Mac 的「任务 → NAS 分析 · 派单与进度 → 已评分照片」可看排队、领取节点、完成与失败情况。未检出人脸或人体也计完成。「暂停全部」停止自动及手动领单，当前单张可完成。「继续全部」保留各模块的时段、采样和暂停设置。Web「手动派单与调度」可按范围调整或重试。
+- **进度**。Web「任务 → 自动任务」和已配对 Luma 2 的「后台任务 → NAS 分析与派单 → 已评分照片」可看排队、领取节点、完成与失败情况。未检出人脸或人体也计完成。「暂停全部」停止自动及手动领单，当前单张可完成。「继续全部」保留各模块的时段、采样和暂停设置。Web「手动派单与调度」可按范围调整或重试。
 - **权限**。`invite mac` 用于同步、查询和管理。计算需另用 `invite worker` 配对。节点按需加载模型，读取任务指定的整张原片和元数据，完成后回传结果。计算权限不授予图库管理、人物搜索或评分权限。
 
 ### 等待原片同步
@@ -115,21 +115,21 @@ SMB 根目录应对应 Server 内的 `/originals`。共享权限由操作系统�
 ## 自动排队
 
 以下设置只控制 Gemma 的全库自动排队，与已评分照片的三类自动任务独立。
-默认 `LUMA_GEMMA_AUTO_ENQUEUE=off`。如需实验性自动排队，先核对允许分析的范围并按上文初始化语义队列，
-再在 `.env` 同时设置 `LUMA_GEMMA_AUTO_ENQUEUE=experimental` 和[自动入库间隔](README.md#自动检查新备份)，
+默认 `LUMA_GEMMA_AUTO_ENQUEUE=off`。管理员先核对允许分析的范围并按上文初始化 Gemma。通用 Compose 在 `.env`
+设置 `LUMA_GEMMA_AUTO_ENQUEUE=experimental` 和[自动入库间隔](README.md#自动检查新备份)。[Unraid 渲染项目](luma2/UNRAID.md#可选的-gemma-2--560-查询)须调整 Server 环境中的固定值。两者都要
 用原有 Compose 文件组合重建 Server。每组原片及附属文件在 NAS 回读核验通过后，Server 即可评估这一组，扫描结束后再分批补查遗漏。
 刚写完或仍在传输的照片继续跳过。仅在 Mac 的照片不会因此上传、等待或推理。正常备份独立进行。
 同一画面优先复用已有向量，缺失时只排一项 Gemma 任务。未评分照片不会因此派发人脸或白模任务。
 此设置不会创建 AI 库、启用模型或启动计算节点。
 
-在 Mac「后台任务 → NAS 分析与派单」或 Web「自动任务」点「暂停全库语义补齐」，可独立停止新增和领取这类任务。
+在 Luma 2「后台任务 → NAS 分析与派单」或 Web「任务 → 自动任务」点「暂停全库语义补齐」，可独立停止新增和领取这类任务。
 当前照片可完成。全局恢复仍保留此暂停。已有向量交换、明确派单与评分触发的任务按各自设置继续。
 配对 Mac 交换已有向量时，全库补算暂缓领取，断线后 30 秒自动解除。选片等待结束后，手动请求、新评分和历史评分优先。
 
-在「分析管理与设置」点「刷新进度」可查看最近一次自动排队结果。暂停、非运行时段、采样用尽或磁盘繁忙时，
+在 Web「任务 → 手动派单与调度」点「刷新进度」可查看最近一次自动排队结果。暂停、非运行时段、采样用尽或磁盘繁忙时，
 新任务等后续扫描再补，元数据入库独立运行。已有租约、失败次数、暂停和清理选择会保留。
 全库主动清除、旧版本升级或分析快照不匹配时停止自动排队。请先核对恢复隔离、权限、删除与排除，
-确认要重新分析后再显式执行 `jobs.py enqueue --experimental`。
+按需重新初始化模块。`jobs.py enqueue --experimental` 会手动派发整个已授权范围，仅在明确需要时执行。
 改回 `off` 并重建 Server 只停止自动增加任务，已有任务可在面板暂停或清理。
 
 ## 计算节点与调度偏好
@@ -237,8 +237,8 @@ docker compose exec server python /jobs.py pose-v2 --experimental --revision 123
 python3 -I -B build_windows_worker.py ../windows-worker.zip
 ```
 
-命令从本地 HEAD 提取十份已提交的 Python 源码、[硬件预检入口](precheck.cmd)、[中文说明](WINDOWS_WORKER.md)和
-[Gemma](requirements-windows-gemma.txt) 离线依赖清单，生成逐文件 SHA-256 清单 `manifest.json`。
+命令从本地 HEAD 提取已提交的 Python 源码、[硬件预检入口](precheck.cmd)、[中文说明](WINDOWS_WORKER.md)和
+[Gemma](requirements-windows-gemma.txt) 等离线依赖清单，生成逐文件 SHA-256 清单 `manifest.json`。
 其中 `Semantic/rtmpose.py`、`Semantic/sam_body.py` 和 `Semantic/sam_surface.py` 供[姿态命令行选项](WINDOWS_WORKER.md#5-可选的姿态任务)使用。默认语义任务无需安装姿态依赖。
 不打包工作区修改、Git 历史、服务端、模型、wheel、密钥或照片。相同文件生成相同 ZIP。
 将终端输出的 ZIP SHA-256 通过独立可信渠道交给节点用户。按包内 README.md 先校验再解压，
@@ -475,8 +475,8 @@ Luma 2 配对后自动交换获准的 Gemma 向量。参见[本机模型管理](
 ## 双端隔离验证
 
 在 macOS 使用 `LUMA_TEST_RUNTIME="/绝对路径/可信环境" sh test_web.sh semantic`。
-依赖 test_web.sh 的本地工具和上述模型。可另设 `LUMA_TEST_FETCH=1` 演练全量模型传输，
-临时目录需额外约 3.56 GB。使用临时 PostgreSQL、回环设备服务、Caddy、CPU 节点和合成纯色图。
+依赖 test_web.sh 的本地工具和已备妥的 Gemma 环境。测试确认设备接口拒绝下载模型文件。
+使用临时 PostgreSQL、回环设备服务、Caddy、CPU 节点和合成纯色图。
 节点退出后核对 Web 中文排序、分页与严格条件，关闭 Caddy 后同步，关闭设备服务后让
 Swift 进程从无原片的目录冷启动，核对同一排序、严格元数据条件、图库参考、临时截图、缺口和离线计数。
 这是功能验证，未测 Linux 容器、目标 NAS 性能或真实图库精度。Web 每次精确检索均须扫描候选向量。
@@ -545,7 +545,7 @@ python3 smb_scratch.py cleanup-outage "$scratch" "$share" "$nonce" "$digest"
 恢复后两张合成图都可检索。Unraid 侧独立比对两张 JPG、XMP 和已核验记录，四项 SHA-256 全部一致。
 清理后在 Mac 和 Unraid 两侧都确认测试目录已消失。
 
-这轮停启测试的两端节点程序都在 Mac 上运行，均提交固定向量。另一次 [Windows 直连 Unraid](#windows-直连-unraid)
+这轮停启测试的两端节点程序都在 Mac 上运行，均提交固定向量。另一次 Windows 直连 Unraid 的历史
 实测未启动 Caddy，Windows 向设备端口发出的页面、登录 API、预览和 WebSocket 升级请求均未收到 HTTP 响应，
 随后仍能使用已配对的设备接口。
 
@@ -662,7 +662,7 @@ Web「任务 → 手动派单与调度 → 分析模块」提供 Gemma、人体�
   NAS 的 Linux PSI 显示最近 10 秒有任务等待 I/O 的占比达到 20% 时暂停，未提供 PSI 时显示未知。
   只传负载类别，不传进程列表。暂停的常驻节点每 15 秒重查，隔离测试用 once 除外。
 - 先完成 NAS 清单、元数据和指纹核验，再处理手动优先的当前页、当前照片或文件夹。显式排队或自动增加任务时，
-  等待超过七天的旧任务提升优先级，其后为首批之后一天内新增的任务、已评分项及其余画面。
+  自动分析按新评分、历史评分、全库语义补齐的顺序处理。提前执行仍须满足原片、授权、暂停与节点条件。
   同级先处理较早入队的任务。「优先已入队项」追加优先范围。「取消范围优先」只取消本范围的优先，
   要清空所有可见优先项可先选「全部已排队画面」。
 - 范围操作按已排队的画面版本去重，同一画面在其他目录的获准副本也会受影响。
@@ -700,7 +700,7 @@ Web「任务 → 手动派单与调度 → 分析模块」提供 Gemma、人体�
   按返回状态刷新，不得把失效的 revision 扩大到整个目录。其他范围操作为 focus、unfocus、hold、resume、rebuild、clear，
   均要求 profile 和显式范围，folder 为点号表示整个模块。configure 修改全模块设置，使用 mode
   （paused、eco、balanced、full）、start 和 end（0 至 23）、node（节点 id 或 null）及可选 sample（1 至 1000）。
-  管理操作不写评分、原片和人工绑定。Mac 本机「离线语义搜索」单列本轮失败数和最近错误。
+  管理操作不写评分、原片和人工绑定。Luma 2 的共享任务失败原因可在「后台任务 → 待处理」核对。
   「重试未分析项」重新核对本机队列、跳过已有向量，不提供逐条 NAS 任务权限。
 - 所选范围及各节点返回成功耗时样本数 samples、平均秒数 secondsPerFrame 和有效结果字节 resultBytes。
   语义模块保留等值的 vectorBytes，姿态模块统计紧凑 JSON 字节，不计 PostgreSQL 开销。

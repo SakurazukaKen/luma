@@ -36,7 +36,7 @@ MacWorker/luma-worker verify-resources
 按使用方式选一个 ZIP 交付。通过独立渠道提供 `SHA256SUMS` 中对应的 SHA-256。接收方先核对摘要，再解压到全新目录。不要向任何计算节点提供数据库口令或原片共享权限。
 
 - **桌面托盘版**用 `windows-desktop.zip`，先读包内 `WINDOWS_DESKTOP.md`。核验 `manifest.json` 中的 22 个文件和提交号，提交号应与外层 `REVISION` 一致。已配对的托盘打开后自动接收已授权任务，支持本机暂停。不设开机自启动或系统服务。
-- **命令行版**用 `windows-worker.zip`，按包内 `README.md` 做离线检查。`precheck.cmd` 可先看硬件。桌面包已含命令行版清单中的 14 个文件，无需叠加解压。
+- **命令行版**用 `windows-worker.zip`，按包内 `README.md` 做离线检查。`precheck.cmd` 可先看硬件。桌面包已含命令行版清单中的文件，无需叠加解压。
 
 两版语义推理都需要 Windows x64、Python 3.11、受信任的离线依赖、CUDA 环境和对应的模型。将 ZIP 解压到独立的新目录，用包内的 `--check-model` 命令离线核验模型和 GPU。若旧托盘仍在运行，先手动暂停并退出。新版托盘和命令行分别使用独立的计算节点码配对，保留旧版文件和凭据供回退。
 
