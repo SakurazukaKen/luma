@@ -257,7 +257,7 @@ extension Browser {
                     }
                 }, beforePublish: { item, folder in
                     #if LUMA2
-                    if task.automatic == true { try confirmRatedDownload(task, item: item, folder: folder) }
+                    if task.route == .download && task.automatic == true { try confirmRatedDownload(task, item: item, folder: folder) }
                     #endif
                 }, validate: { item in
                     if task.requireZero {
@@ -315,7 +315,7 @@ extension Browser {
                     + (result.failures.values.first ?? "") + message
                 m.refresh()
                 #if LUMA2
-                if result.resumePending == true && result.automatic != true {
+                if result.resumePending == true, result.automatic != true || result.route == .backup {
                     let count = m.retries[result.id, default: 0]
                     if count < 3 {
                         m.retries[result.id] = count + 1

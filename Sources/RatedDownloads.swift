@@ -37,19 +37,25 @@ extension Browser {
         var earliest: Date?
         var next = [String: RatedDownloads.Request]()
         var candidate: BatchInput?
-        let copies = Dictionary(uniqueKeysWithValues: mac.managedPhotos.map { ($0.id, Set($0.files)) })
-        let complete = Set(transfers.jobs.compactMap { job -> String? in
-            guard job.automatic == true, job.complete, job.source == root, job.destination == target.path,
-                  let group = job.proofs.values.first, let first = group.first,
-                  let names = copies[first.destinationID],
-                  group.allSatisfy({ names.contains($0.destination.lastPathComponent) }) else { return nil }
-            return job.items.first?.photo.evidence?.digest
-        })
+        // A completed receipt covers the exact shared group at the time of
+        // transfer. A later NAS companion or a replaced local primary must
+        // go back through transfer planning and readback.
+        let copies = Dictionary(uniqueKeysWithValues: mac.managedPhotos.map { ($0.id, $0) })
+        var complete = [String: [String: String]]()
+        for job in transfers.jobs where job.route == .download && job.automatic == true &&
+            job.source == root && job.destination == target.path && job.complete {
+            guard let shot = job.items.first?.photo, let id = shot.evidence?.digest, complete[id] == nil,
+                  let proof = job.photoProof(for: shot), let copy = copies[proof.destinationID],
+                  copy.browseVersion?.primary.stamp == proof.copy,
+                  let group = job.proofs[shot.id],
+                  group.allSatisfy({ copy.files.contains($0.destination.lastPathComponent) }) else { continue }
+            complete[id] = shot.sharedDigests
+        }
         let ratings = RatingSnapshot(db)
         for shot in library {
             guard exclusion(shot.folder) == nil, let id = db.identities.corrections.sharedDigest(shot), shot.sharedDigests != nil,
                   let versions = db.identities.version[id], let stars = ratings.knownStars(shot), stars > 0,
-                  queue.archives[id] != versions, !complete.contains(id), next[id] == nil else { continue }
+                  queue.archives[id] != versions, complete[id] != shot.sharedDigests, next[id] == nil else { continue }
             let request = queue.requests[id].flatMap { $0.versions == versions ? $0 : nil }
                 ?? RatedDownloads.Request(versions: versions, ready: now.addingTimeInterval(10))
             next[id] = request
@@ -74,7 +80,7 @@ extension Browser {
         var job = TransferJob(route: .download, source: root, destination: target.path, items: [candidate])
         job.automatic = true
         job.ratingVersions = request.versions
-        if let retry = transfers.jobs.first(where: { $0.automatic == true && !$0.complete &&
+        if let retry = transfers.jobs.first(where: { $0.route == .download && $0.automatic == true && !$0.complete &&
             $0.source == root && $0.destination == target.path && $0.items.first?.photo.evidence?.digest == id }) {
             job.id = retry.id
         }

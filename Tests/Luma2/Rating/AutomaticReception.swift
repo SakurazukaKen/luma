@@ -153,6 +153,25 @@ func testAutomaticReception(_ base: URL) throws {
     expect(resumed.count == 1 && resumed[0].complete && fm.fileExists(atPath: cancelled.path),
            "Mac 重新打星复用中断任务并核验全组")
     print("PASS · 传输时 Web 清分，Mac 重新打星复用中断任务")
+    let extra = source.appendingPathComponent("Clear/Clear.acr")
+    try Data("edit".utf8).write(to: extra)
+    let index = peer.groups.firstIndex { $0["location"] as? String == "Clear/clear" }!
+    var files = peer.groups[index]["files"] as! [[String: Any]]
+    files.append(["path": "Clear/Clear.acr", "sha256": try streamHash(extra).base64EncodedString()])
+    peer.groups[index]["files"] = files
+    peer.groups[index]["revision"] = 2
+    change(cleared, 5)
+    sync()
+    time.addTimeInterval(11)
+    sync()
+    let sidecar = cancelled.deletingPathExtension().appendingPathExtension("acr")
+    expect(fm.fileExists(atPath: sidecar.path) &&
+           client.transfers.jobs.contains { $0.complete && $0.proofs[photo.id]?.count == 4 },
+           "NAS 补入附属文件后改星应重新核验整组")
+    change(cleared, 0)
+    sync()
+    expect(try Data(contentsOf: sidecar) == Data("edit".utf8), "清分保留已接收副本")
+    print("PASS · 后增附属文件重新核验，清分保留完整副本")
     let second = root.appendingPathComponent("Mac B")
     settings.destination = second.path
     settings.receiveRated = false
