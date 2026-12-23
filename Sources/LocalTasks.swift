@@ -105,14 +105,15 @@ extension Browser {
                 let photo = identity == shot.id || identity == shot.browseID ? evidence ?? identity : identity
                 result.append(GalleryTask(id: job.id.uuidString + ":" + shot.id, queue: queue, state: state,
                                           photo: photo, frame: shot.frameVersion, node: "Mac",
-                                          detail: issue ?? (state == .failed ? "未核验 · 请重试" : shot.main)))
+                                          detail: issue ?? (state == .failed ? "未核验 · 请重试" : shot.main),
+                                          transferID: job.id, destination: job.destination, filename: shot.main))
             }
         }
-        let scheduled = Set(result.lazy.filter { $0.queue == .upload }.compactMap(\.photo))
+        let scheduled = Set(result.filter { $0.queue == .upload && $0.destination == root }.compactMap(\.photo))
         let now = manager.clock()
         for (photo, request) in manager.uploadHeads where !scheduled.contains(photo) {
             result.append(GalleryTask(id: "upload:" + photo, queue: .upload, state: online ? .waiting : .network,
-                                      photo: photo, detail: request.ready > now ? "等待评分稳定" : "等待上传"))
+                                      photo: photo, detail: request.ready > now ? "等待评分稳定" : "等待上传", destination: root))
         }
         let downloads = manager.rated
         if downloads.cursor != nil, sharedCheckpoint?.revoked != true {

@@ -8,7 +8,10 @@ final class StarPeer: MacRatingDevice {
     let page = ProtectionPage(epoch: 2, token: "approved", folders: [], history: [:], cleared: 0, deletions: [])
     var known = Set<String>()
     var local: String?
-    var earlyFrames = [String]()
+    private let earlyLock = NSLock()
+    private var requested = [String: [String]]()
+    var earlyFrames: [String] { earlyLock.withLock { Array(Set(requested.values.flatMap { $0 })) } }
+    var showTasks = false
     let library = UUID().uuidString.lowercased()
     var groups = [[String: Any]]()
     var history = [[String: Any]]()
@@ -37,12 +40,19 @@ final class StarPeer: MacRatingDevice {
             return try JSONSerialization.jsonObject(with: JSONEncoder().encode(page)) as! [String:Any]
         }
         if operation == "protection.ack" { return ["accepted": true] }
+        if operation == "jobs.overview", showTasks, let local {
+            let rows = ["pose", "gemma", "face"].map { queue -> [String: Any] in
+                ["queue": queue, "frame": local, "state": "original", "early": earlyLock.withLock { requested[queue] != nil }]
+            }
+            return ["state": "ok", "policy": "2", "selectionWait": 106, "tasks": rows]
+        }
         if operation == "jobs.early" {
-            guard payload["token"] as? String == page.token, payload["module"] as? String == "pose",
+            guard payload["token"] as? String == page.token, let module = payload["module"] as? String,
+                  (showTasks ? ["pose", "gemma", "face"] : ["pose"]).contains(module),
                   let frames = payload["frames"] as? [String], payload.count == 3 else {
                 throw TestError("手动请求只能发送核准的模块和画面版本")
             }
-            earlyFrames = frames
+            earlyLock.withLock { requested[module] = frames }
             return ["state": "ok"]
         }
         if operation == "protection.check" {
@@ -285,8 +295,8 @@ func checkOfflineCopies(_ root: URL, jpeg: Data) throws {
     print("PASS · 已配对的共享索引离线去重，不读取无关本机原片")
 }
 
-func testRatedUpload(_ parent: URL, image: CGImage, early: Bool = false) throws {
-    let base = parent.appendingPathComponent(early ? "EarlyUpload" : "RatedUpload")
+func testRatedUpload(_ parent: URL, image: CGImage, early: Bool = false, matrix: Bool = false) throws {
+    let base = parent.appendingPathComponent(matrix ? "PhotoTasks" : early ? "EarlyUpload" : "RatedUpload")
     let local = base.appendingPathComponent("Mac"), nas = base.appendingPathComponent("NAS")
     for folder in [local, nas] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
     let raw = local.appendingPathComponent("Local.ARW")
@@ -328,20 +338,52 @@ func testRatedUpload(_ parent: URL, image: CGImage, early: Bool = false) throws 
     client.transfers.clock = { now }
     if early {
         client.transfers.volumes.writableNAS = { dir($0) }
-        client.runEarly([shot], module: .pose)
+        if matrix {
+            _ = try client.db.set(shot, 3)
+            sync()
+            peer.showTasks = true
+            client.toggleTasks()
+            guard let page = client.workspace?.tool as? TaskWorkspace else { throw TestError("未进入后台任务") }
+            page.showPhotos(.pose)
+            func wait(_ ready: () -> Bool) throws {
+                let until = Date().addingTimeInterval(6)
+                while !ready(), Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+                guard ready() else { throw TestError("未收到照片明细或手动请求回执 " + page.connection) }
+            }
+            try wait { page.matrix?.rows.first?.items[.face] != nil }
+            for module in [TaskQueue.pose, .gemma, .face] {
+                guard let row = page.matrix?.rows.first, row.photo == digest, let item = row.items[module]?.first,
+                      item.state == .original, page.canRunEarly(item) else { throw TestError("不能从明细提前执行 " + module.title) }
+                page.inspect(item)
+                page.runEarly(item)
+                try wait { page.inspected?.early == true }
+            }
+            try wait { page.matrix?.rows.first?.items[.upload]?.first?.state == .completed }
+            let tasks = page.matrix?.rows.first?.items ?? [:]
+            let linked = [TaskQueue.pose, .gemma, .face].compactMap { tasks[$0]?.first.flatMap(page.prerequisite) }
+            guard linked.count == 3, Set(linked.map(\.id)).count == 1, let upload = linked.first,
+                  upload.queue == .upload, upload.photo == digest, upload.filename == shot.main,
+                  upload.transferID == client.transfers.jobs.first(where: { $0.destination == nas.path })?.id else { throw TestError("三项分析应追到同一组原片上传") }
+            page.inspect(upload)
+            guard page.inspected?.queue == .upload else { throw TestError("前置同步未展开") }
+            client.toggleTasks()
+        } else {
+            client.runEarly([shot], module: .pose)
+        }
         let end = Date().addingTimeInterval(8)
         while Date() < end && !client.transfers.jobs.contains(where: { $0.destination == nas.path && $0.complete }) {
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         }
         let frame = try digest + "." + streamHash(jpg).base64EncodedString()
-        guard peer.earlyFrames == [frame], peer.sent.isEmpty,
+        guard peer.earlyFrames == [frame], peer.sent.count == (matrix ? 1 : 0),
+              client.transfers.jobs.filter({ $0.destination == nas.path }).count == 1,
               let job = client.transfers.jobs.first(where: { $0.destination == nas.path }),
               job.proofs[shot.id]?.count == 2, job.complete,
               try Data(contentsOf: nas.appendingPathComponent("2025/2025-11-01/Local.ARW")) == Data(contentsOf: raw),
               try Data(contentsOf: nas.appendingPathComponent("2025/2025-11-01/Local.JPG")) == Data(contentsOf: jpg)
         else { throw TestError("手动白模未立即上传所选未评分照片组 " + client.transfers.status + client.transfers.details + client.sharedRatingStatus) }
         try fm.removeItem(at: job.url)
-        print("PASS · 手动白模独立于评分，整组回读后保留本机原片")
+        print(matrix ? "PASS · 照片明细中白模、Gemma 与人脸检测共用同一个完整原片回执" : "PASS · 手动白模独立于评分，整组回读后保留本机原片")
         return
     }
     client.transfers.volumes.writableNAS = { _ in throw DeviceFailure.connection }

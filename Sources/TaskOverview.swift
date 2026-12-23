@@ -65,6 +65,11 @@ struct GalleryTask: Identifiable, Equatable {
     var frame: String?
     var node: String?
     var detail = ""
+    var early = false
+    var selectionUntil: Date?
+    var transferID: UUID?
+    var destination: String?
+    var filename: String?
 }
 
 struct TaskOverview {
@@ -91,6 +96,7 @@ struct NASOverview: Decodable {
         let state: GalleryTask.State
         let node, device, reason: String?
         let transferred, inputBytes: Int?
+        let early: Bool?
     }
     let policy: String
     let tasks: [Row]
@@ -108,6 +114,7 @@ struct NASOverview: Decodable {
             let page = try JSONDecoder().decode(Self.self, from: JSONSerialization.data(withJSONObject: response))
             guard policy == nil || page.policy == policy else { throw SharedResultFailure.changed }
             policy = page.policy
+            let until = Date().addingTimeInterval(Double(page.selectionWait))
             for row in page.tasks {
                 let parts = row.frame.components(separatedBy: ".")
                 let key = row.queue.rawValue + ":" + row.frame
@@ -125,7 +132,8 @@ struct NASOverview: Decodable {
                     detail = "读取 \(Int(Double(sent) / Double(bytes) * 100))%"
                 }
                 result.append(GalleryTask(id: key, queue: row.queue, state: row.state, photo: parts[0],
-                                          frame: row.frame, node: row.node ?? row.device, detail: detail))
+                                          frame: row.frame, node: row.node ?? row.device, detail: detail,
+                                          early: row.early == true, selectionUntil: row.state == .selection ? until : nil))
             }
             guard page.after == nil || (!page.tasks.isEmpty && page.after != cursor) else {
                 throw SharedResultFailure.incompatible
