@@ -186,13 +186,13 @@ def retry_missing(db, frames, params):
     import rated_jobs
 
     if installed(db):
-        db.execute(f"""
+        return db.execute(f"""
             UPDATE luma_ai.surface_cameras c SET stage='pending'
             FROM luma_ai.jobs j WHERE c.profile=j.profile AND c.frame=j.frame AND j.profile=%s
               AND j.pose IS NOT NULL AND NOT j.held AND j.frame IN ({frames})
               AND CASE {progress_sql()} END='failed'
               AND {rated_jobs.positive("split_part(j.frame,'.',1)")}
-        """, (POSE_V4, *params))
+        """, (POSE_V4, *params)).rowcount
 
 
 def upgrade(db):

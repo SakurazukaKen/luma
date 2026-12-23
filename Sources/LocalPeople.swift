@@ -665,7 +665,7 @@ extension LocalPeople {
         }
     }
 
-    func exchange(device: LibraryDevice, snapshot: SharedSnapshot, flag: StopFlag,
+    func exchange(device: LibraryDevice, snapshot: SharedSnapshot, flag: StopFlag, manualOnly: Bool = false,
                   verify: () throws -> Void) throws -> (frames: Set<String>, review: Set<String>) {
         var exchanged = Set<String>()
         guard let token = library.access.token else { throw SharedResultFailure.changed }
@@ -691,6 +691,7 @@ extension LocalPeople {
             targets[frame] = photo
         }
         let hasEdits = !journal.pending.isEmpty
+        if manualOnly && !hasEdits { return ([], journal.review) }
         let legacy = try db.faceCorrections().regions
         var assignments = [String: [[String: Any]]]()
         let eligible = Set(groups.compactMap { id, group in
@@ -716,7 +717,7 @@ extension LocalPeople {
         // Migrate explicit group choices before accepting the server projection.
         // A Mac-only frame has no eligible target, even if its name matches.
         var sent = Set<String>()
-        for candidates in copies.values {
+        for candidates in copies.values where !manualOnly {
             try flag.checkpoint()
             guard let local = candidates.first(where: { $0.sharedRevision == nil }),
                   let frame = local.frameVersion, let target = targets[frame], let revision = target.sharedRevision,
@@ -770,6 +771,15 @@ extension LocalPeople {
             }
         }
         journal.pending.removeAll()
+        if manualOnly {
+            var saved = choices
+            saved.exchange = journal
+            try db.peopleTransaction {
+                try check(nil, flag)
+                try save(saved)
+            }
+            return ([], journal.review)
+        }
         // Each accepted page commits the cursor, decisions and descriptors
         // together. A crash can replay the last upload but never skip a page.
         if !journal.received.isSubset(of: targets.keys) { journal.version = nil; journal.after = nil }

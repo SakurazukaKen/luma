@@ -201,7 +201,7 @@ final class PathPreview: ObservableObject {
         guard let browser, !running else { return }
         guard !browser.transfers.busy, browser.copying == nil else { notice = "请等待当前传输结束"; return }
         let folder = browser.db.directory.appendingPathComponent("PathBatches")
-        let request = StopFlag()
+        let request = browser.holds.flag(.paths)
         flag = request
         executing = true
         running = true
@@ -252,11 +252,12 @@ final class PathPreview: ObservableObject {
         guard let browser, !running else { return }
         let roots = PathRoots(browser)
         let selectedCatalog = Lightroom.selectedCatalog()
-        let request = StopFlag()
+        let request = browser.holds.flag(.paths)
         invalidate()
         flag = request
         running = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard (try? request.checkpoint()) != nil else { return }
             let catalog = PathCatalog(selectedCatalog)
             let result = Result { try roots.read(scope, options: options, request: request) }
             DispatchQueue.main.async { [weak self] in

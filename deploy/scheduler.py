@@ -215,7 +215,11 @@ def upgrade(db):
         face_groups.install(db)
 
 
-def read(db, profile, dispatch=False, *, leased=False):
+def task_queue(profile):
+    return "pose" if profile in POSE_PROFILES else "face" if profile == FACE_PROFILE else "gemma"
+
+
+def read(db, profile, dispatch=False, *, leased=False, enrolling=False):
     mode, start, end, node, sample = db.execute("""
         SELECT mode,start_hour,end_hour,node::text,sample FROM luma_ai.schedules WHERE profile=%s
     """ + (" FOR UPDATE" if dispatch else ""), (profile,)).fetchone()
@@ -226,6 +230,10 @@ def read(db, profile, dispatch=False, *, leased=False):
     # manual pauses, allowed hours and live disk pressure.
     paused = (not leased and db.execute("SELECT to_regclass('luma_ai.rated_queue')").fetchone()[0]
               and db.execute("SELECT paused FROM luma_ai.rated_queue").fetchone()[0])
+    if not leased and not enrolling and not paused:
+        paused = db.execute("""
+            SELECT 1 FROM luma_ai.task_pauses WHERE queue IN ('all',%s) AND frame=''
+        """, (task_queue(profile),)).fetchone()
     reason = ("manual" if paused or mode == "paused" else "sample" if sample == 0 and not leased else "hours" if not allowed
               else "disk" if (disk or 0) >= IO_LIMIT else None)
     return dict(mode=mode, start=start, end=end, node=node, sample=sample,

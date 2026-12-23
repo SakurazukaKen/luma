@@ -219,7 +219,9 @@ final class Ratings {
 final class StopFlag {
     private let lock = NSLock()
     private var paused = false
-    var isPaused: Bool { lock.withLock { paused } }
+    // Set before dispatch. Never block an owner queue or UI callback.
+    var pausedByTask: (() -> Bool)?
+    var isPaused: Bool { lock.withLock { paused } || pausedByTask?() == true }
     func togglePause() { lock.withLock { paused.toggle() } }
     func checkpoint() throws {
         while isPaused && !value { Thread.sleep(forTimeInterval: 0.1) }

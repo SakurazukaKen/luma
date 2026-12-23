@@ -58,6 +58,9 @@ struct RatingPage: Decodable {
 
 extension Browser {
     func exchangeSharedRatings(_ device: MacDevice, root path: String, protection: ProtectionPage) throws {
+        #if LUMA2
+        guard !db.owner({ holds.holds(.ratings) || holds.holds(.manual) || !holds.ratingHolds.isEmpty }) else { return }
+        #endif
         let flag = StopFlag()
         guard let (scope, cursor, corrections, credential) = DispatchQueue.main.sync(execute: {
             () -> (UnifiedLibrary, String, Int, () throws -> MacDevice?)? in
@@ -109,7 +112,7 @@ extension Browser {
 
     // Refresh just the affected counters. Echoes acknowledge a version without
     // moving the selection or rebuilding a large search.
-    func receiveSharedRatings(_ page: RatingPage, after cursor: UUID?, starsOnly: Bool = false) throws -> Bool {
+    func receiveSharedRatings(_ page: RatingPage, after cursor: UUID?, stream: RatingStream = .all) throws -> Bool {
         if page.events.isEmpty, page.cursor == cursor, !page.reset || cursor == nil { return false }
         let ids = Set(page.events.filter { $0.metadata.field == "rating" }.map { $0.edit.photo })
         var previous = [String: RatingState]()
@@ -129,7 +132,7 @@ extension Browser {
             return state?.conflict == nil ? state?.stars == 1 : nil
         }
         let before = marks.map(membership)
-        try db.identities.receiveRatings(page, after: cursor, starsOnly: starsOnly)
+        try db.identities.receiveRatings(page, after: cursor, stream: stream)
         #if LUMA2
         // A cached day can contain a photo outside the loaded selection.
         let ratings = RatingSnapshot(db)
@@ -176,8 +179,14 @@ extension Browser {
     func syncRatings(_ device: LibraryDevice, snapshot: SharedSnapshot, flag: StopFlag, mode: SharedRatingMode,
                      protection: ProtectionPage? = nil, incremental: Bool = false) throws -> [String] {
         #if LUMA2
-        db.owner { syncingRatings = flag }
+        let paused = db.owner { holds.holds(.ratings) }
+        let excluded = db.owner { holds.ratingHolds }
+        let manual = db.owner { !holds.holds(.manual) }
+        db.owner { if !paused { syncingRatings = flag } }
         defer { db.owner { if syncingRatings === flag { syncingRatings = nil } } }
+        #else
+        let paused = false, manual = true
+        let excluded = Set<String>()
         #endif
         let corrections = DispatchQueue.main.sync { db.identities.corrections }
         let photos = Set(snapshot.photos.compactMap(corrections.sharedDigest))
@@ -208,20 +217,29 @@ extension Browser {
                 }
             }
         }
-        if mode != .off {
+        if mode != .off && (manual || !paused) {
+            let stream: RatingStream = paused ? .marks : manual ? .all : .stars
             var refresh = false
             defer {
                 if refresh { db.owner { rebuild(current?.id, at: index, preserveView: true) } }
             }
-            try db.exchange(device, flag: flag, accepts: photos.contains, localOriginals: local, protection: protection, afterPull: {
+            try db.exchange(device, flag: flag, accepts: { photos.contains($0) && !excluded.contains($0) },
+                            localOriginals: local.subtracting(excluded), protection: protection,
+                            beforeSending: { [self] in
+                #if LUMA2
+                guard db.owner({ holds.holds(.ratings) == paused && holds.holds(.manual) == !manual &&
+                    holds.ratingHolds == excluded }) else { throw CancellationError() }
+                #endif
+            }, stream: stream, afterPull: {
                 #if LUMA2
                 try preparePreviousRatings(photos, flag: flag)
                 #endif
             }, apply: { [self] page, cursor in
-                if incremental { refresh = try receiveSharedRatings(page, after: cursor) || refresh }
-                else { try db.identities.receiveRatings(page, after: cursor) }
+                if incremental { refresh = try receiveSharedRatings(page, after: cursor, stream: stream) || refresh }
+                else { try db.identities.receiveRatings(page, after: cursor, stream: stream) }
             })
         }
+        guard manual else { return [] }
         let frames = Set(snapshot.photos.compactMap {
             corrections.sharedDigest($0) == nil ? nil : $0.annotationVersion
         })
@@ -249,7 +267,7 @@ extension Ratings {
 
     func exchange(_ device: LibraryDevice, flag: StopFlag, accepts: (String) -> Bool,
                   localOriginals: Set<String> = [], protection: ProtectionPage? = nil, beforeSending: () throws -> Void = {},
-                  starsOnly: Bool = false, afterPull: () throws -> Void = {},
+                  stream: RatingStream = .all, afterPull: () throws -> Void = {},
                   apply: ((RatingPage, UUID?) throws -> Void)? = nil) throws {
         try owner {
             if protection == nil { try identities.selectRatingService(device.serviceID) }
@@ -263,8 +281,8 @@ extension Ratings {
                 try afterPull()
                 prepared = true
             }
-            let cursor = try owner { try identities.ratingCursor(starsOnly: starsOnly) }
-            let batch = try pull ? [] : journal.pendingRatings(where: accepts, flag: flag, starsOnly: starsOnly, localOriginals: localOriginals)
+            let cursor = try owner { try identities.ratingCursor(stream: stream) }
+            let batch = try pull ? [] : journal.pendingRatings(where: accepts, flag: flag, stream: stream, localOriginals: localOriginals)
             if flag.value || (!pull && batch.isEmpty) { return }
             let edits = try batch.map { edit, initial -> [String: Any] in
                 var data = try JSONSerialization.jsonObject(with: JSONEncoder().encode(edit.shared)) as! [String: Any]
@@ -277,7 +295,7 @@ extension Ratings {
             if !originals.isEmpty { request["localOriginals"] = originals.sorted() }
             request["cursor"] = cursor?.uuidString
             request["protection"] = protection?.stamp
-            if starsOnly { request["scope"] = "stars" }
+            if stream != .all { request["scope"] = stream.rawValue }
             try beforeSending()
             if flag.value { return }
             let sentAt = RatingChange.now
@@ -287,7 +305,7 @@ extension Ratings {
             }
             let response = try device.call("ratings.sync", request)
             if flag.value { return }
-            if starsOnly { try beforeSending() }
+            if stream != .all { try beforeSending() }
             if response["state"] as? String == "wrong-library" { throw DeviceFailure.identity }
             if let id = response["library"] as? String, let library = UUID(uuidString: id),
                let server = (response["serverTime"] as? NSNumber)?.int64Value {
@@ -303,8 +321,9 @@ extension Ratings {
                 guard response["protected"] as? Bool == true else { throw DeviceFailure.incompatible }
             }
             let page = try JSONDecoder().decode(RatingPage.self, from: JSONSerialization.data(withJSONObject: response))
-            if starsOnly {
-                guard response["scope"] as? String == "stars", page.events.allSatisfy({ $0.metadata.field == "rating" })
+            if stream != .all {
+                guard response["scope"] as? String == stream.rawValue,
+                      page.events.allSatisfy({ stream.accepts(star: $0.metadata.field == "rating") })
                 else { throw DeviceFailure.incompatible }
             }
             guard page.receipts.map(\.id) == batch.map({ $0.0.id }),
@@ -313,7 +332,7 @@ extension Ratings {
             }
             try owner {
                 if let apply { try apply(page, cursor) }
-                else { try identities.receiveRatings(page, after: cursor, starsOnly: starsOnly) }
+                else { try identities.receiveRatings(page, after: cursor, stream: stream) }
             }
             journal.received(page)
             pull = !page.complete

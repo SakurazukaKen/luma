@@ -42,13 +42,13 @@ class SmbSubmission(unittest.TestCase):
         self.db.create_function("to_regclass", 1, lambda _: None)
         self.db.executescript("""
             ATTACH ':memory:' AS luma_ai;
-            CREATE TABLE luma_ai.jobs(profile,frame,location,revision,epoch,device,lease,smb_lease,
+            CREATE TABLE luma_ai.jobs(profile,frame,rerun DEFAULT false,archived DEFAULT false,location,revision,epoch,device,lease,smb_lease,
                                       expires,input_bytes,transferred,pose,started,seconds,rated,backfill,early);
         """)
         self.digest = base64.b64encode(b"a"*32).decode()
         self.lease = "00b2587e-a111-413c-ad44-8bd4a0ecfddb"
         self.db.execute("""INSERT INTO luma_ai.jobs VALUES
-            (?,?, 'album/raw',7,3,'node',?,?,100,123,0,NULL,1,NULL,false,false,false)""",
+            (?,?, false,false,'album/raw',7,3,'node',?,?,100,123,0,NULL,1,NULL,false,false,false)""",
             (jobs.POSE_V4, "primary." + self.digest, self.lease, self.lease))
         self.report = dict(profile=jobs.POSE_V4, lease=self.lease,
                            pose=dict(width=2, height=1, digest=base64.b64encode(bytes(32)).decode(), bodies=[]))
@@ -110,6 +110,7 @@ class SmbSubmission(unittest.TestCase):
             CREATE TABLE public.selection_wait(deadline);
             INSERT INTO public.selection_wait VALUES(0);
             CREATE TABLE luma_ai.schedules(profile,mode);
+            CREATE TABLE luma_ai.task_pauses(queue,frame);
             CREATE TABLE luma_ai.rated_queue(paused);
             INSERT INTO luma_ai.rated_queue VALUES(true);
         """)

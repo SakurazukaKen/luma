@@ -47,7 +47,7 @@ private final class ResultDevice: MacRatingDevice {
             }
             let edit: [String: Any] = ["id": webEdit, "photo": digest, "field": "rating", "initial": false,
                 "base": [], "source": "Web", "before": ["choices": [String:Int]()], "after": ["choices": ["Web": 5]]]
-            return ["events": input["cursor"] == nil ? [["edit": edit, "actor": "web", "accepted": true]] : [],
+            return ["scope": input["scope"] as? String ?? "all", "events": input["cursor"] == nil ? [["edit": edit, "actor": "web", "accepted": true]] : [],
                     "cursor": webEdit, "complete": true, "receipts": [], "protected": true, "reset": false]
         case "cos.sync": return ["entries": []]
         case "people.sync":
@@ -593,7 +593,17 @@ func checkAutomaticFaces(_ directory: URL) throws {
     guard offline.groups.contains(where: { $0.name == "离线改名" && $0.id == groupIDs[0] }) else {
         throw fault("离线改名未持久化 " + offline.issue)
     }
+    tasks.perform(.pause, queue: .manual)
+    tasks.perform(.pause)
     device.disconnected = false
+    browser.pollPairedLibrary()
+    try wait { !browser.checkingProtection }
+    guard name == "甲" else { throw fault("独立暂停人工修改时发送了离线改名") }
+    tasks.perform(.resume, queue: .manual)
+    try wait { !browser.checkingProtection }
+    guard name == "离线改名" else { throw fault("全局暂停时应继续同步人工修改") }
+    tasks.perform(.resume)
+    try wait { !browser.checkingProtection }
     for _ in 0..<2 {
         browser.pollPairedLibrary()
         try wait { !browser.checkingProtection }
@@ -657,7 +667,7 @@ func checkOfflineLibrary(_ directory: URL, phase: String) throws {
         return
     }
     guard until({ !client.checkingProtection && !client.searching && client.current != nil }),
-          client.indexCoverage == "共享索引 1 / 2" else {
+          client.indexCoverage == "共享索引 1 / 2（50%）" else {
         throw fault("清单中断后应显示部分范围 " + client.sharedRatingStatus + client.status)
     }
     if device.interrupt { print("PASS · 首次同步中断后保留第一页，退出客户端"); return }

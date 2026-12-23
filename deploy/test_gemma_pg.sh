@@ -4,10 +4,10 @@ set -eu
 cd "$(dirname "$0")"
 case "${1:-}" in
     "") scenario=gemma_scenario.py ;;
-    backfill) scenario=backfill_scenario.py ;;
+    tasks|backfill) scenario=backfill_scenario.py ;;
     *) exit 2 ;;
 esac
-exec env -i PATH="$PATH" SCENARIO="$scenario" /bin/sh -eu <<'SH'
+exec env -i PATH="$PATH" SCENARIO="$scenario" MODE="${1:-}" /bin/sh -eu <<'SH'
 umask 077
 root=$(mktemp -d /private/tmp/luma-gemma.XXXXXXXX)
 export HOME="$root" TMPDIR="$root" CFFIXED_USER_HOME="$root" PGHOST="$root"

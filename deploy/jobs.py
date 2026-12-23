@@ -55,7 +55,7 @@ def state_sql(db, profile=PROFILE, *, dispatch=False):
         mesh = surface_store.progress_sql("failed" if dispatch else "mesh")
         completed = f"""coalesce((SELECT CASE {mesh} END FROM luma_ai.surface_cameras c
             WHERE c.frame=j.frame AND c.profile=j.profile),'completed')"""
-    return f"""CASE WHEN j.{RESULT[profile]} IS NOT NULL THEN {completed}
+    return f"""CASE WHEN j.{RESULT[profile]} IS NOT NULL AND NOT j.rerun THEN {completed}
                     WHEN j.expires>now() THEN 'active'
                     {held + " " + failure if dispatch else failure + " " + held} ELSE 'waiting' END"""
 
@@ -365,7 +365,7 @@ def backfill_only():
     # Manual and rated requests can share this frame without inheriting
     # the lower priority request's pause.
     import rated_jobs
-    return f"""(j.backfill AND NOT j.early AND NOT j.focus AND j.target IS NULL
+    return f"""(j.backfill AND NOT j.early AND NOT j.rerun AND NOT j.focus AND j.target IS NULL
         AND NOT (j.rated AND coalesce({rated_jobs.positive("split_part(j.frame,'.',1)")},false)))"""
 
 
@@ -376,18 +376,19 @@ def backfill_inputs(db, rows):
     allowed = eligible_inputs(db, supported, exclusions(db))
     frames = register_inputs(db, sorted(allowed), GEMMA_PROFILE)
     if frames:
-        db.execute("""
+        return db.execute("""
             INSERT INTO luma_ai.jobs AS j(profile,frame,priority,backfill)
             SELECT DISTINCT %s,frame,-3,true FROM unnest(%s::text[]) frame ORDER BY frame
             ON CONFLICT(profile,frame) DO UPDATE SET backfill=true
             WHERE j.rated AND NOT j.backfill AND j.vector IS NULL
-        """, (GEMMA_PROFILE, frames))
+        """, (GEMMA_PROFILE, frames)).rowcount
+    return 0
 
 
 def backfill_verified(db, location):
     # Publication is already durable. A concurrent policy change, replacement
     # or deletion must be rechecked before registering this copy.
-    if not approved(db) or backfill_paused(db) or scheduler.read(db, GEMMA_PROFILE)["paused"]:
+    if not approved(db) or backfill_paused(db) or scheduler.read(db, GEMMA_PROFILE, enrolling=True)["paused"]:
         return
     if db.execute("SELECT online FROM public.nas_volume").fetchone() != (True,):
         return
@@ -407,7 +408,7 @@ def auto_enqueue():
                 return "uninitialized"
             if backfill_paused(db):
                 return "manual"
-            rule = scheduler.read(db, PROFILE)
+            rule = scheduler.read(db, PROFILE, enrolling=True)
             if rule["paused"]:
                 return rule["reason"]
             db.execute("LOCK TABLE public.nas_groups IN SHARE MODE")
@@ -485,6 +486,63 @@ def retry(db, profile=PROFILE):
         WHERE """ + queued(profile) + " AND " + retryable(profile), (profile,))
 
 
+def update_scope(db, action, frames, params):
+    target = " WHERE profile=%s AND frame IN (" + frames + ")"
+    profile = params[0]
+    args = (profile, *params)
+    scheduled = " WHERE " + queued(profile) + " AND j.frame IN (" + frames + ")"
+    if profile == POSE_PROFILE and action in ("clear", "rebuild", "retry"):
+        # Keep the non-dispatched permission row in sync with its Windows job.
+        failed = (f" AND frame IN (SELECT frame FROM luma_ai.jobs WHERE profile='{POSE_V4}'"
+                  + " AND " + retryable(profile) + ")") if action == "retry" else ""
+        db.execute("UPDATE luma_ai.jobs SET held=%s" + target + " AND reason=%s" + failed,
+                   (action == "clear", *args, WINDOWS_ONLY))
+    if action in ("focus", "unfocus"):
+        db.execute("UPDATE luma_ai.jobs AS j SET focus=%s" + scheduled, (action == "focus", *args))
+    elif action in ("hold", "resume"):
+        db.execute("UPDATE luma_ai.jobs SET held=%s" + target, (action == "hold", *args))
+        if profile == POSE_PROFILE:
+            for variant in POSE_PROFILES[1:]:
+                db.execute("UPDATE luma_ai.jobs SET held=%s" + target, (action == "hold", variant, *params))
+    elif action == "retry":
+        if profile == POSE_PROFILE:
+            surface_store.retry_missing(db, frames, params)
+        db.execute("UPDATE luma_ai.jobs AS j SET attempts=0,reason=NULL,lease=NULL,expires=NULL,held=false,rated=false"
+                   + scheduled + " AND " + retryable(profile), args)
+    elif action in ("rebuild", "clear"):
+        # Explicit scope actions apply to the entire selected frame, including
+        # independently published Mac views, even while Windows is still queued.
+        if profile == POSE_PROFILE and surface_store.installed(db):
+            db.execute("DELETE FROM luma_ai.surface_views WHERE frame IN (" + frames + ")", params)
+        affected = db.execute(f"""
+            UPDATE luma_ai.jobs AS j SET {RESULT[profile]}=NULL,lease=NULL,expires=NULL,device=NULL,started=NULL,
+              seconds=NULL,location=NULL,revision=NULL,epoch=NULL,transferred=0,input_bytes=0,
+              attempts=0,reason=%s,held=%s,rated=false,rerun=false,archived=false
+        """ + scheduled, ("cleared" if action == "clear" else None, action == "clear", *args)).rowcount
+        if profile == POSE_PROFILE:
+            for variant in POSE_PROFILES[1:]:
+                db.execute("DELETE FROM luma_ai.jobs AS j" + target + " AND NOT " + queued(profile),
+                           (variant, *params, profile))
+        if affected and profile in SEMANTIC_TABLES:
+            db.execute(f"""UPDATE {SEMANTIC_DELTAS[profile]} SET seq=DEFAULT WHERE location IN (
+                SELECT location FROM {SEMANTIC_TABLES[profile]} WHERE frame IN (""" + frames + "))", params)
+        if affected and action == "clear":
+            # Prevent restoring a pre-clear AI snapshot against the new core.
+            previous = protection.epoch(db)
+            if profile == GEMMA_PROFILE:
+                # A returning Mac must discard pre-clear vectors even after
+                # the queue was resumed while the Mac was disconnected.
+                db.execute("""
+                    INSERT INTO public.ai_gemma_invalidations(frame,epoch)
+                    SELECT DISTINCT frame,%s FROM (""" + frames + """) cleared
+                    ON CONFLICT(frame) DO UPDATE SET epoch=excluded.epoch
+                """, (previous + 1, *params))
+            protection.advance(db, previous)
+        return affected
+    else:
+        raise ValueError
+
+
 def check(db, device, payload):
     # Credential and scheduler preflight only. No model, capability or lease.
     profile = payload.get("profile")
@@ -558,8 +616,8 @@ def surface_offer(profile, payload, reserved, offer):
 def manual_request(profile):
     """SQL for the shared job row j. Priority alone never grants an exception."""
     if profile == PROFILE:  # Legacy unattended scan also creates non-rated rows.
-        return "(j.early OR (NOT j.rated AND (j.focus OR j.target IS NOT NULL)))"
-    return "(j.early OR NOT j.rated)"
+        return "(j.early OR j.rerun OR (NOT j.rated AND (j.focus OR j.target IS NOT NULL)))"
+    return "(j.early OR j.rerun OR NOT j.rated)"
 
 
 def candidates(db, profile, device, extensions, reserved, *, probe, skip, limit=1, surface=False, repair=False):
@@ -594,11 +652,11 @@ def candidates(db, profile, device, extensions, reserved, *, probe, skip, limit=
     # A committed clear, undo or conflict must take effect before the next
     # lease even if the background enrollment cursor has not caught up.
     import rated_jobs
-    copy_check += f" AND (NOT j.rated OR j.backfill OR j.early OR {rated_jobs.positive('g.photo')})"
+    copy_check += f" AND (NOT j.rated OR j.backfill OR j.early OR j.rerun OR {rated_jobs.positive('g.photo')})"
     fields = (f"j.focus,j.priority,j.added,NOT {manual}" if probe else
               f"j.frame,chosen.location,chosen.revision,(j.rated AND NOT j.early AND NOT j.focus AND j.target IS NULL),({manual})")
     lock = "" if probe else " FOR UPDATE OF j SKIP LOCKED"
-    pending = f"j.{RESULT[profile]} IS NULL AND j.attempts<{MAX_ATTEMPTS}"
+    pending = f"(j.{RESULT[profile]} IS NULL OR j.rerun) AND j.attempts<{MAX_ATTEMPTS}"
     cameras = ""
     if repair:
         # Separate indexed pass: leave the normal dispatch index usable
@@ -635,6 +693,8 @@ def candidates(db, profile, device, extensions, reserved, *, probe, skip, limit=
           AND (j.target IS NULL OR j.target=%s)
           AND (j.target IS NOT NULL OR %s::text[] IS NULL OR cardinality(%s::text[])>0)
           AND NOT j.held {prerequisite}
+          AND NOT EXISTS(SELECT FROM luma_ai.task_pauses p
+                         WHERE p.queue='{scheduler.task_queue(profile)}' AND p.frame=j.frame)
         ORDER BY j.focus DESC,j.early DESC,j.priority DESC,j.added,j.frame
         LIMIT %s
     """ + lock, (skip, extensions, reserved, extensions, extensions, reserved, reserved,
@@ -771,7 +831,7 @@ def leased(db, device, payload, replay=None, *, smb_size=None):
     import rated_jobs
     row = db.execute(f"""
         SELECT location,revision,frame,epoch,
-            (rated AND NOT early AND NOT backfill AND expires IS NOT NULL) AS rating_only
+            (rated AND NOT early AND NOT rerun AND NOT backfill AND expires IS NOT NULL) AS rating_only
         FROM luma_ai.jobs
         WHERE device=%s AND lease=%s AND profile=%s
           AND (expires>clock_timestamp() OR (expires IS NULL AND {RESULT[profile]}=%s)) {direct} FOR UPDATE
@@ -846,7 +906,7 @@ def fail(db, device, payload):
         db, device, payload["profile"], pressure))
     row = db.execute(f"""
         UPDATE luma_ai.jobs SET reason=%s,attempts=attempts-%s,lease=NULL,expires=NULL
-        WHERE lease=%s AND expires>clock_timestamp() RETURNING attempts,{RESULT[payload["profile"]]} IS NOT NULL
+        WHERE lease=%s AND expires>clock_timestamp() RETURNING attempts,{RESULT[payload["profile"]]} IS NOT NULL AND NOT rerun
     """, (None if returned else reason, int(returned), payload["lease"])).fetchone()
     if not row:
         return dict(state="stale")
@@ -908,7 +968,7 @@ def submit(db, device, payload):
             return dict(state="invalid")
     credit = "transferred=input_bytes," if direct else ""
     accepted = db.execute(f"""
-        UPDATE luma_ai.jobs SET {credit} {RESULT[profile]}=%s, expires=NULL,
+        UPDATE luma_ai.jobs SET {credit} {RESULT[profile]}=%s, expires=NULL,rerun=false,archived=false,
             seconds=extract(epoch FROM clock_timestamp()-started)
         WHERE lease=%s AND expires>clock_timestamp()
     """, (result, payload["lease"])).rowcount
@@ -938,8 +998,11 @@ def submit(db, device, payload):
     if batch:
         if db.execute("""
             SELECT 1 FROM luma_ai.schedules s CROSS JOIN luma_ai.rated_queue q
-            WHERE s.profile=%s AND (s.mode='paused' OR q.paused)
-        """, (policy_profile(profile),)).fetchone() or (scheduler.selection_wait(db) and db.execute(f"""
+            WHERE s.profile=%s AND (s.mode='paused' OR q.paused OR EXISTS (
+                SELECT 1 FROM luma_ai.task_pauses p WHERE p.queue IN ('all',%s) AND
+                (p.frame='' OR EXISTS (SELECT 1 FROM luma_ai.jobs j WHERE j.device=%s
+                    AND j.profile=%s AND j.frame=p.frame AND j.expires>clock_timestamp()))))
+        """, (policy_profile(profile), scheduler.task_queue(profile), device, profile)).fetchone() or (scheduler.selection_wait(db) and db.execute(f"""
             SELECT 1 FROM luma_ai.jobs j WHERE j.lease=%s AND NOT {manual_request(profile)}
         """, (payload["lease"],)).fetchone()):
             reply["paused"] = True

@@ -111,6 +111,11 @@ def upgrade(db):
     """Routing metadata only. Never approve a model or enroll a copy during installation."""
     db.execute("ALTER TABLE luma_ai.jobs ADD COLUMN IF NOT EXISTS backfill boolean NOT NULL DEFAULT false")
     db.execute("""
+        ALTER TABLE luma_ai.jobs ADD COLUMN IF NOT EXISTS rerun boolean NOT NULL DEFAULT false;
+        ALTER TABLE luma_ai.jobs ADD COLUMN IF NOT EXISTS archived boolean NOT NULL DEFAULT false;
+        CREATE TABLE IF NOT EXISTS luma_ai.task_pauses(
+            queue text NOT NULL, frame text NOT NULL, PRIMARY KEY(queue,frame));
+        REVOKE ALL ON luma_ai.task_pauses FROM PUBLIC;
         ALTER TABLE luma_ai.jobs ADD COLUMN IF NOT EXISTS early boolean NOT NULL DEFAULT false;
         CREATE INDEX IF NOT EXISTS dispatch_early ON luma_ai.jobs(
             profile,focus DESC,early DESC,priority DESC,added,frame) WHERE NOT held;
@@ -265,13 +270,24 @@ def enroll(db, model, inputs):
             SELECT %s,unnest(%s::text[]),%s ON CONFLICT(profile,frame) DO NOTHING
         """, (jobs.POSE_PROFILE, frames, jobs.WINDOWS_ONLY))
     jobs.register_inputs(db, inputs, model)
+    # A pending original has only a primary identity. Upon readback move
+    # its item hold to the exact paired frame that will be claimed.
+    queue = jobs.scheduler.task_queue(model)
+    db.execute("""
+        WITH pending AS (
+            DELETE FROM luma_ai.task_pauses WHERE queue=%s AND frame IN (
+                SELECT split_part(value,'.',1) FROM unnest(%s::text[]) value WHERE value LIKE '%%.%%')
+            RETURNING frame
+        ) INSERT INTO luma_ai.task_pauses SELECT %s,value FROM unnest(%s::text[]) value
+          WHERE split_part(value,'.',1) IN (SELECT frame FROM pending) ON CONFLICT DO NOTHING
+    """, (queue, frames, queue, frames))
     # Preserve holds on older SAM permission rows too, including a user's
     # explicit "clear" before the first automatic v4 job was created.
     held = "false"
     if model == jobs.POSE_V4:
         held = f"""EXISTS (SELECT FROM luma_ai.jobs base
                    WHERE base.profile='{jobs.POSE_PROFILE}' AND base.frame=f.frame AND base.held)"""
-    db.execute(f"""
+    changed = db.execute(f"""
         INSERT INTO luma_ai.jobs AS j(profile,frame,rated,held,priority)
         SELECT %s,f.frame,true,{held},CASE WHEN EXISTS (
             SELECT FROM public.rating_events r WHERE r.photo=split_part(f.frame,'.',1)
@@ -282,9 +298,10 @@ def enroll(db, model, inputs):
         ON CONFLICT(profile,frame) DO UPDATE SET priority=excluded.priority,rated=true
         WHERE (j.rated OR (j.backfill AND NOT j.focus AND j.target IS NULL))
             AND j.priority<>excluded.priority
-    """, (model, frames))
+    """, (model, frames)).rowcount
     if model == jobs.POSE_V4:
         jobs.surface_store.enroll_missing(db, frames)
+    return changed
 
 
 def early_inputs(db, photos):
@@ -502,6 +519,137 @@ def choose(offers, loaded):
     return min(offers, key=rank)
 
 
+def fill_missing(db, model, frames):
+    # Discover only unregistered, verified originals. Never promote local
+    # copies or unapproved models to satisfy a repair request.
+    backfill = model == jobs.GEMMA_PROFILE and not jobs.backfill_paused(db)
+    photos = [frame.partition(".")[0] for frame in frames] if frames else None
+    after = total = 0
+    while True:
+        rows = db.execute(jobs.changed(model) + """
+            AND g.revision>%s AND (%s::text[] IS NULL OR g.photo=ANY(%s::text[]))
+        """ + ("" if backfill else " AND " + positive("g.photo")) + """
+            ORDER BY g.revision LIMIT %s FOR SHARE OF g
+        """, (after, photos, photos, PAGE)).fetchall()
+        if not rows:
+            return total
+        after = rows[-1][1]
+        if frames:
+            rows = [r for r in rows if protection.frame(r[2], r[3]) in frames]
+        if backfill:
+            total += jobs.backfill_inputs(db, rows)
+        else:
+            supported = [r for r in rows if frame_format(r[2], r[3]) in jobs.WORKER_FORMATS]
+            total += enroll(db, model, jobs.eligible_inputs(db, supported, jobs.exclusions(db))) or 0
+
+
+def recover(db, device, model, frames, action):
+    selected = "SELECT DISTINCT j.frame " + jobs.current(model) + """
+        WHERE j.profile=%s AND (%s::text[] IS NULL OR j.frame=ANY(%s::text[]))
+            AND NOT (i.parents && %s::text[])
+            AND NOT EXISTS (SELECT FROM public.ai_deletions d WHERE d.location=i.location
+                AND d.frame=i.frame AND d.revision=i.revision AND d.action<>'restore')
+    """
+    args = (model, frames, frames, sorted(jobs.exclusions(db)))
+    if action in ("clear", "rebuild"):
+        # Pin the eligible frame set before invoking the existing admin
+        # erasure transaction. It advances the policy and invalidates mirrors.
+        targets = [row[0] for row in db.execute(selected + f"""
+            AND ({jobs.state_sql(db, model, dispatch=True)})='completed'
+        """, args)]
+        if not targets:
+            return 0
+        return jobs.update_scope(
+            db, action, "SELECT frame FROM luma_ai.jobs WHERE profile=%s AND frame=ANY(%s::text[])",
+            (jobs.policy_profile(model), targets))
+    if action == "rerun":
+        return db.execute(f"""
+            UPDATE luma_ai.jobs j SET rerun=true,archived=false,attempts=0,reason=NULL,lease=NULL,expires=NULL
+            WHERE j.profile=%s AND ({jobs.state_sql(db, model, dispatch=True)})='completed'
+            AND NOT j.held AND j.frame IN ({selected})
+        """, (model, *args)).rowcount
+    if action == "cancel":
+        removed = db.execute("""
+            DELETE FROM luma_ai.early_originals WHERE device=%s AND profile=%s
+                AND (%s::text[] IS NULL OR split_part(frame,'.',1)=ANY(%s::text[]))
+        """, (device, model, frames, frames)).rowcount
+        return removed + db.execute(f"""
+            UPDATE luma_ai.jobs j SET early=false,rerun=false
+            WHERE j.profile=%s AND (j.early OR j.rerun) AND (j.expires IS NULL OR j.expires<=now())
+                AND j.frame IN ({selected})
+        """, (model, *args)).rowcount
+    if action == "missing":
+        # Repeated scans must never reset a manual hold, a live lease or the retry budget.
+        added = fill_missing(db, model, frames)
+        if model == jobs.POSE_V4:
+            db.execute(f"""
+                UPDATE luma_ai.jobs SET held=false WHERE profile=%s AND reason=%s
+                AND frame IN ({selected} AND j.reason='cleared')
+            """, (jobs.POSE_PROFILE, jobs.WINDOWS_ONLY, *args))
+        return added + db.execute(f"""
+            UPDATE luma_ai.jobs j SET held=false,reason=NULL,archived=false
+            WHERE j.profile=%s AND j.reason='cleared' AND j.{jobs.RESULT[model]} IS NULL
+              AND j.frame IN ({selected})
+        """, (model, *args)).rowcount
+    if action == "history":
+        # The same row anchors the derived clustering task until it is committed.
+        if model == jobs.FACE_PROFILE:
+            selected += " AND NOT EXISTS (SELECT FROM luma_ai.face_pending p WHERE p.frame=j.frame)"
+        return db.execute(f"""
+            UPDATE luma_ai.jobs j SET archived=true WHERE j.profile=%s AND NOT j.archived
+            AND ({jobs.state_sql(db, model, dispatch=True)})='completed' AND j.frame IN ({selected})
+        """, (model, *args)).rowcount
+    changed = 0
+    if model == jobs.POSE_V4:
+        changed += jobs.surface_store.retry_missing(db, selected, args) or 0
+    return changed + db.execute(f"""
+        UPDATE luma_ai.jobs j SET attempts=0,reason=NULL,lease=NULL,expires=NULL,archived=false
+        WHERE j.profile=%s AND NOT j.held AND j.attempts>={jobs.MAX_ATTEMPTS}
+          AND (j.expires IS NULL OR j.expires<=now()) AND (j.rerun OR j.{jobs.RESULT[model]} IS NULL)
+          AND j.frame IN ({selected})
+    """, (model, *args)).rowcount
+
+
+def manage(db, device, payload):
+    queue, action = payload.get("queue"), payload.get("action")
+    frames = payload.get("frames", [""])
+    if (payload.keys() - {"queue", "action", "frames", "policy"} or queue not in (*MODULES, "cluster", "all")
+            or action not in ("pause", "resume", "retry", "history", "missing", "rerun", "clear", "rebuild", "cancel")
+            or (action in ("clear", "rebuild") and "frames" not in payload)
+            or (queue in ("all", "cluster") and action not in ("pause", "resume"))
+            or ("frames" in payload and (queue == "all" or not isinstance(frames, list)
+                or not 1 <= len(frames) <= 100 or not all(isinstance(f, str) and f.count(".") <= 1
+                and all(map(ratings._digest, f.split("."))) for f in frames)))):
+        return dict(state="invalid")
+    epoch, token = protection.head(db, writing=action in ("clear", "rebuild"))
+    if not protection.check(db, device, dict(token=token))["current"]:
+        return dict(state="changed")
+    enabled = profiles(jobs.approvals(db))
+    module = "face" if queue == "cluster" else queue
+    if not enabled or (queue != "all" and module not in enabled):
+        return dict(state="disabled")
+    # Same lock order as jobs.rated. A claim either commits first or sees
+    # the new intent, even when its worker prefetched a demand response.
+    db.execute("SELECT profile FROM luma_ai.schedules ORDER BY profile FOR UPDATE")
+    generation, = db.execute("SELECT generation FROM luma_ai.rated_queue FOR UPDATE").fetchone()
+    if payload.get("policy") != f"{epoch}.{generation}":
+        return dict(state="stale")
+    if action not in ("pause", "resume"):
+        if db.execute("SELECT online FROM public.nas_volume").fetchone() != (True,):
+            return dict(state="offline")
+        changed = recover(db, device, enabled[module], payload.get("frames"), action)
+    elif action == "pause":
+        changed = db.execute("""
+            INSERT INTO luma_ai.task_pauses SELECT %s,unnest(%s::text[]) ON CONFLICT DO NOTHING
+        """, (queue, frames)).rowcount
+    else:
+        changed = db.execute("DELETE FROM luma_ai.task_pauses WHERE queue=%s AND frame=ANY(%s::text[])",
+                             (queue, frames)).rowcount
+    if changed:
+        db.execute("UPDATE luma_ai.rated_queue SET generation=generation+1")
+    return dict(state="ok", changed=changed)
+
+
 def overview(db, device, payload):
     """Read current dispatch rows, including manual and backfill work, never enrolling a photo."""
     cursor = payload.get("after", "")
@@ -519,6 +667,9 @@ def overview(db, device, payload):
         return dict(state="changed")
     blocked = sorted(jobs.exclusions(db))
     wait = scheduler.selection_wait(db)
+    generation, = db.execute("SELECT generation FROM luma_ai.rated_queue").fetchone()
+    holds = set(db.execute("SELECT queue,frame FROM luma_ai.task_pauses")) if not badge else set()
+    paused = sorted(q for q, frame in holds if not frame)
     rows = []
     running = failed = 0
     more = None
@@ -535,9 +686,9 @@ def overview(db, device, payload):
                         THEN 'held' ELSE {state} END"""
         query = f"""
             SELECT j.frame,j.device::text,j.transferred,j.input_bytes,j.reason,
-                   NOT {jobs.manual_request(model)} AS automatic,{state} AS state
+                   NOT {jobs.manual_request(model)} AS automatic,{state} AS state,j.early OR j.rerun
             FROM luma_ai.jobs j
-            WHERE j.profile=%s AND j.frame>%s
+            WHERE j.profile=%s AND j.frame>%s AND (NOT j.archived OR ({state})<>'completed')
               AND (NOT j.rated OR j.early OR j.backfill OR j.{jobs.RESULT[model]} IS NOT NULL
                    OR j.expires>now() OR {positive("split_part(j.frame,'.',1)")})
               AND EXISTS(
@@ -570,18 +721,25 @@ def overview(db, device, payload):
         pending = set()
         cluster = module == "face" and db.execute("SELECT to_regclass('luma_ai.face_pending')").fetchone()[0]
         if cluster:
+            cluster_hold = scheduler.read(db, jobs.FACE_PROFILE, enrolling=True)["paused"] or "all" in paused
             pending = {frame for frame, in db.execute(
                 "SELECT frame FROM luma_ai.face_pending WHERE frame=ANY(%s::text[])",
                 ([record[0] for record in records],))}
-        for frame, worker, offset, size, reason, automatic, status in records[:500]:
+        for frame, worker, offset, size, reason, automatic, status, early in records[:500]:
             if status == "waiting":
-                if schedule["paused"]:
+                if (module, frame) in holds:
+                    status, reason = "held", "manual"
+                elif schedule["paused"]:
                     status, reason = "held", schedule["reason"]
                 elif automatic and wait:
                     status = "selection"
                 elif not available:
                     status = "node"
             task = dict(frame=frame, queue=module, state=status)
+            if early and status not in ("completed", "active"):
+                task["early"] = True
+            if (module, frame) in holds:
+                task["paused"] = True
             if status in ("active", "completed", "failed") and worker:
                 task.update(device=worker, node=names.get(worker))
             if status == "active":
@@ -590,9 +748,11 @@ def overview(db, device, payload):
                 task["reason"] = reason
             rows.append(task)
             if cluster and status == "completed":
-                rows.append(dict(frame=frame, queue="cluster", node="NAS",
+                independent = ("cluster", frame) in holds
+                blocked_cluster = cluster_hold or "cluster" in paused or independent
+                rows.append(dict(frame=frame, queue="cluster", node="NAS", paused=independent,
                                  state="completed" if frame not in pending else
-                                 "held" if schedule["paused"] else "waiting"))
+                                 "held" if blocked_cluster else "waiting"))
         if len(records) > 500:
             more = module + ":" + records[499][0]
             break
@@ -612,7 +772,10 @@ def overview(db, device, payload):
         for frame, requests in pending[:500]:
             for module, model in enabled.items():
                 if None in requests or model in requests:
-                    rows.append(dict(queue=module, frame=frame, state="original", early=model in requests))
+                    independent = (module, frame) in holds
+                    held = independent or module in paused or "all" in paused
+                    rows.append(dict(queue=module, frame=frame, state="held" if held else "original",
+                                     early=model in requests, paused=independent))
         if len(pending) > 500:
             more = "since:" + pending[499][0]
-    return dict(state="ok", policy=str(epoch), tasks=rows, after=more, selectionWait=wait)
+    return dict(state="ok", policy=f"{epoch}.{generation}", paused=paused, tasks=rows, after=more, selectionWait=wait)

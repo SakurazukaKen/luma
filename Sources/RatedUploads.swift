@@ -98,7 +98,7 @@ extension Browser {
             manager.uploadWakeup = work
             DispatchQueue.main.asyncAfter(deadline: .now() + earliest.timeIntervalSince(now), execute: work)
         }
-        guard !candidates.isEmpty, !manager.busy, manager.waiting.isEmpty, copying == nil,
+        guard !candidates.isEmpty, !manager.busy, !manager.waiting.contains(where: canStart), copying == nil,
               !singlePhoto, online, LibrarySettings().source == root, sharedCheckpoint?.revoked != true else { return nil }
         var previous = [String: TransferJob]()
         for job in manager.jobs where job.route == .backup && job.destination == root {
@@ -110,9 +110,10 @@ extension Browser {
         }
         for (item, priority) in candidates.sorted(by: { $0.1 < $1.1 }) {
             guard canUpload(item, destination: root, policy: policy), let id = item.photo.evidence?.digest else { continue }
+            if holds.holds(.upload, id: "upload:" + id) { continue }
             if var job = previous[id] {
                 guard job.automatic == true, job.resumePending == true || job.ratingWithdrawn == true,
-                      manager.retries[job.id, default: 0] < 3, job.source == target.path,
+                      (job.retryCount ?? 0) < 3, !holds.holds(.upload, id: job.groupKey(item.photo.id)), job.source == target.path,
                       job.items.first?.photo.id == item.photo.id, job.items.first?.photo.files == item.photo.files,
                       job.items.first?.photo.frameVersion == item.photo.frameVersion else { continue }
                 job.items = [item]

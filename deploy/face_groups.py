@@ -275,8 +275,18 @@ def reseed(db):
                    (member, struct.pack("<512f", *detection["vector"]), group))
 
 
+def cluster_paused(db, frame):
+    return bool(db.execute("""
+        SELECT 1 FROM luma_ai.task_pauses WHERE queue IN ('all','cluster') AND frame IN ('',%s)
+    """, (frame,)).fetchone())
+
+
 def index(db, frame, result):
     """Serialize only commits to the index, never the worker's image read or inference."""
+    # The detector trigger already journalled this frame. Leave it pending
+    # until the grouping queue can resume, including across a NAS restart.
+    if cluster_paused(db, frame):
+        return
     db.execute("SELECT generation FROM luma_ai.face_state FOR UPDATE")
     db.execute("DELETE FROM luma_ai.face_pending WHERE frame=%s", (frame,))
     detections = result["detections"]
@@ -333,13 +343,15 @@ def advance():
                 or not db.execute("SELECT to_regclass('luma_ai.face_pending')").fetchone()[0]
                 or db.execute("SELECT online FROM public.nas_volume").fetchone() != (True,)
                 or not db.execute("SELECT 1 FROM luma_ai.face_pending LIMIT 1").fetchone()
-                or jobs.scheduler.read(db, FACE_PROFILE)["paused"]):
+                or jobs.scheduler.read(db, FACE_PROFILE, enrolling=True)["paused"]):
             return False
         allowed, params = copies(db)
         rows = db.execute(f"""
             SELECT p.frame,j.faces FROM luma_ai.face_pending p
             JOIN luma_ai.jobs j ON j.frame=p.frame AND j.profile=%s
-            WHERE EXISTS(SELECT FROM ({allowed}) a WHERE a.frame=p.frame)
+            WHERE NOT EXISTS(SELECT FROM luma_ai.task_pauses t
+                WHERE t.queue IN ('all','cluster') AND t.frame IN ('',p.frame))
+              AND EXISTS(SELECT FROM ({allowed}) a WHERE a.frame=p.frame)
             ORDER BY p.frame LIMIT 4 FOR UPDATE OF j SKIP LOCKED
         """, (FACE_PROFILE, *params)).fetchall()
         for frame, data in rows:
@@ -1301,7 +1313,7 @@ def publish(db, device, payload):
             SELECT faces,held OR coalesce(expires>clock_timestamp(),false) FROM luma_ai.jobs
             WHERE profile=%s AND frame=%s FOR UPDATE
         """, (FACE_PROFILE, frame)).fetchone()
-        if prior and prior[1]:
+        if (prior and prior[1]) or ((not prior or prior[0] is None) and cluster_paused(db, frame)):
             raise Refused("held")
         jobs.register_inputs(db, allowed, FACE_PROFILE)
         new = not prior or prior[0] is None
