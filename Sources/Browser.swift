@@ -210,6 +210,7 @@ final class Browser: NSView {
         }
         set {
             #if LUMA2
+            resetSearchEditor()
             peopleFilter = nil
             #endif
             semanticQuery = nil
@@ -240,6 +241,12 @@ final class Browser: NSView {
     var workspace: Workspace?
     var requestedPerson: (photo: String, id: UUID?, box: [Double])?
     var searchSession: SearchSession?
+    #if LUMA2
+    var searchPanel: FloatingSearch?
+    var searchOrigin: NSPoint?
+    var beforeSearch: SearchPosition?
+    var checkedPhotos = Set<String>()
+    #endif
     var organizer: Organizer?
     var albums: AlbumSession?
     let peopleDrafts = PeopleDrafts()
@@ -1004,6 +1011,11 @@ final class Browser: NSView {
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         #if LUMA2
+        if workspace == nil, event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command,
+           event.charactersIgnoringModifiers == "f" {
+            if !event.isARepeat { search() }
+            return true
+        }
         if event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command,
            event.charactersIgnoringModifiers == "t" {
             if !event.isARepeat { toggleTasks() }
@@ -1040,6 +1052,7 @@ final class Browser: NSView {
             return
         }
         #if LUMA2
+        if k == 53 && beforeSearch != nil { exitSearch(); return }
         if k == 53 && readingSourceFolder { refresh(); return }
         if e.modifierFlags.contains(.option), (k == 123 || k == 124 || k == 0), let page = currentSource?.page {
             if !e.isARepeat { browseLoadedSource(k == 0 ? nil : page + (k == 123 ? -1 : 1)) }
@@ -1127,6 +1140,10 @@ final class Browser: NSView {
         if let day, let progress = currentDateProgress {
             summary += " · " + (SourceDate(day)?.heading ?? day) + " · 已评分 " + progress.label
         }
+        if !checkedPhotos.isEmpty { summary += " · 已勾选 \(checkedPhotos.count)" }
+        if let searchSession {
+            summary += " · " + (searchSession.changed ? "待提交" : "搜索条件") + " · " + searchSession.tags.map(\.title).joined(separator: " · ")
+        }
         if readingSourceFolder { summary += " · " + job + " · Esc 停止" }
         #endif
         return summary
@@ -1136,11 +1153,17 @@ final class Browser: NSView {
         super.layout()
         workspace?.content.frame = workspaceFrame
         inspectorView?.frame = inspectorBody
+        #if LUMA2
+        if let searchPanel { searchPanel.resize() }
+        else { searchField.frame = searchFrame }
+        #else
         searchField.frame = searchFrame
+        #endif
     }
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow == nil, window != nil {
             #if LUMA2
+            resetSearchEditor()
             folderProgress.cancel()
             visibleThumbnails.cancel()
             #endif

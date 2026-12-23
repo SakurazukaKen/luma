@@ -37,6 +37,9 @@ extension Browser {
         window?.makeFirstResponder(self)
         workspace?.tool?.stop()
         workspace?.content.removeFromSuperview()
+        #if LUMA2
+        searchPanel?.isHidden = true
+        #endif
         searchField.isHidden = true
         inspectorView?.isHidden = true
         let host = NSHostingView(rootView: content
@@ -56,6 +59,9 @@ extension Browser {
         workspace = nil
         page.tool?.stop()
         page.content.removeFromSuperview()
+        #if LUMA2
+        searchPanel?.isHidden = false
+        #endif
         searchField.isHidden = false
         inspectorView?.isHidden = inspectorMode == .tasks
         needsLayout = true
