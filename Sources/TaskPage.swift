@@ -8,15 +8,18 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
     @Published private(set) var overview = TaskOverview([])
     @Published private(set) var connection = ""
     private var remote = [GalleryTask]()
+    private var local = [GalleryTask]()
     private var flag: StopFlag?
     private var timer: Timer?
     private var localTimer: Timer?
 
     init(_ browser: Browser) { self.browser = browser }
 
-    func update() {
+    func update(force: Bool = false) {
         guard let browser else { return }
-        let local = browser.localTasks()
+        let next = browser.localTasks()
+        guard force || browser.transfers.active != nil || next != local else { return }
+        local = next
         overview = TaskOverview(remote + local)
     }
 
@@ -51,7 +54,7 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
                     self.connection = error.localizedDescription
                     self.remote = []
                 }
-                self.update()
+                self.update(force: true)
             }
         }
     }
@@ -237,6 +240,7 @@ private struct QueueCard: View {
                 Label(queue.title, systemImage: queue.icon).font(.headline)
                 Spacer()
                 Text(prominent?.state.title ?? "空闲").foregroundStyle(items.isEmpty ? Color.secondary : color)
+                    .font(.callout.weight(.medium))
             }
             HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Text("\(tally.completed)").font(.title2.bold())
@@ -244,7 +248,12 @@ private struct QueueCard: View {
                 Spacer()
                 Text("\(Int(percent * 100))%")
             }
-            ProgressView(value: percent).tint(color)
+            GeometryReader { area in
+                Capsule().fill(Color(nsColor: line))
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(color).frame(width: area.size.width * percent)
+                    }
+            }.frame(height: 6).accessibilityLabel("完成进度").accessibilityValue("\(Int(percent * 100))%")
             Text(detail).font(.callout).foregroundStyle(.secondary).lineLimit(4).help(detail)
             Spacer(minLength: 0)
             HStack {

@@ -139,6 +139,8 @@ final class Browser: NSView {
     var remoteBadge = (running: 0, issues: false)
     var badgeLoading = false
     var indexExchange: (root: String, report: SharedResultReport)?
+    var faceExchange: (root: String, frames: Set<String>, review: Set<String>)?
+    var faceSync: StopFlag?
     var indexSync: StopFlag?
     var syncingRatings: StopFlag?
     var dispatchSession: NASDispatchSession?

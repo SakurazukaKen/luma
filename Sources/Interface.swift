@@ -455,10 +455,10 @@ extension Browser: NSViewToolTipOwner {
         #endif
         box(R(x: 0, y: 57, width: w, height: 1), line)
         #if LUMA2
-        let tasks = sidebarTaskButton
-        button(tasks, "list.bullet", "后台任务", taskCount > 0) { [unowned self] in toggleTasks() }
-        label(number(taskCount), R(x: 99, y: tasks.minY, width: 43, height: tasks.height),
-              12, taskCount > 0 ? accent : sub, .semibold, .right, mono: true)
+        let tasks = sidebarTaskButton, running = taskCount
+        button(tasks, "list.bullet", "后台任务", running > 0) { [unowned self] in toggleTasks() }
+        label(number(running), R(x: 99, y: tasks.minY, width: 43, height: tasks.height),
+              12, running > 0 ? accent : sub, .semibold, .right, mono: true)
         if taskIssue {
             icon("exclamationmark.circle.fill", R(x: 144, y: tasks.minY, width: 18, height: tasks.height), 12, .systemRed)
         }

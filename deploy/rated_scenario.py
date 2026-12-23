@@ -237,6 +237,8 @@ for _ in range(2):
 settle()
 assert panel()["rated"] == 1
 assert all(row["waiting"] == row["originals"] == 1 for row in panel()["modules"])
+waiting = call("owner", "jobs.overview")["tasks"]
+assert len(waiting) == 3 and all(row["frame"] == local and row["state"] == "original" for row in waiting)
 assert demand(sam, gemma, face)["state"] == "waiting"
 clear = dict(four, id=str(uuid.uuid4()).upper(), base=[four["id"]], after=dict(choices={"Mac": 0}))
 assert call("owner", "ratings.sync", **dict(request, edits=[clear]))["receipts"][0]["status"] == "accepted"
@@ -487,6 +489,13 @@ first = call("win", "jobs.claim", **request)
 second, = first["batch"]
 assert (first["delay"], second["delay"]) == (.25, 0) and "batch" not in second
 assert first["lease"] != second["lease"] and first["frame"] != second["frame"]
+badge = call("owner", "jobs.overview", badge=True)
+assert badge["running"] >= 2 and "tasks" not in badge
+live = call("owner", "jobs.overview")["tasks"]
+assert badge["running"] == sum(row["state"] == "active" for row in live)
+assert badge["failed"] == sum(row["state"] == "failed" for row in live)
+assert all(any(row["queue"] == "face" and row["frame"] == lease["frame"] and row["node"] == "win"
+               for row in live) for lease in (first, second))
 assert module("face")["active"] == 2 and call("apple", "jobs.claim", **request)["state"] == "paused"
 assert call("win", "jobs.claim", **request)["state"] == "paused"
 assert first["direct"]["path"] in {"a.png", "copy.png", "b.png", "late.png"}
@@ -511,6 +520,9 @@ assert call("win", "jobs.fail", profile=face, lease=second["lease"], reason="int
 assert not panel(paused=False, policy=pause["policy"])["paused"]
 assert configure_faces(None)["schedule"]["sample"] is None
 assert module("face")["completed"] == 1 and module("face")["waiting"] == 2
+finished = call("owner", "jobs.overview")["tasks"]
+assert sorted(row["queue"] for row in finished if row["frame"] == first["frame"]
+              and row["queue"] in ("face", "cluster") and row["state"] == "completed") == ["cluster", "face"]
 print("PASS bounded rated leases, direct confirmation and replay, pauses and returned unused leases")
 
 overlap = rate("overlap", 1)

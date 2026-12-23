@@ -411,7 +411,7 @@ def overview(db, device, payload):
                 WHERE s.frame=j.frame AND s.origin='mac') THEN 'completed' ELSE {state} END"""
         query = f"""
             SELECT j.frame,j.device::text,j.transferred,j.input_bytes,j.reason,
-                   j.rated OR j.backfill AS automatic,{state} AS state
+                   NOT {jobs.manual_request(model)} AS automatic,{state} AS state
             FROM luma_ai.jobs j
             WHERE j.profile=%s AND j.frame>%s AND EXISTS(
                 SELECT FROM {jobs.INPUTS[model]} i JOIN public.nas_groups g

@@ -25,8 +25,7 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 taskTab: main ? browser.inspectorTasksTab : .zero,
                 tasks: main ? browser.sidebarTaskButton : .zero)
             let selecting = event.type == .keyDown
-                ? input.key(event.keyCode, command: event.modifierFlags.contains(.command),
-                            taskControl: false)
+                ? input.key(event.keyCode, command: event.modifierFlags.contains(.command))
                 : inGallery && input.pointer(at: browser.convert(event.locationInWindow, from: nil))
             if selecting { worker.activity.editing() }
             return event

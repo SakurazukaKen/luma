@@ -31,6 +31,9 @@ private final class ResultDevice: MacRatingDevice {
             return try publish(operation, input)
         }
         switch operation {
+        case "jobs.overview":
+            return ["state": "ok", "policy": "1", "selectionWait": 0,
+                    "tasks": ["gemma", "pose", "face"].map { ["queue": $0, "frame": digest, "state": "completed"] }]
         case "faces.groups": return ["state":"unavailable"]
         case "ratings.sync":
             guard (input["protection"] as? [String:Any])?["token"] as? String == token else {
@@ -482,6 +485,16 @@ func checkAutomaticFaces(_ directory: URL) throws {
     }
     browser.pollPairedLibrary()
     try wait { !browser.checkingProtection && browser.scanning == nil && !browser.searching }
+    browser.toggleTasks()
+    guard let tasks = browser.workspace?.tool as? TaskWorkspace else { throw fault("任务总览未打开") }
+    try wait { tasks.overview.queues[.gemma]?.count == 1 }
+    let report = tasks.overview
+    guard report.photos == 1, report.queues[.pose]?.count == 1, report.queues[.face]?.count == 1,
+          report.queues[.semanticSync]?.count == 1, report.queues[.people]?.count == 1,
+          report.queues[.people]?.first?.state == .completed else {
+        throw fault("同一张合照独立列出三项分析、语义索引和人脸同步，照片只计一次")
+    }
+    browser.toggleTasks()
     guard sent == [device.digest] else { throw fault("首次配对只应上传已入库合照和人工记录 " + browser.sharedRatingStatus) }
     browser.mac.photos = originals
     let people = PeopleSession(browser)

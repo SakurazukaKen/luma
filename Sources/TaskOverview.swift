@@ -115,9 +115,13 @@ struct NASOverview: Decodable {
                       parts.count <= 2, parts.allSatisfy({ Data(base64Encoded: $0)?.count == 32 }) else {
                     throw SharedResultFailure.incompatible
                 }
-                var detail = row.reason ?? ""
+                let reasons = ["timeout": "节点超时", "decode": "无法解码原片", "encode": "编码失败",
+                               "size": "原片超出大小限制", "digest": "摘要不符", "mesh": "网格未补齐",
+                               "disk": "磁盘繁忙", "manual": "手动暂停", "hours": "未到运行时段", "sample": "试跑配额用完"]
+                var detail = row.reason.map { reasons[$0] ?? $0 } ?? ""
                 if row.state == .selection { detail = "选片等待 \(page.selectionWait) 秒" }
                 if let bytes = row.inputBytes, bytes > 0, let sent = row.transferred {
+                    guard (0...bytes).contains(sent) else { throw SharedResultFailure.incompatible }
                     detail = "读取 \(Int(Double(sent) / Double(bytes) * 100))%"
                 }
                 result.append(GalleryTask(id: key, queue: row.queue, state: row.state, photo: parts[0],

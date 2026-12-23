@@ -22,7 +22,8 @@ extension Browser {
 
     var taskIssue: Bool {
         (!singlePhoto && remoteBadge.issues) || !combined.sharedConflicts.isEmpty ||
-            !(indexExchange?.report.unconfirmed.isEmpty ?? true) ||
+            (faceExchange?.root == root && faceExchange?.review.isEmpty == false) ||
+            (indexExchange?.root == root && indexExchange?.report.unconfirmed.isEmpty == false) ||
             (transfers.active != nil && !transfers.groupErrors.isEmpty) || transfers.jobs.contains { job in
                 job.id != transfers.active && job.ratingWithdrawn != true && !job.cleared &&
                     (!job.failures.isEmpty || transfers.retries[job.id, default: 0] >= 3 ||
