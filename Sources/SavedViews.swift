@@ -26,7 +26,20 @@ extension PhotoSearch {
 // index, relative filename, path, media revision or layout preference.
 struct SavedView: Codable, Identifiable {
     enum Scope: String, Codable { case all, mac, nas }
-    enum Order: String, Codable { case ascending, descending }
+    enum Order: String, Codable, CaseIterable {
+        case timeDescending, timeAscending, filenameAscending, filenameDescending, ascending, descending
+
+        var title: String {
+            switch self {
+            case .timeDescending: return "拍摄时间 · 从新到旧"
+            case .timeAscending: return "拍摄时间 · 从旧到新"
+            case .filenameAscending: return "文件名 · 升序"
+            case .filenameDescending: return "文件名 · 降序"
+            case .ascending: return "路径升序"
+            case .descending: return "路径降序"
+            }
+        }
+    }
 
     var id = UUID()
     var name: String?
@@ -37,6 +50,22 @@ struct SavedView: Codable, Identifiable {
     var search: PhotoSearch
     var photo: String?
     var hidden: Bool?
+    var localRevision: Bool?
+    var semantic: SemanticQuery?
+
+    // Legacy shared views only understand path order and a single collection.
+    // Never publish a weakened condition set to a client that cannot apply it.
+    var localOnly: Bool {
+        if semantic != nil || localRevision == true || order != .ascending && order != .descending || search.albums != nil { return true }
+        #if LUMA2
+        if search.any && Set(search.include.map { SearchDraft.Row($0).field }).count > 1 { return true }
+        if search.include.filter(\.isDate).count > 1 { return true }
+        #endif
+        return (search.include + search.exclude).contains {
+            guard case .day(let a, let b) = $0 else { return false }
+            return (a?.count ?? 0) > 10 || (b?.count ?? 0) > 10
+        }
+    }
 
     func shared(photos: Set<String>) -> SavedView {
         var value = self
@@ -48,6 +77,7 @@ struct SavedView: Codable, Identifiable {
     }
 
     func validate() throws {
+        if case .temporary = semantic { throw fault("临时参考图不能保存，请改用图库照片") }
         guard filter.supportsSavedView else {
             throw fault("备份、拷贝和 Lightroom 筛选仅限本机，请先切换到图库筛选")
         }
@@ -91,16 +121,26 @@ extension Ratings {
 
     func saveView(_ view: SavedView, sharePoseTerms: Bool = false) throws {
         try view.validate()
-        guard sharePoseTerms || view.search.poseTerms.isEmpty else {
+        guard view.localOnly || sharePoseTerms || view.search.poseTerms.isEmpty else {
             throw fault("请先核对并同意同步姿势搜索词")
         }
-        try payloads(SavedView.self, "INSERT INTO saved_view(id,payload) VALUES(?,?)",
+        // Shared entries are immutable. An explicit Mac update shadows the
+        // prior entry locally and must survive a delayed echo or full replay.
+        let sql: String
+        if view.localRevision == true {
+            sql = "INSERT INTO saved_view(id,remote,payload) VALUES(?,-1,?) ON CONFLICT(id) DO UPDATE SET remote=-1,payload=excluded.payload"
+        } else if view.localOnly {
+            sql = "INSERT INTO saved_view(id,remote,payload) VALUES(?,-1,?)"
+        } else {
+            sql = "INSERT INTO saved_view(id,payload) VALUES(?,?)"
+        }
+        try payloads(SavedView.self, sql,
                      [view.id.uuidString, String(decoding: try JSONEncoder().encode(view), as: UTF8.self)])
     }
 
     func savedViews() throws -> [SavedView] {
         try payloads(SavedView.self, """
-            SELECT payload FROM saved_view ORDER BY remote IS NULL DESC,remote DESC,rowid DESC
+            SELECT payload FROM saved_view ORDER BY (remote IS NULL OR remote=-1) DESC,CASE WHEN remote>0 THEN remote END DESC,rowid DESC
             """)
     }
 
@@ -124,10 +164,13 @@ extension Ratings {
                 try payloads(SavedView.self, "UPDATE saved_view SET remote=0 WHERE remote>0")
             }
             for row in page.rows {
+                guard row.view.semantic == nil && row.view.localRevision == nil else {
+                    throw fault("共享相册包含仅限本机的条件")
+                }
                 // A redacted echo must not erase the local identity.
                 try payloads(SavedView.self, """
                     INSERT INTO saved_view(id,remote,payload) VALUES(?,?,?)
-                    ON CONFLICT(id) DO UPDATE SET remote=excluded.remote
+                    ON CONFLICT(id) DO UPDATE SET remote=excluded.remote WHERE saved_view.remote IS NOT -1
                     """, [row.view.id.uuidString, String(row.seq),
                           String(decoding: try JSONEncoder().encode(row.view), as: UTF8.self)])
             }

@@ -61,12 +61,17 @@ extension Browser {
                 photo: s, value: db.value(s), catalogDate: mac.catalogData[s.id]?.main(s)?.date,
                 bytes: mac.bytes[s.id] ?? 0)
         }
+        #if LUMA2
+        let selectedTitle = "已勾选的照片"
+        #else
+        let selectedTitle = "当前筛选的全部照片"
+        #endif
         let choices: [(String, MigrationScope)] = [
             ("全量备份 · 接收目录（另含视频）", .all), ("补同步 · 全部已评分照片", .ratedBackup),
             ("已导入 LrC 的 0 星", .catalogZero), ("未导入 LrC 且未评分", .unmanagedZero),
-            ("全部未评分", .unrated), ("当前照片", .current), ("当前筛选的全部照片", .all),
+            ("全部未评分", .unrated), ("当前照片", .current), (selectedTitle, .all),
         ]
-        var groups = choices.map { candidates($0.1, backup: true) }
+        var groups = choices.map { candidates($0.1, backup: true, checkedOnly: true) }
         groups[0] = Candidates(photos: managed.filter { $0.folder == target.path || $0.folder.hasPrefix(target.path + "/") })
         groups[1] = Candidates(photos: managed.filter { max(db.value($0), db.catalogStars[$0.id] ?? 0) > 0 })
         let a = NSAlert()
@@ -91,7 +96,11 @@ extension Browser {
                 fromByteCount: photos.reduce(0) { $0 + $1.bytes }, countStyle: .file)
             picker.addItem(withTitle: "\(label)    ·    \(number(photos.count)) 组    ·    \(size)   \(group.summary)")
         }
+        #if LUMA2
+        picker.selectItem(at: choices.count - 1)
+        #else
         picker.selectItem(at: 0)
+        #endif
         view.addSubview(picker)
         let label = NSTextField(labelWithString: "目标    " + root + "/年份/拍摄日期（如 2026/2026-09-13）/")
         label.frame = R(x: 3, y: 26, width: 427, height: 20)

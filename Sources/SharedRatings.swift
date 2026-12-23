@@ -119,7 +119,7 @@ extension Browser {
         let scene = photoSearch.usesScene
         let marks = Set(page.events.compactMap { event -> String? in
             let field = event.metadata.field
-            if field == photoSearch.collection || scene && (field.hasPrefix("tag:机位：") ||
+            if photoSearch.usesCollection(field) || scene && (field.hasPrefix("tag:机位：") ||
                 field.hasPrefix("tag:" + SceneMarks.backgroundPrefix)) { return event.edit.key }
             return nil
         })
@@ -135,7 +135,7 @@ extension Browser {
         let ratings = RatingSnapshot(db)
         for id in ids { updateDateRating(id, rated: (1...5).contains(ratings.rating(identity: id).stars)) }
         #endif
-        var refresh = before != marks.map(membership) || (scene && page.reset && cursor != nil)
+        var refresh = before != marks.map(membership) || ((scene || photoSearch.hasCollections) && page.reset && cursor != nil)
         for (id, old) in previous {
             let copies = combined.copies(id)
             guard let first = copies.first else { continue }
