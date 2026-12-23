@@ -1366,7 +1366,7 @@ def apply(db, device, payload):
                 raise Refused("invalid", "denied")
             if change["action"] == "merge" and len(change["groups"]) == 1:
                 outcome = "superseded"
-            elif conflict := face_history.competing(db, change, payload, corrected, device):
+            elif conflict := face_history.competing(db, change, payload, corrected, device, horizon):
                 outcome = conflict
             else:
                 prior = face_history.snapshot(db, change)
@@ -1375,7 +1375,8 @@ def apply(db, device, payload):
             if "base" not in payload:
                 raise
             outcome = error.reason or error.state
-        face_history.record(db, change, group, device=device, envelope=payload, corrected=corrected, outcome=outcome, prior=prior if outcome == "applied" else None)
+        face_history.record(db, change, group, device=device, envelope=payload, corrected=corrected,
+                            outcome=outcome, prior=prior if outcome == "applied" else None)
         db.execute("INSERT INTO luma_ai.face_edits VALUES(%s,%s,%s,%s)", (device, identifier, text, group))
         db.execute("UPDATE luma_ai.face_state SET generation=gen_random_uuid()")
         return face_history.receipt(group, outcome)

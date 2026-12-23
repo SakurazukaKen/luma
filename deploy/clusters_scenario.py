@@ -860,3 +860,16 @@ event = next(e for e in history(mac) if e["action"] == "merge" and e["group"] ==
 change_on(mac, "undo", event=event["id"])
 assert at("b1")["profile"] is None and at("c1")["profile"] == model
 print("PASS compatible profile link follows a merge and undo, two overlapping profile links stay separate")
+
+# A later choice moved to a different group, so the older selection is
+# the last valid cover of the original identity.
+add_faces({"p0":[face(100,.1)], "p1":[face(100,.1)], "p2":[face(100,.1)]})
+group = at("p0")["group"]
+survivor = at("p1")["id"]
+other = at("p2")["id"]
+pending = queued(sync()["head"], "cover", group=group, member=survivor)
+change_on(web, "cover", group=group, member=other)
+change_on(web, "split", group=group, members=[other])
+assert replay(pending)["state"] == "ok"
+assert at("p1")["cover"] and at("p2")["cover"]
+print("PASS only still-valid covers compete when a concurrent split takes the newest choice")

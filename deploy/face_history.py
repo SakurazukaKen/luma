@@ -34,7 +34,7 @@ def record(db, change, target, *, device=None, envelope=None, corrected=None, ou
           Jsonb(result) if result else None)).fetchone()[0]
 
 
-def competing(db, change, envelope, corrected, device):
+def competing(db, change, envelope, corrected, device, horizon):
     action = change["action"]
     if action == "link":
         current = db.execute("SELECT profile::text FROM luma_ai.face_clusters WHERE id=%s",
@@ -48,15 +48,22 @@ def competing(db, change, envelope, corrected, device):
                 return "models"
         return None
     if action not in ("cover", "rename") or "base" not in envelope:
-        return False
+        return None
     group = change["group"]
-    last = db.execute("""
-        SELECT corrected FROM luma_ai.face_history WHERE target=%s AND action=%s
+    eligible, args = "", []
+    if action == "cover":
+        # A cover moved by a split or hidden since the user chose it
+        # cannot outrank a still-visible choice for the original group.
+        from face_groups import visible
+        rows, args = visible(db, horizon, [group])
+        eligible = f"AND EXISTS (SELECT FROM ({rows}) v WHERE v.id=(h.intent->>'member')::uuid)"
+    last = db.execute(f"""
+        SELECT corrected FROM luma_ai.face_history h WHERE target=%s AND action=%s
         AND seq>%s AND device IS DISTINCT FROM %s AND outcome='applied' AND undone IS NULL
-        ORDER BY seq DESC LIMIT 1
-    """, (group, action, envelope["base"], device)).fetchone()
+        {eligible} ORDER BY seq DESC LIMIT 1
+    """, (group, action, envelope["base"], device, *args)).fetchone()
     if not last or (corrected is not None and last[0] is not None and corrected > last[0]):
-        return False
+        return None
     if action == "rename":
         db.execute("""UPDATE luma_ai.face_clusters SET aliases=array_append(aliases,%s)
                       WHERE id=%s AND name<>%s AND NOT %s=ANY(aliases)""",
