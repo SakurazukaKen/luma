@@ -654,3 +654,222 @@ for client in (web, mac):
     assert next(m for m in occupants if m["revision"] == rev["guest"])["candidate"] == candidate
     assert "candidate" not in next(m for m in occupants if m["revision"] == rev["copy"])
 print("PASS only unconfirmed arrivals receive the linked profile as a candidate")
+
+# A late upload cannot re-date the user's intent. Exercise the very same
+# receipts that a restarted Mac resubmits after losing its connection.
+def replay(operation):
+    return call("owner", "faces.apply", **auth, sentAt=ratings.now_ms(), **operation)
+
+
+def queued(base, action, **fields):
+    return dict(id=str(uuid.uuid4()), base=base, at=ratings.now_ms() - 60_000, offset=0,
+                change=dict(action=action, **fields))
+
+
+base = sync()["head"]
+rename = queued(base, "rename", group=right, name="离线别名")
+first_cover, next_cover = [m["id"] for m in occupants]
+choice = queued(base, "cover", group=right, member=first_cover)
+assert web("cover", version=web()["version"], group=right, member=next_cover)["state"] == "ok"
+assert replay(rename)["state"] == "ok"
+assert web(q="离线别名")["groups"][0]["cover"]["id"] == next_cover
+assert web("rename", version=web()["version"], group=right, name="当天改名")["state"] == "ok"
+older = queued(base, "rename", group=right, name="更早改名")
+for _ in range(2):
+    assert replay(older)["state"] == replay(choice)["state"] == "ok"
+    found = web(q="更早改名")["groups"][0]
+    assert found["name"] == "当天改名" and found["cover"]["id"] == next_cover
+print("PASS clock-corrected rename and cover compete independently, late aliases remain searchable")
+
+# Each branch sees two compatible groups. Recheck all three on replay.
+def add_faces(rows):
+    global auth, rev
+    for name in rows:
+        images[name] = max(images.values()) + 1
+        (root / (name + ".png")).write_bytes(pixel(images[name]))
+    assert ingest.scan(root) and ingest.scan(root, settle=0)
+    auth, rev = inventory()
+    for name, detections in rows.items():
+        submit(name, *detections)
+
+
+def at(name, index=0):
+    return next(row for row in sync()["rows"] if row["revision"] == rev[name])["members"][index]
+
+
+add_faces({"alpha":[face(80,.1)], "beta":[face(81,.1)], "gamma":[face(82,.1)]})
+alpha, beta, gamma = [at(name)["group"] for name in ("alpha", "beta", "gamma")]
+delayed = queued(sync()["head"], "merge", groups=[alpha, beta])
+assert web("merge", version=web()["version"], groups=[gamma, beta])["group"] == gamma
+for _ in range(2):
+    assert replay(delayed)["group"] == alpha
+    assert all(at(name)["group"] == alpha for name in ("alpha", "beta", "gamma"))
+print("PASS overlapping offline merge resolves the absorbed group through its current owner")
+
+def history(client):
+    result = client("history", version=client()["version"], limit=80)
+    assert result["state"] == "ok", result
+    return result["entries"]
+
+
+add_faces({"shared":[face(83,.1),face(84,.6)], "middle":[face(85,.1)]})
+one, two = [at("shared", i)["group"] for i in range(2)]
+middle = at("middle")["group"]
+blocked = queued(sync()["head"], "merge", groups=[one, middle])
+assert web("merge", version=web()["version"], groups=[two, middle])["group"] == two
+for _ in range(2):
+    assert replay(blocked).get("review") == "frame"
+    assert at("middle")["group"] == two
+second_profile = dict(id=str(uuid.uuid4()).upper(), version=str(uuid.uuid4()).upper(),
+                      profile=dict(cn="丙", aliases="", homepage="", notes=""))
+assert call("owner", "people.sync", edits=[second_profile])["receipts"] == ["accepted"]
+link = queued(sync()["head"], "link", group=alpha, model=candidate)
+model = second_profile["id"].lower()
+assert web("link", version=web()["version"], group=alpha, model=model)["state"] == "ok"
+for _ in range(2):
+    assert replay(link).get("review") == "models"
+    assert at("alpha")["profile"] == model
+    for client in (mac, web):
+        entries = history(client)
+        assert [e["review"] for e in entries if e["operation"] == blocked["id"]] == ["frame"]
+        assert [e["review"] for e in entries if e["operation"] == link["id"]] == ["models"]
+        assert {e["model"] for e in entries if e["group"] == alpha and e["action"] == "link"} == {model,candidate}
+print("PASS overlapping co-occurrence and conflicting profile links retain both decisions for review once")
+
+def change_on(client, action, **fields):
+    result = client(action, version=client()["version"], **fields)
+    assert result["state"] == "ok", result
+    return result["group"]
+
+
+add_faces({f"portrait{i}":[face(90 if i<2 else 91,.1)] for i in range(7)})
+x, y = at("portrait0")["group"], at("portrait2")["group"]
+for group, name, i in ((x, "南", 1), (y, "北", 3)):
+    change_on(web, "rename", group=group, name=name)
+    change_on(web, "cover", group=group, member=at(f"portrait{i}")["id"])
+late_merge = queued(sync()["head"], "merge", groups=[x, y])
+three = [at(f"portrait{i}")["id"] for i in (4,5,6)]
+apart = change_on(web, "split", group=y, members=three, name="独立三张")
+originals = [web(q=name)["groups"][0] for name in ("南", "北")]
+for _ in range(2):
+    assert replay(late_merge)["group"] == x
+    assert at("portrait2")["group"] == x
+for i in (4,5,6):
+    assert panel("rebuild", f"portrait{i}")["waiting"] == 1
+    submit(f"portrait{i}", face(92,.1))
+    assert at(f"portrait{i}")["group"] == apart
+print("PASS a three-face split survives offline merge, redelivery and recomputation")
+
+# The new follow-up is an automatic match, not an explicit choice of either original.
+add_faces({"followup":[face(90,.1)]})
+assert at("followup")["group"] == x
+correction = dict(record, id=str(uuid.uuid4()), box=face(91,.1)["box"])
+assert upload("portrait2", [face(91,.1)], [], corrections=[correction])["state"] == "ok"
+annotation = dict(labelled, id=str(uuid.uuid4()).upper(), version=str(uuid.uuid4()).upper(),
+                  person=dict(labelled["person"], frame=digest(pixel(images["portrait2"])), box=correction["box"]))
+assert call("owner", "people.sync", edits=[annotation])["receipts"] == ["accepted"]
+entry = next(e for e in history(web) if e["operation"] == late_merge["id"])
+assert entry["canUndo"]
+change_on(web, "undo", event=entry["id"])
+assert replay(late_merge)["group"] == x
+assert [web(q=name)["groups"] for name in ("南", "北")] == [[g] for g in originals]
+assert at("portrait2")["group"] == y and at("portrait2")["corrections"] == [dict(id=correction["id"], action=correction["action"])]
+assert any(event["id"] == annotation["id"] for event in call("owner", "people.sync", edits=[])["events"])
+assert at("portrait4")["group"] == apart
+orphan = at("followup")
+assert orphan["group"] not in (x,y,apart)
+assert any(e["review"] == "membership" and e["group"] == orphan["group"] for e in history(mac))
+assert next(e for e in history(mac) if e["id"] == entry["id"])["undone"]
+print("PASS synchronized undo restores identities, names, covers, preserves later annotations and isolates unowned arrivals")
+
+def undo_latest(client, action):
+    event = history(client)[0]
+    assert event["action"] == action and event["canUndo"], event
+    change_on(client, "undo", event=event["id"])
+    assert client("undo", version=client()["version"], event=event["id"])["state"] == "invalid"
+
+
+cover0 = at("portrait0")["id"]
+change_on(web, "cover", group=x, member=cover0)
+undo_latest(mac, "cover")
+assert web(q="南")["groups"][0] == originals[0]
+change_on(mac, "link", group=x, model=model)
+undo_latest(web, "link")
+assert at("portrait0")["profile"] is None
+change_on(web, "ignore", group=x, members=[cover0])
+undo_latest(mac, "ignore")
+assert web(q="南")["groups"][0] == originals[0]
+change_on(mac, "ignore", group=x)
+change_on(web, "restore", group=x)
+undo_latest(mac, "restore")
+assert web(q="南")["total"] == 0
+change_on(web, "restore", group=x)
+change_on(mac, "rename", group=x, name="后来")
+undo_latest(web, "rename")
+assert web(q="南")["groups"][0] == originals[0]
+change_on(web, "rename", group=x, name="第一次")
+stale = history(mac)[0]
+change_on(web, "rename", group=x, name="第二次")
+assert mac("undo", event=stale["id"], version=mac()["version"])["state"] == "invalid"
+assert web(q="南")["groups"][0]["name"] == "第二次"
+print("PASS either endpoint can reverse metadata and visibility, stale and repeated undo cannot overwrite edits")
+
+# Move and split undo are selective, even if the destination has since
+# received other work. Restoring the old cover should not reset a new name.
+original = web(q="第二次")["groups"][0]
+moved = [original["cover"]["id"]]
+change_on(mac, "move", group=x, target=y, members=moved)
+move_event = history(web)[0]
+change_on(web, "rename", group=y, name="保留新名")
+change_on(web, "undo", event=move_event["id"])
+assert web(q="第二次")["groups"] == [original]
+assert web(q="保留新名")["groups"] == [dict(originals[1], name="保留新名")]
+part = change_on(web, "split", group=x, members=moved)
+undo_latest(mac, "split")
+assert web(q="第二次")["groups"] == [original]
+assert all(g["id"] != part for g in mac()["groups"])
+print("PASS undo of move and split restores original memberships and covers without rolling back later edits")
+
+# The operations queue must not stall behind a withdrawn photo. The next
+# permitted edit and all review badges still reach the client.
+row = next(row for row in sync()["rows"] if row["revision"] == rev["alpha"])
+assert row.get("decisionReview")
+base = sync()["head"]
+obsolete = queued(base, "merge", groups=[x,apart])
+valid = queued(base, "rename", group=y, name="新组名")
+assert panel("clear", "portrait4")["held"] == 1
+assert replay(obsolete)["state"] == "changed"
+auth, rev = inventory()
+assert replay(obsolete)["review"] == "stale"
+assert replay(valid)["state"] == "ok" and web(q="新组名")["groups"][0]["id"] == y
+assert not any(row["revision"] == rev["portrait4"] for row in sync()["rows"])
+print("PASS revoked data stays absent, manual conflicts reach Mac review and unrelated edits still replay")
+
+# Distinct explicit group links must never be lost when two merges overlap.
+# A link on just the absorbed group follows that identity until undo.
+add_faces({"a1":[face(96,.1)], "b1":[face(97,.1)], "c1":[face(98,.1)]})
+a1, b1, c1 = [at(n)["group"] for n in ("a1", "b1", "c1")]
+change_on(web, "link", group=a1, model=candidate)
+change_on(web, "link", group=c1, model=model)
+both = queued(sync()["head"], "merge", groups=[a1,b1])
+change_on(web, "merge", groups=[b1,c1])
+assert at("b1")["profile"] == model
+assert replay(both).get("review") == "models"
+assert at("a1")["profile"] == candidate
+event = next(e for e in history(mac) if e["action"] == "merge" and e["group"] == b1)
+change_on(mac, "undo", event=event["id"])
+assert at("b1")["profile"] is None and at("c1")["profile"] == model
+print("PASS compatible profile link follows a merge and undo, two overlapping profile links stay separate")
+
+# A later choice moved to a different group, so the older selection is
+# the last valid cover of the original identity.
+add_faces({"p0":[face(100,.1)], "p1":[face(100,.1)], "p2":[face(100,.1)]})
+group = at("p0")["group"]
+survivor = at("p1")["id"]
+other = at("p2")["id"]
+pending = queued(sync()["head"], "cover", group=group, member=survivor)
+change_on(web, "cover", group=group, member=other)
+change_on(web, "split", group=group, members=[other])
+assert replay(pending)["state"] == "ok"
+assert at("p1")["cover"] and at("p2")["cover"]
+print("PASS only still-valid covers compete when a concurrent split takes the newest choice")

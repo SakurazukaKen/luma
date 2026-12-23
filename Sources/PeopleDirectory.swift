@@ -38,6 +38,9 @@ struct PeopleGroup: Identifiable {
             !rejected.isDisjoint(with: other.models) || !models.isDisjoint(with: other.rejected) {
             return "这两组已被否决为同一个人，不能合并。"
         }
+        if let profile, let otherProfile = other.profile, profile != otherProfile {
+            return "两组关联了不同的模特档案，请先核对关联。"
+        }
         if !models.isEmpty, !other.models.isEmpty, models != other.models {
             return "两组已确认是不同模特，不能合并。"
         }

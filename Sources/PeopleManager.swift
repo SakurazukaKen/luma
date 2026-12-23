@@ -510,6 +510,64 @@ private struct ProfileLink: View {
     }
 }
 
+private struct FaceHistory: View {
+    @ObservedObject var session: PeopleSession
+    @State private var shown = false
+
+    var body: some View {
+        Button {
+            shown = true
+            session.readHistory()
+        } label: {
+            Image(systemName: "clock.arrow.circlepath").font(.title3)
+        }
+        .buttonStyle(.borderless)
+        .help("操作历史与待核对")
+        .accessibilityLabel("操作历史与待核对")
+        .popover(isPresented: $shown) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("操作历史与待核对").font(.headline)
+                if let page = session.history {
+                    if page.entries.isEmpty { Text("暂无已同步的操作") }
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            ForEach(page.entries) { entry in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(entry.title).lineLimit(2)
+                                        HStack {
+                                            Text(entry.source)
+                                            if let stamp = entry.at {
+                                                Text(Date(timeIntervalSince1970: Double(stamp) / 1000),
+                                                     format: .dateTime.month().day().hour().minute())
+                                            }
+                                            if let model = entry.model { Text(String(model.prefix(8))) }
+                                        }.font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if let reason = entry.review {
+                                        Text("待核对").foregroundStyle(.orange)
+                                            .help(PeopleConflict(rawValue: reason)?.localizedDescription ?? "请核对人脸归属或操作先后。")
+                                    } else if entry.undone {
+                                        Text("已撤销").foregroundStyle(.secondary)
+                                    } else if entry.canUndo {
+                                        Button("撤销") { shown = false; session.undo(entry) }
+                                            .disabled(session.busy)
+                                    }
+                                }
+                                Divider()
+                            }
+                            if page.more {
+                                Button("查看更早记录") { session.readHistory(earlier: true) }.disabled(session.busy)
+                            }
+                        }
+                    }
+                } else { DirectoryStatus(session: session) }
+            }.padding().frame(width: 420, height: 380, alignment: .topLeading)
+        }
+    }
+}
+
 struct PeopleManager: View {
     @ObservedObject var session: PeopleSession
     @State private var changingKeeper = false
@@ -536,6 +594,7 @@ struct PeopleManager: View {
                         .frame(width: 98).accessibilityLabel("头像大小")
                     Image(systemName: "square")
                 }.foregroundStyle(.secondary).help("头像大小 · \(Int(session.wallSize)) 点")
+                if session.hasHistory { FaceHistory(session: session) }
                 Menu {
                     Button("人脸候选与样本", action: session.samples)
                     Button("模特档案", action: session.models)

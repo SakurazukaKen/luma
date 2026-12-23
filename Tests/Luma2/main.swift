@@ -12,6 +12,20 @@ guard let path = environment["CFFIXED_USER_HOME"], environment["HOME"] == path,
           url.path.hasPrefix(path + "/") || url.path.hasPrefix(String(path.dropFirst(8)) + "/")
       }) else { throw TestError("需要独立临时目录") }
 
+if let stage = CommandLine.arguments.dropFirst().first,
+   ["--path-copy-interruption", "--path-undo-interruption"].contains(stage) {
+    let database = file(CommandLine.arguments[2])
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    guard safeParentPath(database.path).hasPrefix(safeParentPath(environment["TMPDIR"]!)) else { throw fault("需要隔离的路径整理图库") }
+    let client = try Browser(Ratings(database))
+    let page = PathPreview(client)
+    guard let batch = page.history.first else { throw fault("缺少中断测试的整理批次") }
+    if stage == "--path-copy-interruption" { page.resume(batch) }
+    else { page.undo(batch) }
+    while page.running { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    throw fault("未到达强退位置 · " + page.notice)
+}
+
 if CommandLine.arguments.dropFirst().first == "--semantic-worker" { SemanticService.runWorker() }
 
 struct TestError: Error {

@@ -657,3 +657,24 @@ test("ignore a group in Web and recover it from the ignored page without searchi
   assert.deepEqual(groups.find(row => row.action === "restore"), {action:"restore", version:"v2", group:"group-1"});
   assert.equal(searches.length, 0);
 });
+
+test("Web reviews a Mac conflict and reverses a synchronized merge by event ID", async t => {
+  const { groups } = await gallery(t, body => {
+    if (body.action === "history") return {state:"ok", version:"v1", more:false, entries:[
+      {id:"conflict", source:"Mac", name:"小云", action:"link", review:"models", canUndo:false},
+      {id:"merge", source:"Mac", name:"南", action:"merge", canUndo:true}
+    ]};
+    if (body.action === "undo") return {state:"ok", group:"group-1", version:"v2"};
+    return page(list.groups, body.version || "v1");
+  });
+  click("#faces");
+  await tick();
+  click("#face-history");
+  await tick();
+  assert.match(get("#face-log").textContent, /待核对/);
+  assert.equal(all("#face-log .face-undo").length, 1);
+  click("#face-log .face-undo");
+  await tick();
+  assert.deepEqual(groups.find(q => q.action === "undo"), {action:"undo", version:"v1", event:"merge"});
+  assert.equal(all("#face-grid .face-choice").length, 2);
+});

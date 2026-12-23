@@ -11,6 +11,8 @@ from operator import mul
 from typing import NamedTuple
 
 import dispatch_jobs
+import face_history
+import ratings
 from job_results import FACE_PROFILE, validate_faces
 import jobs
 import protection
@@ -49,8 +51,9 @@ def assign(vectors, representatives):
             else None for first, second, group, managed in best]
 
 
-PAGES = {"list", "members", "search", "similar"}
+PAGES = {"history", "list", "members", "search", "similar"}
 FIELDS = {
+    "history": set(), "undo": {"event"},
     "list": set(), "members": {"group"}, "search": {"groups"}, "similar": {"group"},
     "cover": {"group", "member"}, "rename": {"group", "name"},
     "move": {"group", "members", "target"},
@@ -70,7 +73,9 @@ def valid(data, *, native=False):
     optional = set()
     if native:
         required.update(("token", "inventory"))
-    if action != "list":
+    if action == "history":
+        optional.add("version")
+    elif action != "list":
         required.add("version")
     else:
         optional.update(("q", "version", "ignored"))
@@ -102,7 +107,7 @@ def valid(data, *, native=False):
         if key in data and not (isinstance(data[key], str) and len(data[key].strip()) <= 48
                                 and (data[key].strip() or key == "q") and data[key].strip().isprintable()):
             return False
-    for key in ("group", "member", "target", "replacement", "newGroup", "moveFrom", "model"):
+    for key in ("group", "member", "target", "replacement", "newGroup", "moveFrom", "model", "event"):
         if key in data and not (isinstance(data[key], str) and HANDLE.fullmatch(data[key])):
             return False
     for key, low, high in (("groups", 2 if action == "merge" else 1, 12), ("members", 1, 1000)):
@@ -124,7 +129,7 @@ def mac(db, device, payload):
         return dict(state="invalid")
     if error := dispatch_jobs.mac_authorization(db, device, payload):
         return error
-    return request(db, payload, native=True)
+    return request(db, payload, native=True, device=device)
 
 
 def keys(digest, detections):
@@ -135,6 +140,7 @@ def keys(digest, detections):
 
 def install(db):
     """Called under the policy upgrade lock. Enrollment is still explicit."""
+    face_history.install(db)
     if not db.execute("SELECT to_regclass('luma_ai.face_redirects')").fetchone()[0]:
         db.execute("""
             CREATE TABLE luma_ai.face_redirects(source uuid PRIMARY KEY, target uuid NOT NULL);
@@ -761,7 +767,7 @@ def search(db, data, horizon, native):
     return dict(total=hits[0][0], matches=[member(row[1:], native) for row in hits if row[1]])
 
 
-def request(db, data, *, native=False):
+def request(db, data, *, native=False, device=None):
     if not valid(data, native=native):
         return dict(state="invalid")
     action = data["action"]
@@ -769,12 +775,20 @@ def request(db, data, *, native=False):
         version, horizon = snapshot(db, data.get("version"), write=action not in PAGES)
         if action == "search":
             result = search(db, data, horizon, native)
+        elif action == "history":
+            result = face_history.page(db, data)
         elif action == "similar":
             result = similar(db, data, horizon, native)
         elif action in PAGES:
             result = page(db, data, horizon, native)
         else:
-            group = edit(db, data, horizon)
+            if action == "undo":
+                with db.transaction():
+                    group = face_history.undo(db, data["event"], horizon, device)
+            else:
+                prior = face_history.snapshot(db, data)
+                group = edit(db, data, horizon)
+                face_history.record(db, data, group, device=device, prior=prior)
             db.execute("UPDATE luma_ai.face_state SET generation=gen_random_uuid()")
             # Renames and covers are applied in place by the client. Don't let
             # concurrent arrivals change group ordering or existing matches.
@@ -888,6 +902,14 @@ def edit(db, data, horizon):
             raise Refused("invalid", "denied")
         if reason := conflicting_models(db, groups):
             raise Refused("invalid", reason)
+        profiles, visibility = db.execute("""
+            SELECT array_agg(DISTINCT profile) FILTER(WHERE profile IS NOT NULL), count(DISTINCT ignored)
+            FROM luma_ai.face_clusters WHERE id=ANY(%s::uuid[])
+        """, (groups,)).fetchone()
+        if len(profiles or []) > 1:
+            raise Refused("invalid", "models")
+        if visibility != 1:
+            raise Refused("invalid", "visibility")
         db.execute("""
             WITH moved AS (
                 DELETE FROM luma_ai.face_denials WHERE source=ANY(%s::uuid[]) OR other=ANY(%s::uuid[])
@@ -900,7 +922,7 @@ def edit(db, data, horizon):
         """, (groups[1:], groups[1:], groups[1:], target, groups[1:], target))
         pin_covers(db, [target], horizon)
         db.execute("""
-            UPDATE luma_ai.face_clusters SET managed=true,
+            UPDATE luma_ai.face_clusters SET managed=true,profile=%s,
                 aliases=ARRAY(SELECT DISTINCT item FROM luma_ai.face_clusters c,
                               unnest(c.aliases || ARRAY[c.name]) item
                               WHERE c.id=ANY(%s::uuid[]) AND item<>'' AND item<>face_clusters.name),
@@ -908,7 +930,7 @@ def edit(db, data, horizon):
                               unnest(c.previous_covers || ARRAY[c.cover]) item
                               WHERE c.id=ANY(%s::uuid[]) AND item IS NOT NULL AND item<>face_clusters.cover)
             WHERE id=%s
-        """, (groups, groups, target))
+        """, (profiles[0] if profiles else None, groups, groups, target))
         for table, column in (("face_redirects", "target"), ("face_links", "cluster")):
             db.execute(f"UPDATE luma_ai.{table} SET {column}=%s WHERE {column}=ANY(%s::uuid[])",
                        (target, groups[1:]))
@@ -1056,15 +1078,20 @@ def sync(db, device, payload):
                     FROM luma_ai.face_members m JOIN luma_ai.face_clusters c ON m.cluster=c.id
                     WHERE m.frame=%s AND m.slot IS NOT NULL AND m.seq<=%s
                 """, (frame, horizon))]
-                review, = db.execute("SELECT count(*) FROM luma_ai.face_members WHERE frame=%s AND slot IS NULL AND tag IS NOT NULL",
-                                     (frame,)).fetchone()
+                review, decisions = db.execute("""
+                    SELECT count(*) FILTER(WHERE m.slot IS NULL AND m.tag IS NOT NULL),
+                           bool_or(m.slot IS NOT NULL AND EXISTS(
+                               SELECT FROM luma_ai.face_history h WHERE h.target=m.cluster
+                               AND h.outcome NOT IN ('applied','superseded')))
+                    FROM luma_ai.face_members m WHERE m.frame=%s
+                """, (frame,)).fetchone()
                 rows.append(dict(frame=frame, revision=str(revision), faces=validate_faces(json.loads(raw)),
-                                 members=members, review=review))
+                                 members=members, review=review, decisionReview=bool(decisions)))
             complete = len(rows) == len(page)
         else:
             complete = True
         return dict(state="ok", profile=FACE_PROFILE, token=payload["token"], version=version,
-                    rows=rows, complete=complete)
+                    rows=rows, complete=complete, head=face_history.head(db))
     except Refused as error:
         return dict(state=error.state)
 
@@ -1298,7 +1325,11 @@ def apply(db, device, payload):
     """Replay a durable Mac edit against live permissions with an atomic receipt."""
     change = payload.get("change")
     identifier = payload.get("id")
-    if (payload.keys() != {"token", "inventory", "id", "change"}
+    required = {"token", "inventory", "id", "change"}
+    if (not required <= payload.keys() <= required | {"at", "offset", "sentAt", "base"}
+            or not ratings.valid_clock(payload)
+            or any(type(payload[k]) is not int or not 0 <= payload[k] < 2**53
+                   for k in ("base", "sentAt") if k in payload)
             or not isinstance(identifier, str) or not HANDLE.fullmatch(identifier)
             or not isinstance(change, dict) or change.get("action") not in ("rename", "cover", "split", "move", "merge", "deny", "ignore", "restore", "link")
             or "version" in change or "token" in change or "inventory" in change
@@ -1309,16 +1340,45 @@ def apply(db, device, payload):
         return error
     try:
         version, horizon = snapshot(db, write=True)
-        text = json.dumps(change, sort_keys=True)
-        previous = db.execute("SELECT payload,target FROM luma_ai.face_edits WHERE device=%s AND id=%s",
+        text = json.dumps({k: payload[k] for k in ("change", "at", "offset", "base") if k in payload}
+                          if "at" in payload or "base" in payload else change, sort_keys=True)
+        previous = db.execute("""SELECT e.payload,e.target,h.outcome FROM luma_ai.face_edits e
+            LEFT JOIN luma_ai.face_history h ON h.device=e.device AND h.operation=e.id
+            WHERE e.device=%s AND e.id=%s""",
                               (device, identifier)).fetchone()
         if previous:
             if previous[0] != text:
                 return dict(state="invalid")
-            return dict(state="ok", group=str(previous[1]))
-        group = edit(db, change, horizon)
+            return face_history.receipt(previous[1], previous[2])
+        change = change.copy()
+        if "groups" in change:
+            change["groups"] = list(dict.fromkeys(resolve_groups(db, change["groups"])))
+        for key in ("group", "target"):
+            if key in change:
+                change[key], = resolve_groups(db, [change[key]])
+        corrected = ratings.corrected_time(payload, payload.get("sentAt"))
+        group = (change.get("groups") or [change.get("group")])[0]
+        outcome = "applied"
+        prior = None
+        try:
+            require_groups(db, change.get("groups", [group]), horizon)
+            if change["action"] == "deny" and len(change["groups"]) < 2:
+                raise Refused("invalid", "denied")
+            if change["action"] == "merge" and len(change["groups"]) == 1:
+                outcome = "superseded"
+            elif conflict := face_history.competing(db, change, payload, corrected, device, horizon):
+                outcome = conflict
+            else:
+                prior = face_history.snapshot(db, change)
+                group = edit(db, change, horizon)
+        except Refused as error:
+            if "base" not in payload:
+                raise
+            outcome = error.reason or error.state
+        face_history.record(db, change, group, device=device, envelope=payload, corrected=corrected,
+                            outcome=outcome, prior=prior if outcome == "applied" else None)
         db.execute("INSERT INTO luma_ai.face_edits VALUES(%s,%s,%s,%s)", (device, identifier, text, group))
         db.execute("UPDATE luma_ai.face_state SET generation=gen_random_uuid()")
-        return dict(state="ok", group=str(group))
+        return face_history.receipt(group, outcome)
     except Refused as error:
         return dict(state=error.state)

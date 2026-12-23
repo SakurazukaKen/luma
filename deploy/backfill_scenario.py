@@ -120,6 +120,17 @@ with patch("os.open", interrupt):
 assert [task["frame"] for task in call("owner", "jobs.overview")["tasks"]] == [first]
 print("PASS only the complete group is eligible before the adjacent sidecar has passed readback")
 
+# The organizer parks an already queued group before changing paths.
+# Neither worker may claim it or consume a retry. Its request remains live.
+marker = root / (".luma-transfer-" + hashlib.sha256(b"0002").hexdigest()[:32])
+published = marker.read_bytes()
+marker.write_text(json.dumps(dict(files=["0002.png", "0002.xmp"], complete=False,
+                                  sha256={}, attempt=str(uuid.uuid4()))))
+assert claim()["state"] == claim("apple")["state"] == "waiting"
+marker.write_bytes(published)
+assert [task["frame"] for task in call("owner", "jobs.overview")["tasks"]] == [first]
+print("PASS pending path change parks an already queued group on both workers")
+
 start = call("owner", "jobs.rated")
 assert start["backfillPaused"] is False
 pause = analysis_admin.panel(dict(action="rated", backfillPaused=True, policy=start["policy"]))
