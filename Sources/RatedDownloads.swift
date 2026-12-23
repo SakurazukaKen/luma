@@ -1,0 +1,122 @@
+#if LUMA2
+import Foundation
+
+// Keep only the current rating heads. The next paired pull is the authority
+// after sleep, a lost connection, an undo or a replay.
+final class RatedDownloads {
+    struct Request {
+        let versions: Set<UUID>
+        var ready: Date
+    }
+    static func hasSpace(_ target: URL, minimumGB: Int) -> Bool {
+        var volume = target
+        while volume.path != "/" && !fm.fileExists(atPath: volume.path) { volume.deleteLastPathComponent() }
+        guard let values = try? volume.resourceValues(forKeys: [.volumeIsLocalKey, .volumeAvailableCapacityKey]),
+              values.volumeIsLocal == true, let free = values.volumeAvailableCapacity else { return false }
+        return Int64(free) >= Int64(minimumGB) * 1_000_000_000
+    }
+
+    var requests = [String: Request]()
+    var archives = [String: Set<UUID>]()
+    var cursor: String?
+    var pairing: String?
+    var wakeup: DispatchWorkItem?
+}
+
+extension Browser {
+    func receiveRatedOriginals() {
+        let queue = transfers.rated
+        let settings = LibrarySettings()
+        guard settings.receiveRated, settings.source == root, settings.destination == target.path,
+              let state = sharedCheckpoint, state.cursor == queue.cursor,
+              state.root == root, state.ratingsReconciled == true, state.ratingMode == .automatic,
+              state.revoked != true, online, !singlePhoto, !macLoading, scanning == nil,
+              pairedSync == nil, pairedRetry == nil, !pendingRatingCheck,
+              copying == nil, !transfers.busy, transfers.waiting.isEmpty else { return }
+        let now = transfers.clock()
+        var earliest: Date?
+        var next = [String: RatedDownloads.Request]()
+        var candidate: BatchInput?
+        // A completed receipt covers the exact shared group at the time of
+        // transfer. A later NAS companion or a replaced local primary must
+        // go back through transfer planning and readback.
+        let copies = Dictionary(uniqueKeysWithValues: mac.managedPhotos.map { ($0.id, $0) })
+        var complete = [String: [String: String]]()
+        for job in transfers.jobs where job.route == .download && job.automatic == true &&
+            job.source == root && job.destination == target.path && job.complete {
+            guard let shot = job.items.first?.photo, let id = shot.evidence?.digest, complete[id] == nil,
+                  let proof = job.photoProof(for: shot), let copy = copies[proof.destinationID],
+                  copy.browseVersion?.primary.stamp == proof.copy,
+                  let group = job.proofs[shot.id],
+                  group.allSatisfy({ copy.files.contains($0.destination.lastPathComponent) }) else { continue }
+            complete[id] = shot.sharedDigests
+        }
+        let ratings = RatingSnapshot(db)
+        for shot in library {
+            guard exclusion(shot.folder) == nil, let id = db.identities.corrections.sharedDigest(shot), shot.sharedDigests != nil,
+                  let versions = db.identities.version[id], let stars = ratings.knownStars(shot), stars > 0,
+                  queue.archives[id] != versions, complete[id] != shot.sharedDigests, next[id] == nil else { continue }
+            let request = queue.requests[id].flatMap { $0.versions == versions ? $0 : nil }
+                ?? RatedDownloads.Request(versions: versions, ready:
+                    versions.compactMap { transfers.ratingDeadlines[$0] }.max() ?? now.addingTimeInterval(10))
+            next[id] = request
+            if request.ready > now {
+                earliest = min(earliest ?? request.ready, request.ready)
+            } else if candidate == nil {
+                candidate = BatchInput(photo: shot, rating: stars)
+            }
+        }
+        queue.requests = next
+        queue.wakeup?.cancel()
+        if let earliest {
+            let work = DispatchWorkItem { [weak self] in self?.pollPairedLibrary() }
+            queue.wakeup = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + earliest.timeIntervalSince(now), execute: work)
+        }
+        guard let candidate, let id = candidate.photo.evidence?.digest, let request = next[id] else { return }
+        guard RatedDownloads.hasSpace(target, minimumGB: settings.minimumFreeGB) else {
+            transfers.status = "自动接收已暂停 · 本机可用空间不足 " + String(settings.minimumFreeGB) + " GB"
+            return
+        }
+        var job = TransferJob(route: .download, source: root, destination: target.path, items: [candidate])
+        job.automatic = true
+        job.ratingVersions = request.versions
+        if let retry = transfers.jobs.first(where: { $0.route == .download && $0.automatic == true && !$0.complete &&
+            $0.source == root && $0.destination == target.path && $0.items.first?.photo.evidence?.digest == id }) {
+            job.id = retry.id
+        }
+        // A failed group cannot spin on loadMac() or starve the next group.
+        queue.requests[id]?.ready = now.addingTimeInterval(30)
+        enqueue(job)
+    }
+
+    // Run after readback, before the first final rename. A Web clear can
+    // arrive while the transfer worker is holding the writer lock.
+    func confirmRatedDownload(_ task: TransferJob, item: BatchInput, folder: URL) throws {
+        guard let id = item.photo.evidence?.digest, let version = task.ratingVersions,
+              let (cursor, pairing, peer) = db.owner({ () -> (String, String, () throws -> MacRatingDevice?)? in
+                  guard let cursor = transfers.rated.cursor, let pairing = transfers.rated.pairing,
+                        sharedCheckpoint?.cursor == cursor else { return nil }
+                  return (cursor, pairing, ratingPeer)
+              }), let device = try peer(), device.pairingID == pairing else { throw CancellationError() }
+        let result = try device.call("ratings.check", [
+            "cursor": cursor, "location": String(item.photo.id.dropFirst(task.source.count + 1)),
+            "photo": id, "versions": version.map(\.uuidString).sorted(), "expectedStars": item.rating
+        ])
+        guard result["current"] as? Bool == true else { throw fault("评分或图库已变化，等待重新核对") }
+        let settings = LibrarySettings()
+        guard settings.receiveRated, settings.source == task.source, settings.destination == task.destination,
+              RatedDownloads.hasSpace(folder, minimumGB: settings.minimumFreeGB) else {
+            throw fault("自动接收已关闭、目录改变或可用空间不足")
+        }
+        try db.owner {
+            guard root == task.source, sharedCheckpoint?.cursor == cursor, !singlePhoto,
+                  sharedRatingMode == .automatic, sharedCheckpoint?.revoked != true,
+                  exclusion(item.photo.folder) == nil, exclusion(folder.path) == nil,
+                  db.knownStars(item.photo) == item.rating,
+                  db.identities.corrections.sharedDigest(item.photo) == id else { throw CancellationError() }
+            try db.identities.confirmRating(id, stars: item.rating, version: version, shared: true)
+        }
+    }
+}
+#endif

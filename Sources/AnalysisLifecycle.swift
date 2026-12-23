@@ -55,10 +55,17 @@ struct RecycledCopies {
         }
     }
 
-    func visible(_ photos: [Shot]) -> [Shot] {
+    func visible(_ photos: [Shot], replacements: [String: BinMember] = [:]) -> [Shot] {
         guard !hidden.isEmpty else { return photos }
         return photos.filter { shot in
             guard let name = shot.photoName, let records = hidden[shot.path(name)] else { return true }
+            #if LUMA2
+            // A local listing may lack evidence until the next identity scan.
+            // A verified, different replacement must not inherit a deletion.
+            if let receipt = replacements[shot.id], receipt.original.path == shot.path(name),
+               shot.browseVersion?.primary.stamp == receipt.stamp,
+               records.allSatisfy({ $0.0.stamp != receipt.stamp }) { return true }
+            #endif
             guard let proof = shot.evidence else { return false }
             return !records.contains { record, frame in
                 guard record.digest.base64EncodedString() == proof.digest else { return false }

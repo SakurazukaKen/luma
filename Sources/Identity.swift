@@ -414,10 +414,10 @@ final class PhotoIdentities {
 
     // A transfer can outlive the view that selected it, or another SQLite
     // connection can commit a rating before this process refreshes its cache.
-    func confirmUnrated(_ digest: String, version: Set<UUID>, shared: Bool) throws {
+    func confirmRating(_ digest: String, stars: Int, version: Set<UUID>, shared: Bool) throws {
         let active = try changes(digest, active: true)
-        guard Set(active.map(\.id)) == version,
-              active.allSatisfy({ $0.after.conflict == nil && $0.after.stars == 0 }) else {
+        guard Set(active.map(\.id)) == version, stars == 0 || !active.isEmpty,
+              active.allSatisfy({ $0.after.conflict == nil && $0.after.stars == stars }) else {
             throw fault("评分已变化，请刷新图库")
         }
         guard shared else { return }

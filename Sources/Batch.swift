@@ -374,8 +374,8 @@ final class StagedGroup {
         keepPending = resumable
     }
 
-    func verify(traffic: Traffic) throws -> [Proof] {
-        do { return try readback(traffic) }
+    func verify(beforePublish: () throws -> Void = {}, traffic: Traffic) throws -> [Proof] {
+        do { return try readback(traffic, beforePublish: beforePublish) }
         catch let error as ImportConflict {
             keepPending = false
             rollback()
@@ -383,7 +383,7 @@ final class StagedGroup {
         }
     }
 
-    private func readback(_ traffic: Traffic) throws -> [Proof] {
+    private func readback(_ traffic: Traffic, beforePublish: () throws -> Void) throws -> [Proof] {
         var proofs = [Proof]()
         for part in parts {
             let path = part.temp ?? part.target
@@ -416,6 +416,7 @@ final class StagedGroup {
         let names = parts.map { $0.target.lastPathComponent } + localEdits
         guard !names.isEmpty, Set(input.photo.files.map(input.destinationName)).isSubset(of: Set(names)) else { throw fault("照片组未完整校验") }
         let shot = input.photo
+        try beforePublish()
         try checkMembers(in: dir(shot.folder), stem: shot.stem, expected: shot.files)
         try checkMembers(in: folder, stem: input.destinationStem, expected: names, allowMissing: !direct && !existing)
         if !nas && !reuseOnly {

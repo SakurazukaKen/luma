@@ -338,7 +338,7 @@ extension Browser {
                 autoreleasepool { s.identified(refresh ? nil : cached[s.id], checkGroup: true) }
             }
             #endif
-            index.photos = RecycledCopies(directory: self.db.directory).visible(index.photos)
+            index.photos = RecycledCopies(directory: self.db.directory).visible(index.photos, replacements: receipts)
             let result = index
             let groups = Dictionary(grouping: result.photos, by: \.date)
             DispatchQueue.main.async { [self] in
