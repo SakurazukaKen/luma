@@ -45,6 +45,20 @@ mkdir -m 0700 "$R/surface" &&
 
 `R/ca` 使用可信 Caddy CA 数据的独立副本，包含 `caddy/pki/authorities/local/root.crt` 和 `root.key`。私钥权限 0600。用 `cmp` 确认根证书与 `R/public/root.crt` 一致，另从可信终端用 `openssl x509 -in "$R/public/root.crt" -noout -fingerprint -sha256` 核对指纹。私钥仅挂给 HTTPS 容器。设备私钥在首次启动时独立生成。
 
+### 可选的 NAS 路径整理
+
+在 Unraid 上启用时，先核对共享目录实际所在的全部磁盘和缓存池。以下示例适用于图库属主为 99:100、原片共享为 `/mnt/user/media/photos`、实际数据分布在 cache、disk1、disk2 的环境。原片目录必须已存在。不要递归修改图库权限。先确认 `R` 位于预期的 SSD 上，再为整理服务单独创建套接字目录。
+
+```sh
+test ! -e "$R/paths" && test ! -L "$R/paths" &&
+    install -d -o 99 -g 22627 -m 2710 "$R/paths"
+stat -c '%u:%g %a' "$R/paths"
+```
+
+应显示 `99:22627 2710`。渲染时追加 `--path-disks cache disk1 disk2`。只有 Luma-Paths 按 99:100 读写三处物理图库和自己的套接字目录。它没有网络和数据库挂载。Web 以 22627 身份通过继承组的 0660 套接字请求整理，Web 与 Server 的原片挂载都保持只读。启动后执行 `docker compose exec -T web python -Bs -c 'import path_disk; print(path_disk.call())'`，确认每块盘对应不同设备号。更换阵列或缓存池时先暂停并核对映射。
+
+在 Web 的「任务 → 路径整理」先扫描，再核对每组目标路径。确认没有 Lightroom 目录引用或其他程序同时写入这些文件后提交。关闭网页不影响进度。只在各成员当前物理盘上独占改名，同名冲突不会覆盖。不删除旧目录。故障后先在原批次继续，让未完成的改名与索引重新对齐，再运行图库扫描。撤销也会检查文件有没有变化。
+
 ### 可选的 Gemma 2 · 560 查询
 
 在下方渲染命令末尾加 `--gemma`，单独增加 `Luma-Gemma` 及 Compose Manager 图标和管理入口。省略时仍为六服务。两种配置均关闭 Gemma 的全库自动排队。已评分照片的三类任务随各自授权自动补齐。查询服务不负责授权、同步向量或计算图库索引。

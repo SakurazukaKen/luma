@@ -35,7 +35,7 @@ class Stack(unittest.TestCase):
         self.icon = self.project.parent / "input.png"
         self.icon.write_bytes(b"\x89PNG\r\n\x1a\n" + b"test icon")
 
-    def render(self, autostart=False, gemma=False, **overrides):
+    def render(self, autostart=False, gemma=False, disks=(), **overrides):
         options = dict(ip=IP, ssd=SSD, originals=ORIGINALS, archive=ARCHIVE, icon=self.icon)
         options.update(overrides)
         args = [sys.executable, "-ISB", HERE / "render.py", self.project]
@@ -43,6 +43,8 @@ class Stack(unittest.TestCase):
             args.append("--autostart")
         if gemma:
             args.append("--gemma")
+        if disks:
+            args.extend(["--path-disks", *disks])
         for key, value in options.items():
             args.extend(("--" + key, value))
         return subprocess.run(args, capture_output=True, text=True)
@@ -51,6 +53,26 @@ class Stack(unittest.TestCase):
         result = self.render()
         self.assertEqual(result.returncode, 0, result.stderr)
         return read_yaml(self.project / "docker-compose.yml")
+
+    def test_paths_scopes_physical_write_access_to_networkless_rename_process(self):
+        disks = ["cache", "disk1", "disk2"]
+        for invalid in (["disk1", "disk1"], ["user"], ["disk1/.."]):
+            self.assertNotEqual(self.render(disks=invalid).returncode, 0)
+        result = self.render(disks=disks)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        services = read_yaml(self.project / "docker-compose.yml")["services"]
+        worker = services["paths"]
+        self.assertEqual(worker["user"], "99:100")
+        self.assertEqual(worker["network_mode"], "none")
+        self.assertNotIn("ports", worker)
+        self.assertTrue(worker["read_only"])
+        self.assertEqual(worker["cap_drop"], ["ALL"])
+        self.assertEqual({v["source"] for v in worker["volumes"] if not v["read_only"]},
+                         {SSD + "/paths"} | {f"/mnt/{d}/library/photos" for d in disks})
+        for role in ("web", "server"):
+            self.assertTrue(next(v["read_only"] for v in services[role]["volumes"]
+                                 if v["target"] == "/originals"))
+        self.assertEqual(services["web"]["environment"]["LUMA_PATHS"], "1")
 
     def test_compose_manager_finds_the_project_and_all_seven_self_hosted_icons_and_links(self):
         stack = self.compose()

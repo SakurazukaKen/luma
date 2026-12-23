@@ -554,6 +554,12 @@ def scan(root, *, full=False, settle=SETTLE_SECONDS, require_mount=False, automa
             time.sleep(0.05)
             if not db.execute("SELECT pg_try_advisory_lock(260042)").fetchone()[0]:
                 raise ScanBusy("A NAS scan is already running")
+        # A crashed rename can be physically complete while the previous
+        # inventory revision is still current. Let its durable intent replay
+        # before treating either half of that move as a new observation.
+        if (db.execute("SELECT to_regclass('public.path_items')").fetchone()[0] and
+                db.execute("SELECT 1 FROM public.path_items WHERE state='moving' LIMIT 1").fetchone()):
+            raise ScanBusy("An interrupted rename needs to finish first")
         # The device service already initialized the inventory at startup.
         # Repeating ALTER TABLE would compete with readers on every pass.
         if not automatic:
