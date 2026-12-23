@@ -45,10 +45,10 @@ extension Browser {
     func readyDownload(preparing cursor: String? = nil) -> TransferJob? {
         let queue = transfers.rated
         let settings = LibrarySettings()
-        guard settings.receiveRated, settings.source == root, settings.destination == target.path,
+        guard !holds.holds(.ratings), settings.receiveRated, settings.source == root, settings.destination == target.path,
               let state = sharedCheckpoint, state.cursor == (cursor ?? queue.cursor),
               state.root == root, state.ratingsReconciled == true, state.ratingMode == .automatic,
-              state.revoked != true, online, !singlePhoto, !macLoading, scanning == nil,
+              state.revoked != true, !singlePhoto, !macLoading, scanning == nil,
               (pairedSync == nil || cursor != nil), pairedRetry == nil, !pendingRatingCheck,
               copying == nil, !transfers.busy, !transfers.waiting.contains(where: canStart) else { return nil }
         let now = transfers.clock()
@@ -107,7 +107,7 @@ extension Browser {
             queue.wakeup = work
             DispatchQueue.main.asyncAfter(deadline: .now() + earliest.timeIntervalSince(now), execute: work)
         }
-        guard let candidate, let id = candidate.photo.evidence?.digest, let request = next[id] else { return nil }
+        guard online, let candidate, let id = candidate.photo.evidence?.digest, let request = next[id] else { return nil }
         guard RatedDownloads.hasSpace(target, minimumGB: settings.minimumFreeGB) else {
             PreviewBudget.refresh()
             queue.spaceRequired = settings.minimumFreeGB

@@ -141,24 +141,20 @@ extension Browser {
               library.inventory == .results || !policy.hasLocalChanges(directory: library.policyURL.deletingLastPathComponent()) else {
             throw SharedResultFailure.inventory
         }
-        let (local, corrections, exclusions, generation) = DispatchQueue.main.sync {
-            (mac.photos, db.identities.corrections, localAIExcluded, macGeneration)
-        }
+        let scope = db.owner { SharedAnalysisScope(self) }
         let transfer = SharedResults(directory: library.policyURL.deletingLastPathComponent(), snapshot: snapshot,
-                                     policy: policy, local: local, corrections: corrections, exclusions: exclusions,
+                                     policy: policy, local: scope.photos, corrections: scope.corrections, exclusions: scope.exclusions,
                                      inventory: library.inventory)
         func verify() throws {
             if selection.gemma && pauses.holds(.semanticSync) || selection.meshes && pauses.holds(.verify) {
                 throw CancellationError()
             }
             guard DispatchQueue.main.sync(execute: {
-                self.root == state.root && self.macGeneration == generation && self.localAIExcluded == exclusions &&
-                self.db.identities.corrections.events.count == corrections.events.count &&
-                !self.clearingAnalysis && !self.clearingPoseCache && self.copying == nil &&
+                scope.matches(self, root: state.root) && !self.clearingPoseCache && self.copying == nil &&
                 (following ? self.sharedSync === flag || self.pairedSync === flag : (self.resultSync === flag && (self.sharedSync == nil || self.sharedSync === flag)))
             }), let current = try library.checkpoint(), current.cursor == state.cursor,
                 !following || !selection.meshes || current.resultSelection?.meshes == true,
-                Set(LibrarySettings().aiExclusions) == exclusions else { throw SharedResultFailure.inventory }
+                Set(LibrarySettings().aiExclusions) == scope.exclusions else { throw SharedResultFailure.inventory }
         }
         if selection.gemma {
             db.owner { indexSync = flag }

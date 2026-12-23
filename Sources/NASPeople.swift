@@ -348,57 +348,13 @@ final class NASPeople: PeopleDirectory {
     }
 
     func change(_ edit: PeopleChange, version: String, flag: StopFlag) throws -> (version: String, group: String) {
-        var fields: [String: Any]
-        let target: String?
-        switch edit {
-        case let .rename(group, name):
-            let text = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard (1...48).contains(text.unicodeScalars.count) else { throw fault("请填写 1 到 48 字的组名。") }
-            target = group
-            fields = ["action": "rename", "group": group, "name": text]
-        case let .cover(group, member):
-            target = group
-            fields = ["action": "cover", "group": group, "member": member]
-        case let .split(group, members, destination):
-            guard (1...1000).contains(members.count), Set(members).count == members.count else {
-                throw fault("请选择 1 到 1,000 张不同的人脸。")
-            }
-            switch destination {
-            case .existing(let destination):
-                target = destination
-                fields = ["action": "move", "group": group, "members": members, "target": destination]
-            case .new(let name):
-                target = nil
-                fields = ["action": "split", "group": group, "members": members]
-                if !name.isEmpty { fields["name"] = name }
-            }
-        case let .link(group, choice):
-            target = group
-            let model: UUID
-            switch choice {
-            case let .existing(id): model = id
-            case let .new(name):
-                try check(flag)
-                let db = try Ratings(library.url)
-                model = try db.saveProfile(ModelProfile(cn: name)).id
-                try db.exchangePeople(device, frames: [], flag: flag)
-            }
-            fields = ["action": "link", "group": group, "model": model.uuidString.lowercased()]
-        case let .visibility(group, members, ignored):
-            target = group
-            fields = ["action": ignored ? "ignore" : "restore", "group": group]
-            fields["members"] = members
-        case let .deny(groups):
-            guard groups.count == 2, groups[0] != groups[1] else { throw PeopleDirectoryError.changed }
-            target = groups.first
-            fields = ["action": "deny", "groups": groups]
-        case let .merge(groups):
-            guard (2...12).contains(groups.count), Set(groups).count == groups.count else {
-                throw fault("请选择 2 到 12 个不同的人物分组。")
-            }
-            target = groups.first
-            fields = ["action": "merge", "groups": groups]
-        }
+        guard let (fields, target) = try edit.command(create: { name in
+            try self.check(flag)
+            let db = try Ratings(self.library.url)
+            let model = try db.saveProfile(ModelProfile(cn: name)).id
+            try db.exchangePeople(self.device, frames: [], flag: flag)
+            return model
+        }) else { throw PeopleDirectoryError.changed }
         let result: Updated = try request(fields, version: version, flag: flag, writing: true)
         guard !result.group.isEmpty, target == nil || target == result.group else { throw PeopleDirectoryError.changed }
         return (result.version, result.group)

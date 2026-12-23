@@ -6,7 +6,7 @@
 
 1. **存储卡 → Mac → SMB**。同目录同主名的 RAW、JPG 和附属文件整组传输，逐文件回读核对 SHA-256。清卡需另行确认并复核卡外副本。NAS 全量备份覆盖所有星级、未评分照片和已排除文件夹。释放空间另行核验，只把符合条件的 Mac 副本移入原卷回收站。共享评分未对账时暂停释放。见[原片保护决策](adr/)。
 2. **Mac SQLite ↔ [设备接口](../deploy/devices.py) ↔ PostgreSQL**。可选的 Unraid Server [只读扫描](../deploy/ingest.py)一个 NAS 原片根目录，专用 `luma` 库保存共享索引、操作历史和任务。Luma 2 配对并确认根目录后，通过独立 TLS 自动同步一个来源的快照。未挂载 SMB 时仍可交换评分和索引。断网可搜已同步记录、看已有预览、继续改分。重连先处理删除与 AI 排除，再续传。评分先按已知先后关系，再按校正后的操作时间合并。无法判定的不同选择留待核对。
-3. **浏览器 → 内网 HTTPS → Caddy → [Web 服务](../deploy/webapp.py)**。Web 访问同一数据库，只浏览 NAS 图库，原片只读。Mac 关机仍可用。PWA 短时断网只看缓存，评分与整理先写 [IndexedDB 队列](../deploy/web/ratings.js)，收到确认才算已保存。逐人标注需在线。停用 Caddy 不影响设备直连和 SMB。
+3. **浏览器 → 内网 HTTPS → Caddy → [Web 服务](../deploy/webapp.py)**。Web 访问同一数据库，只浏览 NAS 图库，原片只读。Mac 关机仍可用。PWA 短时断网只看缓存，评分与整理先写 [IndexedDB 队列](../deploy/web/ratings.js)，收到确认才算已保存。已有图库时钟的缓存画面可离线修改逐人标注并排队，完整模特档案需在线访问。停用 Caddy 不影响设备直连和 SMB。
 4. **Mac ↔ [LumaBridge](../Lightroom/LumaBridge.lrplugin/) ↔ Lightroom Classic**。Mac 只读目录数据库。双向评分默认关闭，开启后仅本机插件写回指定目录的主照片并回读，虚拟副本独立。Web 改分须经 Mac 对账才能到达 Lightroom。
 
 ## 哪些数据跟着照片走

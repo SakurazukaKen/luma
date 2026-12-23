@@ -76,6 +76,80 @@ enum PeopleChange {
     case merge(groups: [String]) // target first
 }
 
+extension PeopleChange {
+    // Local decisions can only reference identities confirmed by the NAS.
+    func command(known: (String) -> Bool = { _ in true }, member: (String) -> String? = { $0 },
+                 newGroup: String? = nil, replacement: String? = nil,
+                 create: (String) throws -> UUID? = { _ in nil }) throws -> ([String: Any], String?)? {
+        var fields: [String: Any]
+        let target: String?
+        switch self {
+        case let .rename(group, name):
+            guard known(group) else { return nil }
+            let text = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard (1...48).contains(text.unicodeScalars.count) else { throw fault("请填写 1 到 48 字的组名。") }
+            target = group
+            fields = ["action": "rename", "group": group, "name": text]
+        case let .cover(group, id):
+            guard known(group), let member = member(id) else { return nil }
+            target = group
+            fields = ["action": "cover", "group": group, "member": member]
+        case let .split(group, selected, destination):
+            let members = selected.compactMap(member)
+            guard known(group), !members.isEmpty else { return nil }
+            guard (1...1000).contains(members.count), Set(members).count == members.count else {
+                throw fault("请选择 1 到 1,000 张不同的人脸。")
+            }
+            switch destination {
+            case .existing(let destination):
+                guard known(destination) else { return nil }
+                target = destination
+                fields = ["action": "move", "group": group, "members": members, "target": destination]
+            case .new(let name):
+                target = newGroup
+                fields = ["action": "split", "group": group, "members": members]
+                fields["newGroup"] = newGroup
+                if !name.isEmpty { fields["name"] = name }
+            }
+            if let replacement { fields["replacement"] = member(replacement) }
+        case let .link(group, choice):
+            guard known(group) else { return nil }
+            target = group
+            let model: UUID
+            switch choice {
+            case let .existing(id): model = id
+            case let .new(name):
+                guard let id = try create(name) else { return nil }
+                model = id
+            }
+            fields = ["action": "link", "group": group, "model": model.uuidString.lowercased()]
+        case let .visibility(group, selected, ignored):
+            guard known(group) else { return nil }
+            target = group
+            fields = ["action": ignored ? "ignore" : "restore", "group": group]
+            if let selected {
+                let ids = selected.compactMap(member)
+                guard !ids.isEmpty else { return nil }
+                fields["members"] = ids
+            }
+        case let .deny(groups):
+            guard groups.allSatisfy(known) else { return nil }
+            guard groups.count == 2, groups[0] != groups[1] else { throw PeopleDirectoryError.changed }
+            target = groups.first
+            fields = ["action": "deny", "groups": groups]
+        case let .merge(selected):
+            let groups = selected.filter(known)
+            guard groups.first == selected.first, groups.count > 1 else { return nil }
+            guard (2...12).contains(groups.count), Set(groups).count == groups.count else {
+                throw fault("请选择 2 到 12 个不同的人物分组。")
+            }
+            target = groups.first
+            fields = ["action": "merge", "groups": groups]
+        }
+        return (fields, target)
+    }
+}
+
 enum PeopleMode: String, Codable { case all, any }
 
 struct PeopleMatches {

@@ -42,11 +42,12 @@ extension Browser {
     }
 
     func canUpload(_ item: BatchInput, destination: String, policy: AnalysisAccess? = nil) -> Bool {
-        guard !singlePhoto, root == destination, sharedRatingMode == .automatic,
+        guard !singlePhoto, root == destination,
               sharedCheckpoint?.revoked != true, let digest = db.identities.corrections.sharedDigest(item.photo)
         else { return false }
         if isEarlyUpload(item.photo, policy: policy) { return true }
-        guard let versions = transfers.uploadHeads[digest]?.versions, db.identities.version[digest] == versions,
+        guard sharedRatingMode == .automatic, !holds.holds(.ratings),
+              let versions = transfers.uploadHeads[digest]?.versions, db.identities.version[digest] == versions,
               let rating = db.knownStars(item.photo), (1...5).contains(rating) else { return false }
         return true
     }

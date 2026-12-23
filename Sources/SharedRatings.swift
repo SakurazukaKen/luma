@@ -218,17 +218,21 @@ extension Browser {
             }
         }
         if mode != .off && (manual || !paused) {
+            #if LUMA2
             let stream: RatingStream = paused ? .marks : manual ? .all : .stars
+            #else
+            let stream = RatingStream.all
+            #endif
             var refresh = false
             defer {
                 if refresh { db.owner { rebuild(current?.id, at: index, preserveView: true) } }
             }
             try db.exchange(device, flag: flag, accepts: { photos.contains($0) && !excluded.contains($0) },
                             localOriginals: local.subtracting(excluded), protection: protection,
-                            beforeSending: { [self] in
+                            beforeSending: {
                 #if LUMA2
-                guard db.owner({ holds.holds(.ratings) == paused && holds.holds(.manual) == !manual &&
-                    holds.ratingHolds == excluded }) else { throw CancellationError() }
+                guard self.db.owner({ self.holds.holds(.ratings) == paused && self.holds.holds(.manual) == !manual &&
+                    self.holds.ratingHolds == excluded }) else { throw CancellationError() }
                 #endif
             }, stream: stream, afterPull: {
                 #if LUMA2
@@ -239,7 +243,9 @@ extension Browser {
                 else { try db.identities.receiveRatings(page, after: cursor, stream: stream) }
             })
         }
+        #if LUMA2
         guard manual else { return [] }
+        #endif
         let frames = Set(snapshot.photos.compactMap {
             corrections.sharedDigest($0) == nil ? nil : $0.annotationVersion
         })

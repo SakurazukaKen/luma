@@ -255,12 +255,16 @@ def watch(db, actor, payload):
     # all protection checks. Never hold the device row lock while waiting.
     if payload.get("library") != library(db):
         return {"state": "wrong-library"}
+    stream = payload.get("scope")
+    if stream not in (None, "stars", "marks"):
+        return {"state": "invalid"}
+    predicate = {"stars": "WHERE field='rating'", "marks": "WHERE field<>'rating'"}.get(stream, "")
     db.execute("LISTEN luma_manual")
     db.commit()
     deadline = time.monotonic() + 7
     while True:
-        rating, person = db.execute("""
-            SELECT (SELECT upper(id::text) FROM public.rating_events ORDER BY revision DESC LIMIT 1),
+        rating, person = db.execute(f"""
+            SELECT (SELECT upper(id::text) FROM public.rating_events {predicate} ORDER BY revision DESC LIMIT 1),
                    (SELECT upper(version::text) FROM public.people_events ORDER BY seq DESC LIMIT 1)
         """).fetchone()
         db.commit()

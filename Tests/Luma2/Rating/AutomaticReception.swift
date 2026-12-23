@@ -117,7 +117,7 @@ func testAutomaticReception(_ base: URL) throws {
           try Data(contentsOf: raw) == Data("A/A.ARW".utf8),
           try Data(contentsOf: raw.deletingPathExtension().appendingPathExtension("xmp")) == Data("A/A.xmp".utf8),
           fm.fileExists(atPath: source.appendingPathComponent("A/A.ARW").path), peer.sent.isEmpty
-    else { throw TestError("评分稳定后须原样自动接收整组 " + client.transfers.details + client.sharedRatingStatus) }
+    else { throw TestError("评分稳定后须原样自动接收整组 · \(client.transfers.jobs.filter { $0.complete }.map { $0.destination }) · \(client.transfers.status) · \(peer.sent.count) · " + client.transfers.details + client.sharedRatingStatus) }
     waitForPhotos(client)
     sync()
     expect(client.transfers.jobs.filter { $0.destination == local.path }.count == 1 &&
@@ -333,6 +333,15 @@ func testAutomaticReception(_ base: URL) throws {
         }
     }
     client.rate(5)
+    peer.put(skip, stars: 4)
+    let publishDeadline = Date().addingTimeInterval(5)
+    while Date() < publishDeadline && (!peer.sent.contains { $0["photo"] as? String == live } ||
+           !client.library.contains { $0.evidence?.digest == skip && client.db.value($0) == 4 }) {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    expect(client.copying != nil && peer.sent.contains { $0["photo"] as? String == live } &&
+           client.library.contains { $0.evidence?.digest == skip && client.db.value($0) == 4 },
+           "大组回读结束前 Mac 和 Web 的改星都要送达")
     client.toggleTasks()
     let history = client.workspace!.tool as! TaskWorkspace
     let active = history.overview.queues[.historical]?.first { $0.photo == promote && $0.state == .active }
