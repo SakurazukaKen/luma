@@ -282,7 +282,7 @@ def dispatch(request):
             if handler is None:
                 return {"error": "forbidden"}
             result = handler(db, str(device_id), payload)
-            if op == "jobs.claim" or (op == "jobs.input" and result["state"] == "ok"):
+            if op in ("jobs.claim", "jobs.demand") or (op == "jobs.input" and result["state"] == "ok"):
                 db.execute("UPDATE public.devices SET worker_seen=clock_timestamp() WHERE id=%s", (device_id,))
             return {"result": result}
     # Web takes its own locks on session, device, policy and input. Release

@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")"
 case "${1:-}" in
     "") scenario=gemma_scenario.py ;;
-    tasks|backfill) scenario=backfill_scenario.py ;;
+    nodes|tasks|backfill) scenario=backfill_scenario.py ;;
     *) exit 2 ;;
 esac
 exec env -i PATH="$PATH" SCENARIO="$scenario" MODE="${1:-}" /bin/sh -eu <<'SH'

@@ -219,7 +219,7 @@ def task_queue(profile):
     return "pose" if profile in POSE_PROFILES else "face" if profile == FACE_PROFILE else "gemma"
 
 
-def read(db, profile, dispatch=False, *, leased=False, enrolling=False):
+def read(db, profile, dispatch=False, *, leased=False, enrolling=False, worker=None):
     mode, start, end, node, sample = db.execute("""
         SELECT mode,start_hour,end_hour,node::text,sample FROM luma_ai.schedules WHERE profile=%s
     """ + (" FOR UPDATE" if dispatch else ""), (profile,)).fetchone()
@@ -232,8 +232,9 @@ def read(db, profile, dispatch=False, *, leased=False, enrolling=False):
               and db.execute("SELECT paused FROM luma_ai.rated_queue").fetchone()[0])
     if not leased and not enrolling and not paused:
         paused = db.execute("""
-            SELECT 1 FROM luma_ai.task_pauses WHERE queue IN ('all',%s) AND frame=''
-        """, (task_queue(profile),)).fetchone()
+            SELECT 1 FROM luma_ai.task_pauses WHERE (queue IN ('all',%s) AND frame='')
+                OR (queue='node' AND frame=%s)
+        """, (task_queue(profile), worker)).fetchone()
     reason = ("manual" if paused or mode == "paused" else "sample" if sample == 0 and not leased else "hours" if not allowed
               else "disk" if (disk or 0) >= IO_LIMIT else None)
     return dict(mode=mode, start=start, end=end, node=node, sample=sample,
@@ -247,12 +248,16 @@ def scoped_reports(db):
     """).fetchone())
 
 
-def nodes(db, profile, device=None):
+def nodes(db, profile, device=None, *, include_holds=True):
     # Until the first explicit enqueue after upgrade, a semantic-only queue
     # still uses the device heartbeat and its one capability report.
     seen = "c.seen" if scoped_reports(db) else "d.worker_seen"
+    # A node hold affects new assignments, never an input or result already in flight.
+    pressure = """CASE WHEN EXISTS (
+        SELECT 1 FROM luma_ai.task_pauses WHERE queue='node' AND frame=d.id::text
+    ) THEN 'manual' ELSE c.pressure END""" if include_holds else "c.pressure"
     rows = db.execute(f"""
-        SELECT d.id::text,d.name,extract(epoch FROM {seen})::bigint,c.backend,c.extensions,c.pressure,
+        SELECT d.id::text,d.name,extract(epoch FROM {seen})::bigint,c.backend,c.extensions,{pressure},
                coalesce({seen}>now() - %s * interval '1 second',false),
                CASE WHEN c.device IS NOT NULL THEN c.backend IS NOT NULL END,
                coalesce(c.surface,false)
@@ -378,7 +383,7 @@ def admit(db, device, payload, profile, *, probe=False):
         return dict(state="incompatible")
     report(db, device, profile, backend, extensions, pressure,
            surface=profile == POSE_V4 and payload.get("surface") is True)
-    rule = read(db, policy_profile(profile), dispatch=not probe)
+    rule = read(db, policy_profile(profile), dispatch=not probe, worker=device)
     if rule["paused"] or pressure in STOP:
         return dict(state="paused")
     delay = {"eco": 2, "balanced": .25, "full": 0}[rule["mode"]]
@@ -403,7 +408,9 @@ def admit(db, device, payload, profile, *, probe=False):
     if rule["node"] and rule["node"] != device:
         # A manual assignment reserves only formats the chosen node can read.
         pinned = preferred(db, rule["node"], profile)
-        if pinned and pinned[1] not in STOP:
+        if pinned and not pinned[1] and not db.execute("""
+            SELECT 1 FROM luma_ai.jobs WHERE device=%s AND expires>now() LIMIT 1
+        """, (rule["node"],)).fetchone():
             # Empty means all formats reserved for automatic jobs. The
             # caller may still have work explicitly assigned to this device.
             decision["reserved"] = pinned[0] or []

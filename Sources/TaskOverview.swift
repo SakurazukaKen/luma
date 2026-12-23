@@ -65,6 +65,7 @@ struct GalleryTask: Identifiable, Equatable {
     var photo: String?
     var frame: String?
     var node: String?
+    var device: String?
     var detail = ""
     var early = false
     var selectionUntil: Date?
@@ -105,16 +106,18 @@ struct NASOverview: Decodable {
     let after: String?
     let selectionWait: Int
     let paused: [String]?
+    let routing: ComputeRouting?
 
     struct Snapshot {
         var tasks: [GalleryTask]
         var policy: String
         var paused: Set<String>
         var pairing: String
+        var routing: ComputeRouting?
     }
 
     static func read(_ device: MacRatingDevice, flag: StopFlag) throws -> Snapshot {
-        var cursor: String?, policy: String?
+        var cursor: String?, policy: String?, routing: ComputeRouting?
         var result = [GalleryTask]()
         var keys = Set<String>(), holds = Set<String>()
         repeat {
@@ -123,6 +126,7 @@ struct NASOverview: Decodable {
             try SharedResultFailure.requireOK(response)
             let page = try JSONDecoder().decode(Self.self, from: JSONSerialization.data(withJSONObject: response))
             guard policy == nil || page.policy == policy else { throw SharedResultFailure.changed }
+            if cursor == nil { routing = page.routing }
             policy = page.policy
             holds = Set(page.paused ?? [])
             let until = Date().addingTimeInterval(Double(page.selectionWait))
@@ -143,7 +147,7 @@ struct NASOverview: Decodable {
                     detail = "读取 \(Int(Double(sent) / Double(bytes) * 100))%"
                 }
                 result.append(GalleryTask(id: key, queue: row.queue, state: row.state, photo: parts[0],
-                                          frame: row.frame, node: row.node ?? row.device, detail: detail,
+                                          frame: row.frame, node: row.node ?? row.device, device: row.device, detail: detail,
                                           early: row.early == true, selectionUntil: row.state == .selection ? until : nil,
                                           independentPause: row.paused == true))
             }
@@ -152,7 +156,7 @@ struct NASOverview: Decodable {
             }
             cursor = page.after
         } while cursor != nil
-        return Snapshot(tasks: result, policy: policy ?? "", paused: holds, pairing: device.pairingID)
+        return Snapshot(tasks: result, policy: policy ?? "", paused: holds, pairing: device.pairingID, routing: routing)
     }
 }
 #endif

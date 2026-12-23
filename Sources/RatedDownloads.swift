@@ -17,6 +17,7 @@ final class RatedDownloads {
         return Int64(free) >= Int64(minimumGB) * 1_000_000_000
     }
 
+    var history: (cursor: UUID?, versions: Set<UUID>)?
     var requests = [String: Request]()
     var spaceRequired: Int?
     var archives = [String: Set<UUID>]()
@@ -60,14 +61,21 @@ extension Browser {
         // go back through transfer planning and readback.
         let copies = Dictionary(uniqueKeysWithValues: mac.managedPhotos.map { ($0.id, $0) })
         var complete = [String: [String: String]]()
-        for job in transfers.jobs where job.route == .download && job.automatic == true &&
-            job.source == root && job.destination == target.path && job.complete {
-            guard let shot = job.items.first?.photo, let id = shot.evidence?.digest, complete[id] == nil,
-                  let proof = job.photoProof(for: shot), let copy = copies[proof.destinationID],
-                  copy.browseVersion?.primary.stamp == proof.copy,
-                  let group = job.proofs[shot.id],
-                  group.allSatisfy({ copy.files.contains($0.destination.lastPathComponent) }) else { continue }
-            complete[id] = shot.sharedDigests
+        var interrupted = [String: TransferJob]()
+        // A manual batch may already have delivered some (but not all)
+        // groups. Judge each verified group independently of its trigger.
+        for job in transfers.jobs where job.route == .download && job.source == root && job.destination == target.path {
+            if job.automatic == true, let id = job.items.first?.photo.evidence?.digest,
+               interrupted[id] == nil, !job.complete { interrupted[id] = job }
+            for item in job.items {
+                let shot = item.photo
+                guard let id = shot.evidence?.digest, complete[id] == nil,
+                      let proof = job.photoProof(for: shot), let copy = copies[proof.destinationID],
+                      copy.browseVersion?.primary.stamp == proof.copy,
+                      let group = job.proofs[shot.id],
+                      group.allSatisfy({ copy.files.contains($0.destination.lastPathComponent) }) else { continue }
+                complete[id] = shot.sharedDigests
+            }
         }
         let ratings = RatingSnapshot(db)
         for shot in library {
@@ -77,11 +85,9 @@ extension Browser {
             let request = queue.requests[id].flatMap { $0.versions == versions ? $0 : nil }
                 ?? RatedDownloads.Request(versions: versions, ready:
                     versions.compactMap { transfers.ratingDeadlines[$0] }.max() ?? now.addingTimeInterval(10),
-                    historical: (try? db.identities.ratingOrigins(id).allSatisfy { $0.initial }) == true)
+                    historical: queue.history.map { versions.isSubset(of: $0.versions) } ?? false)
             next[id] = request
-            if let previous = transfers.jobs.first(where: { $0.route == .download && $0.automatic == true &&
-                $0.source == root && $0.destination == target.path && $0.items.first?.photo.evidence?.digest == id &&
-                $0.ratingVersions == versions && !$0.complete }),
+            if let previous = interrupted[id], previous.ratingVersions == versions,
                (previous.retryCount ?? 0) >= 3 || previous.finished ||
                 holds.holds(previous.taskQueue, id: previous.groupKey(shot.id)) { continue }
             if holds.holds(request.historical ? .historical : .download, id: "download:" + id) { continue }
@@ -92,6 +98,7 @@ extension Browser {
                 candidate = BatchInput(photo: shot, rating: stars)
             }
         }
+        transfers.ratingDeadlines = transfers.ratingDeadlines.filter { $0.value > now }
         queue.requests = next
         queue.spaceRequired = nil
         queue.wakeup?.cancel()
@@ -111,8 +118,7 @@ extension Browser {
         job.automatic = true
         job.historical = request.historical
         job.ratingVersions = request.versions
-        if let retry = transfers.jobs.first(where: { $0.route == .download && $0.automatic == true && !$0.complete &&
-            $0.source == root && $0.destination == target.path && $0.items.first?.photo.evidence?.digest == id }) {
+        if let retry = interrupted[id] {
             job.id = retry.id
             if retry.ratingVersions == request.versions { job.retryCount = retry.retryCount }
         }
