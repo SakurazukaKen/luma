@@ -270,6 +270,8 @@ extension Browser {
         let visible = source.folder.order == nil ? visible : visible.sorted { $0.id < $1.id }
         do { try db.index(visible, receipts: receipts) }
         catch { toast(error.localizedDescription); return }
+        folderPath = ""
+        indexedFolders = nil
         onMac = false
         unified = false
         pipe.source = root

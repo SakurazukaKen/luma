@@ -216,10 +216,13 @@ struct SearchScope {
         var counts = SearchCounts()
         var selected: Int?
         var evidence = [String: [String]]()
+        #if LUMA2
+        var qualifyingPaths = Set<String>()
+        #endif
     }
 
     private func select(_ source: [Shot], keep: String?, flag: StopFlag, resume: String?,
-                        access: AnalysisAccess?, merge: Bool, sorted: Bool = true) -> ([Int], String?, RatingChoices?)? {
+                        access: AnalysisAccess?, merge: Bool, sorted: Bool = true, paths: inout Set<String>) -> ([Int], String?, RatingChoices?)? {
         let needsStars = search.usesRating
         let skipExcluded = needsStars || filter.usesRating
         let accepts = colors?.matcher(search, corrections: ratings.corrections)
@@ -273,6 +276,9 @@ struct SearchScope {
             if combine || search.collection != nil {
                 let photo = ratings.corrections.identity(shot)
                 if let field = search.collection, ratings.current[RatingChange.key(photo, field)]?.stars != 1 { continue }
+                #if LUMA2
+                if filtered { paths.insert(shot.id) }
+                #endif
                 if combine {
                     if let slot = slots[photo] {
                         // Web uses max(location) among qualifying copies, even in ascending views.
@@ -300,9 +306,14 @@ struct SearchScope {
 
     func run(_ source: [Shot], keep: String?, flag: StopFlag, resume: String? = nil,
              access: AnalysisAccess? = nil, merge: Bool = true) -> Results? {
+        var paths = Set<String>()
         guard let (matches, target, choices) = select(source, keep: keep, flag: flag, resume: resume,
-                                             access: access, merge: merge) else { return nil }
-        return results(source, matches: matches, keep: keep, target: target, flag: flag, choices: choices)
+                                             access: access, merge: merge, paths: &paths) else { return nil }
+        var result = results(source, matches: matches, keep: keep, target: target, flag: flag, choices: choices)
+        #if LUMA2
+        result?.qualifyingPaths = paths
+        #endif
+        return result
     }
 
     private func results(_ source: [Shot], matches: [Int], keep: String?, target: String?, flag: StopFlag,
@@ -343,14 +354,18 @@ extension SearchScope {
         // Only pending physical copies retain the saved path order. Every
         // other result has its own final score/identity ordering.
         let merge = unified || source.first?.sharedRevision != nil || search.collection != nil
+        var paths = Set<String>()
         guard let (strict, _, choices) = select(source, keep: nil, flag: flag, resume: nil,
-                                       access: access, merge: false, sorted: vector == nil && !merge)
+                                       access: access, merge: false, sorted: vector == nil && !merge, paths: &paths)
         else { throw fault("检索已取消") }
         let selection = SemanticIndex.Selection(offsets: strict, access: access,
                                                 corrections: merge ? ratings.corrections : nil)
         return try index.rank(source, query: vector, flag: flag, selection: selection) { hits in
             guard var result = results(source, matches: hits.offsets, keep: keep, target: nil,
                                        flag: flag, choices: choices, evidenceFor: strict) else { throw fault("检索已取消") }
+            #if LUMA2
+            result.qualifyingPaths = Set(strict.map { source[$0].id })
+            #endif
             result.counts.eligible = hits.eligible
             result.counts.coverage = hits.coverage
             return result
@@ -375,6 +390,7 @@ extension SearchScope {
         sourceKnown = browser.sharedSync == nil && (browser.root.isEmpty ||
             (browser.sharedCheckpoint?.complete ?? browser.online))
         #if LUMA2
+        if !browser.folderPath.isEmpty { countChoices = true }
         faceCopies = browser.peopleFilter.map { $0.matches?.cacheIDs ?? [] }
         observedSource = browser.observedSourceIdentities
         if browser.loadedSource?.firstScreen == true { sourceKnown = false }
@@ -412,6 +428,17 @@ extension Browser {
         selectingPhotos()
         #if LUMA2
         if !preservingPeople { peopleFilter = nil }
+        if !singlePhoto && (!search.isEmpty || semantic != nil || peopleFilter != nil) {
+            folderPath = ""
+            day = nil
+            sideY = 0
+            if !root.isEmpty && (sourceFolder != nil || sharedCheckpoint != nil) {
+                if scanning !== indexingFolders { stopSourceNavigation() }
+                unified = true
+                onMac = false
+                if indexedFolders == nil { indexFolders() }
+            }
+        }
         #endif
         semanticQuery = semantic
         if search.isEmpty && semantic == nil { searchOrder = nil }
@@ -426,7 +453,13 @@ extension Browser {
         let flag = StopFlag()
         pendingSearch = flag
         let scope = SearchScope(self, preserveSelection: preserveView)
+        #if LUMA2
+        let acrossFolders = !query.isEmpty && !singlePhoto && day == nil && (unified || root.isEmpty)
+        folderMatches = nil
+        let source = acrossFolders ? scopePhotos : selectionPhotos
+        #else
         let source = selectionPhotos
+        #endif
         func publish(_ result: SearchScope.Results) {
             guard pendingSearch === flag else { return }
             pendingSearch = nil
@@ -434,6 +467,11 @@ extension Browser {
             #if LUMA2
             var result = result
             includeSourceOrder(&result, keep: keep)
+            if acrossFolders {
+                let matches = FolderMatches(self, result)
+                folderMatches = matches
+                result = matches.selection(folderPath, scope: scope)
+            }
             #endif
             list = result.photos
             resultCounts = result.counts

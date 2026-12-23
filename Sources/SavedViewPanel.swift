@@ -135,6 +135,7 @@ extension Browser {
         day = view.day
         filter = view.filter
         #if LUMA2
+        folderPath = ""
         peopleFilter = nil
         #endif
         semanticQuery = nil
