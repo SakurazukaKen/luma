@@ -173,7 +173,7 @@ class Outage(Browser):
         plan = await asyncio.to_thread(queue, "enqueue", "--experimental")
         self.assertEqual((plan["completed"], plan["waiting"]), (1, 1))
         blue = struct.pack("<2f", 0, 1) + bytes(4088)
-        late = dict(interrupted, vector=base64.b64encode(blue).decode())
+        late = dict(profile=interrupted["profile"], lease=interrupted["lease"], vector=base64.b64encode(blue).decode())
         self.assertEqual(worker.call("jobs.submit", late)["state"], "stale")
 
         def encode(data):

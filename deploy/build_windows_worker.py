@@ -19,8 +19,6 @@ SOURCES = {
     "Semantic/sam_body.py": "Semantic/sam_body.py",
     "Semantic/sam_surface.py": "Semantic/sam_surface.py",
     "Benchmarks/Faces/detector.py": "Benchmarks/Faces/detector.py",
-    "Benchmarks/Search/semantic.py": "Benchmarks/Search/semantic.py",
-    "Benchmarks/Search/vectors.py": "Benchmarks/Search/vectors.py",
     "deploy/precheck.cmd": "precheck.cmd",
     "deploy/WINDOWS_WORKER.md": "README.md",
     "deploy/requirements-windows.txt": "requirements-windows.txt",

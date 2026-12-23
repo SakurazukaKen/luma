@@ -79,10 +79,6 @@
           <option value="whole">AI 画面描述</option>
           <option value="text">文件名或路径</option>
         </select>
-        <select id="quick-model" aria-label="AI 描述模型" autocomplete="off">
-          <option value="semantic">SigLIP 2 Large</option>
-          <option value="gemma">Gemma 2</option>
-        </select>
         <button id="quick-more">更多筛选</button>
       </div>
     </div>
@@ -324,7 +320,6 @@
   <div>
     <label for="analysis-module">分析模块</label>
     <select id="analysis-module" autocomplete="off">
-      <option value="semantic">SigLIP 2 Large · 1024 维</option>
       <option value="gemma">Gemma 2 · 560（768 维）</option>
       <option value="pose">人体姿态 · SAM 3D Body</option>
       <option value="face">人脸识别</option>
@@ -527,13 +522,7 @@
     <button id="reset-search">清除</button>
     <button id="search-save">存为相册</button>
   </div>
-  <div class="row" id="semantic-choice">
-    <label for="semantic-model">语义模型</label>
-    <select id="semantic-model" autocomplete="off">
-      <option value="semantic">SigLIP 2 Large · 1024 维</option>
-      <option value="gemma">Gemma 2 · 560（768 维）</option>
-    </select>
-  </div>
+  <small>EmbeddingGemma 2 · 560（768 维）</small>
   <label><input type="checkbox" id="whole-description" autocomplete="off">整句作为画面描述</label>
   <small>勾选后不拆分文字，仍使用下方筛选条件。</small>
   <p id="condition-note" role="status"></p>

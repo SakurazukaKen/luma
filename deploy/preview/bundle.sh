@@ -28,7 +28,7 @@ export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-$work/cache}" SWIFT_M
 bundle="$work/Luma Preview.app"
 res="$bundle/Contents/Resources"
 plist="$bundle/Contents/Info.plist"
-mkdir -p "$bundle/Contents/MacOS" "$res/"{Demo,Pose,Semantic,Benchmarks/Search,Benchmarks/Faces}
+mkdir -p "$bundle/Contents/MacOS" "$res/"{Demo,Pose,Semantic,Benchmarks/Faces}
 for file in "$demo"/*.jpg; do
     if [[ ! -s "$file" || ! -f "$file" || -L "$file" ]]; then
         echo "A flat directory of ordinary .jpg files is required." >&2
@@ -55,7 +55,7 @@ if [[ ${LUMA_POSE_MESH+x} ]]; then
 fi
 cp Benchmarks/Faces/detector.py "$res/Benchmarks/Faces/"
 cp Semantic/{encoder,faces}.py "$res/Semantic/"
-cp Benchmarks/Search/{semantic,vectors}.py "$res/Benchmarks/Search/"
+cp Semantic/embedding_gemma.py "$res/Semantic/"
 swiftc -j2 -swift-version 5 -target arm64-apple-macosx14.0 -D LUMA_PREVIEW \
     -whole-module-optimization -Onone Sources/*.swift -o "$bundle/Contents/MacOS/LumaPreview"
 codesign --sign - "$bundle"

@@ -174,8 +174,6 @@ final class Browser: NSView {
     var searching: Bool { pendingSearch != nil }
     lazy var semantic = SemanticService(directory: db.directory)
     var semanticTask: StopFlag?
-    var modelReview: ModelComparison?
-    var comparingModels = false
     var faceErrors = [String: String]()
     var clearingAnalysis = false {
         didSet {

@@ -213,6 +213,11 @@ def reviewed_results(db, core, ai, review, policy):
         if field != 'versions' and any(Path(e).is_absolute() or '..' in Path(e).parts
                                        or str(Path(e)) != e for e in entries):
             raise ValueError("Expected normalized NAS paths")
+    # This generic, single-file archive has no approved frame or vector
+    # receipt. A review list cannot re-enable a retired recipe or bypass
+    # the dedicated Gemma import checks.
+    versions = [v for v in rules['versions']
+                if not v.casefold().startswith(('semantic/', 'siglip', 'embeddinggemma'))]
     db.execute("SET LOCAL statement_timeout = 0")
     # Only this new table is searchable. Never copy old indexes or promote a schema.
     db.execute("""
@@ -223,7 +228,7 @@ def reviewed_results(db, core, ai, review, policy):
               FROM public.nas_groups, jsonb_array_elements(files) f WHERE state='ready') ready
         USING (path, sha256)
         WHERE r.version = ANY(%s::text[])
-    """, (rules['versions'],))
+    """, (versions,))
     folders = [row[0] for row in db.execute("SELECT folder FROM public.nas_exclusions WHERE ai")]
     ai_paths.prune(db, folders + rules['aiExcluded'], review=True, deleted=rules['deleted'])
     db.execute("CREATE INDEX ON pg_temp.reviewed(sha256, version)")

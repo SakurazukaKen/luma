@@ -10,7 +10,7 @@ import tempfile
 PYTHON = "python@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254"
 CORE = "luma/core:15-alpine-v1"
 CONTAINERS = dict(web="Web", server="Server", db="Database", caddy="HTTPS",
-                  encoder="Encoder", archives="Backup", restore="Restore", gemma="Gemma")
+                  archives="Backup", restore="Restore", gemma="Gemma")
 
 
 def yaml(mapping, indent=""):
@@ -29,7 +29,7 @@ def yaml(mapping, indent=""):
 
 
 def service(role, uid, memory, cpus=1):
-    image = PYTHON if role in ("web", "encoder", "gemma") else CORE
+    image = PYTHON if role in ("web", "gemma") else CORE
     tmpfs = ["/tmp:rw,size=128m,mode=1777,nosuid,nodev,noexec"]
     # The core image inherits VOLUME from postgres:15-alpine.
     if image == CORE and role != "db":
@@ -63,8 +63,6 @@ def mounts(args):
                 bind(root + "/surface", "/surface", write=True),
                 bind(root + "/public/root.crt", "/run/luma-public/root.crt"),
                 bind(root + "/run", "/run/luma", write=True), bind(root + "/previews", "/cache/previews", write=True)],
-        "encoder": [app, bind(root + "/runtime/encoder", "/libs"), bind(root + "/models/semantic-65", "/model"),
-                    bind(root + "/encoder", "/encoder", write=True)],
         "gemma": [bind(root + "/current/deploy/query_cpu.py", "/app/deploy/query_cpu.py"),
                   bind(root + "/current/Semantic/embedding_gemma.py", "/app/Semantic/embedding_gemma.py"),
                   bind(root + "/runtime/gemma/packages", "/libs/packages"),
@@ -78,23 +76,21 @@ def mounts(args):
 
 
 def configure_clients(services, ip):
-    for role in ("server", "web", "encoder", "archives", "restore"):
+    for role in ("server", "web", "archives", "restore"):
         services[role]["working_dir"] = "/app/deploy"
     for role in ("server", "web", "archives"):
         services[role]["environment"].update(PGHOST="/pg", PGDATABASE="luma", PGUSER="luma")
     for role in ("server", "archives", "restore"):
         services[role].update(entrypoint=["python3", "-B"],
                               command=[role + ".py"] + ([] if role == "server" else ["serve"]))
-    services["server"]["environment"].update(LUMA_AUTO_ENQUEUE="off", LUMA_SCAN_INTERVAL="300",
+    services["server"]["environment"].update(LUMA_GEMMA_AUTO_ENQUEUE="off", LUMA_SCAN_INTERVAL="300",
                                              LUMA_SURFACE_SOCKET="/surface/worker.sock", LUMA_SURFACE_WEB_UID="22627",
-                                             LUMA_SHARE_ENCODER="/models/semantic-65", LUMA_DEVICE_DIR="/devices")
-    for role in ("web", "encoder"):
-        services[role]["environment"].update(PYTHONPATH="/libs/packages:/libs/torch", WEB_UID="22627",
+                                             LUMA_DEVICE_DIR="/devices")
+    services["web"]["environment"].update(PYTHONPATH="/libs/packages:/libs/torch", WEB_UID="22627",
                                              TORCHINDUCTOR_CACHE_DIR="/tmp/torch")
     services["web"]["environment"].update(WEB_IP=ip, LUMA_SURFACE_SOCKET="/surface/worker.sock",
                                           LUMA_SURFACE_SERVER_UID="22626")
     services["web"]["command"] = ["python", "-Bs", "/app/deploy/webapp.py", "serve"]
-    services["encoder"]["command"] = ["python", "-Bs", "/app/deploy/query_cpu.py", "/model"]
     if "gemma" in services:
         gemma = services["gemma"]
         gemma["working_dir"] = "/app/deploy"
@@ -116,7 +112,7 @@ def checks(services):
     services["db"]["healthcheck"] = health("psql", "-Xw", "-h", "/pg", "-U", "postgres", "-d", "luma",
                                            "-c", "SELECT 1")
     services["server"]["healthcheck"] = health("python3", "-B", "server.py", "--check")
-    for role, path in (("web", "/run/luma/web.sock"), ("encoder", "/encoder/query.sock"),
+    for role, path in (("web", "/run/luma/web.sock"),
                        ("gemma", "/encoder/gemma.sock")):
         if role not in services:
             continue
@@ -135,7 +131,7 @@ def checks(services):
 def compose(args):
     services = dict(db=service("db", 70, "768m"), server=service("server", 22626, "1g"),
                     web=service("web", 22627, "2g", 2), caddy=service("caddy", 22627, "256m"),
-                    encoder=service("encoder", 22627, "5g", 2), archives=service("archives", 22626, "512m"),
+                    archives=service("archives", 22626, "512m"),
                     restore=service("restore", 22626, "1g"))
     if args.gemma:
         services["gemma"] = service("gemma", 22627, "5g", 2)

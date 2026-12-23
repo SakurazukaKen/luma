@@ -52,9 +52,9 @@ enum OfflineSearch {
         let shots = try library.snapshot(root: root)!.photos
         let index = try SemanticIndex(directory: base)
         let vector = try service.query("红色画面")
-        guard vector.profile == .large16, vector.bytes.count == 4096,
-              try index.mirrorState()?.profile == "semantic/Siglip2-787800c8-sRGB2560-v1" else {
-            throw fault("共享索引与本机模型没有使用相同的 Large 256 版本")
+        guard vector.profile == .gemma560, vector.bytes.count == 3072,
+              try index.mirrorState()?.profile == "semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1" else {
+            throw fault("共享索引与本机模型没有使用相同的 Gemma 2 · 560 版本")
         }
         func find(_ search: PhotoSearch, pending: Bool = false) throws -> SearchScope.Results {
             let scope = SearchScope(ratings: RatingSnapshot(db), excluded: [], unified: false,

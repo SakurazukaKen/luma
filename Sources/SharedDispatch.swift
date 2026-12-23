@@ -3,11 +3,10 @@ import Foundation
 
 struct NASDispatch: Equatable {
     enum Module: String, CaseIterable {
-        case semantic, gemma, pose, face
+        case gemma, pose, face
 
         var profile: String {
             switch self {
-            case .semantic: return SemanticProfile.sharedID
             case .gemma: return SemanticProfile.gemma560.remoteID
             case .pose: return RTMPose.guidedModel
             case .face: return MacWorkerCapability.faceProfile
@@ -58,7 +57,7 @@ struct NASDispatch: Equatable {
         var formatIssue: String? {
             let extra = order.formats.subtracting(NASDispatch.standard)
             if extra.isEmpty { return nil }
-            guard order.module != .semantic, extra.isSubset(of: ["tif", "tiff"]) else {
+            guard extra.isSubset(of: ["tif", "tiff"]) else {
                 return "请选用 JPG 或 PNG。RAW 可使用配对 JPG。"
             }
             // The owner reads only the inventory. The claiming worker checks

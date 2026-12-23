@@ -73,10 +73,11 @@ class FaceDispatch(unittest.TestCase):
         self.assertEqual(jobs.FACE_PROFILE, FACE)
         self.assertEqual(jobs.policy_profile(FACE), FACE)
 
-    def test_fourth_capability_does_not_change_legacy_three_profile_reports(self):
+    def test_face_coexists_with_gemma_and_pose_but_not_retired_recipes(self):
         for backend in ("mac", "cuda"):
             face = dict(profile=FACE, backend=backend, extensions=["jpg", "jpeg", "png"])
-            old = [dict(face, profile=profile) for profile in (jobs.PROFILE, jobs.GEMMA_PROFILE, jobs.POSE_V4)]
+            old = [dict(face, profile=profile) for profile in (jobs.GEMMA_PROFILE, jobs.POSE_V4)]
+            self.assertIsNone(scheduler.capabilities(dict(capabilities=[dict(face, profile="semantic/Siglip2-787800c8-sRGB2560-v1")])))
             for reports in (old, [*old, face], [face]):
                 self.assertEqual(scheduler.capabilities(dict(capabilities=reports)),
                                  {item["profile"]: dict(item, pressure="") for item in reports})

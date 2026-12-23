@@ -20,11 +20,9 @@ enum MacWorkerModels {
         }
         guard bundled("Semantic/mac_worker") else { return [] }
         var result = [MacWorkerCapability]()
-        for profile in [SemanticProfile.shared, .gemma560] {
-            guard bundled("Semantic/encoder"),
-                  profile == .shared ? bundled("Benchmarks/Search/semantic", "Benchmarks/Search/vectors")
-                    : bundled("Semantic/embedding_gemma"),
-                  let root = SemanticSetup.discover(profile, in: base), executable(root) else { continue }
+        let profile = SemanticProfile.gemma560
+        if bundled("Semantic/encoder", "Semantic/embedding_gemma"),
+           let root = SemanticSetup.discover(profile, in: base), executable(root) {
             result.append(MacWorkerCapability(profile: profile.remoteID, runtime: root, dimensions: profile.dimensions))
         }
         let pose = base.appendingPathComponent("LumaModels/pose-v4/mac", isDirectory: true)

@@ -23,8 +23,7 @@ from device_client import DeviceClient, check_local_directory, new_credential, w
 POSE_TARGET = dict(model="RTMPose-m + SAM 3D Body",
                    profile=windows_worker.SAM_PROFILE, dimensions=None)
 AUTO_TARGET = dict(model="", profile="", dimensions=None)
-_TARGETS = {windows_worker.PROFILE: ("semantic", windows_worker.TARGET),
-            windows_worker.GEMMA_PROFILE: ("gemma", windows_worker.GEMMA_TARGET),
+_TARGETS = {windows_worker.GEMMA_PROFILE: ("gemma", windows_worker.GEMMA_TARGET),
             windows_worker.FACE_PROFILE: ("face", windows_worker.FACE_TARGET),
             windows_worker.SAM_PROFILE: ("pose-v4", POSE_TARGET)}
 _POSE_FILES = ("yolox.onnx", "rtmpose-m.onnx", "sam-3d-body-vith-body.onnx", "LICENSE-SAM.txt")
@@ -97,9 +96,9 @@ def _child_reply(source, header, encode):
     return json.dumps(result, allow_nan=False).encode() + b"\n"
 
 
-_CHILD_FLAGS = {windows_worker.PROFILE: "--large", windows_worker.GEMMA_PROFILE: "--gemma",
+_CHILD_FLAGS = {windows_worker.GEMMA_PROFILE: "--gemma",
                 windows_worker.SAM_PROFILE: "--pose-v4", windows_worker.FACE_PROFILE: "--face"}
-_READY = {windows_worker.PROFILE: b'"ready+large"\n', windows_worker.GEMMA_PROFILE: b'"ready+gemma"\n',
+_READY = {windows_worker.GEMMA_PROFILE: b'"ready+gemma"\n',
           windows_worker.FACE_PROFILE: b'"ready+face-v2-cuda"\n'}
 
 
@@ -322,7 +321,7 @@ class NodeManager:
         self._sessions = {}
         self._status = dict(
             state="idle", paired=False, ready=False, running=False, task="auto", completed=0, failed=0, warning="",
-            poseAvailable=False, largeAvailable=False, gemmaAvailable=False, faceAvailable=False,
+            poseAvailable=False, gemmaAvailable=False, faceAvailable=False,
             surfaceInstalled=False, surfaceAvailable=False, surfaceFailed=False,
             cuda="", capability="", vramMiB=0, dpapi="unknown", **AUTO_TARGET,
             message="请先检查本机环境。",
@@ -446,7 +445,7 @@ class NodeManager:
         dpapi = report["dpapi"]
         result = dict(state="error", ready=False, cuda=gpu.get("runtime", ""),
                       capability=gpu.get("capability", ""), vramMiB=gpu.get("vramMiB", 0),
-                      largeAvailable=False, gemmaAvailable=gemma is not None, poseAvailable=pose is not None,
+                      gemmaAvailable=gemma is not None, poseAvailable=pose is not None,
                       faceAvailable=face is not None,
                       surfaceInstalled=bool(pose and pose[2]), surfaceAvailable=False, surfaceFailed=False,
                       dpapi=dpapi if dpapi in ("ok", "missing", "failed") else "unknown")
@@ -458,11 +457,8 @@ class NodeManager:
             else:
                 result.update(message="请核对 Windows x64、Python 3.11 和离线运行库。")
             return result
-        from encoder import MODELS
-        result["largeAvailable"] = self._model.is_absolute() and windows_worker.local_files(
-            *(self._model / name for name in MODELS[windows_worker.MODEL_ID]))
-        if not (result["largeAvailable"] or gemma or pose or face):
-            return dict(result, message="未找到完整的模型文件。请检查 Large 256、Gemma 2、三维姿态或人脸模型的安装目录。")
+        if not (gemma or pose or face):
+            return dict(result, message="未找到完整的模型文件。请检查 Gemma 2、三维姿态或人脸模型的安装目录。")
         try:
             node = _Node.load(self._protected_path())
         except FileNotFoundError:
@@ -535,8 +531,6 @@ class NodeManager:
         _address(client.host, client.port, client.name)
         common = dict(backend="cuda", extensions=windows_worker.AUTO_EXTENSIONS)
         capabilities = []
-        if self._status["largeAvailable"]:
-            capabilities.append(dict(common, profile=windows_worker.PROFILE, extensions=windows_worker.EXTENSIONS))
         if self._status["gemmaAvailable"]:
             capabilities.append(dict(common, profile=windows_worker.GEMMA_PROFILE))
         if self._status["poseAvailable"]:
@@ -571,10 +565,7 @@ class NodeManager:
                 raise ValueError("Gemma runtime unavailable")
             python, model = gemma
         else:
-            from encoder import MODELS
-            if not windows_worker.local_files(*(self._model / name for name in MODELS[windows_worker.MODEL_ID])):
-                raise ValueError("Large runtime unavailable")
-            python, model = Path(sys.executable), self._model
+            raise ValueError("unsupported task profile")
         return runtime.enter_context(isolated_encoder(python, model, profile=profile, stopped=self._stop.is_set,
                                                       cancelled=self._closed.is_set))
 
@@ -694,7 +685,7 @@ class NodeManager:
                 profile = session.profile
                 capabilities[:] = [c for c in capabilities if c["profile"] != profile]
                 task, target = _TARGETS[profile]
-                key = {"semantic": "largeAvailable", "gemma": "gemmaAvailable",
+                key = {"gemma": "gemmaAvailable",
                        "pose-v4": "poseAvailable", "face": "faceAvailable"}[task]
                 with self._lock:
                     self._status[key] = False

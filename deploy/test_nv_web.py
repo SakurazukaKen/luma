@@ -24,8 +24,8 @@ class Demo:
     def __init__(self):
         self.status = dict(
             state="idle", paired=False, ready=True, running=False, cuda="12.8", capability="8.9",
-            vramMiB=16375, dpapi="ok", model="SigLIP 2 Large 256", completed=0, failed=0,
-            profile="semantic/Siglip2-787800c8-sRGB2560-v1", dimensions=1024,
+            vramMiB=16375, dpapi="ok", model="EmbeddingGemma 2 · 560", completed=0, failed=0,
+            profile="semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1", dimensions=768,
             message="本机检查通过，可以配对。", host="", name="", port=7443,
         )
 
@@ -72,7 +72,7 @@ class SurfaceStatus(unittest.TestCase):
             nv_web.Handler.do_POST(handler)
             self.assertEqual(response[0][0], expected)
         self.assertEqual(selected, [])
-        self.assertIs(json.loads(response[0][2])["largeAvailable"], True)
+        self.assertNotIn("largeAvailable", json.loads(response[0][2]))
         self.assertEqual(json.loads(response[0][2])["warning"], "姿态不可用")
         self.assertIs(json.loads(response[0][2])["gemmaAvailable"], True)
         report = json.loads(response[0][2])

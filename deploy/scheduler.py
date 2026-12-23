@@ -155,12 +155,41 @@ def retire_faces(db):
         """, (FACE_PROFILE,))
 
 
+def retire_semantics(db):
+    """Called under the policy lock on startup and after restoring a snapshot.
+
+    The job store also holds pose and face data. Use only the exact retired
+    recipes, never a wildcard that could match a staged Gemma revision.
+    """
+    revisions = ("75de2d55", "3f9f96cb", "787800c8")
+    retired = [f"semantic/Siglip2-{revision}-sRGB2560-v1" for revision in revisions]
+    remove_semantic_data(db, retired, ("", *("_" + r for r in revisions)))
+
+
+def remove_semantic_data(db, retired, suffixes):
+    # Only called with pinned recipe names and SQL identifiers.
+    for table in ("jobs", "schedules", "capabilities", "cursors"):
+        if db.execute("SELECT to_regclass(%s)", ("luma_ai." + table,)).fetchone()[0]:
+            db.execute(f"DELETE FROM luma_ai.{table} WHERE profile=ANY(%s::text[])", (retired,))
+    # The Base recipe predates versioned names. Dropping inputs removes
+    # their triggers and indexes, and dropping deltas removes owned sequences.
+    for suffix in suffixes:
+        db.execute(f"""
+            DROP TABLE IF EXISTS luma_ai.inputs{suffix}, luma_ai.delta{suffix};
+            DROP FUNCTION IF EXISTS luma_ai.changed{suffix}();
+            DROP INDEX IF EXISTS luma_ai.pending_jobs{suffix}, luma_ai.dispatch_jobs{suffix};
+        """)
+
+
 def upgrade(db):
     """Adding routing metadata never activates a profile or renews its consent."""
-    if not available(db):
+    if not db.execute("SELECT to_regclass('luma_ai.jobs')").fetchone()[0]:
         return
     import protection
     protection.head(db, writing=True)
+    retire_semantics(db)
+    if not available(db):
+        return
     import rated_jobs
     rated_jobs.upgrade(db)
     columns = {name for name, in db.execute("""

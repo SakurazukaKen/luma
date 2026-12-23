@@ -1,11 +1,11 @@
-# Windows RTX 计算节点 · Large 256、Gemma 2、三维姿态与人脸候选
+# Windows RTX 计算节点 · Gemma 2、三维姿态与人脸候选
 
-节点只在 Windows 11 x64 当前用户的桌面会话中运行。双击 **Luma RTX Large 256** 打开本机管理页，关闭浏览器后节点留在通知区域。
+节点只在 Windows 11 x64 当前用户的桌面会话中运行。双击 **Luma RTX** 打开本机管理页，关闭浏览器后节点留在通知区域。
 已配对的节点打开后自动待命。托盘主动查询 NAS，按调度结果加载相应模型。无需选择任务类型或点击启动。
 NAS 为已核验、获准且评分为 1 至 5 星的照片安排 SAM v4、Gemma 2 · 560 和人脸候选任务。
-Large 256 仍可处理手动任务。可从 Mac 或 NAS 网页暂停已评分任务，正在分析的单张可完成。本机暂停独立保留。
+Gemma 2 · 560 仍可处理手动任务。可从 Mac 或 NAS 网页暂停已评分任务，正在分析的单张可完成。本机暂停独立保留。
 托盘给 SAM v4、Gemma 2 · 560 和人脸候选报告 JPEG、PNG、单页 TIFF（`.tif`、`.tiff`）。只读取静态单页 TIFF，
-按 EXIF 校正一次方向，保留原有大小和像素上限。Large 256 与手动命令行仍只报告 JPEG 和 PNG。
+按 EXIF 校正一次方向，保留原有大小和像素上限。手动命令行仍只报告 JPEG 和 PNG。
 没有已授权任务时不加载模型。等待任务、全屏游戏让行、NAS 暂停和本机暂停的状态可在管理页查看。
 没有系统服务或自动启动项。Web 和 Mac 不能启动已退出的托盘、远程开机、唤醒系统或解除本机暂停。
 注销、重启或选择「退出 Luma 计算节点」后，需要再次双击启动。手动暂停会保留到本机点击「继续自动接收」。
@@ -17,8 +17,6 @@ Large 256 仍可处理手动任务。可从 Mac 或 NAS 网页暂停已评分任
 三者放在当前普通用户独用的本地固定盘目录，可复用已有完整运行库。不要从共享盘运行程序。计算节点无需数据库访问权限。
 如遇系统阻止或提权提示，停止操作，不解除阻止、不改执行策略或防火墙。
 
-Large 256 只接受 `google/siglip2-large-patch16-256` 的 `787800c8990e6f058423089178e718139608408c` 修订（Apache-2.0）。
-使用该模型时，按包内 `README.md` 的模型清单另备六个文件（约 3.56 GB），放入 `D:\Luma2Node\model-large256`。
 保留旧版 `model`、`desktop`、快捷方式和配对记录。先手动暂停并退出 Base 224 托盘，再使用新包。
 新旧托盘有独立的窗口和状态，双方的 `--quit` 只作用于各自的版本。
 
@@ -27,9 +25,9 @@ Large 256 只接受 `google/siglip2-large-patch16-256` 的 `787800c8990e6f058423
 ```powershell
 $ErrorActionPreference = 'Stop'
 $zip = 'D:\Luma2Node\windows-desktop.zip'
-$kit = 'D:\Luma2Node\desktop-large256'
+$kit = 'D:\Luma2Node\desktop-gemma'
 $python = 'D:\Luma2Node\runtime\python.exe'
-$model = 'D:\Luma2Node\model-large256'
+$model = 'D:\Luma2Node\embeddinggemma-2-560'
 $expected = Read-Host 'Desktop ZIP SHA-256'
 if ($expected -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) { throw 'ZIP checksum mismatch' }
 if (Test-Path -LiteralPath $kit) { throw 'Use a new directory' }
@@ -37,7 +35,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $kit)
 $manifest = Get-Content -LiteralPath (Join-Path $kit 'manifest.json') -Encoding UTF8 -Raw | ConvertFrom-Json
 $entries = @($manifest.sha256.PSObject.Properties)
-if ($entries.Count -ne 22 -or @(Get-ChildItem -LiteralPath $kit -Force -File -Recurse).Count -ne ($entries.Count + 1)) { throw 'Unexpected file count' }
+if ($entries.Count -ne 20 -or @(Get-ChildItem -LiteralPath $kit -Force -File -Recurse).Count -ne ($entries.Count + 1)) { throw 'Unexpected file count' }
 foreach ($entry in $entries) {
     $file = Join-Path $kit $entry.Name
     if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $entry.Value) { throw 'File checksum mismatch' }
@@ -50,19 +48,19 @@ $manifest.commit
 ## 创建入口并启动
 
 沿用上面的路径。运行库和模型放在其他位置时，只需调整 `$python` 和 `$model`。
-先在本机预检 CUDA 和当前用户的 DPAPI。以下示例同时核验 Large 256 并用合成图试运行，仅安装其他模型时跳过两行模型检查，保留同级定位参数 `$model`。通过后创建快捷方式。它只在套件目录内新建 `Luma RTX Large 256.lnk`，同名文件会保留，命令会报错。
+先在本机预检 CUDA 和当前用户的 DPAPI。以下示例同时核验 Gemma 2 · 560 并用合成图试运行，仅安装其他模型时跳过两行模型检查，保留同级定位参数 `$model`。通过后创建快捷方式。它只在套件目录内新建 `Luma RTX.lnk`，同名文件会保留，命令会报错。
 
 ```powershell
 $tray = Join-Path $kit 'deploy\nv_tray.py'
 & $python -I -B (Join-Path $kit 'deploy\windows_worker.py') --check-node
 if ($LASTEXITCODE -ne 0) { throw 'Check Windows runtime and CUDA' }
-& $python -I -B (Join-Path $kit 'deploy\windows_worker.py') --check-model --model $model
-if ($LASTEXITCODE -ne 0) { throw 'Check Large 256 files and GPU' }
+& $python -I -B (Join-Path $kit 'deploy\windows_worker.py') --check-model --model (Join-Path $model "model")
+if ($LASTEXITCODE -ne 0) { throw 'Check Gemma 2 · 560 files and GPU' }
 & $python -I -B $tray --install --model $model
 if ($LASTEXITCODE -ne 0) { throw 'Check desktop kit and shortcut' }
 ```
 
-在已登录的 Windows 桌面双击套件内的 **Luma RTX Large 256**，可自行把快捷方式复制到当前用户桌面。
+在已登录的 Windows 桌面双击套件内的 **Luma RTX**，可自行把快捷方式复制到当前用户桌面。
 首次打开会显示默认浏览器。托盘图标可能折叠在「显示隐藏的图标」内。左键打开管理页，右键显示菜单。
 再次双击只会唤回已有管理页。资源管理器重启时，节点会重新添加图标。
 
@@ -91,7 +89,6 @@ if ($LASTEXITCODE -ne 0) { throw 'Check desktop kit and shortcut' }
 在「均衡」或「全速」模式下，托盘每次最多领取同一模型的四张已评分自动任务。每张照片独立校验、提交和计数。遇到暂停或全屏游戏时交还未处理的任务。
 Windows 托盘仅对 Gemma 2 · 560 的已评分自动任务合并向量推理。隔离进程逐张解码，单张解码失败不会改变其他向量的归属。
 若 CUDA 报告显存不足，进程缩小批量，在同一 GPU 上重试已解码的画面，直到下次重新加载模型都保留较小批量。
-Large 256 不进入已评分自动队列。手动派单和独立的 Large 全库队列仍逐张领取、逐张推理。
 人脸候选与 SAM 按张推理，SAM 先处理完该张的网格请求再切到下一张。临时单人网格请求仍走独立授权流程。
 
 当前 Windows 账户已经能读取 `\\<配对 NAS 的内网 IPv4>\media\photos` 时，托盘可直接读取租约指向的文件。
@@ -102,7 +99,7 @@ Large 256 不进入已评分自动队列。手动派单和独立的 Large 全库
 
 ## 选用 EmbeddingGemma 2 · 560
 
-在 Large 256 模型目录的同级准备 `embeddinggemma-2-560`。保持原托盘、Large 256 和姿态运行库的依赖不变。
+在 Gemma 2 · 560 模型目录的同级准备 `embeddinggemma-2-560`。保持原托盘、Gemma 2 · 560 和姿态运行库的依赖不变。
 默认主目录为 `D:\Luma2Node\embeddinggemma-2-560`，应含以下两项。
 
 - `model` 保存包内 `README.md` 第 6 节指定的 14 个模型文件。
@@ -170,7 +167,6 @@ if ($LASTEXITCODE -ne 0) { throw 'Check Windows desktop and notification area' }
 
 | task | profile | dimensions |
 | --- | --- | --- |
-| semantic | semantic/Siglip2-787800c8-sRGB2560-v1 | 1024 |
 | gemma | semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1 | 768 |
 | pose-v4 | pose/YOLOX-tiny-RTMPose-m-SAM3DB-H-RGB2560-v4 | null |
 | face | face/SCRFD-10GF-LVFace-B-Glint360K-sRGB2560-960-v2 | 512 |
@@ -199,8 +195,6 @@ GPU 预检和推理均在独立进程运行。等待任务时每 2 秒查询需�
 旧版手动暂停没有持久记录。首次打开新托盘后，已配对且本机检查通过的节点会自动接收已授权任务。若暂不接收，请先保持托盘关闭，或先暂停 NAS 调度再打开新托盘并点「暂停本机」。
 回退前请先暂停并退出新托盘，再打开旧目录快捷方式。旧版仍需手动选择任务并启动，且不会读取新版暂停标记。
 
-要切回 Base 224，先暂停、退出 Large 256，再使用旧目录原来的快捷方式、模型和凭据。
-旧版需要兼容的 Base 224 服务端及索引，不能处理 Large 256 队列。不要互换模型目录或复制两版凭据。
 
 移除时先退出，只移除这个版本的快捷方式和套件目录，保留共用的运行库、模型和用户状态。
 若要解除配对，先让管理员在 NAS 撤销该计算节点，再移除该节点的 `node.dpapi`。不要清空整个用户状态目录。
@@ -216,5 +210,5 @@ python3 -I -B deploy/build_windows_desktop.py windows-desktop.zip
 命令锁定本地 HEAD 提交，生成源码套件和 `manifest.json`，输出 ZIP 的 SHA-256。
 它包含命令行套件的 14 项文件（包内 `README.md` 是命令行说明），另含托盘启动和安装程序、
 管理页、控制器、本说明及从 Luma 应用图标提取的四种尺寸。运行库、模型、照片与凭据不打包。
-仅做 Large 256 语义任务无需安装姿态依赖。姿态脚本随包附带，使用时需另备运行库和模型。
+仅做 Gemma 2 · 560 语义任务无需安装姿态依赖。姿态脚本随包附带，使用时需另备运行库和模型。
 制作离线运行库和模型前请在仓库中查看 `deploy/WINDOWS_RUNTIME.md` 与 `deploy/JOBS.md`。

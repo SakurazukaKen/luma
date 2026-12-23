@@ -34,7 +34,7 @@ os.environ.update(LUMA_JOB_ORIGINALS=str(root), LUMA_IO_PRESSURE=str(tmp / "io")
 os.environ.pop("LUMA_SURFACE_SOCKET", None)
 OLD_FACE = "face/YuNet-2023mar-SFace-2021dec-sRGB2560-960-v1"
 FACE = "face/SCRFD-10GF-LVFace-B-Glint360K-sRGB2560-960-v2"
-ALL = (jobs.PROFILE, jobs.GEMMA_PROFILE, jobs.POSE_V4, FACE)
+ALL = (jobs.GEMMA_PROFILE, jobs.POSE_V4, FACE)
 
 
 def cli(*args):

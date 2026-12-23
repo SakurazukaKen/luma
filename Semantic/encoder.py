@@ -2,7 +2,6 @@
 import io
 import struct
 import sys
-from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -66,57 +65,16 @@ def read_input(stream):
         return image.convert("RGB")
 
 
-# Only bundled recipes can select a checkpoint. Default NAS and CUDA use LARGE_256.
-# Older local experiments may still request their pinned Base models.
-BASE = "Siglip2-75de2d55-sRGB2560-v1"
-LARGE_256 = "Siglip2-787800c8-sRGB2560-v1"
 GEMMA_560 = "EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1"
-
-
-@cache
-def _siglip():
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Benchmarks/Search"))
-    import semantic
-    return semantic, {
-        BASE: semantic.FILES,
-        # google/siglip2-base-patch16-256 @ 3f9f96cb90da5dbc758b01813f2f6f1aee24c1ab
-        # Apache-2.0. Same tokenizer, distinct vision tower and image processor.
-        "Siglip2-3f9f96cb-sRGB2560-v1": {
-            **semantic.FILES,
-            "model.safetensors": "6125cacc01fa93bdc98a0c5101cefcd69b2ed1f8ab4f38d86f4ad5984f5dc863",
-            "config.json": "7b5aedcb8893e31376e129c1ffd7a5392f1a806dbc793ce53eda220c2ec59edf",
-            "preprocessor_config.json": "d14ba2ee3fd816f3de8abaddc31953565128eaf37c73ad4bed32101a98465aff",
-        },
-        # google/siglip2-large-patch16-256 @ 787800c8990e6f058423089178e718139608408c
-        # Apache-2.0. Shares the Base 256 processor and the Base tokenizer.
-        LARGE_256: {
-            **semantic.FILES,
-            "model.safetensors": "fa34f822f016dbb167d8d0e3a8af99b5e199aa28573360d4295252b9ec418e2a",
-            "config.json": "172e39dbf0143b8fe22d2f08921730eb8c397967e58cb37d133161e28aa34104",
-            "preprocessor_config.json": "d14ba2ee3fd816f3de8abaddc31953565128eaf37c73ad4bed32101a98465aff",
-        },
-    }
-
-
-def __getattr__(name):
-    # Keep the existing worker preflight API without importing SigLIP for
-    # Gemma or the face pipe. Preflight and load share the same hash table.
-    if name == "MODELS":
-        return _siglip()[1]
-    if name == "semantic":
-        return _siglip()[0]
-    raise AttributeError(name)
 
 
 def missing_packages(device, packages=None):
     """Check installed distributions without importing a model runtime."""
     missing = []
-    required = packages or {
-        "torch": "2.11.0", "transformers": "4.57.6", "tokenizers": "0.22.2",
-        "safetensors": "0.8.0", "numpy": "2.3.5", "pillow": "13.0.0",
-        "usearch": "2.26.6", "sentencepiece": "0.2.3",
-    }
-    for package, expected in required.items():
+    if packages is None:
+        from embedding_gemma import PACKAGES
+        packages = PACKAGES
+    for package, expected in packages.items():
         if package == "usearch" and device in ("cuda", "cpu"):
             continue  # A remote worker only encodes. It never builds a search index.
         try:
@@ -132,22 +90,14 @@ def missing_packages(device, packages=None):
     return missing
 
 
-def load(folder, device=None, *, profile=BASE):
-    if profile == GEMMA_560:
-        import embedding_gemma
-        embedding_gemma.verify(folder)
-        if missing := missing_packages(device, embedding_gemma.PACKAGES):
-            raise ValueError("需要 " + " ".join(missing))
-        return embedding_gemma.Encoder(folder, device)
-    semantic, models = _siglip()
-    semantic.verify(folder, models[profile])
-    if missing := missing_packages(device):
+def load(folder, device=None, *, profile=GEMMA_560):
+    if profile != GEMMA_560:
+        raise ValueError("Unsupported semantic profile")
+    import embedding_gemma
+    embedding_gemma.verify(folder)
+    if missing := missing_packages(device, embedding_gemma.PACKAGES):
         raise ValueError("需要 " + " ".join(missing))
-    from vectors import Encoder, torch
-    if device == "cuda" and not torch.cuda.is_available():
-        raise ValueError("CUDA unavailable")
-    torch.set_num_threads(2)
-    return Encoder(folder, device)
+    return embedding_gemma.Encoder(folder, device)
 
 
 def serve():

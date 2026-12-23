@@ -85,12 +85,31 @@ class Search(unittest.IsolatedAsyncioTestCase):
         import retrieval
 
         request = Mock(content_type="application/json", transport=None)
-        request.clone.return_value.json = AsyncMock(return_value=dict(profile="semantic/retired", pending=True))
-        with self.assertRaises(web.HTTPBadRequest):
-            await retrieval.search(request)
+        for extra in ({}, {"profile": LARGE}, {"profile": GEMMA.replace("-v1", "-v2")},
+                      {"profile": GEMMA, "dimensions": 1024}, {"profile": GEMMA, "version": "v2"}):
+            request.clone.return_value.json = AsyncMock(return_value=dict(extra, pending=True))
+            with self.subTest(extra=extra), self.assertRaises(web.HTTPBadRequest):
+                await retrieval.search(request)
 
 
 class Ranking(unittest.TestCase):
+    def test_legacy_only_and_unpublished_frames_are_missing(self):
+        import retrieval
+
+        db = SearchFixture()
+        self.addCleanup(db.connection.close)
+        self.addCleanup(retrieval.discard)
+        candidates = "SELECT photo, location, revision FROM public.nas_groups"
+        db.connection.execute("DELETE FROM luma_ai.jobs WHERE profile=? AND frame='c'", (GEMMA,))
+        future = GEMMA.replace("-v1", "-v2")
+        db.connection.execute("INSERT INTO luma_ai.jobs VALUES (?, 'c', ?)", (future, LAST))
+        with self.assertRaises(ValueError):
+            retrieval.ranked(db, candidates, (), None, 0, 5, reference=1, profile=future)
+        rows, count, coverage = retrieval.ranked(db, candidates, (), None, 0, 5, reference=1, profile=GEMMA)
+        self.assertEqual(([item[1] for item in rows], count, coverage["coverage"]), ([1, 2], 2, 2))
+        rows, count, _ = retrieval.ranked(db, candidates, (), None, 0, 5, profile=GEMMA)
+        self.assertEqual(([item[1] for item in rows], count), ([3], 1))
+
     def test_cached_and_streaming_image_search_keep_opposite_rankings_and_all_pages(self):
         import os
         from unittest.mock import patch
@@ -112,8 +131,10 @@ class Ranking(unittest.TestCase):
                 self.assertEqual(page(GEMMA, 0, 1), ([1], 3, 3))
                 self.assertEqual(page(GEMMA, 1, 1), ([2], 3, 3))
                 self.assertEqual(page(GEMMA, 2, 1), ([3], 3, 3))
-                self.assertEqual(page(LARGE, 1, 1), ([3], 2, 2))
-                self.assertEqual(page(LARGE), ([2], 1, 2))
+                with self.assertRaises(ValueError):
+                    page(LARGE, 1, 1)
+                with self.assertRaises(ValueError):
+                    page(LARGE)
                 self.assertEqual(page(GEMMA), ([], 0, 3))
                 with self.assertRaises(ValueError):
                     page(LARGE, 0, 2)

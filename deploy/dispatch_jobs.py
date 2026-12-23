@@ -141,12 +141,6 @@ def selected(db, data, *, write):
             return dict(state="stale")
         if profile in (jobs.POSE_V4, jobs.FACE_PROFILE, jobs.GEMMA_PROFILE) and not extensions.issubset(jobs.WORKER_FORMATS):
             return dict(state="unsupported")
-        if profile == jobs.PROFILE and data["target"] is None and not extensions.issubset(jobs.POSE_FORMATS):
-            # Legacy Large workers can omit their format list. Only rule out
-            # extra formats when every live compatible worker declares limits.
-            formats = [n["extensions"] for n in scheduler.nodes(db, profile) if n["online"] and n["compatible"]]
-            if formats and all(formats) and not extensions.issubset(set().union(*formats)):
-                return dict(state="unsupported")
         if not available(db, profile, data["target"], extensions):
             return dict(state="unavailable")
         if pending and not schedule(db, profile, pending, data["target"]):

@@ -11,6 +11,7 @@ import rated_jobs
 import ingest
 import jobs
 import protection
+from query_cpu import consistent_metadata
 import scheduler
 import surface_store
 from server import database
@@ -274,11 +275,13 @@ def panel(data):
             return response
     if action == "enqueue" and "revisions" not in data:
         raise ValueError
-    module = data.get("module", "semantic")
+    module = data.get("module", "gemma")
     if not isinstance(module, str) or module not in jobs.PROFILES:
         raise ValueError
     profile = data.get("profile", jobs.PROFILES[module])
     if profile not in jobs.PROFILES.values() or ("module" in data and profile != jobs.PROFILES[module]):
+        raise ValueError
+    if profile == jobs.GEMMA_PROFILE and not consistent_metadata(data):
         raise ValueError
     condition, value = selection(data)
     windows = action in ("enqueue3d", "start3d")

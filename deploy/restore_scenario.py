@@ -212,7 +212,8 @@ class Drill(unittest.TestCase):
             folder = "Cafe\u0301"
             path = folder + "/image.JPG"
             db.execute("UPDATE public.nas_groups SET files=jsonb_set(files,'{0,path}',to_jsonb(%s::text))", (path,))
-            for name, version in [(path, 'v2'), (path, 'v1'), ('missing.JPG', 'v2')]:
+            retired = 'semantic/Siglip2-787800c8-sRGB2560-v1'
+            for name, version in [(path, 'v2'), (path, 'v1'), ('missing.JPG', 'v2'), (path, retired)]:
                 db.execute("INSERT INTO luma_ai.results_v1 VALUES (%s, %s, %s, '{}')",
                            (name, self.photo, version))
         self.archive()
@@ -220,7 +221,7 @@ class Drill(unittest.TestCase):
         review = self.root / 'review.json'
         with database() as db:
             policy = protection.sync(db, None, {})["token"]
-        base = dict(core=self.core.name, ai=ai.name, versions=['v2'], deleted=[], aiExcluded=[], currentPolicy=policy)
+        base = dict(core=self.core.name, ai=ai.name, versions=['v2', retired], deleted=[], aiExcluded=[], currentPolicy=policy)
         for changes, expected in [({}, 1), (dict(deleted=[path]), 0), (dict(aiExcluded=['CAFÉ']), 0), (dict(aiExcluded=['.']), 0)]:
             review.write_text(json.dumps(dict(base, **changes)))
             report = self.command('run', '--review', review)

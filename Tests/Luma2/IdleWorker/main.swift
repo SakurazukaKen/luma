@@ -55,7 +55,7 @@ let sam = MacWorkerCapability(profile: "pose/YOLOX-tiny-RTMPose-m-SAM3DB-H-RGB25
                               runtime: URL(fileURLWithPath: "/offline/pose"), surface: true)
 let face = MacWorkerCapability(profile: "face/SCRFD-10GF-LVFace-B-Glint360K-sRGB2560-960-v2",
                                runtime: URL(fileURLWithPath: "/offline/pose"))
-let capabilities = [large, gemma, sam, face]
+let capabilities = [gemma, sam, face]
 let formats = ["jpg", "jpeg", "png"]
 let autoFormats = formats + ["tif", "tiff"]
 
@@ -65,7 +65,6 @@ try check("只报已安装能力，空队列和选片时均不领取或加载") 
         precondition(op == "jobs.demand")
         precondition(payload["pressure"] as? String == pressure)
         let expected: [[String: Any]] = [
-            ["profile": large.profile, "backend": "mac", "extensions": formats],
             ["profile": gemma.profile, "backend": "mac", "extensions": autoFormats],
             ["profile": sam.profile, "backend": "mac", "extensions": autoFormats, "surface": true],
             ["profile": face.profile, "backend": "mac", "extensions": autoFormats],
@@ -75,7 +74,7 @@ try check("只报已安装能力，空队列和选片时均不领取或加载") 
     }
     for expected in ["waiting", "editing", "battery"] {
         if expected != "waiting" { pressure = expected }
-        let result = try node.poll(capabilities, pressure: { pressure }) { _ in fatalError("应保持冷态") }
+        let result = try node.poll([large] + capabilities, pressure: { pressure }) { _ in fatalError("应保持冷态") }
         precondition(result.state == expected)
     }
 }
@@ -86,10 +85,10 @@ try check("旧 NAS 只在明确不兼容时先退单页 TIFF 再退人脸，报�
         let session = MacWorkerSession { op, payload in
             if op == "jobs.demand" {
                 let entries = payload["capabilities"] as! [[String: Any]]
-                let expected = attempts >= 2 ? [large, gemma, sam] : capabilities
+                let expected = attempts >= 2 ? [gemma, sam] : capabilities
                 precondition(entries.compactMap { $0["profile"] as? String } == expected.map(\.profile))
                 for entry in entries {
-                    let tiff = attempts == 0 && entry["profile"] as? String != large.profile
+                    let tiff = attempts == 0
                     precondition(entry["extensions"] as? [String] == (tiff ? autoFormats : formats))
                 }
                 if attempts < refused {
@@ -205,10 +204,10 @@ try check("人脸仅提交画面和 512 维单位向量候选，零人成功，�
 }
 
 try check("完整 SHA 核对后只提交一张，向量尺寸跟随调度版本") {
-    for capability in [large, gemma] {
+    for capability in [gemma] {
         let fixture = DeviceFixture(capability)
         let node = MacWorkerSession(call: fixture.call)
-        let vector = Data([0, 0, 128, 63]) + Data(count: capability == gemma ? 3068 : 4092)
+        let vector = Data([0, 0, 128, 63]) + Data(count: 3068)
         let result = try node.poll(capabilities, pressure: { fixture.pressure }) { selected in
             precondition(selected == capability && fixture.operations == ["jobs.demand", "jobs.claim"])
             return { bytes, _ in
@@ -520,7 +519,7 @@ try check("翻图不中断已明确指定的一张，电池和手动暂停仍立
 
 try check("预热、领取、分块、推理时开始选片，停止读取和提交，已有租约交还") {
     for stop in ["jobs.demand", "warmup", "jobs.claim", "jobs.input", "encode"] {
-        let server = DeviceFixture(large)
+        let server = DeviceFixture(gemma)
         let node = MacWorkerSession(call: server.call)
         server.onCall = { operation, _ in if stop == operation { server.pressure = "editing" } }
         let result = try node.poll(capabilities, pressure: { server.pressure }) { _ in
@@ -743,14 +742,14 @@ try check("网格单独领取，在短时限内先取租约再预热，只给解
 }
 
 try check("提交回复丢失只重报中断，等服务端判断结果是否已接受") {
-    let server = DeviceFixture(large)
+    let server = DeviceFixture(gemma)
     let session = MacWorkerSession(call: server.call)
     server.onCall = { operation, _ in
         if operation == "jobs.submit" { throw DeviceFailure.connection }
     }
     do {
         _ = try session.poll(capabilities, pressure: { "" }) { _ in
-            { _, _ in ["vector": (Data([0, 0, 128, 63]) + Data(count: 4092)).base64EncodedString()] }
+            { _, _ in ["vector": (Data([0, 0, 128, 63]) + Data(count: 3068)).base64EncodedString()] }
         }
         fatalError("连接已断")
     } catch DeviceFailure.connection {}

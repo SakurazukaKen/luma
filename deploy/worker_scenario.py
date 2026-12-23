@@ -63,7 +63,7 @@ for op in ("library.sync", "ratings.sync", "originals.write", "database.admin"):
 def encode(data):
     image = worker.decode(data)
     assert image.size == (1024, 1024) and image.getpixel((512, 512)) == (255, 0, 0)
-    return struct.pack("<f", 1) + bytes(4092)
+    return struct.pack("<f", 1) + bytes(3068)
 worker.run(client, SimpleNamespace(check=False, serve=False, device="cpu", poll=1), lambda: encode)
 """)
         assert completed.stdout.splitlines() == ["accepted", "waiting"], completed.stdout
@@ -129,7 +129,7 @@ def run_portable(port, code):
     pauses = []
     def prepare():
         assert len(pauses) == 2, "must wait for server and local pressure before warmup"
-        return lambda data: struct.pack("<f", 1) + bytes(4092)
+        return lambda data: struct.pack("<f", 1) + bytes(3068)
     try:
         run(client, args, prepare, busy=lambda: len(pauses) == 1, sleep=pauses.append)
     except DeviceError as error:
@@ -162,7 +162,7 @@ def check_gaming(client, active):
             pauses.append(delay)
     def encode(data):
         assert len(pauses) == 3, "do not encode while gaming"
-        return struct.pack("<f", 1) + bytes(4092)
+        return struct.pack("<f", 1) + bytes(3068)
     run(client, args, lambda: encode, busy=lambda: len(pauses) < 3 and active(), sleep=after_task)
 
 
