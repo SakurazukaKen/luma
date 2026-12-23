@@ -1,7 +1,10 @@
-import Foundation
+import AppKit
+import CryptoKit
 
 // Device protocol fixture, with the same pagination as protection.sync and library.sync.
-private final class ResultDevice: LibraryDevice {
+private final class ResultDevice: MacRatingDevice {
+    let pairingID = "paired-mac"
+    let webEdit = UUID().uuidString
     let serviceID = "test-pair"
     var operations = [String]()
     var backgroundOnly = false
@@ -11,20 +14,40 @@ private final class ResultDevice: LibraryDevice {
     var epoch = 1, cleared = 0
     var cursor = "done"
     var publish: SharedResults.Call?
-    let digest = Data(repeating: 7, count: 32).base64EncodedString()
+    var annotationsUnavailable = false
+    var revoked = false
+    var disconnected = false
+    var blocked = ["private"]
+    var digest = Data(repeating: 7, count: 32).base64EncodedString()
 
     func call(_ operation: String, _ input: [String: Any]) throws -> [String: Any] {
         if backgroundOnly && Thread.isMainThread { throw fault("同步请求不能阻塞主线程") }
         operations.append(operation)
+        if revoked { throw DeviceFailure.unauthorized }
+        if disconnected { throw DeviceFailure.connection }
         if let publish, ["semantic.sync", "semantic.publish", "surface.publish"].contains(operation) {
             return try publish(operation, input)
         }
         switch operation {
+        case "faces.groups": return ["state":"unavailable"]
+        case "ratings.sync":
+            guard (input["protection"] as? [String:Any])?["token"] as? String == token else {
+                throw fault("未核对保护记录")
+            }
+            let edit: [String: Any] = ["id": webEdit, "photo": digest, "field": "rating", "initial": false,
+                "base": [], "source": "Web", "before": ["choices": [String:Int]()], "after": ["choices": ["Web": 5]]]
+            return ["events": input["cursor"] == nil ? [["edit": edit, "actor": "web", "accepted": true]] : [],
+                    "cursor": webEdit, "complete": true, "receipts": [], "protected": true, "reset": false]
+        case "cos.sync": return ["entries": []]
+        case "people.sync":
+            if annotationsUnavailable { throw DeviceFailure.forbidden }
+            return ["events": [], "receipts": [], "reset": false, "complete": true]
+        case "views.sync", "poses.sync": return ["rows": [], "reset": false, "complete": true]
         case "protection.sync":
             guard Set(input.keys).isSubset(of: ["token", "epoch", "initialSync", "after"]) else {
                 throw fault("仅同步 AI 时不上传本机回收记录")
             }
-            return ["epoch": epoch, "token": token, "folders": ["private"], "history": [:],
+            return ["epoch": epoch, "token": token, "folders": blocked, "history": [:],
                     "cleared": cleared, "deletions": []]
         case "protection.ack":
             guard input["token"] as? String == token, input["epoch"] as? Int == epoch,
@@ -47,6 +70,9 @@ private final class ResultDevice: LibraryDevice {
             return ["online": true, "reset": first, "count": includePending ? 3 : 2, "groups": groups, "invalidate": [],
                     "complete": !first, "cursor": first ? "next" : cursor, "excluded": [], "aiExcluded": []]
         case "protection.check":
+            if let prior = input["checkInventory"] as? String {
+                return ["current": input["token"] as? String == token, "inventoryCurrent": prior == cursor]
+            }
             guard input["token"] as? String == token, input["capabilities"] as? Bool == true,
                   input.count == 2 else { throw fault("未核对同步授权") }
             return ["current": true, "gemmaPublish": 1, "surfacePublish": 1,
@@ -54,7 +80,7 @@ private final class ResultDevice: LibraryDevice {
         case "semantic.sync":
             guard input["token"] as? String == token, input["inventory"] as? String == "done",
                   let profile = input["profile"] as? String, profile == SemanticProfile.gemma560.remoteID,
-                  input.count == 3 else { throw fault("只能请求所选 Gemma 向量") }
+                  input.count == 3 || input["cursor"] as? String == "received" else { throw fault("只能请求所选 Gemma 向量") }
             let vector = (Data(count: 3068) + Data([0, 0, 128, 63])).base64EncodedString()
             let rows = ["album/a", "private/a", "pending/a"].map { ["location": $0, "frame": digest, "vector": vector] }
             return ["state": "ok", "token": token, "profile": profile, "complete": true,
@@ -238,4 +264,119 @@ func checkFirstResultUpload(_ db: Ratings, root: String, local: Shot, token: Str
                                 "protection.check", "semantic.sync", "semantic.publish", "surface.publish"]
     else { throw fault("首次手动同步所选网格和向量失败 " + browser.resultSummary) }
     print("PASS · a single first-run action publishes the selected synthetic SAM mesh and Gemma vector")
+}
+
+func checkAutomaticLibrary(_ directory: URL) throws {
+    let settings = LibrarySettings()
+    defer { settings.save() }
+    var paired = settings
+    paired.source = directory.appendingPathComponent("offline").path
+    paired.save()
+    let db = try Ratings(directory.appendingPathComponent("ratings.sqlite"))
+    let device = ResultDevice()
+    let fileData = Data("temporary original".utf8)
+    device.digest = Data(SHA256.hash(data: fileData)).base64EncodedString()
+    let earlier = try SharedLibrary(db.url)
+    _ = try earlier.receive(device, root: paired.source, firstRatingMode: .manual)
+    _ = try earlier.receive(device, root: paired.source)
+    try db.set("升级前操作", 3)
+    let mac = Browser(db)
+    device.annotationsUnavailable = true
+    device.backgroundOnly = true
+    mac.ratingPeer = { device }
+    mac.startLibrary()
+    let end = Date().addingTimeInterval(4)
+    while Date() < end && (mac.current.map(db.value) != 5 || mac.sharedRatingMode != .automatic || mac.searching) {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    guard !mac.online, mac.current.map(db.value) == 5, mac.sharedRatingMode == .automatic else {
+        throw fault("已配对的手动图库在 SMB 离线时应自动收到 Web 评分 " + mac.sharedRatingStatus)
+    }
+    let backups = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+    guard try backups.filter({ $0.lastPathComponent.hasPrefix("Before") }).contains(where: {
+        try Ratings($0.appendingPathComponent("ratings.sqlite")).stars["升级前操作"] == 3
+    }) else { throw fault("升级前应备份最新本机数据库") }
+    print("PASS · 手动图库升级先备份，SMB 断开时仍自动同步 Web 评分")
+
+    let index = try SemanticIndex(directory: directory, profile: .gemma560)
+    let publicPhoto = mac.library.first { $0.folder == paired.source + "/album" }
+    let access = try mac.currentAnalysisAccess()
+    let people = PeopleSession(mac)
+    people.start()
+    let deadline = Date().addingTimeInterval(3)
+    while Date() < deadline && people.busy { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    guard let publicPhoto, (try? index.reference(publicPhoto, access: access)) != nil,
+          people.source == .local, !people.blocked else {
+        throw fault("人脸不可用应回到本机，Gemma 无需额外启用即可取得兼容向量 " + mac.sharedRatingStatus + people.issue)
+    }
+    print("PASS · 人脸故障独立回退本机，SMB 离线仍可取得 Gemma 结果")
+
+    // The mount and the device service have independent lifetimes.
+    device.annotationsUnavailable = false
+    device.disconnected = true
+    let original = URL(fileURLWithPath: publicPhoto.path(publicPhoto.main))
+    try fm.createDirectory(at: original.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try fileData.write(to: original)
+    let center = NSWorkspace.shared.notificationCenter
+    center.post(name: NSWorkspace.didWakeNotification, object: nil)
+    func until(_ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline && !condition() { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        return condition()
+    }
+    guard until({ mac.online && mac.current.map(db.value) == 5 && mac.sharedRatingStatus.contains("待重试") }) else {
+        throw fault("唤醒后设备服务断开，SMB 原片与已缓存的评分仍应可用 " + mac.sharedRatingStatus)
+    }
+    try publicPhoto.validateShared(publicPhoto.main)
+    device.blocked.append("album")
+    device.epoch += 1
+    device.token = "after-exclusion"
+    device.disconnected = false
+    guard until({ mac.aiExclusion(publicPhoto.folder) != nil && mac.sharedSync == nil }),
+          (try? index.reference(publicPhoto, access: mac.currentAnalysisAccess())) == nil,
+          mac.current.map(db.value) == 5, mac.notice.isEmpty else {
+        throw fault("临时故障应自动恢复，新的 AI 排除阻止旧结果回流，保留原片和评分")
+    }
+    print("PASS · 唤醒仅 SMB 可用，设备服务自动重连后优先删除已排除结果")
+
+    let hits = PeopleMatches(cacheIDs: [publicPhoto.cacheID], total: 1, represented: 1)
+    let filter = PeopleFilter(source: .local, version: "local", selection: .init(), matches: hits)
+    mac.applyPeople(filter, search: PhotoSearch())
+    guard until({ !mac.searching }) else { throw fault("应用人物筛选超时") }
+    mac.pollProtection()
+    guard until({ !mac.checkingProtection && !mac.searching && mac.scanning == nil }),
+          mac.peopleFilter?.matches?.total == 1 else { throw fault("无变化的增量核对应保留人物筛选") }
+    print("PASS · 无变化时保留人物筛选和查看位置")
+    mac.applySearch(PhotoSearch())
+    guard until({ !mac.searching }) else { throw fault("清空人物筛选超时") }
+
+    for oldMode in [SharedRatingMode.manual, .off] {
+        let folder = directory.appendingPathComponent(oldMode.rawValue)
+        let fresh = Browser(try Ratings(folder.appendingPathComponent("ratings.sqlite")))
+        fresh.configureMacRatings(oldMode, pairing: device.pairingID)
+        fresh.ratingPeer = { device }
+        fresh.startLibrary()
+        let paused = oldMode == .off
+        guard until({ fresh.sharedCheckpoint?.complete == true && !fresh.searching && fresh.current != nil }),
+              fresh.sharedRatingMode == (paused ? .off : .automatic),
+              fresh.current.map(fresh.db.value) == (paused ? 0 : 5),
+              fresh.notice.isEmpty else { throw fault("旧版仅评分配对应自动载入共享清单并保留显式暂停 " + oldMode.title) }
+    }
+    print("PASS · 旧版仅评分配对自动升为共享图库，保留显式暂停")
+
+    device.revoked = true
+    center.post(name: NSWorkspace.didWakeNotification, object: nil)
+    guard until({ mac.sharedRatingStatus.contains("撤销") && mac.library.isEmpty && !mac.online }) else {
+        throw fault("撤销以后应立即停止共享访问 " + mac.sharedRatingStatus)
+    }
+    let reopened = Browser(try Ratings(db.url))
+    device.operations = []
+    reopened.ratingPeer = { device }
+    reopened.startLibrary()
+    guard until({ reopened.sharedRatingStatus.contains("撤销") }), device.operations.isEmpty,
+          reopened.library.isEmpty, !reopened.online, try Data(contentsOf: original) == fileData,
+          reopened.db.stars["升级前操作"] == 3 else {
+        throw fault("已撤销的设备在重启后不得再次连接或暴露共享清单，保留已有文件和本机记录")
+    }
+    print("PASS · 撤销后停止共享访问，重启不再重试，保留本机数据")
 }

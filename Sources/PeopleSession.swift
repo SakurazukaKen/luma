@@ -111,7 +111,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             if saved.matches != nil { version = saved.version }
             blocked = true // Do not widen a previous query while validating it.
         }
-        let paired = browser.sharedDevice
+        let paired = browser.ratingPeer
         self.make = make ?? { source, library, flag, refresh in
             switch source {
             case .local: return try LocalPeople(library: library, flag: flag)
@@ -235,7 +235,14 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                 case .failure(PeopleDirectoryError.conflict) where self.mergeDraft != nil:
                     self.issue = PeopleDirectoryError.conflict.localizedDescription
                 case .failure(let error):
-                    self.invalidate(error.localizedDescription)
+                    // Falling back is safe for a new listing only. Never reinterpret
+                    // an existing NAS selection or replay a write against local groups.
+                    if self.source == .nas, listing, self.version == nil,
+                       self.selection.groups.isEmpty, browser.peopleFilter == nil {
+                        self.source = .local
+                        self.notice = "人物服务暂不可用，显示本机人脸"
+                        self.list()
+                    } else { self.invalidate(error.localizedDescription) }
                 }
             }
         }
@@ -266,6 +273,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
 
     func reload() {
         reset()
+        if browser?.sharedCheckpoint != nil && browser?.peopleFilter == nil { source = .nas }
         list(refresh: true)
     }
 

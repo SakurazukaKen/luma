@@ -1,10 +1,14 @@
 import AppKit
+#if LUMA2
+import Network
+#endif
 
 final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var window: NSWindow!
     var browser: Browser!
     #if LUMA2
     private let worker = MacWorkerController.shared
+    private let network = NWPathMonitor()
     private var inputMonitor: Any?
 
     private func startIdleWorker() {
@@ -98,6 +102,10 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         browser.startLibrary()
         #if LUMA2
         startIdleWorker()
+        network.pathUpdateHandler = { [weak self] path in
+            if path.status == .satisfied { self?.browser?.resumePairedLibrary() }
+        }
+        network.start(queue: .main)
         #endif
         Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             self?.browser?.pollProtection()
@@ -206,11 +214,9 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         #endif
         add(library, "共享图库…", "", 43)
         #if LUMA2
-        add(library, "同步本机评分…", "", 162)
-        #endif
+        add(library, "核验旧白模缓存…", "", 161)
+        #else
         add(library, "共享评分与整理…", "", 44)
-        #if LUMA2
-        add(library, "同步本机 AI 结果…", "", 161)
         #endif
         add(library, "刷新或停止扫描", "r", 3)
         add(library, "在访达中显示原片", "j", 4)
@@ -279,7 +285,6 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case 44: b.showSharedRatingSync()
         #if LUMA2
         case 163: b.showPeopleDirectory()
-        case 162: b.showMacRatingSync()
         case 161: b.showSharedResults()
         #endif
         case 86: b.showPhotographySearch()

@@ -247,7 +247,7 @@ def eligible_inputs(db, rows, blocked):
     allowed = []
     for location, revision, photo, files in rows:
         folders = parents(location)
-        if not blocked.isdisjoint(folders):
+        if not blocked.isdisjoint(folders) or any(f.get("aiExcluded") for f in files):
             continue
         frame = protection.frame(photo, files)
         if (location, frame) not in removed:

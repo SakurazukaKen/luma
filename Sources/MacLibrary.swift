@@ -161,6 +161,8 @@ struct LocalIndex {
                 #if LUMA2
                 s = s.browsed(cached[s.id]) { members[$0] }
                 #endif
+                let marker = dir(folder).appendingPathComponent(TransferReceipt.name(s.stem), isDirectory: false)
+                s.inheritedAIExclusion = (try? TransferReceipt.read(marker))?.aiExcluded
                 if let meta { result.catalogIndex.include(s.id, meta) }
                 let date = meta.flatMap { canonicalDate($0.date) } ?? fallback
                 s.date = date.map { String($0.dropFirst(2)).replacingOccurrences(of: "-", with: "") } ?? "其他"
@@ -340,7 +342,7 @@ extension Browser {
                 do { try db.index(result.photos, receipts: receipts) } catch { alert("身份索引未保存", error.localizedDescription); return }
                 #if LUMA2
                 db.identities.installPreviousCopies(previous, source: library, local: result.photos)
-                if sharedCheckpoint == nil, macRatingGrant?.mode == .automatic { pollProtection() }
+                if scanning == nil { pollProtection() }
                 #endif
                 db.catalogStars = result.ratings
                 mac = result

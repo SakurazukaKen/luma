@@ -256,7 +256,7 @@ def receipt(fd, key, markers=None):
             try:
                 record = json.loads(file.read(1024 * 1024))
                 if record["complete"] is True and isinstance(record["sha256"], dict):
-                    return record["sha256"]
+                    return record
             except (TypeError, KeyError, ValueError, RecursionError):
                 pass
     return {}  # Pending or unreadable. Never time out an interrupted transfer.
@@ -272,18 +272,23 @@ def readback(fd, folder, members):
 
 def evaluate(fd, folder, location, members, prior, now, full, settle, markers):
     state, stamps, observed, files = prior
-    proof = receipt(fd, location[len(folder):], markers) if markers else None
-    if proof == {} or (state == "transferring" and proof is None):
+    record = receipt(fd, location[len(folder):], markers) if markers else None
+    if record == {} or (state == "transferring" and record is None):
         return "transferring", []
     if any(info[2] == 0 for info in members.values()):
         return "settling", []
+    proof = record and record["sha256"]
+    restricted = bool(record and record.get("aiExcluded"))
     unchanged = stamps == members
-    if unchanged and state == "ready" and not full:
+    if unchanged and state == "ready" and not full and restricted == any(f.get("aiExcluded") for f in files):
         return state, files
     stable = unchanged and (state == "ready" or state == "settling" and now - observed >= settle)
     if not stable and (not proof or set(proof) != members.keys()):
         return "settling", []
     verified = readback(fd, folder, members)
+    if restricted:
+        for file in verified:
+            file["aiExcluded"] = True
     if stable and state == "ready" and files != verified:
         return "settling", []
     if not stable and any(proof[file["path"][len(folder):]] != file["sha256"] for file in verified):

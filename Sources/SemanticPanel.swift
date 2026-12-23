@@ -446,7 +446,7 @@ private struct SemanticPanel: View {
             Label("分析范围", systemImage: "folder").font(.headline)
             Text("启用后，后台会处理本机和已连接图库中允许分析的现有与新增照片。离线来源重新连接后再补齐。")
             #if LUMA2
-            Text("照片和查询只在本机处理。可在「图库 → 同步本机 AI 结果」单独选择共享 Gemma 向量。").foregroundStyle(.secondary)
+            Text("已配对图库自动交换符合 AI 排除规则的 Gemma 向量。").foregroundStyle(.secondary)
             #else
             Text("照片和查询只在本机处理。可同步 NAS 上的 Gemma 语义索引。").foregroundStyle(.secondary)
             #endif
@@ -501,6 +501,9 @@ private struct SemanticPanel: View {
                 Spacer()
                 Button("停用") { save(nil) }
             }
+            #if LUMA2
+            Text("已配对图库自动同步获准的 Gemma 向量。").foregroundStyle(.secondary)
+            #else
             if settings.profile == .shared {
                 Toggle("随共享图库同步 NAS 语义索引", isOn: Binding(
                     get: { settings.syncEnabled }, set: { enabled in
@@ -514,6 +517,7 @@ private struct SemanticPanel: View {
                          + (checkpoint?.complete == false ? " · 待续传" : ""))
                 }
             }
+            #endif
             Toggle("电池供电时仍分析", isOn: toggle(\.allowBattery))
             Toggle("退出 Luma 后继续本轮分析", isOn: toggle(\.continueAfterExit))
         }

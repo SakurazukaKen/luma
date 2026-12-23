@@ -96,7 +96,7 @@ def authorize(db, location, revision, expected_epoch):
         WHERE location=%s AND revision=%s AND state='ready'
         AND (SELECT online FROM public.nas_volume) FOR SHARE
     """, (location, revision)).fetchone()
-    if not row:
+    if not row or any(f.get("aiExcluded") for f in row[0]):
         return None
     parents = set(ai_paths.parents(location))
     if any(ai_paths.folded(folder) in parents
@@ -242,6 +242,10 @@ def check(db, device, payload):
     done = db.execute("SELECT 1 FROM public.ai_receipts WHERE device=%s AND token=%s",
                       (device, token)).fetchone()
     reply = dict(current=bool(done) and token == payload.get("token"))
+    if reply["current"] and "checkInventory" in payload:
+        # A no-op poll must not rotate the cursor underlying active face
+        # selections and task submissions.
+        reply["inventoryCurrent"] = current_inventory(db, device, payload["checkInventory"])
     if reply["current"] and payload.get("capabilities") is True:
         import jobs
         import surface_store

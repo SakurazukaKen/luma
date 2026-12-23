@@ -43,7 +43,7 @@ extension CosLibrary {
         return CosEntry.Kind.allCases.flatMap { type in missing.filter { $0.type == type } }
     }
 
-    func exchange(_ device: MacDevice, flag: StopFlag) throws -> [CosEntry] {
+    func exchange(_ device: LibraryDevice, flag: StopFlag) throws -> [CosEntry] {
         var remote = [String: CosEntry]()
         var cursor: Int64 = 0
         repeat {

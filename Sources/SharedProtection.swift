@@ -50,6 +50,7 @@ struct SharedProtection: Codable {
     var pending: Bool
     var localHistory = Set<String>()
     var quarantineToken: String?
+    var revokedPairing: String?
     var previousRoots: Set<String>?
     // A pending transport page does not mean this library applied any policy.
     var initialSync: Bool?
@@ -100,12 +101,14 @@ extension SharedLibrary {
         try JSONEncoder().encode(value).write(to: policyURL, options: .atomic)
     }
 
-    func quarantine(root: String, device: LibraryDevice) throws {
+    func quarantine(root: String, device: LibraryDevice, revokedPairing: String? = nil) throws {
         let prior = try protection()
         let token = UUID().uuidString
         let roots = prior?.roots(except: root) ?? []
         try persist(SharedProtection(root: root, service: prior?.service ?? device.serviceID,
-                                     page: prior?.page, pending: true, quarantineToken: token, previousRoots: roots, initialSync: prior?.initialSync ?? (prior?.page == nil)))
+                                     page: prior?.page, pending: true, quarantineToken: token,
+                                     revokedPairing: revokedPairing ?? prior?.revokedPairing,
+                                     previousRoots: roots, initialSync: prior?.initialSync ?? (prior?.page == nil)))
         let directory = policyURL.deletingLastPathComponent()
         SemanticService(directory: directory).cancel()
         let lifecycle = AnalysisLifecycle(directory: directory)

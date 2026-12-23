@@ -30,7 +30,7 @@ private struct BackupScan {
                 if flag.value { return nil }
                 let shot = item.photo
                 guard let proof = job.photoProof(for: shot), let group = job.proofs[shot.id] else { continue }
-                let dst = proof.destination.deletingLastPathComponent().path + "/" + shot.stem.lowercased()
+                let dst = proof.destinationID
                 guard matches(dst, group.map(\.savedCopy)) else { continue }
                 if job.route == .card {
                     if states[dst] == nil { states[dst] = .pendingBackup }

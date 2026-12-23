@@ -101,7 +101,7 @@ extension Browser {
                       shot.files == original.files, mac.catalogData[shot.id]?.hasStars != true,
                       shot.folder == target.path || shot.folder.hasPrefix(target.path + "/"),
                       exclusion(folder) == nil,
-                      let copy = remote[folder + "/" + shot.stem.lowercased()],
+                      let copy = remote[primary.destinationID],
                       shot.matches(group.map(\.localSource)), copy.matches(group.map(\.savedCopy)),
                       db.identities.corrections.sharedDigest(shot) == digest,
                       db.identities.corrections.sharedDigest(copy) == digest else { continue }
@@ -140,7 +140,7 @@ extension Browser {
                           state.cursor == choice.cursor, folder.hasPrefix(state.root + "/") else {
                         throw fault("共享评分尚未核对，请先同步")
                     }
-                    let location = String(folder.dropFirst(state.root.count + 1)) + "/" + s.stem.lowercased()
+                    let location = String(folder.dropFirst(state.root.count + 1)) + "/" + first.destinationStem.lowercased()
                     let result = try device.call("ratings.check", [
                         "cursor": state.cursor, "photo": digest, "location": location,
                         "versions": choice.version.map(\.uuidString).sorted()
