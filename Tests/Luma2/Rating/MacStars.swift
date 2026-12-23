@@ -30,6 +30,13 @@ private final class StarPeer: MacRatingDevice {
             return ["online": true, "count": groups.count, "groups": groups, "invalidate": [], "complete": payload["cursor"] != nil,
                     "reset": payload["cursor"] == nil, "cursor": UUID().uuidString, "excluded": [], "aiExcluded": []]
         }
+        if !groups.isEmpty {
+            if operation == "cos.sync" { return ["entries": []] }
+            if operation == "people.sync" { return ["events": [], "receipts": [], "reset": false, "complete": true] }
+            if operation == "views.sync" || operation == "poses.sync" {
+                return ["rows": [], "reset": false, "complete": true]
+            }
+        }
         guard let stamp = payload["protection"] as? [String: Any], stamp["token"] as? String == page.token,
               stamp["epoch"] as? Int == page.epoch else { throw TestError("缺少保护记录") }
         if operation == "ratings.match" {
@@ -38,7 +45,7 @@ private final class StarPeer: MacRatingDevice {
                   photos.allSatisfy({ Data(base64Encoded: $0)?.count == 32 }) else { throw TestError("核对请求越界") }
             return ["state": "ok", "known": photos.filter(known.contains)]
         }
-        guard operation == "ratings.sync", payload["scope"] as? String == "stars",
+        guard operation == "ratings.sync", (payload["scope"] as? String) == (groups.isEmpty ? "stars" : nil),
               let edits = payload["edits"] as? [[String: Any]], edits.count <= 100 else { throw TestError("越权同步") }
         let after = (payload["cursor"] as? String).flatMap { cursor in
             history.firstIndex { $0["id"] as? String == cursor }
@@ -123,31 +130,30 @@ func testMacStars(_ directory: URL, digest: String, remote: Shot, local: Shot) t
     let automatic = try open("自动评分")
     let service = StarPeer()
     service.known = [digest]
+    let location = String(remote.id.dropFirst(automatic.root.count + 1))
+    let files = try remote.files.map { name in
+        ["path": String(remote.path(name).dropFirst(automatic.root.count + 1)),
+         "sha256": try streamHash(file(remote.path(name))).base64EncodedString()]
+    }
+    service.groups = [["location": location, "files": files, "revision": 1]]
     automatic.ratingPeer = { service }
-    automatic.pollProtection()
-    expect(automatic.ratingExchange == nil && automatic.macRatingMode == .automatic,
-           "首次推荐自动，未确认评分范围前不因已配对而交换")
-    automatic.configureMacRatings(.manual, pairing: service.pairingID)
-    automatic.pollProtection()
-    expect(automatic.ratingExchange == nil, "手动不因轮询而发送")
     automatic.configureMacRatings(.automatic, pairing: service.pairingID)
     let before = automatic.current?.id
     let revised = try automatic.db.set(remote, 3)
     expect(automatic.sharedRatingStatus.contains("待提交") && automatic.db.value(local) == 3,
            "本机即时选片打星会提示待提交")
     let deadline = Date().addingTimeInterval(8)
-    while !automatic.sharedRatingMessage.contains("已核对") && Date() < deadline {
+    while (automatic.sharedCheckpoint?.ratingsReconciled != true || automatic.searching) && Date() < deadline {
         RunLoop.main.run(until: Date().addingTimeInterval(0.02))
     }
-    expect(automatic.ratingExchange == nil && automatic.sharedRatingMessage.contains("已核对") &&
-           service.sent.count == 1 && service.sent.first?["id"] as? String == revised.id.uuidString &&
-           automatic.current?.id == before && automatic.sharedCheckpoint == nil, "自动模式由未核验的浏览评分唤起并保持当前选片")
-    automatic.configureMacRatings(.off, pairing: service.pairingID)
+    expect(service.sent.count == 1 && service.sent.first?["id"] as? String == revised.id.uuidString &&
+           automatic.current?.id == before && automatic.sharedRatingMode == .automatic,
+           "自动模式由浏览评分唤起并保持当前选片 " + automatic.sharedRatingStatus)
+    try automatic.configureSharedRatings(.off)
     let disabled = try open("自动评分")
-    disabled.ratingPeer = { service }
-    disabled.pollProtection()
-    expect(disabled.macRatingMode == .off && disabled.ratingExchange == nil, "关闭设置在重启后仍生效")
-    print("PASS · 评分自动模式按本机确认范围唤起，手动、关闭和重启保持用户选择")
+    expect(disabled.macRatingMode == .off, "明确暂停评分在重启后仍生效")
+    print("PASS · 旧版评分配对直接进入共享图库，本机改分自动提交，显式暂停重启后生效")
+    service.groups = []
     for mode in SharedRatingMode.allCases {
         let fresh = try open("全量\(mode.title)")
         let source = dir(fresh.root).standardizedFileURL.path

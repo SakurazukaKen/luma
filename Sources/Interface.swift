@@ -548,7 +548,7 @@ extension Browser: NSViewToolTipOwner {
         if sharedCheckpoint == nil, macRatingGrant != nil {
             let rating = R(x: 16, y: h - 120, width: w - 30, height: 22)
             label("评分 " + sharedRatingStatus, rating, 11, sub)
-            hit(rating) { [unowned self] in showMacRatingSync() }
+            hit(rating) { [unowned self] in sharedDialog() }
         }
         #else
         let syncHeight: CGFloat = sharedCheckpoint == nil ? 0 : 60

@@ -57,6 +57,8 @@ assert call("ratings.match", **request) == {"state": "changed"}
 assert call("protection.ack", **stamp)["accepted"]
 inventory = call("library.sync", policy=stamp["epoch"])
 assert inventory["complete"]
+assert call("protection.check", **stamp, checkInventory=inventory["cursor"]) == dict(current=True, inventoryCurrent=True)
+assert call("protection.check", **stamp, checkInventory="missing") == dict(current=True, inventoryCurrent=False)
 assert devices.dispatch(dict(token="worker", op="ratings.match", payload=request)) == {"error": "forbidden"}
 assert call("ratings.match", **request) == dict(state="ok", known=[b, a])
 assert call("ratings.match", **dict(request, photos=[a, a])) == dict(state="invalid")

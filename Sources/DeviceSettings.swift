@@ -56,7 +56,7 @@ struct DeviceSettings: View {
                     let device = try MacDevice.pair(host: address, port: number, code: invitation, name: label)
                     try device.save()
                     #if LUMA2
-                    result = "已配对。打开「图库 → 同步本机评分…」同步星级。「同步本机 AI 结果…」和「共享图库…」可单独设置。"
+                    result = "已配对。识别图库后会自动同步评分、人工标注和获准的索引。"
                     #else
                     result = "已配对，凭据已存入本机钥匙串。请使用「图库 → 共享图库」同步。"
                     #endif

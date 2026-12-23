@@ -169,37 +169,60 @@ extension Browser {
 
     // Network waits never hold the SQLite writer. Capture each batch on the
     // owner queue so a simultaneous Mac edit retains its actual observed base.
-    func syncRatings(_ device: MacDevice, snapshot: SharedSnapshot, flag: StopFlag, mode: SharedRatingMode) throws {
+    @discardableResult
+    func syncRatings(_ device: LibraryDevice, snapshot: SharedSnapshot, flag: StopFlag, mode: SharedRatingMode,
+                     protection: ProtectionPage? = nil, incremental: Bool = false) throws -> [String] {
         let corrections = DispatchQueue.main.sync { db.identities.corrections }
         let photos = Set(snapshot.photos.compactMap(corrections.sharedDigest))
         #if LUMA2
         if mode != .off { try prepareSharedEdits(photos, flag: flag, includePrevious: true) }
         #endif
-        try DispatchQueue.main.sync {
-            try db.index([], receipts: photoReceipts(transfers.jobs))
-            if mode != .off {
-                try db.identities.prepareSharing(photos, legacy: db.legacy.positiveStars)
-                job = "正在核对共享评分与整理记录"
+        if !incremental {
+            try db.owner {
+                try db.index([], receipts: photoReceipts(transfers.jobs))
+                if mode != .off {
+                    try db.identities.prepareSharing(photos, legacy: db.legacy.positiveStars)
+                    if protection != nil { try db.identities.selectRatingService(device.serviceID) }
+                    else { job = "正在核对共享评分与整理记录" }
+                }
             }
         }
         if mode != .off {
-            try db.exchange(device, flag: flag, accepts: photos.contains, afterPull: {
+            var refresh = false
+            defer {
+                if refresh { db.owner { rebuild(current?.id, at: index, preserveView: true) } }
+            }
+            try db.exchange(device, flag: flag, accepts: photos.contains, protection: protection, afterPull: {
                 #if LUMA2
                 try preparePreviousRatings(photos, flag: flag)
                 #endif
+            }, apply: { [self] page, cursor in
+                if incremental { refresh = try receiveSharedRatings(page, after: cursor) || refresh }
+                else { try db.identities.receiveRatings(page, after: cursor) }
             })
         }
         let frames = Set(snapshot.photos.compactMap {
             corrections.sharedDigest($0) == nil ? nil : $0.annotationVersion
         })
-        try db.exchangePeople(device, frames: frames, flag: flag)
-        try db.exchangeViews(device, photos: photos, flag: flag)
-        try db.exchangePoses(device, flag: flag)
+        var deferred = [String]()
+        func exchange(_ name: String, _ run: () throws -> Void) throws {
+            do { try run() }
+            catch DeviceFailure.unauthorized { throw DeviceFailure.unauthorized }
+            catch is CancellationError { throw CancellationError() }
+            catch {
+                guard protection != nil, !flag.value else { throw error }
+                deferred.append(name + " · " + error.localizedDescription)
+            }
+        }
+        try exchange("人物标注") { try db.exchangePeople(device, frames: frames, flag: flag) }
+        try exchange("智能相册") { try db.exchangeViews(device, photos: photos, flag: flag) }
+        try exchange("姿态") { try db.exchangePoses(device, flag: flag) }
+        return deferred
     }
 }
 
 extension Ratings {
-    func exchange(_ device: MacDevice, photos: Set<String>, flag: StopFlag = StopFlag()) throws {
+    func exchange(_ device: LibraryDevice, photos: Set<String>, flag: StopFlag = StopFlag()) throws {
         try exchange(device, flag: flag, accepts: photos.contains)
     }
 
@@ -330,7 +353,7 @@ extension Ratings {
     // Pull all pages before replaying offline versions. The caller decides
     // what may be sent and which records a rollback makes eligible to retry.
     func exchangeVersions<Item: Encodable, Page: VersionPage>(
-        _ device: MacDevice, operation: String, flag: StopFlag, cursor: String?,
+        _ device: LibraryDevice, operation: String, flag: StopFlag, cursor: String?,
         options: [String: Any] = [:], pending: () throws -> [Item], apply: (Page) throws -> String?
     ) throws {
         var cursor = cursor, pulling = true

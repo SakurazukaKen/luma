@@ -102,7 +102,7 @@ extension Ratings {
             """)
     }
 
-    func exchangePoses(_ device: MacDevice, flag: StopFlag = StopFlag()) throws {
+    func exchangePoses(_ device: LibraryDevice, flag: StopFlag = StopFlag()) throws {
         let service = device.serviceID
         let cursor = try owner {
             try payloads(CustomPose.self, "INSERT OR REPLACE INTO pose_service VALUES(1,?)", [service])

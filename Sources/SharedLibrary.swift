@@ -27,6 +27,7 @@ struct LibraryCheckpoint: Codable {
     var ratingMode: SharedRatingMode?
     #if LUMA2
     var resultSelection: SharedResultSelection?
+    var revoked: Bool?
     #endif
 
     func folders(_ rules: [String]) -> Set<String> {
@@ -134,11 +135,14 @@ final class SharedLibrary {
         try check(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
     }
 
-    func prepare() throws {
+    func prepare(automatic: Bool = false) throws {
         guard !prepared else { return }
+        // A first-pairing backup may predate years of local edits. Take a
+        // fresh, WAL-consistent snapshot before enrolling an existing library.
+        let table = automatic ? "paired_backup" : "shared_backup"
         let prior: UUID?
-        if sqlite3_table_column_metadata(db, nil, "shared_backup", nil, nil, nil, nil, nil, nil) == SQLITE_OK {
-            prior = try read("SELECT archive FROM shared_backup", UUID.self).first
+        if sqlite3_table_column_metadata(db, nil, table, nil, nil, nil, nil, nil, nil) == SQLITE_OK {
+            prior = try read("SELECT archive FROM \(table)", UUID.self).first
         } else {
             prior = nil
         }
@@ -152,8 +156,8 @@ final class SharedLibrary {
             let id = UUID()
             let destination = directory(id)
             try Ratings.writeBackup(db, to: destination)
-            try execute("CREATE TABLE IF NOT EXISTS shared_backup(id INTEGER PRIMARY KEY, archive BLOB NOT NULL)")
-            try statement("INSERT OR REPLACE INTO shared_backup VALUES (1,?)") { try write($0, id) }
+            try execute("CREATE TABLE IF NOT EXISTS \(table)(id INTEGER PRIMARY KEY, archive BLOB NOT NULL)")
+            try statement("INSERT OR REPLACE INTO \(table) VALUES (1,?)") { try write($0, id) }
             archive = destination
         }
         try execute("""
@@ -298,6 +302,12 @@ final class SharedLibrary {
         // A protection-only refresh can be newer than the inventory cursor.
         if let saved, saved.root == root {
             state.aiExcluded = saved.pending ? ["."] : saved.page?.folders ?? state.aiExcluded
+            #if LUMA2
+            if saved.revokedPairing != nil {
+                state.revoked = true
+                return SharedSnapshot(state: state, photos: [])
+            }
+            #endif
         }
         let policy = saved?.access(local: [])
         return SharedSnapshot(state: state, photos: policy.map { photos.filter($0.visible) } ?? photos)
@@ -325,7 +335,9 @@ final class SharedLibrary {
 
     func receive(_ device: LibraryDevice, root: String, flag: StopFlag? = nil,
                  firstRatingMode: SharedRatingMode? = nil) throws -> LibraryCheckpoint {
-        guard root.hasPrefix("/"), root != "/", dir(root).standardizedFileURL.path == root
+        // Validate components lexically. Foundation can block on a stale SMB
+        // mount or change the spelling of an existing, already granted root.
+        guard root.hasPrefix("/"), LibraryPage.valid(String(root.dropFirst()))
         else { throw fault("请先设置 NAS 照片来源") }
         try prepare()
         let previous = try checkpoint()
