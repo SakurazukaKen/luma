@@ -464,10 +464,11 @@ extension Browser {
         #else
         let source = selectionPhotos
         #endif
+        let anchor = preserveView ? current : nil
         func publish(_ result: SearchScope.Results) {
             guard pendingSearch === flag else { return }
             pendingSearch = nil
-            let active = preserveView ? current?.cacheID : nil
+            let active = preserveView ? current ?? anchor : nil
             #if LUMA2
             var result = result
             includeSourceOrder(&result, keep: keep)
@@ -481,8 +482,14 @@ extension Browser {
             resultCounts = result.counts
             if scope.connected != (onMac || online) { updateAvailability() }
             searchEvidence = result.evidence
-            if let active, let selected = list.indices.contains(index) && list[index].cacheID == active
-                ? index : list.firstIndex(where: { $0.cacheID == active }) {
+            func position(of photo: Shot) -> Int? {
+                if list.indices.contains(index), list[index].cacheID == photo.cacheID { return index }
+                if let exact = list.firstIndex(where: { $0.cacheID == photo.cacheID }) { return exact }
+                guard let frame = photo.frameVersion else { return nil }
+                let id = db.identity(photo)
+                return list.firstIndex { $0.frameVersion == frame && db.identity($0) == id }
+            }
+            if let active, let selected = position(of: active) {
                 // Navigation during the refresh wins over the original anchor.
                 index = selected
                 updateInspector()

@@ -18,6 +18,8 @@ private final class ResultDevice: MacRatingDevice {
     var annotationsUnavailable = false
     var revoked = false
     var disconnected = false
+    var interrupt = false
+    var tile: Data?
     var blocked = ["private"]
     var invalidGemma = [String: Int]()
     var restored = [SharedRemoval]()
@@ -26,6 +28,7 @@ private final class ResultDevice: MacRatingDevice {
 
     func call(_ operation: String, _ input: [String: Any]) throws -> [String: Any] {
         if backgroundOnly && Thread.isMainThread { throw fault("同步请求不能阻塞主线程") }
+        if operation == "jobs.selection" { return ["remaining": 120] }
         operations.append(operation)
         if revoked { throw DeviceFailure.unauthorized }
         if disconnected { throw DeviceFailure.connection }
@@ -62,11 +65,22 @@ private final class ResultDevice: MacRatingDevice {
             guard input["token"] as? String == token, input["epoch"] as? Int == epoch,
                   input.count == 2 else { throw fault("只能确认当前授权") }
             return ["accepted": true]
+        case "library.thumbnails":
+            guard let tile, input["token"] as? String == token, input["inventory"] as? String == "done",
+                  let revisions = input["revisions"] as? [Int], input.count == 3,
+                  operations.contains("semantic.sync"), Set(revisions).isSubset(of: [1, 2]) else {
+                throw fault("应先同步索引，缩略图请求只能包含授权、清单与版本号")
+            }
+            return ["state": "ok", "tiles": Dictionary(uniqueKeysWithValues: revisions.map { (String($0), tile.base64EncodedString()) })]
         case "library.sync":
-            guard input["policy"] as? Int == epoch, Set(input.keys).isSubset(of: ["policy", "cursor"]) else {
+            if interrupt && input["cursor"] == nil && input["priority"] as? String != "album" {
+                throw fault("首批应优先当前浏览目录，只能发送 NAS 相对路径")
+            }
+            guard input["policy"] as? Int == epoch, Set(input.keys).isSubset(of: ["policy", "cursor", "priority"]) else {
                 throw fault("不能上报 Mac 信息")
             }
             let first = input["cursor"] == nil || resetCursor
+            if !first && interrupt { throw DeviceFailure.connection }
             resetCursor = false
             let album = first ? "album" : "private"
             let group: [String: Any] = ["revision": first ? 1 : 2, "location": album + "/a",
@@ -76,9 +90,10 @@ private final class ResultDevice: MacRatingDevice {
                 groups.append(["revision": 3, "location": "pending/a",
                                "files": [["path": "pending/a.jpg", "sha256": digest]]])
             }
-            return ["online": true, "reset": first, "count": includePending ? 3 : 2, "groups": groups, "invalidate": [],
+            return ["online": true, "thumbnails": tile == nil ? 0 : 1, "reset": first, "count": includePending ? 3 : 2, "groups": groups, "invalidate": [],
                     "complete": !first, "cursor": first ? "next" : cursor, "excluded": [], "aiExcluded": []]
         case "protection.check":
+            if input["early"] as? Bool == true { return ["current": input["token"] as? String == token, "early": []] }
             if let prior = input["checkInventory"] as? String {
                 return ["current": input["token"] as? String == token, "inventoryCurrent": prior == cursor]
             }
@@ -535,7 +550,7 @@ func checkAutomaticFaces(_ directory: URL) throws {
     }
     browser.mac.photos = originals
     browser.ratingPeer = { device }
-    func wait(_ ready: () -> Bool) throws {
+    func wait(line: Int = #line, _ ready: () -> Bool) throws {
         let deadline = Date().addingTimeInterval(5)
         while !ready() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
         guard ready() else { throw fault("等待人物同步超时") }
@@ -602,4 +617,131 @@ func checkMissedGemmaDeletion(_ db: Ratings, root: String, target: Shot) throws 
         throw fault("最后副本删除后，重新核验的新副本不可复活旧向量")
     }
     print("PASS · 离线期间最后一份副本删除又恢复，后续同画面副本没有旧向量")
+}
+
+func checkOfflineLibrary(_ directory: URL, phase: String) throws {
+    var paired = LibrarySettings()
+    paired.source = directory.appendingPathComponent("offline").path
+    paired.receiveRated = false
+    paired.save()
+    let db = try Ratings(directory.appendingPathComponent("ratings.sqlite"))
+    let client = Browser(db), device = ResultDevice()
+    client.configureMacRatings(.automatic, pairing: device.pairingID)
+    device.interrupt = phase == "interrupt"
+    if device.interrupt { client.folderPath = paired.source + "/album" }
+    device.disconnected = !device.interrupt
+    let picture = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 96, pixelsHigh: 48, bitsPerSample: 8,
+        samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    device.tile = picture.representation(using: .jpeg, properties: [:])
+    device.faces = { _, _ in throw DeviceFailure.connection }
+    client.ratingPeer = { device }
+    client.startLibrary()
+    func until(_ condition: () -> Bool) -> Bool {
+        let end = Date().addingTimeInterval(5)
+        while !condition() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        return condition()
+    }
+    if phase == "cached" {
+        guard until({ !client.checkingProtection && !client.searching && client.current != nil }),
+              let photo = client.current, db.value(photo) == 5 else { throw fault("离线重开应保留评分") }
+        client.pipe.update(client.list, 0, 1, [], false, false)
+        guard until({ client.visibleThumbnail(photo)?.size.width == 96 }) else { throw fault("离线单张模式应显示已缓存小图") }
+        client.applySearch(PhotoSearch(), semantic: .reference(id: paired.source + "/album/a", frame: device.digest))
+        guard until({ !client.searching }), client.resultCounts.coverage == 1,
+              client.current?.id == paired.source + "/album/a" else { throw fault("重启后离线语义查询应命中已同步范围") }
+        print("PASS · 断网重开后保留评分、语义索引和小图")
+        try checkPreviewSpace(client, photo: photo, directory: directory, jpeg: device.tile!)
+        return
+    }
+    guard until({ !client.checkingProtection && !client.searching && client.current != nil }),
+          client.indexCoverage == "共享索引 1 / 2" else {
+        throw fault("清单中断后应显示部分范围 " + client.sharedRatingStatus + client.status)
+    }
+    if device.interrupt { print("PASS · 首次同步中断后保留第一页，退出客户端"); return }
+    client.applySearch(PhotoSearch(include: [.text("album")]))
+    guard until({ !client.searching }), client.current?.id == paired.source + "/album/a",
+          client.resultCounts.offline == 1, client.accessibilityLabel()?.contains("原片暂不可用") == true
+    else { throw fault("离线重启应命中 NAS 独有记录并显示缺图 " + (client.accessibilityLabel() ?? "")) }
+    print("PASS · 新进程离线启动，可查 NAS 独有照片并提示缺图")
+    client.applySearch(PhotoSearch(include: [.text("a.jpg")]))
+    guard until({ !client.searching }), let current = client.current else { throw fault("应可按文件名搜索") }
+    client.zoom = true
+    client.offset = NSPoint(x: 80, y: 60)
+    client.stripX = 50
+    device.disconnected = false
+    client.resumePairedLibrary()
+    guard until({ client.sharedCheckpoint?.complete == true && !client.checkingProtection && !client.searching }),
+          client.library.count == 2, client.list.count == 1, client.current?.frameVersion == current.frameVersion,
+          client.query == "a.jpg", client.zoom, client.offset == NSPoint(x: 80, y: 60), client.stripX == 50
+    else { throw fault("重连后清单应续传，按身份去重并保留筛选与缩放位置 " + client.sharedRatingStatus) }
+    print("PASS · 重连续传按身份合并，保留筛选、照片、滚动和缩放")
+    guard until({ client.sharedRatingStatus.contains("人脸待同步") || device.operations.contains("faces.sync") }) else {
+        throw fault("未中断人脸同步 " + client.sharedRatingStatus)
+    }
+    client.applySearch(PhotoSearch(), semantic: .reference(id: paired.source + "/album/a", frame: device.digest))
+    guard until({ !client.searching }), client.resultCounts.coverage == 1,
+          client.current?.id == paired.source + "/album/a" else { throw fault("仅人脸服务断开时应能语义检索 " + client.notice) }
+    print("PASS · 仅人脸服务中断时，仍可语义检索")
+    client.pipe.update(client.list, 0, 1, [0], false, true)
+    guard until({ client.current.flatMap(client.visibleThumbnail)?.size.width == 96 }) else {
+        throw fault("SMB 离线时通过配对服务同步小图 " + client.sharedRatingStatus)
+    }
+}
+
+private func checkPreviewSpace(_ client: Browser, photo: Shot, directory: URL, jpeg: Data) throws {
+    var settings = LibrarySettings()
+    guard settings.previewGB == 20 else { throw fault("默认大预览上限应为 20 GB") }
+    client.rate(3)
+    let photos = try ["first", "second", "third", "blocked"].map { stem -> Shot in
+        let shot = assemble([["", stem + ".jpg"]], root: directory.path)[0]
+        try (jpeg + Data(stem.utf8)).write(to: file(shot.path(shot.main)))
+        return shot.identified(nil)
+    }
+    let files = photos.map { Request(shot: $0, quality: .view).cacheURL("v1") }
+    func wait(line: Int = #line, _ ready: () -> Bool) throws {
+        let end = Date().addingTimeInterval(4)
+        while !ready() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        guard ready() else { throw fault("等待预览操作超时，行 \(line)") }
+    }
+    func warm(_ shots: [Shot]) throws {
+        var finished = false
+        client.pipe.warm(shots, StopFlag()) { count, _ in finished = count == shots.count }
+        try wait { finished }
+    }
+    try warm(Array(photos.prefix(2)))
+    let size = try Data(contentsOf: files[0]).count
+    for (i, url) in files.prefix(2).enumerated() {
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(i + 1))], ofItemAtPath: url.path)
+    }
+    settings.previewGB = Double(size) * 2.5 / 1_000_000_000
+    settings.save()
+    client.pipe.update([photos[0]], 0, 1, [], false, false)
+    try wait { client.pipe.get(photos[0], .view) != nil }
+    try warm([photos[2]])
+    try wait { !fm.fileExists(atPath: files[1].path) }
+    guard fm.fileExists(atPath: files[0].path), fm.fileExists(atPath: files[2].path) else {
+        throw fault("命中过的预览应优先保留")
+    }
+    settings.minimumFreeGB = 100_000
+    settings.save()
+    try warm([photos[3]])
+    guard files.allSatisfy({ !fm.fileExists(atPath: $0.path) }),
+          try Ratings(client.db.url).value(photo) == 3,
+          try photos.allSatisfy({ try Data(contentsOf: file($0.path($0.main))).starts(with: jpeg) })
+    else { throw fault("空间紧张时只应淘汰大预览，保留原片和待同步评分") }
+    let reopened = Pipeline()
+    reopened.update([photo], 0, 1, [0], false, true)
+    try wait { reopened.thumbnail(photo)?.size.width == 96 }
+    print("PASS · 大预览默认 20 GB，调整后按使用顺序淘汰，磁盘紧张时保留小图、评分和原片")
+    settings.minimumFreeGB = 20
+    settings.save()
+    let local = directory.appendingPathComponent("local")
+    try fm.createDirectory(at: local, withIntermediateDirectories: true)
+    for stem in ["one", "two"] { try jpeg.write(to: local.appendingPathComponent(stem + ".jpg")) }
+    client.loadMac(catalog: nil, roots: [local])
+    try wait { !client.macLoading && client.mac.photos.count == 2 }
+    try wait { client.mac.photos.allSatisfy {
+        fm.fileExists(atPath: Request(shot: $0, quality: .tile).cacheURL("v1").path)
+    } }
+    print("PASS · 配对图库中仅在 Mac 的照片也有离线小图")
 }

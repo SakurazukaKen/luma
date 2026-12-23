@@ -124,8 +124,14 @@ private struct SettingsView: View {
                         Text("本机剩余空间低于")
                         TextField("GB", value: $draft.minimumFreeGB, format: .number)
                             .frame(width: 72).multilineTextAlignment(.trailing)
-                        Text("GB 时暂停自动接收")
-                    }.disabled(!draft.receiveRated)
+                        Text("GB 时暂停自动接收和大预览缓存")
+                    }
+                    HStack {
+                        Text("大预览缓存上限")
+                        TextField("GB", value: $draft.previewGB, format: .number)
+                            .frame(width: 72).multilineTextAlignment(.trailing)
+                        Text("GB · 设为 0 关闭，小缩略图始终保留")
+                    }
                     Text("仅影响这台 Mac。选择接收目录或接收原片后，目录会加入本机图库。")
                         .font(.caption).foregroundStyle(.secondary)
                     #endif
@@ -226,9 +232,13 @@ private struct SettingsView: View {
                 Button(welcome ? "开始使用" : "保存") {
                     draft.name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
                     #if LUMA2
+                    draft.previewGB = min(100_000, max(0, draft.previewGB))
                     draft.minimumFreeGB = min(100_000, max(1, draft.minimumFreeGB))
                     #endif
                     draft.save()
+                    #if LUMA2
+                    PreviewBudget.refresh()
+                    #endif
                     NSApp.stopModal(withCode: .OK)
                 }.keyboardShortcut(.defaultAction)
                     #if LUMA2

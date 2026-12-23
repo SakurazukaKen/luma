@@ -28,6 +28,7 @@ struct LibraryCheckpoint: Codable {
     #if LUMA2
     var resultSelection: SharedResultSelection?
     var revoked: Bool?
+    var thumbnails: Bool?
     #endif
 
     func folders(_ rules: [String]) -> Set<String> {
@@ -334,7 +335,7 @@ final class SharedLibrary {
     #endif
 
     func receive(_ device: LibraryDevice, root: String, flag: StopFlag? = nil,
-                 firstRatingMode: SharedRatingMode? = nil) throws -> LibraryCheckpoint {
+                 firstRatingMode: SharedRatingMode? = nil, priorityFolder: String? = nil) throws -> LibraryCheckpoint {
         // Validate components lexically. Foundation can block on a stale SMB
         // mount or change the spelling of an existing, already granted root.
         guard root.hasPrefix("/"), LibraryPage.valid(String(root.dropFirst()))
@@ -347,6 +348,10 @@ final class SharedLibrary {
             if activePolicy == nil { activePolicy = try reconcileProtection(device, root: root, flag: flag) }
             var payload: [String: Any] = ["policy": activePolicy!]
             if let current { payload["cursor"] = current.cursor }
+            else if let folder = priorityFolder, folder.hasPrefix(root + "/") {
+                let relative = String(folder.dropFirst(root.count + 1))
+                if LibraryPage.valid(relative) { payload["priority"] = relative }
+            }
             try flag?.checkpoint()
             response = try device.call("library.sync", payload)
             if response["changed"] as? Bool == true {
@@ -372,6 +377,7 @@ final class SharedLibrary {
             let stored = try checkpoint()
             guard stored?.cursor == previous?.cursor else { throw fault("图库已更新，请重新同步") }
             #if LUMA2
+            state.thumbnails = response["thumbnails"] as? Int == 1
             // Reconciliation or a local opt-out can narrow a grant without
             // changing its inventory cursor while this page is in flight.
             if stored?.root == root, stored?.ratingService == device.serviceID {

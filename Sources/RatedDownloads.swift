@@ -96,6 +96,7 @@ extension Browser {
         }
         guard let candidate, let id = candidate.photo.evidence?.digest, let request = next[id] else { return nil }
         guard RatedDownloads.hasSpace(target, minimumGB: settings.minimumFreeGB) else {
+            PreviewBudget.refresh()
             queue.spaceRequired = settings.minimumFreeGB
             transfers.status = "自动接收已暂停 · 本机可用空间不足 " + String(settings.minimumFreeGB) + " GB"
             return nil
