@@ -6,12 +6,13 @@ extension PathMove {
         try JSONEncoder().encode(self).write(to: record, options: .atomic)
     }
 
+    var aiExcluded: Bool { shot.isVideo || shot.inheritedAIExclusion == true || previous?.aiExcluded == true }
     var sourceMarker: URL { dir(shot.folder).appendingPathComponent(TransferReceipt.name(shot.stem)) }
     var targetMarker: URL { destination.appendingPathComponent(TransferReceipt.name(input.destinationStem)) }
     private var destinationReceipt: TransferReceipt {
         let day = shot.isVideo ? destination.deletingLastPathComponent().lastPathComponent : nil
         var receipt = TransferReceipt(files: targets.map(\.lastPathComponent), complete: true, attempt: token,
-                                      aiExcluded: previous?.aiExcluded, videoDay: day)
+                                      aiExcluded: aiExcluded, videoDay: day)
         for (url, member) in zip(targets, originals) { receipt.sha256[url.lastPathComponent] = member.digest }
         return receipt
     }
@@ -41,6 +42,29 @@ extension PathMove {
         try reserve(from, reversing ? targets.map(\.lastPathComponent) : shot.files, existing)
     }
 
+    // An unsupported exclusive rename (notably SMB) must not leave a
+    // complete, untouched source invisible. Never unlock a split group.
+    func releaseUnmoved() throws {
+        guard !originals.isEmpty else { return }
+        let from = reversing ? targetMarker : sourceMarker
+        let to = reversing ? sourceMarker : targetMarker
+        let leaving = reversing ? publishedMembers : originals
+        let arriving = reversing ? originals.map(\.original) : targets
+        for url in arriving {
+            var info = stat()
+            guard lstat(url.path, &info) != 0, errno == ENOENT else { return }
+        }
+        for member in leaving { try PinnedFile(member.original, allowVideo: shot.isVideo).check(member.stamp) }
+        if let pending = try TransferReceipt.read(from), pending.attempt == token, !pending.complete {
+            if let prior = reversing ? destinationReceipt : previous {
+                try JSONEncoder().encode(prior).write(to: from, options: .atomic)
+            } else { try removeMarker(from) }
+        }
+        if let pending = try TransferReceipt.read(to), pending.attempt == token, !pending.complete {
+            try removeMarker(to)
+        }
+    }
+
     func publish() throws {
         let from = reversing ? targetMarker : sourceMarker
         let to = reversing ? sourceMarker : targetMarker
@@ -68,7 +92,8 @@ extension PathMove {
             try PinnedFile(member.original, allowVideo: shot.isVideo).check(member.stamp)
             let url = targets[i]
             var stamp: FileStamp?
-            let digest = try streamHash(member.original, to: url, created: { stamp = $0 }, traffic: { _, _ in try flag.checkpoint() })
+            let pinned = try PinnedFile(url, allowVideo: shot.isVideo)
+            let digest = try streamHash(member.original, to: url, pinned: pinned, created: { stamp = $0 }, traffic: { _, _ in try flag.checkpoint() })
             guard let stamp, digest == member.digest else { throw fault("复制时源文件已变化") }
             copies.append(BinMember(original: url, stamp: stamp, digest: digest))
             try save(record)

@@ -13,6 +13,7 @@ private struct PathRoots {
     let target: String
     let catalog: [String: CatalogGroup]
     let cached: [String: PhotoEvidence]
+    let shared: [String: Shot]
 
     init(_ browser: Browser) {
         let source = browser.singlePhoto || browser.root.isEmpty ? nil : browser.root
@@ -20,6 +21,8 @@ private struct PathRoots {
         target = browser.target.path
         catalog = browser.mac.catalogData
         cached = browser.db.identities.cached
+        shared = Dictionary(browser.library.lazy.filter { $0.sharedDigests != nil }.map { ($0.id, $0) },
+                            uniquingKeysWith: { first, _ in first })
         var mac = Set(LibrarySettings().folders + retiredTargets + [target])
         if let source, nas == nil { mac.insert(source) }
         if let nas { mac.remove(nas) }
@@ -49,6 +52,11 @@ private struct PathRoots {
             let videos = options.groups(rows, root: root)
             let photos = assemble(rows, root: root).map { shot -> BatchInput in
                 var photo = shot
+                if let remote = shared[shot.id] {
+                    photo.sharedDigests = remote.sharedDigests
+                    photo.sharedRevision = remote.sharedRevision
+                    photo.inheritedAIExclusion = remote.inheritedAIExclusion
+                }
                 if let evidence = cached[shot.id], let name = shot.photoName,
                    let stamp = try? FileStamp.read(file(shot.path(name))), evidence.stamp == stamp {
                     photo.evidence = evidence
@@ -198,6 +206,7 @@ final class PathPreview: ObservableObject {
         running = true
         notice = ""
         browser.transfers.busy = true
+        let resumeAnalysis = browser.semanticTask != nil
         browser.stopSemanticAnalysis()
         let gb = prefs.integer(forKey: "batchGB")
         let limit = Int64([8,16,32,64,128].contains(gb) ? gb : 32) * 1_000_000_000
@@ -218,6 +227,7 @@ final class PathPreview: ObservableObject {
                     try result.get()
                     notice = issues.joined(separator: " · ")
                 } catch { notice = error.localizedDescription }
+                if resumeAnalysis { browser.scheduleSemanticAnalysis() }
                 browser.nextTask()
             }
         }

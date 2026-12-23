@@ -321,4 +321,25 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
           fm.fileExists(atPath: race.path + "/New.JPG"), try Data(contentsOf: day.appendingPathComponent("New.JPG")) == Data("race".utf8),
           !preview.notice.isEmpty else { throw fault("预览后同大小、同修改时间的编辑和并发占位均阻止整组") }
     print("PASS · 预览后原位修图与同名占位均不被覆盖")
+
+    let peer = StarPeer()
+    let sourceGroup = try group.files.map { url in
+        ["path": "241231/" + url.lastPathComponent, "sha256": try streamHash(url).base64EncodedString()]
+    }
+    peer.groups = [["location": "241231/a", "revision": 7, "files": sourceGroup]]
+    let store = try SharedLibrary(client.db.url)
+    _ = try store.receive(peer, root: nas.path)
+    client.sharedCheckpoint = try store.receive(peer, root: nas.path)
+    client.library = try store.snapshot(root: nas.path)!.photos
+    let previousFrame = client.library[0].frameVersion
+    preview.start(.folder(old))
+    try wait()
+    preview.selectSafe()
+    preview.execute()
+    try settle(preview)
+    let offline = try SharedLibrary(client.db.url).snapshot(root: nas.path)
+    guard let current = offline?.photos.first, current.id == nas.path + "/2025/2025-01-01/a",
+          current.frameVersion == previousFrame, current.sharedRevision == nil, peer.sent.isEmpty,
+          client.library.first?.id == current.id else { throw fault("路径整理后离线索引需保留原画面，待 NAS 确认新版本 · " + preview.notice) }
+    print("PASS · 配对图库离线重开保留已整理路径和画面，未向 NAS 发送评分或旧路径版本")
 }

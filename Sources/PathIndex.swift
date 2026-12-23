@@ -10,6 +10,7 @@ final class PathIndex {
     private var jobs = [UUID: TransferJob]()
     private var byPath = [String: Set<UUID>]()
     private var updates = [String: Shot]()
+    private lazy var shared = try? SharedLibrary(browser.db.url)
 
     init(_ browser: Browser) {
         self.browser = browser
@@ -73,7 +74,13 @@ final class PathIndex {
         if !new.isVideo {
             new = new.browsed(nil).identified(nil, checkGroup: true)
             guard new.matches(after) else { throw fault("复核整理后的照片身份失败") }
-            new.inheritedAIExclusion = move.previous?.aiExcluded
+            new.inheritedAIExclusion = move.aiExcluded
+            if move.shot.sharedDigests != nil {
+                guard let shared else { throw fault("无法打开离线图库") }
+                new.sharedRevision = nil
+                new.sharedDigests = Dictionary(uniqueKeysWithValues: after.map { ($0.original.lastPathComponent, $0.digest.base64EncodedString()) })
+                try shared.relocate(old.id, to: new, verified: before)
+            }
             try browser.db.owner {
                 let db = browser.db
                 try db.index([new], receipts: photoReceipts(browser.transfers.jobs))

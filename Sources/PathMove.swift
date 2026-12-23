@@ -92,7 +92,11 @@ struct PathMove: Codable {
             try pinned.check(stamp)
             let digest = try streamHash(url, traffic: { _, _ in try flag.checkpoint() })
             try pinned.check(stamp)
+            try shot.validateShared(name, digest: digest)
             return BinMember(original: url, stamp: stamp, digest: digest)
+        }
+        if !shot.isVideo, let shared = shot.sharedDigests, Set(shared.keys) != Set(shot.files) {
+            throw fault("共享照片组成员已变化")
         }
         try anchor.prepare(destination)
         try checkMembers(in: destination, stem: input.destinationStem, expected: targets.map(\.lastPathComponent), allowMissing: true)
@@ -196,7 +200,10 @@ struct PathBatch: Codable, Identifiable {
         try requireLiveLibrary()
         try fm.createDirectory(at: folder.appendingPathComponent(id.uuidString), withIntermediateDirectories: true)
         let plan = folder.appendingPathComponent(id.uuidString + ".json")
-        if !fm.fileExists(atPath: plan.path) { try JSONEncoder().encode(self).write(to: plan, options: .withoutOverwriting) }
+        if fm.fileExists(atPath: plan.path) {
+            guard let latest = Self.history(in: folder).first(where: { $0.id == id }) else { throw fault("整理记录不可读") }
+            self = latest
+        } else { try JSONEncoder().encode(self).write(to: plan, options: .withoutOverwriting) }
         var start = 0
         while start < moves.count {
             var end = start
@@ -219,14 +226,14 @@ struct PathBatch: Codable, Identifiable {
                     if reverse {
                         if initial { try moves[i].checkUndo() }
                         moves[i].reversing = true
-                    }
-                    else { try moves[i].prepare(flag) }
+                    } else { try moves[i].prepare(flag) }
                     if initial { try index.identify(moves[i], flag: flag) }
                     try moves[i].save(record)
                     try moves[i].begin()
                     if moves[i].copying && !reverse { try moves[i].writeCopies(record, flag: flag) }
                     ready.append(i)
                 } catch {
+                    try? moves[i].releaseUnmoved()
                     moves[i].issue = "待核对 · " + moves[i].shot.path(moves[i].shot.main) + " · " + error.localizedDescription
                     try moves[i].save(record)
                 }
@@ -245,7 +252,10 @@ struct PathBatch: Codable, Identifiable {
                     moves[i].undone = reverse
                     moves[i].reversing = false
                     moves[i].issue = nil
-                } catch { moves[i].issue = "待核对 · " + moves[i].shot.path(moves[i].shot.main) + " · " + error.localizedDescription }
+                } catch {
+                    try? moves[i].releaseUnmoved()
+                    moves[i].issue = "待核对 · " + moves[i].shot.path(moves[i].shot.main) + " · " + error.localizedDescription
+                }
                 try moves[i].save(record)
             }
             start = end

@@ -289,6 +289,36 @@ final class SharedLibrary {
         }
     }
 
+    #if LUMA2
+    // Keep the server cursor unchanged. The next inventory page owns the
+    // actual NAS revision. Never reuse the old location's revision for a
+    // download, deletion or worker authorization at the new path.
+    func relocate(_ old: String, to new: Shot, verified: [BinMember]) throws {
+        guard let state = try checkpoint(), old.hasPrefix(state.root + "/"),
+              new.id.hasPrefix(state.root + "/"), state.revoked != true else { throw fault("共享图库已变化") }
+        let before = String(old.dropFirst(state.root.count + 1))
+        let after = String(new.id.dropFirst(state.root.count + 1))
+        try execute("BEGIN IMMEDIATE")
+        do {
+            let rows = try read("SELECT photo FROM \(photoTable) WHERE location IN (?,?)", Shot.self, binding: [before, after])
+            if let prior = rows.first(where: { $0.id == old }) {
+                guard rows.count == 1, prior.matches(verified), prior.frameVersion == new.frameVersion else {
+                    throw fault("共享索引已有更新，请核对原片")
+                }
+                try statement("UPDATE \(photoTable) SET photo=?,location=? WHERE location=?") { q in
+                    try check(sqlite3_bind_text(q, 2, after, -1, transient) == SQLITE_OK)
+                    try check(sqlite3_bind_text(q, 3, before, -1, transient) == SQLITE_OK)
+                    try write(q, new)
+                }
+            }
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+    #endif
+
     func snapshot(root: String, locations: [String]? = nil) throws -> SharedSnapshot? {
         try execute("BEGIN")
         defer { try? execute("ROLLBACK") }
