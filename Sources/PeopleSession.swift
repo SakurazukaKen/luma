@@ -136,6 +136,52 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
 
     @Published private(set) var showingIgnored = false
     @Published private(set) var candidateName = ""
+    @Published private(set) var history: NASPeople.History?
+    var hasHistory: Bool { browser?.sharedCheckpoint != nil || loaded?.directory is NASPeople }
+
+    func readHistory(earlier: Bool = false) {
+        guard let browser, !busy else { return }
+        let load = browser.peopleLibrary(), peer = browser.ratingPeer
+        let previous = earlier ? history : nil
+        if !earlier { history = nil }
+        request("正在读取操作历史…") { directory, flag in
+            let remote: NASPeople
+            if let nas = directory as? NASPeople { remote = nas }
+            else {
+                guard let device = try peer() else { throw fault("连接配对图库后可查看已同步的历史。") }
+                remote = try NASPeople(library: load(), device: device, flag: flag, refresh: false)
+            }
+            return try remote.history(offset: previous?.entries.count ?? 0, version: previous?.version, flag: flag)
+        } then: { state, page in
+            state.history = NASPeople.History(version: page.version,
+                entries: (previous?.entries ?? []) + page.entries, more: page.more)
+        }
+    }
+
+    func undo(_ entry: NASPeople.Entry) {
+        guard let browser, let history, !busy else { return }
+        let load = browser.peopleLibrary(), peer = browser.ratingPeer
+        request("正在撤销…") { directory, flag in
+            if let remote = directory as? NASPeople {
+                try remote.undo(entry, version: history.version, flag: flag)
+                return true
+            }
+            guard let local = directory as? LocalPeople, let device = try peer() else {
+                throw fault("连接配对图库后可撤销已同步的操作。")
+            }
+            let library = try load()
+            let remote = try NASPeople(library: library, device: device, flag: flag, refresh: false)
+            try remote.undo(entry, version: history.version, flag: flag)
+            return (try? local.refreshAfterUndo(device: device, flag: flag)) != nil
+        } then: { state, refreshed in
+            state.history = nil
+            state.cache.clear()
+            state.browser?.invalidatePeople()
+            state.browser?.scheduleRatingCheck()
+            state.reload()
+            state.notice = refreshed ? "已撤销" + entry.title : "已撤销，本机等待同步"
+        }
+    }
 
     func profiles() -> [PeopleEdit] {
         do { return try browser?.db.profiles() ?? [] }
@@ -370,6 +416,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     private func reset() {
         cancel()
         version = nil
+        history = nil
         resetTargets()
         refreshWall = false
         loaded = nil
@@ -426,7 +473,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                 state.blocked = false
             }
             if let count = (state.loaded?.directory as? LocalPeople)?.pendingReview, count > 0 {
-                state.notice = "有 \(count) 张照片的人脸无法唯一对应，待核对"
+                state.notice = "有 \(count) 张照片的人脸待核对，可查看操作历史"
             }
             state.version = page.version
             state.total = page.total

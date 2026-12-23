@@ -141,6 +141,7 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
   }
   function selection() {
     clearQuestion();
+    get("face-history").hidden = quick || !!merging || !!detailId;
     get("face-ignored").hidden = quick || !!merging || !!detailId;
     get("face-ignored").textContent = ignored ? "全部人物" : "已忽略";
     mergeStart.hidden = quick || !!merging || ignored;
@@ -282,7 +283,7 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
       resetSelection();
       version = result.version;
       note.textContent = success;
-      showDetails(["rename", "deny", "ignore", "restore"].includes(change.action) ? undefined : result.group);
+      showDetails(["rename", "deny", "ignore", "restore", "undo"].includes(change.action) ? undefined : result.group);
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error.state === "invalid") {
@@ -301,6 +302,55 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
       }
     }
   }
+  const log = get("face-log"), events = get("face-events"), earlier = get("face-log-more");
+  const actions = { rename:"改名", cover:"换封面", merge:"合并", split:"拆分", move:"迁移", link:"关联模特",
+    ignore:"忽略", restore:"恢复", deny:"否决", undo:"撤销", review:"核对归属" };
+  async function history(offset) {
+    if (!version || writing) return;
+    if (!offset) {
+      events.replaceChildren();
+      log.showModal();
+    }
+    earlier.hidden = true;
+    reading?.abort();
+    const controller = reading = new AbortController();
+    try {
+      const page = await request("/api/face-groups", controller.signal, {action:"history", version, offset});
+      if (controller.signal.aborted || !log.open) return;
+      if (page.state !== "ok" || page.version !== version) throw new FaceFilterError(page.state);
+      for (const event of page.entries) {
+        const row = make("div", "face-event");
+        const time = event.at ? new Date(event.at).toLocaleString() : "";
+        const title = (actions[event.action] || "操作") + " · " + (event.name || "未命名");
+        const label = make("span", "", title);
+        label.append(make("small", "", [event.source, time, event.model?.slice(0,8)].filter(Boolean).join(" · ")));
+        row.append(label);
+        if (event.review) row.append(make("span", "", "待核对 · " + (messages[event.review] || "请核对归属")));
+        else if (event.undone) row.append(make("small", "", "已撤销"));
+        else if (event.canUndo) {
+          const undo = make("button", "face-undo", "撤销");
+          undo.onclick = () => {
+            log.close();
+            save({action:"undo", event:event.id}, "已撤销" + title);
+          };
+          row.append(undo);
+        }
+        events.append(row);
+      }
+      if (!events.childElementCount) events.textContent = "暂无已同步的操作";
+      earlier.hidden = !page.more;
+      earlier.onclick = () => history(offset + page.entries.length);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      log.close();
+      note.textContent = error.message;
+      resetSelection();
+      showDetails();
+    }
+  }
+  get("face-history").onclick = () => history(0);
+  get("face-log-close").onclick = () => log.close();
+
   function rename(group, name) {
     cancelEdit?.();
     const editor = make("div", "face-edit");
@@ -613,6 +663,8 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
     if (event.key === "Enter" && !event.isComposing) load();
   };
   function close() {
+    if (log.open) log.close();
+    events.replaceChildren();
     if (writing) invalidate();
     writing?.abort();
     writing = undefined;
@@ -692,6 +744,7 @@ export function faceGroups(get, request, { reapply, discard, refine, scoped, all
     if (panel.hidden || event.key !== "Escape" || event.isComposing) return;
     event.preventDefault();
     event.stopImmediatePropagation();
+    if (log.open) return log.close();
     if (!confirm.hidden) return selection();
     if (trigger) { trigger.focus(); hideMenu(); return; }
     if (detailId || merging) return get("face-back").click();

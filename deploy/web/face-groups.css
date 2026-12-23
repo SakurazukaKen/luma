@@ -205,3 +205,19 @@
 #face-draft .face-chips { width: 100% }
 #face-global { color: var(--accent) }
 .face-tile :is(.face-quick-merge,.face-deny) { font-size: 12px; padding-inline: 4px; margin-top: 4px }
+
+#face-log {
+  color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+  padding: 18px; width: min(540px, 92vw); max-height: 75dvh; overflow: auto; margin: auto;
+}
+#face-log::backdrop { background: #0006 }
+#face-log > div:first-child, .face-event {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
+.face-event { border-bottom: 1px solid var(--line); padding-block: 12px; overflow-wrap: anywhere }
+.face-event small { display: block; color: var(--muted); margin-top: 4px }
+.face-undo { flex: none }
+@media (max-width: 680px) {
+  .face-header { flex-wrap: wrap }
+  #face-history { font-size: 13px }
+}

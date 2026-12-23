@@ -296,6 +296,35 @@ final class NASPeople: PeopleDirectory {
         return PeopleMatches(cacheIDs: result.ids, total: frames.count, represented: result.covers.count)
     }
 
+    struct Entry: Decodable, Identifiable {
+        let id, name, source, action: String
+        let at: Int64?
+        let review, model: String?
+        let canUndo, undone: Bool
+
+        var title: String {
+            let label = ["rename":"改名", "cover":"换封面", "merge":"合并", "split":"拆分", "move":"迁移",
+                         "ignore":"忽略", "restore":"恢复", "link":"关联模特", "deny":"否决",
+                         "undo":"撤销", "review":"核对归属"][action] ?? "整理"
+            return label + " · " + (name.isEmpty ? "未命名" : name)
+        }
+    }
+
+    struct History: Decodable {
+        let version: String
+        let entries: [Entry]
+        let more: Bool
+    }
+
+    func history(offset: Int, version: String?, flag: StopFlag) throws -> History {
+        try request(["action": "history", "offset": offset], version: version, flag: flag)
+    }
+
+    func undo(_ entry: Entry, version: String, flag: StopFlag) throws {
+        guard entry.canUndo else { throw PeopleDirectoryError.changed }
+        let _: Updated = try request(["action": "undo", "event": entry.id], version: version, flag: flag, writing: true)
+    }
+
     private struct Updated: Decodable {
         let version, group: String
     }
