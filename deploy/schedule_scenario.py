@@ -140,8 +140,14 @@ class Schedule(Browser):
         Path(os.environ["LUMA_IO_PRESSURE"]).write_text("some avg10=28.00 avg60=0.0\n")
         self.assertEqual(claim()["state"], "paused")
         self.assertTrue((await self.panel())["schedule"]["paused"])
+        # A foreground node yields to a live, idle peer. Reconfirm the
+        # peer just before testing, then let its two-second heartbeat expire.
+        self.assertEqual(claim(peer)["state"], "paused")
         Path(os.environ["LUMA_IO_PRESSURE"]).write_text("some avg10=1.20 avg60=0.0\n")
+        self.assertEqual(claim(pressure="foreground")["state"], "waiting")
+        await asyncio.sleep(2.1)
         second = claim(pressure="foreground")
+        self.assertEqual(second["state"], "leased")
         self.assertGreater(second["delay"], job["delay"])
         vector = base64.b64encode(struct.pack("<f", 1.0) + bytes(3068)).decode()
         def change(action, **fields):

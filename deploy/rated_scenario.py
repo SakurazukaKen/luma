@@ -83,9 +83,9 @@ with database() as db:
         CREATE TABLE public.devices(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), name text, role text,
             revoked timestamptz, digest text, last_seen timestamptz, worker_seen timestamptz, joined_epoch bigint DEFAULT 0)
     """)
-    for who in ("owner", "apple", "win"):
+    for who in ("owner", "second", "apple", "win"):
         db.execute("INSERT INTO public.devices(name,role,digest) VALUES (%s,%s,%s)",
-                   (who, "mac" if who == "owner" else "worker", devices.digest(who)))
+                   (who, "mac" if who in ("owner", "second") else "worker", devices.digest(who)))
 
 assert panel() == dict(state="disabled")
 assert devices.dispatch(dict(token="win", op="jobs.rated", payload={})) == {"error": "forbidden"}
@@ -206,12 +206,24 @@ with patch("time.time", return_value=time.time() - 165):
     assert demand(face)["state"] == "ready" and demand(gemma, sam)["state"] == "waiting"
     assert call("owner", "jobs.early", **expedite, cancel=True)["state"] == "ok"
     assert demand(face)["state"] == "waiting" and module("face")["waiting"] == 2
+    def hold(action):
+        result = call("owner", "jobs.control", action=action, queue="gemma", frames=frames,
+                      policy=call("owner", "jobs.overview")["policy"])
+        assert result["state"] == "ok", result
+    hold("pause")
+    assert analysis_admin.panel(dict(action="early", module="gemma"))["state"] == "ok"
+    hold("resume")
+    assert demand(gemma)["state"] == "waiting", "a held frame must not inherit an earlier module promotion"
     assert analysis_admin.panel(dict(action="early", module="gemma"))["state"] == "ok"
     assert demand(gemma)["state"] == "ready" and demand(face, sam)["state"] == "waiting"
     assert analysis_admin.panel(dict(action="early", module="all"))["state"] == "ok"
     assert all(demand(m)["state"] == "ready" for m in (sam, face, gemma))
     for name in ("pose", "gemma", "face"):
         assert call("owner", "jobs.early", module=name, frames=frames, token=token, cancel=True)["state"] == "ok"
+    assert all(demand(m)["state"] == "ready" for m in (sam, face, gemma)), "Mac cannot withdraw Web requests"
+    assert analysis_admin.panel(dict(action="early", module="all", cancel=True))["state"] == "ok"
+    assert demand(face, sam)["state"] == "waiting" and demand(gemma)["state"] == "ready"
+    assert analysis_admin.panel(dict(action="early", module="gemma", cancel=True))["state"] == "ok"
     assert demand(gemma, face, sam)["state"] == "waiting"
 print("PASS multiple frames, one Web module, all waiting, withdrawal keeps the rating")
 
@@ -272,6 +284,12 @@ print("PASS protected local-only rating, shared original dependency, replay and 
 with patch("time.time", return_value=time.time() - 300):
     call("owner", "jobs.selection", active=True)
     early = dict(module="pose", frames=[local], token=stamp["token"])
+    assert call("second", "protection.ack", **stamp)["accepted"]
+    for who in ("owner", "second"):
+        assert call(who, "jobs.early", **early)["state"] == "ok"
+    assert call("owner", "jobs.early", **early, cancel=True)["state"] == "ok"
+    assert call("second", "protection.check", **stamp, early=True)["early"] == [local]
+    assert call("owner", "protection.check", **stamp, early=True)["early"] == []
     for module_name in ("pose", "gemma", "face"):
         assert call("owner", "jobs.early", **dict(early, module=module_name))["state"] == "ok"
     assert call("owner", "protection.check", **stamp, early=True)["early"] == [local]
@@ -293,6 +311,8 @@ with patch("time.time", return_value=time.time() - 300):
     marker.write_text(json.dumps(dict(complete=True, sha256={"early.png": local})))
     assert ingest.scan(root)
     settle()
+    assert call("owner", "jobs.early", **early, cancel=True)["state"] == "ok"
+    assert demand(sam)["state"] == "ready", "second Mac still needs this exact frame"
     pause = panel(paused=True, policy=panel()["policy"])
     assert claim(sam)["state"] == "paused"
     assert not panel(paused=False, policy=pause["policy"])["paused"]

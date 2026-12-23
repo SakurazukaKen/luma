@@ -46,7 +46,7 @@ private struct InterruptedConnection: MacRatingDevice {
             }
         }
         if phase == "interrupt" || phase == "offline" {
-            try wait { client.indexCoverage == "共享索引 250 / 252" && !client.checkingProtection && !client.searching }
+            try wait { client.indexCoverage == "共享索引 250 / 252（99%）" && !client.checkingProtection && !client.searching }
             client.applySearch(PhotoSearch(include: [.text(args[3])]))
             try wait { !client.searching && client.current != nil && client.library.count == 250 }
             guard client.accessibilityLabel()?.contains("原片暂不可用") == true else { throw fault("未标明缺图") }

@@ -1016,7 +1016,9 @@ extension PhotoIdentities {
                     if step == SQLITE_ROW { prior = try decode(q) } else { try check(step == SQLITE_DONE) }
                 }
                 if let prior {
-                    guard prior.shared == edit else { throw fault("共享评分标识重复，已保留本机修改") }
+                    // A legacy sender could have published the original
+                    // catalog path. A replay must match the same shared edit.
+                    guard prior.shared == edit.shared else { throw fault("共享评分标识重复，已保留本机修改") }
                 } else {
                     try insert(edit)
                 }

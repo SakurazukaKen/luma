@@ -876,3 +876,38 @@ change_on(web, "split", group=group, members=[other])
 assert replay(pending)["state"] == "ok"
 assert at("p1")["cover"] and at("p2")["cover"]
 print("PASS only still-valid covers compete when a concurrent split takes the newest choice")
+
+# EXIF is outside a JPEG's visual digest. Face leases are bound to the
+# verified file digest, whereas subject confirmations use the visual digest.
+from PIL import Image
+
+for n in (1, 2):
+    stem = f"portrait{n}"
+    (root / (stem + ".arw")).write_bytes(stem.encode())
+    metadata = Image.Exif()
+    metadata[274] = 1
+    Image.new("RGB", (16, 16), (12*n, 23, 42)).save(root / (stem + ".jpg"), exif=metadata)
+assert ingest.scan(root) and ingest.scan(root, settle=0)
+auth, rev = inventory()
+lookup = {g["location"]: g for g in call("owner", "library.sync",
+          policy=call("owner", "protection.sync")["epoch"])["groups"]}
+auth, rev = inventory()
+paired_groups = []
+for n in (1, 2):
+    stem = f"portrait{n}"
+    files = lookup[stem]["files"]
+    annotation = people.frame(ratings.identity(files), files)
+    analysis = protection.frame(ratings.identity(files), files)
+    assert annotation != analysis
+    detection = face(460+n, .1)
+    person = dict(id=str(uuid.uuid4()).upper(), version=str(uuid.uuid4()).upper(),
+                  person=dict(frame=annotation, box=detection["box"], model=[profile, second_profile][n-1]["id"],
+                              role="primary", session="", look="", representative=False))
+    assert call("owner", "people.sync", edits=[person])["receipts"] == ["accepted"]
+    payload = dict(revision=rev[stem], frame=analysis, choices=[],
+                   faces=dict(width=16, height=16, digest=digest(rgb(n)), detections=[detection]))
+    assert call("owner", "faces.publish", **auth, profile=FACE, row=payload)["state"] == "ok"
+    paired_groups.append(at(stem)["group"])
+assert paired_groups[0] != paired_groups[1]
+assert mac("merge", groups=paired_groups, version=mac()["version"]) == dict(state="invalid", reason="models")
+print("PASS confirmed subjects on RAW + EXIF JPEG prevent a cross-model merge")

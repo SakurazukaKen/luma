@@ -236,7 +236,8 @@ def publish(db, device, payload):
                 VALUES (%s,%s,%s,%s,%s,%s,%s)
                 ON CONFLICT(profile,frame) DO UPDATE
                 SET device=excluded.device,location=excluded.location,revision=excluded.revision,epoch=excluded.epoch,
-                    vector=excluded.vector,lease=NULL,expires=NULL,attempts=0,reason=NULL,started=NULL,seconds=NULL,
+                    vector=excluded.vector,early=false,early_by=ARRAY[]::text[],
+                    lease=NULL,expires=NULL,attempts=0,reason=NULL,started=NULL,seconds=NULL,
                     transferred=0,input_bytes=0
                 WHERE j.vector IS NULL AND NOT j.held AND (j.expires IS NULL OR j.expires<=clock_timestamp())
             """, additions.values())

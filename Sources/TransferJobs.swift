@@ -284,7 +284,13 @@ extension TransferJob {
         defer { meter.finish() }
         // A scoped retry must not read, overwrite or revoke any other
         // group's successful receipt. Only this pass's groups need readback.
-        let selected = (requestedGroups ?? Set(items.map { $0.photo.id })).subtracting(meter.deferred)
+        let current = Set(items.map { $0.photo.id })
+        proofs = proofs.filter { current.contains($0.key) }
+        failures = failures.filter { current.contains($0.key) }
+        reused.formIntersection(current)
+        localCopies = localCopies?.filter { current.contains($0.key) }
+        previousProofs = previousProofs?.filter { current.contains($0.key) }
+        let selected = (requestedGroups ?? current).subtracting(meter.deferred)
         previousProofs = (previousProofs ?? [:]).merging(proofs.filter { selected.contains($0.key) }) { _, latest in latest }
         for id in selected {
             proofs[id] = nil

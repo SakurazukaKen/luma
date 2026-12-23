@@ -119,6 +119,7 @@ def upgrade(db):
             queue text NOT NULL, frame text NOT NULL, PRIMARY KEY(queue,frame));
         REVOKE ALL ON luma_ai.task_pauses FROM PUBLIC;
         ALTER TABLE luma_ai.jobs ADD COLUMN IF NOT EXISTS early boolean NOT NULL DEFAULT false;
+        ALTER TABLE luma_ai.jobs ADD COLUMN IF NOT EXISTS early_by text[] NOT NULL DEFAULT '{}';
         CREATE INDEX IF NOT EXISTS dispatch_early ON luma_ai.jobs(
             profile,focus DESC,early DESC,priority DESC,added,frame) WHERE NOT held;
         CREATE TABLE IF NOT EXISTS luma_ai.early_originals(
@@ -331,10 +332,14 @@ def release_early(db, photos, models):
         if not inputs:
             continue
         enroll(db, model, inputs)
-        db.execute("""
+        db.execute(f"""
             WITH released AS (
-                DELETE FROM luma_ai.early_originals WHERE profile=%s AND frame=ANY(%s::text[]) RETURNING frame
-            ) UPDATE luma_ai.jobs SET early=true WHERE profile=%s AND frame IN (SELECT frame FROM released)
+                DELETE FROM luma_ai.early_originals WHERE profile=%s AND frame=ANY(%s::text[])
+                RETURNING frame,device::text || ':photo' AS reason
+            ), reasons AS (SELECT frame,array_agg(reason) AS owners FROM released GROUP BY frame)
+            UPDATE luma_ai.jobs j SET early=true,
+                early_by=ARRAY(SELECT DISTINCT unnest(j.early_by || reasons.owners))
+            FROM reasons WHERE j.profile=%s AND j.frame=reasons.frame AND j.{jobs.RESULT[model]} IS NULL
         """, (model, [row[3] for row in inputs], model))
 
 
@@ -353,6 +358,7 @@ def early(db, device, payload):
     if not enabled or (module != "all" and module not in enabled):
         return dict(state="disabled")
     db.execute("SELECT singleton FROM luma_ai.rated_queue FOR UPDATE")
+    owner = str(device or "web") + ":" + ("photo" if frames else module)
     if not frames:
         changed = 0
         for name, model in enabled.items():
@@ -360,14 +366,18 @@ def early(db, device, payload):
                 continue
             if cancel:
                 changed += db.execute("""
-                    UPDATE luma_ai.jobs SET early=false WHERE profile=%s AND early
-                """, (model,)).rowcount
+                    UPDATE luma_ai.jobs SET early_by=array_remove(early_by,%s),
+                        early=cardinality(array_remove(early_by,%s))>0
+                    WHERE profile=%s AND %s=ANY(early_by)
+                """, (owner, owner, model, owner)).rowcount
             elif scheduler.selection_wait(db) and not scheduler.read(db, jobs.policy_profile(model))["paused"]:
                 # A snapshot of currently waiting work, never a persistent
                 # switch for future arrivals or a way to extend a lease.
                 changed += db.execute(f"""
-                    UPDATE luma_ai.jobs j SET early=true WHERE profile=%s
-                      AND NOT {jobs.manual_request(model)} AND NOT held
+                    UPDATE luma_ai.jobs j SET early=true,early_by=array_append(early_by,%s) WHERE profile=%s
+                      AND NOT %s=ANY(early_by) AND NOT j.rerun AND (j.rated OR j.backfill) AND NOT held
+                      AND NOT EXISTS(SELECT FROM luma_ai.task_pauses p
+                                     WHERE p.queue='{scheduler.task_queue(model)}' AND p.frame=j.frame)
                       AND j.{jobs.RESULT[model]} IS NULL AND attempts<{jobs.MAX_ATTEMPTS}
                       AND (expires IS NULL OR expires<=now())
                       AND ((j.backfill AND NOT (SELECT backfill_paused FROM luma_ai.rated_queue))
@@ -375,13 +385,17 @@ def early(db, device, payload):
                       AND EXISTS (SELECT FROM {jobs.INPUTS[model]} i JOIN public.nas_groups g
                           ON g.location=i.location AND g.revision=i.revision
                           WHERE i.frame=j.frame AND g.state='ready')
-                """, (model,)).rowcount
+                """, (owner, model, owner)).rowcount
         return dict(state="ok", changed=changed)
     model = enabled[module]
     db.execute("LOCK TABLE public.nas_groups IN SHARE MODE")
     if cancel:
-        db.execute("DELETE FROM luma_ai.early_originals WHERE profile=%s AND frame=ANY(%s::text[])", (model, frames))
-        db.execute("UPDATE luma_ai.jobs SET early=false WHERE profile=%s AND frame=ANY(%s::text[])", (model, frames))
+        db.execute("DELETE FROM luma_ai.early_originals WHERE device=%s AND profile=%s AND frame=ANY(%s::text[])",
+                   (device, model, frames))
+        db.execute("""
+            UPDATE luma_ai.jobs SET early_by=array_remove(early_by,%s),early=cardinality(array_remove(early_by,%s))>0
+            WHERE profile=%s AND frame=ANY(%s::text[]) AND %s=ANY(early_by)
+        """, (owner, owner, model, frames, owner))
     else:
         photos = [f.partition(".")[0] for f in frames]
         present, inputs = early_inputs(db, photos)
@@ -573,13 +587,15 @@ def recover(db, device, model, frames, action):
     if action == "cancel":
         removed = db.execute("""
             DELETE FROM luma_ai.early_originals WHERE device=%s AND profile=%s
-                AND (%s::text[] IS NULL OR split_part(frame,'.',1)=ANY(%s::text[]))
+                AND (%s::text[] IS NULL OR frame=ANY(%s::text[]))
         """, (device, model, frames, frames)).rowcount
+        owner = str(device) + ":photo"
         return removed + db.execute(f"""
-            UPDATE luma_ai.jobs j SET early=false,rerun=false
+            UPDATE luma_ai.jobs j SET early_by=array_remove(early_by,%s),
+                early=cardinality(array_remove(early_by,%s))>0,rerun=false
             WHERE j.profile=%s AND (j.early OR j.rerun) AND (j.expires IS NULL OR j.expires<=now())
                 AND j.frame IN ({selected})
-        """, (model, *args)).rowcount
+        """, (owner, owner, model, *args)).rowcount
     if action == "missing":
         # Repeated scans must never reset a manual hold, a live lease or the retry budget.
         added = fill_missing(db, model, frames)

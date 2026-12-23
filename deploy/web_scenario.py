@@ -664,9 +664,9 @@ class Gallery(Browser):
         current.mkdir()
         photo = current / "last.jpg"
         Image.new("RGB", (900, 600), "orange").save(photo)
-        extra = photo.read_bytes()
         for i in range(250):
-            (current / f"extra{i}.jpg").write_bytes(extra)
+            # Every member needs a distinct photo identity, even after JPEG quantization.
+            Image.new("RGB", (64, 64), ((i % 16) * 16, (i // 16) * 16, 100)).save(current / f"extra{i}.jpg")
         await self.scan()
         await self.scan()
         port, stop = await self.start_devices()
