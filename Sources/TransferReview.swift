@@ -27,6 +27,48 @@ final class ArchiveCatalog {
         return sqlite3_column_int64(query, 0)
     }
 
+    #if LUMA2
+    enum Reference { case registered, ambiguous }
+    private var references = [String: Reference]()
+    private var referenceVersion: Int64?
+
+    // Ratings only need masters. Moves must also protect file records with
+    // no unique master, including a dangling virtual copy or a missing file.
+    func references(from source: Shot, to destination: Shot) throws -> (Reference?, Reference?) {
+        func key(_ folder: String, _ stem: String) -> String {
+            safeParentPath(folder + "/" + stem).lowercased()
+        }
+        let current = try revision()
+        if current != referenceVersion {
+            let sql = """
+                SELECT r.absolutePath,d.pathFromRoot,f.idx_filename,i.id_local
+                FROM AgLibraryFile f LEFT JOIN AgLibraryFolder d ON d.id_local=f.folder
+                LEFT JOIN AgLibraryRootFolder r ON r.id_local=d.rootFolder
+                LEFT JOIN Adobe_images i ON i.rootFile=f.id_local AND i.masterImage IS NULL
+                """
+            var q: OpaquePointer?
+            defer { sqlite3_finalize(q) }
+            guard sqlite3_prepare_v2(db, sql, -1, &q, nil) == SQLITE_OK else { throw fault("无法读取 Lightroom 目录") }
+            var next = [String: Reference]()
+            while true {
+                let step = sqlite3_step(q)
+                if step == SQLITE_DONE { break }
+                guard step == SQLITE_ROW, let root = sqlite3_column_text(q, 0), let relative = sqlite3_column_text(q, 1),
+                      let file = sqlite3_column_text(q, 2) else { throw fault("Lightroom 目录记录不完整") }
+                let base = String(cString: root), name = String(cString: file)
+                guard base.hasPrefix("/"), !name.isEmpty, !name.contains("/") else { throw fault("Lightroom 路径无效") }
+                let folder = dir(base).appendingPathComponent(String(cString: relative), isDirectory: true).standardizedFileURL.path
+                let id = key(folder, (name as NSString).deletingPathExtension)
+                next[id] = next[id] == nil && sqlite3_column_type(q, 3) == SQLITE_INTEGER ? .registered : .ambiguous
+            }
+            guard try current == revision() else { throw fault("Lightroom 目录正在更新") }
+            references = next
+            referenceVersion = current
+        }
+        return (references[key(source.folder, source.stem)], references[key(destination.folder, destination.stem)])
+    }
+    #endif
+
     func check(_ shot: Shot, expected: CatalogGroup?) throws {
         let current = try revision()
         if current != version {

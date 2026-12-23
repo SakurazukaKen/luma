@@ -1,11 +1,32 @@
 #if LUMA2
 import Foundation
 
+// A preview and its persisted batch must refer to the same designated
+// catalog. Lightroom may update its contents between any two operations.
+struct PathCatalog: Codable {
+    let url: URL?
+    private let stamp: FileStamp?
+
+    init(_ url: URL?) {
+        self.url = url
+        stamp = url.flatMap { try? FileStamp.read($0) }
+    }
+
+    func verify() throws {
+        guard url == Lightroom.selectedCatalog() else { throw fault("Lightroom 指定目录已切换，请重新预览") }
+        guard let url else { return }
+        guard let stamp, let current = try? FileStamp.read(url),
+              stamp.device == current.device, stamp.inode == current.inode,
+              stamp.birth == current.birth, stamp.birthNanos == current.birthNanos else {
+            throw fault("Lightroom 目录不可用或已替换，请重新预览")
+        }
+    }
+}
+
 // All I/O runs on the maintenance queue. The rating journal and the two
 // browser inventories have a single owner on the main thread.
 final class PathIndex {
     let browser: Browser
-    private let catalog: URL?
     private var reader: ArchiveCatalog?
     private var jobs = [UUID: TransferJob]()
     private var byPath = [String: Set<UUID>]()
@@ -14,7 +35,6 @@ final class PathIndex {
 
     init(_ browser: Browser) {
         self.browser = browser
-        catalog = Lightroom.selectedCatalog()
         for job in TransferJob.history() {
             jobs[job.id] = job
             for group in job.proofs.values {
@@ -26,13 +46,16 @@ final class PathIndex {
         }
     }
 
-    func check(_ move: PathMove) throws {
+    func check(_ move: PathMove, in plan: PathCatalog?, undo: Bool) throws {
+        guard let plan else { throw fault("缺少 Lightroom 目录核对记录，请重新预览") }
+        try plan.verify()
+        let catalog = plan.url
         let source = move.shot
         guard source.validTransferGroup, move.stamps.count == source.files.count,
               move.targets.allSatisfy({ source.validTransferMember($0.lastPathComponent, stem: move.input.destinationStem) }),
               !isRecyclePath(move.destination.path) else { throw fault("整理清单无效") }
         let destination = move.output
-        try browser.db.owner {
+        let cached = try browser.db.owner {
             guard browser.exclusion(source.folder) == browser.exclusion(destination.folder),
                   browser.aiExclusion(source.folder) == browser.aiExclusion(destination.folder) else {
                 throw fault("跨越排除规则，保留原位置")
@@ -40,18 +63,23 @@ final class PathIndex {
             if browser.hasNAS, source.folder == browser.root || source.folder.hasPrefix(browser.root + "/") {
                 guard browser.sharedCheckpoint?.revoked != true else { throw fault("设备已撤销") }
             }
-            guard Lightroom.selectedCatalog() == catalog, browser.mac.requestedCatalog == nil || browser.mac.requestedCatalog == catalog,
-                  browser.mac.catalogData[source.id] == nil, browser.mac.catalogData[destination.id] == nil else {
-                throw fault("Lightroom 引用无法可靠更新，保留原位")
+            guard Lightroom.selectedCatalog() == catalog, browser.mac.requestedCatalog == nil || browser.mac.requestedCatalog == catalog else {
+                throw fault("Lightroom 指定目录已变化，请重新预览")
             }
+            return browser.mac.catalogData[source.id] != nil || browser.mac.catalogData[destination.id] != nil
         }
         if let catalog {
+            let from: ArchiveCatalog.Reference?, to: ArchiveCatalog.Reference?
             do {
-                if reader == nil { reader = try ArchiveCatalog(catalog) }
-                try reader?.check(source, expected: nil)
-                try reader?.check(destination, expected: nil)
-            } catch { throw fault("Lightroom 目录或引用待核对，保留原位") }
+                let active = try reader ?? ArchiveCatalog(catalog)
+                reader = active
+                (from, to) = try active.references(from: undo ? destination : source, to: undo ? source : destination)
+            } catch { throw fault("Lightroom 目录不可用或正在更新，请稍后核对") }
+            guard from != .ambiguous && to != .ambiguous else { throw fault("Lightroom 主照片引用有歧义，请核对目录") }
+            guard to == nil else { throw fault("Lightroom 目标位置已有引用，请核对目录") }
+            guard from == nil else { throw fault("Lightroom 已登记，当前插件无法更新并回读引用") }
         }
+        if cached { throw fault("Lightroom 已有引用记录，请刷新图库后核对") }
     }
 
     func identify(_ move: PathMove, flag: StopFlag) throws {

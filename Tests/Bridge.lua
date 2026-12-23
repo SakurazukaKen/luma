@@ -97,3 +97,17 @@ sdk.LrFileUtils.files=function()
 end
 assert(sync("/test.lrcat",3,"-",11)=="11\t3\n" and rating==3)
 print("PASS · withdrawn request leaves next readback available")
+
+-- The existing read-only channel can confirm an exact master but cannot
+-- rebind it to a proposed archive path. Keep both catalog entries intact.
+local original=path
+local proposed="/photos/2026/2026-01-02/old.JPG"
+path=proposed
+assert(sync("/test.lrcat",3,"-",11)=="11\t-\n" and not photos[proposed])
+local occupied=photo(1)
+occupied.localIdentifier=14
+photos[proposed]=occupied
+assert(sync("/test.lrcat",3,"-",11)=="11\t-\n" and photos[proposed]==occupied)
+path=original
+assert(sync("/test.lrcat",3,"-",11)=="11\t3\n" and photos[path]==master and rating==3)
+print("PASS · proposed empty and occupied paths fail readback, original master unchanged")
