@@ -26,7 +26,7 @@ docker compose exec -T server python3 -B jobs.py init-gemma --experimental
 docker compose exec -T server python3 -B jobs.py status --module gemma
 ```
 
-Gemma 使用 `semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1`。Web 分析用 `module=gemma`，搜索指定该 profile。Unraid 的 `--gemma` 或通用 Compose 的 `-f gemma.yaml` 只提供 Web 文字和截图查询，支持单独启用。详见[部署与同步](luma2/UNRAID.md#分别启用共享结果)。Mac 通过 `semantic.publish` 上传向量、`semantic.sync` 接收向量，按模型独立存游标。通过 `surface.publish` 单独上传已选人物的 SAM 网格。两种上传都要求当前保护版本和已完成的配对设备清单，只登记已核验的完成结果。需要整库排 Gemma 任务时才用 `jobs.py enqueue --module gemma --experimental`。
+Gemma 使用 `semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1`。Web 分析用 `module=gemma`，搜索指定该 profile。Unraid 的 `--gemma` 或通用 Compose 的 `-f gemma.yaml` 提供 Web 文字查询与配对 Mac 的文字编码回退，支持单独启用。详见[部署与同步](luma2/UNRAID.md#分别启用共享结果)。Mac 通过 `semantic.publish` 上传向量、`semantic.sync` 接收向量，按模型独立存游标。通过 `surface.publish` 单独上传已选人物的 SAM 网格。两种上传都要求当前保护版本和已完成的配对设备清单，只登记已核验的完成结果。需要整库排 Gemma 任务时才用 `jobs.py enqueue --module gemma --experimental`。
 
 配对同步先处理删除、AI 排除和 Web 按画面清理的记录。支持 `gemmaManifest` 的服务在 `semantic.sync` 返回每页至多 200 个位置和画面版本。Mac 对本机缺少的画面用 `fetch` 取回 768 维向量。整页校验后一起保存向量和增量游标。重复副本共用一个画面版本，未评分照片同样参与交换。此步骤不需要读取 Mac 原片或启动编码器，不创建计算任务。可用 `sh deploy/test_gemma_pg.sh` 和 `bash Tests/Luma2/ResultSync/test.sh` 在临时图库验证。
 
@@ -416,13 +416,13 @@ Windows 系统、DPAPI、CUDA 正反例用替代 SDK 运行。另备可在 Pytho
 
 ## Web 画面搜索（实验）
 
-需要文字或截图检索时，按 [Unraid 说明](luma2/UNRAID.md) 在 `MODELS/gemma-560` 准备已授权的 14 份模型文件，并确保编码器有独占套接字目录。
+需要 NAS 编码文字时，按 [Unraid 说明](luma2/UNRAID.md) 在 `MODELS/gemma-560` 准备已授权的 14 份模型文件，并确保编码器有独占套接字目录。
 ```sh
 docker compose -f compose.yaml -f web.yaml -f gemma.yaml up -d --build
 ```
 
 构建时需访问依赖源。运行时 CPU 编码器禁网，不能读取原片、数据库或设备凭据。
-Web 进程通过私有 Unix 套接字传递查询词或临时截图像素，用相同版本的 NAS 结果在 CPU 上做精确相似度排序。
+Web 和设备服务通过私有 Unix 套接字传递查询词，用相同版本的 NAS 结果在 CPU 上做精确相似度排序。
 可先选择相册或智能相册。勾选「整句作为画面描述」时，
 输入文字不再拆成标签，仍应用现有筛选条件。
 覆盖数与「未分析」只统计所选模型。已有向量以图搜图、查看缺口不需要 CPU 编码服务。
@@ -446,10 +446,9 @@ Web 可在内存中复用同一登录会话、同一 PostgreSQL 可见快照和�
 「文件名 A 或 文件名 B」切换为任一。排除始终生效，字段未知无法满足严格条件。
 只查元数据无需启用模型。智能相册沿用已应用的严格条件，按可见范围动态重算。
 
-点「以当前照片搜相似」使用该版本的已授权索引。也可在截图框粘贴获准使用的外部截图，
-无需导入。浏览器仅传递缩为 256 × 256 的 RGB 画面，查询过程不写图库、预览或长期参考。
-翻页会再次发送，点「清除」释放。浏览器不能判断剪贴板像素的来源目录，请勿粘贴排除内容。
-聊天链接、文件路径和拖入文件不能作为截图。图库照片请直接选择，以便服务端核对当前排除策略。
+点「以当前照片搜相似」使用该版本的已授权索引。临时截图只在 Mac 本机编码，Web 不接收截图。
+
+配对 Mac 通过 `semantic.search` 提交带版本的模型标识、维度、归一化查询向量，以及已通过严格条件的清单版本。设备服务核对授权后返回照片身份、画面版本、相似度和覆盖情况。Mac 在本机合并未同步结果。只有本机无法编码文字且 `semantic.encoder` 确认版本兼容后，Mac 才以 `semantic.encode` 提交当前文字并取回向量。临时截图无法编码时直接提示。
 
 ## Mac 离线索引（实验）
 

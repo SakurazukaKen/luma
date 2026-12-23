@@ -301,7 +301,13 @@ final class SearchSession: ObservableObject {
     @Published var wholeDescription = false
     var enabled: Bool { profile != nil }
     var canSearchIndex: Bool { enabled || browser?.sharedCheckpoint?.protected == true }
-    var canUseDescription: Bool { profile == .gemma560 && !pending && reference == nil }
+    #if LUMA2
+    @Published var ordinaryText = false
+    var semanticText: Bool { !ordinaryText && canSearchIndex }
+    #else
+    var semanticText: Bool { enabled }
+    #endif
+    var canUseDescription: Bool { semanticText && !pending && reference == nil }
     var usesDescription: Bool { canUseDescription && wholeDescription }
 
     init(_ browser: Browser) {
@@ -315,7 +321,7 @@ final class SearchSession: ObservableObject {
         profile = browser.semantic.settings?.profile
         pending = semantic == .pending
         reference = semantic?.text == nil && !pending ? semantic : nil
-        wholeDescription = profile == .gemma560 && semantic?.text != nil
+        wholeDescription = semantic?.text != nil
         #if LUMA2
         if browser.photoSearch.include.isEmpty && browser.photoSearch.exclude.isEmpty { draft.rows = [] }
         #endif
@@ -334,11 +340,13 @@ final class SearchSession: ObservableObject {
         let current = browser.semantic.settings?.profile
         if profile != current {
             profile = current
+            #if !LUMA2
             wholeDescription = false
             if current == nil {
                 pending = false
                 reference = nil
             }
+            #endif
         }
         updateSummary()
     }
@@ -439,8 +447,8 @@ final class SearchSession: ObservableObject {
     var changed: Bool {
         guard let browser, var search = try? draft.search() else { return true }
         let text = browser.searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !enabled && !text.isEmpty { search.include.append(.text(text)) }
-        let semantic: SemanticQuery? = pending ? .pending : reference ?? (!enabled || text.isEmpty ? nil : .similar(text))
+        if !semanticText && !text.isEmpty { search.include.append(.text(text)) }
+        let semantic: SemanticQuery? = pending ? .pending : reference ?? (!semanticText || text.isEmpty ? nil : .similar(text))
         let saved = browser.peopleFilter?.selection ?? PeopleSelection()
         return order != (browser.searchOrder ?? .timeDescending) || search != browser.photoSearch || semantic != browser.semanticQuery ||
             saved.groups.map(\.id) != people.selection.groups.map(\.id) || saved.mode != people.selection.mode
@@ -456,11 +464,12 @@ final class SearchSession: ObservableObject {
             let restored = SearchSession(browser)
             // Offline keywords compile to a strict rule. Return this rule
             // to its original input without moving other explicit text rules.
-            if !restored.enabled, !committedKeyword.isEmpty,
+            if browser.semanticQuery == nil, !committedKeyword.isEmpty,
                browser.photoSearch.include.last == .text(committedKeyword) {
                 restored.draft.rows.remove(at: browser.photoSearch.include.count - 1)
                 browser.searchField.stringValue = committedKeyword
                 restored.committedKeyword = committedKeyword
+                restored.ordinaryText = true
             }
             browser.searchSession = restored
         }
@@ -478,6 +487,7 @@ final class SearchSession: ObservableObject {
         pending = false
         reference = nil
         wholeDescription = false
+        ordinaryText = false
         error = ""
         #else
         apply(PhotoSearch())
@@ -490,7 +500,11 @@ final class SearchSession: ObservableObject {
         do {
             let previous = try draft.search()
             if !text.isEmpty && !conditionsOnly {
+                #if LUMA2
+                let whole = usesDescription || ordinaryText
+                #else
                 let whole = usesDescription
+                #endif
                 text = try draft.parse(text, parser: Bundle.main.resourceURL!.appendingPathComponent("conditions.js"),
                                        library: browser.db.cosLibrary, wholeDescription: whole)
                 browser.searchField.stringValue = text
@@ -503,13 +517,13 @@ final class SearchSession: ObservableObject {
             if search != previous { error = "已拆分条件，请核对后应用"; return }
             #endif
             if conditionsOnly { apply(search); return }
-            if !enabled && !text.isEmpty { search.include.append(.text(text)) }
+            if !semanticText && !text.isEmpty { search.include.append(.text(text)) }
             if pending || reference != nil, !text.isEmpty { throw fault("请清空剩余描述或取消参考") }
             if reference == .personCandidates, !search.usesPeople || !draft.candidates {
                 throw fault("请添加模特或角色条件并纳入候选")
             }
             if applyNow {
-                let semantic: SemanticQuery? = pending ? .pending : reference ?? (!enabled || text.isEmpty ? nil : .similar(text))
+                let semantic: SemanticQuery? = pending ? .pending : reference ?? (!semanticText || text.isEmpty ? nil : .similar(text))
                 apply(search, semantic, grouped: grouped)
             }
         } catch { self.error = error.localizedDescription }
@@ -598,15 +612,18 @@ struct SearchEditor: View {
                 Button(session.enabled ? "设置" : "启用", action: session.openSemanticSettings)
                     .buttonStyle(.borderless)
             }
+            if session.canSearchIndex && session.reference == nil && !session.pending {
+                Toggle("普通文字", isOn: $session.ordinaryText)
+            }
             if session.canUseDescription {
                 Toggle("整句作为画面描述", isOn: $session.wholeDescription)
             }
             Text(session.usesDescription ? "整句用于画面排序，其他条件照常筛选。"
-                 : session.enabled ? "在搜索框描述画面，如「逆光下的红伞」。"
-                 : "启用后可在搜索框描述画面。当前文字查文件名或路径。")
+                 : session.semanticText ? "本机无法编码时，将本次描述交给兼容的配对 NAS。"
+                 : "当前文字查文件名或路径。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let profile = session.profile {
-                Text(profile.title + " · 本机排序，跳过 AI 排除目录").font(.caption).foregroundStyle(.secondary)
+                Text(profile.title + " · 优先本机编码，跳过 AI 排除目录").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -823,7 +840,7 @@ extension Browser {
         if let incompleteSearch { return incompleteSearch }
         if !query.isEmpty {
             let counts = "命中 \(list.count) · 原片可用 \(list.count - offlineCount) · 可迁移 \(migratableCount)"
-            return [counts, indexCoverage, "离线 \(offlineCount)"].compactMap { $0 }.joined(separator: " · ")
+            return [resultCounts.encoding, counts, indexCoverage, "离线 \(offlineCount)"].compactMap { $0 }.joined(separator: " · ")
         }
         #endif
         #if LUMA_PREVIEW

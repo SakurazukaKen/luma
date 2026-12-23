@@ -57,7 +57,7 @@ def mounts(args):
     return {
         "db": [bind(root + "/db", "/var/lib/postgresql/data", write=True), bind(root + "/pg", "/pg", write=True)],
         "server": [app, pg, photos, data, models, bind(root + "/lightroom", "/lightroom"),
-                   bind(root + "/surface", "/surface"),
+                   bind(root + "/surface", "/surface"), bind(root + "/encoder", "/encoder"),
                    bind(root + "/devices", "/devices", write=True), bind(root + "/cache", "/cache", write=True)],
         "web": [app, pg, photos, bind(root + "/runtime/web", "/libs"), bind(root + "/encoder", "/encoder"),
                 bind(root + "/surface", "/surface", write=True),

@@ -1,4 +1,4 @@
-import { filterEditor, filtersPeople, screenshot } from "./filters.js";
+import { filterEditor, filtersPeople } from "./filters.js";
 import { folderPicker, viewPicker } from "./views.js";
 import { comparePhotos } from "./compare.js";
 import { analysisPanel, mannequinPanel, semanticProfiles } from "./analysis.js";
@@ -281,7 +281,7 @@ byId("search").onclick = async () => {
       }
       return;
     }
-    if (!query && !text && faces.active() && (semantic?.reference || semantic?.screenshot || semantic?.pending)) {
+    if (!query && !text && faces.active() && (semantic?.reference || semantic?.pending)) {
       describe({ ...semantic, conditions });
     } else if (query || conditions.include.length || conditions.exclude.length || activeView) {
       describe({ query, conditions, strictOnly: !query });
@@ -308,21 +308,13 @@ byId("similar").onclick = () => {
     note.textContent = "按当前照片的画面内容排序";
   } catch (error) { note.textContent = error.message; }
 };
-const paste = byId("paste");
-paste.ondrop = paste.onbeforeinput = event => event.preventDefault();
-paste.addEventListener("paste", async event => {
+description.addEventListener("paste", event => {
+  const data = event.clipboardData;
+  if (!data?.files.length && !data?.types?.includes("text/uri-list") &&
+      !data?.getData?.("text/plain").startsWith("file:")) return;
   event.preventDefault();
-  const before = pending, attempt = ++parsing;
-  try {
-    if (description.value.trim()) throw Error("请先拆分条件并清空剩余描述");
-    const conditions = filters.read();
-    const pixels = await screenshot(event.clipboardData);
-    if (attempt !== parsing || before !== pending || paste.disabled) return;
-    faces.accept();
-    selecting();
-    describe({ screenshot: pixels, conditions });
-    note.textContent = "临时截图 · 清除搜索后释放";
-  } catch (error) { if (attempt === parsing) note.textContent = error.message; }
+  showPane("semantic");
+  note.textContent = "临时截图只能在 Mac 客户端本机编码，不会上传。";
 });
 byId("gaps").onclick = () => {
   faces.accept();

@@ -8,7 +8,7 @@ struct SemanticHits {
     let coverage: Int
 }
 
-private extension SemanticProfile {
+extension SemanticProfile {
     func validUnitVector(_ data: Data) -> Bool {
         data.count == byteCount && data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
             let norm = raw.bindMemory(to: Float.self).reduce(Float(0)) { $0 + $1 * $1 }
@@ -17,12 +17,12 @@ private extension SemanticProfile {
     }
 
     // A new recipe must declare a fresh storage namespace before it can build.
-    var mirrorSuffix: String {
+    fileprivate var mirrorSuffix: String {
         switch self {
         case .gemma560: return "eg2_560"
         }
     }
-    var tables: (images: String, frames: String, byPixel: String) {
+    fileprivate var tables: (images: String, frames: String, byPixel: String) {
         ("image_\(mirrorSuffix)", "frame_\(mirrorSuffix)", "by_pixel_\(mirrorSuffix)")
     }
 }
@@ -444,6 +444,7 @@ final class SemanticIndex {
         let offsets: [Int]
         let access: AnalysisAccess
         let corrections: PhotoCorrections?
+        var remote = [String: Float]()
     }
 
     // A group number never names a winning copy. Only memoize the identity
@@ -626,7 +627,13 @@ final class SemanticIndex {
                 for i in 0..<count {
                     if i % 128 == 0 { try flag.checkpoint() }
                     let offset = offsets?[i] ?? i
-                    let value = try score(offset, in: photos, query: vector, statement: q, cache: cache, bytes: bytes)
+                    let value: Float
+                    if let remote = selection?.remote, !remote.isEmpty,
+                       let frame = photos[offset].frameVersion, let score = remote[frame] {
+                        value = score
+                    } else {
+                        value = try score(offset, in: photos, query: vector, statement: q, cache: cache, bytes: bytes)
+                    }
                     let item = Match(offset: offset, score: value)
                     let slot: Int
                     if let identity, let groups {

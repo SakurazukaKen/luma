@@ -248,14 +248,12 @@ class Modules(Browser):
 
         pixels = bytes([255, 0, 0]) * (256 * 256)
         async with await asyncio.start_unix_server(encode, os.environ["LUMA_GEMMA_ENCODER"]):
-            for query in (dict(query="red"), dict(screenshot=base64.b64encode(pixels).decode()),
-                          dict(reference=str(revision))):
+            for query in (dict(query="red"), dict(reference=str(revision))):
                 response = await search(**query)
                 self.assertEqual(response.status, 200)
                 self.assertEqual((await response.json())["coverage"], 2)
-            old = base64.b64encode(bytes(224 * 224 * 3)).decode()
-            self.assertEqual((await search(screenshot=old)).status, 400)
-        self.assertEqual(seen, [b"red", pixels])
+            self.assertEqual((await search(screenshot=base64.b64encode(pixels).decode())).status, 413)
+        self.assertEqual(seen, [b"red"])
 
     async def check_mirror(self, worker, owner, profile, revision):
         policy = owner.call("protection.sync")
