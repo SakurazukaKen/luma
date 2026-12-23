@@ -457,6 +457,22 @@ final class LocalPeople: PeopleDirectory {
         }
     }
 
+    func currentGroup(_ old: PeopleGroup) throws -> PeopleGroup {
+        var id = choices.redirects?[old.id] ?? old.id
+        // Automatically grouped faces can acquire an earlier seed on import.
+        // Only follow the original face if no manual group or redirect exists.
+        if groups[id] == nil, id == old.id, !choices.groups.values.contains(id),
+           let found = groups.first(where: { $0.value.members.contains { $0.face.id == old.cover.id } }) {
+            id = found.key
+        }
+        guard groups[id] != nil else { throw PeopleDirectoryError.changed }
+        let members = visible(id)
+        let cover = choices.covers[id].flatMap { key in members.first { $0.face.id == key } } ?? members.first
+        let face = try cover.map { try preview($0, RecycledCopies(directory: db.directory)) } ??
+            PeopleFace(id: old.cover.id, frame: "", box: [], shot: nil)
+        return PeopleGroup(id: id, name: choices.names[id] ?? "", count: members.count, cover: face)
+    }
+
     func search(groups ids: [String], mode: PeopleMode, version: String, flag: StopFlag) throws -> PeopleMatches {
         try check(version, flag)
         var uniqueGroups = Set<String>()

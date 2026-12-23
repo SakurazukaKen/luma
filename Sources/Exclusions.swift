@@ -97,6 +97,7 @@ extension Browser {
             combined.exclusions == effectiveExclusions && combined.local.photos.count == mac.photos.count
         combine(reusingLocal: reuse)
         #if LUMA2
+        peopleFilter?.needsRefresh = true
         updateDateProgress(reusingLocal: reuse)
         updateFolderTree()
         #endif
