@@ -61,7 +61,7 @@ final class SyncJournal {
     }
 
     func pendingRatings(where accepts: (String) -> Bool, flag: StopFlag,
-                        starsOnly: Bool = false) throws -> [(RatingChange, Bool)] {
+                        starsOnly: Bool = false, localOriginals: Set<String> = []) throws -> [(RatingChange, Bool)] {
         var batch = [(RatingChange, Bool)]()
         let decoder = JSONDecoder()
         // Check just this edit's parents, including any already deferred in this
@@ -86,7 +86,7 @@ final class SyncJournal {
                 """, flag: flag) { q in
                 let key = String(cString: sqlite3_column_text(q, 1))
                 if starsOnly && key.contains("\u{1f}") { return true }
-                guard accepts(RatingChange.photoID(key)) else { return true }
+                guard accepts(RatingChange.photoID(key)) || localOriginals.contains(key) else { return true }
                 let data = Data(bytes: sqlite3_column_blob(q, 2), count: Int(sqlite3_column_bytes(q, 2)))
                 let edit = try decoder.decode(RatingChange.self, from: data)
                 if try edit.base.contains(where: unavailable) {

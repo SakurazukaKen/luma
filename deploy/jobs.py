@@ -332,7 +332,7 @@ def auto_enqueue():
     # releasing the policy and inventory locks between batches. Never install
     # a profile, refresh consent or reset an existing job in the background.
     with database() as db:
-        after, added = 0, 0
+        after = 0
         while True:
             if not approved(db):
                 return "uninitialized"
@@ -347,17 +347,23 @@ def auto_enqueue():
                 break
             frames = register_inputs(db, eligible_inputs(db, rows, exclusions(db)))
             if frames:
-                added += db.execute("""
-                    INSERT INTO luma_ai.jobs(profile,frame,priority)
-                    SELECT %s,unnest(%s::text[]),2 ON CONFLICT DO NOTHING
-                """, (PROFILE, frames)).rowcount
+                db.execute("""
+                    INSERT INTO luma_ai.jobs(profile,frame,priority,backfill)
+                    SELECT %s,unnest(%s::text[]),-3,true ON CONFLICT DO NOTHING
+                """, (PROFILE, frames))
             if len(rows) < 1000:
                 break
             after = rows[-1][1]
             db.commit()
-        if added:
-            db.commit()
-            scheduler.prioritize(db, PROFILE)
+        # The rating queue may have registered the very same revisions
+        # first. Record the independent request without issuing another job.
+        db.execute(f"""
+            UPDATE luma_ai.jobs AS j SET backfill=true
+            WHERE j.profile=%s AND j.rated AND NOT j.backfill AND j.vector IS NULL
+              AND EXISTS (SELECT FROM {INPUTS[PROFILE]} i JOIN public.nas_groups g
+                  ON g.location=i.location AND g.revision=i.revision AND g.state='ready'
+                  WHERE i.frame=j.frame)
+        """, (PROFILE,))
         return "ok"
 
 
@@ -519,8 +525,8 @@ def candidates(db, profile, device, extensions, reserved, *, probe, skip, limit=
     # A committed clear, undo or conflict must take effect before the next
     # lease even if the background enrollment cursor has not caught up.
     import rated_jobs
-    copy_check += f" AND (NOT j.rated OR {rated_jobs.positive('g.photo')})"
-    fields = ("j.focus,j.priority,j.added,j.rated" if probe else
+    copy_check += f" AND (NOT j.rated OR j.backfill OR {rated_jobs.positive('g.photo')})"
+    fields = ("j.focus,j.priority,j.added,(j.rated OR j.backfill)" if probe else
               f"j.frame,chosen.location,chosen.revision,(j.rated AND NOT j.focus AND j.target IS NULL),({manual})")
     lock = "" if probe else " FOR UPDATE OF j SKIP LOCKED"
     pending = f"j.{RESULT[profile]} IS NULL AND j.attempts<{MAX_ATTEMPTS}"
@@ -691,11 +697,25 @@ def leased(db, device, payload, replay=None, *, smb_size=None):
         # Opting into SMB adds a receipt requirement. The conventional
         # route clears it only after the complete sequential input read.
         direct = "AND smb_lease IS DISTINCT FROM lease"
-    return db.execute(f"""
-        SELECT location,revision,frame,epoch FROM luma_ai.jobs
+    import rated_jobs
+    row = db.execute(f"""
+        SELECT location,revision,frame,epoch,
+            (rated AND NOT backfill AND expires IS NOT NULL) AS rating_only
+        FROM luma_ai.jobs
         WHERE device=%s AND lease=%s AND profile=%s
           AND (expires>clock_timestamp() OR (expires IS NULL AND {RESULT[profile]}=%s)) {direct} FOR UPDATE
     """, params).fetchone()
+    if not row:
+        return None
+    if row[4] and not rated_jobs.is_rated(db, row[2]):
+        # Stop at the next input block or submission. A clear is not a
+        # failed attempt. Completed replays and independent requests survive.
+        db.execute("""
+            UPDATE luma_ai.jobs SET lease=NULL,expires=NULL,attempts=greatest(0,attempts-1)
+            WHERE lease=%s
+        """, (lease,))
+        return None
+    return row[:4]
 
 
 def read(db, device, payload):

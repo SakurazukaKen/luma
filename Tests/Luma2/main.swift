@@ -60,6 +60,7 @@ func waitForPhotos(_ browser: Browser = browser) {
 let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 8, bitsPerSample: 8,
     samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
 let jpeg = image.representation(using: .jpeg, properties: [:])!
+try testRatedUpload(temporary, image: image.cgImage!)
 try checkImportPhotos(in: temporary.appendingPathComponent("archive"), image: image.cgImage!)
 try checkGroupTransfers(in: temporary.appendingPathComponent("transfers"))
 try testVisibleThumbnails(in: temporary, jpeg: jpeg)

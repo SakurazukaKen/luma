@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 // In-memory peer speaks the protected, stars-only device protocol. All file
 // accesses are confined to the old-receipt fixture created by the test.
@@ -7,6 +7,8 @@ final class StarPeer: MacRatingDevice {
     let pairingID = "test-mac"
     let page = ProtectionPage(epoch: 2, token: "approved", folders: [], history: [:], cleared: 0, deletions: [])
     var known = Set<String>()
+    var local: String?
+    let library = UUID().uuidString.lowercased()
     var groups = [[String: Any]]()
     var history = [[String: Any]]()
     var sent = [[String: Any]]()
@@ -62,7 +64,9 @@ final class StarPeer: MacRatingDevice {
         if failBeforeCommit && !edits.isEmpty { failBeforeCommit = false; throw DeviceFailure.connection }
         for edit in edits {
             guard edit["field"] as? String == "rating", edit["localFiles"] == nil, edit["observed"] == nil,
-                  let digest = edit["photo"] as? String, known.contains(digest) else { throw TestError("发送了未核对的评分或其他字段") }
+                  let digest = edit["photo"] as? String,
+                  known.contains(digest) || (local == digest && payload["localOriginals"] as? [String] == [digest]
+                      && payload["library"] as? String == library) else { throw TestError("发送了未核对的评分或其他字段") }
             sent.append(edit)
             if !history.contains(where: { $0["id"] as? String == edit["id"] as? String }) { history.append(edit) }
         }
@@ -71,6 +75,10 @@ final class StarPeer: MacRatingDevice {
         let events: [[String: Any]] = rows.prefix(100).map { ["edit": $0, "actor": "fixture", "accepted": true] }
         var response: [String: Any] = ["events": events, "scope": "stars", "protected": true,
             "receipts": edits.map { ["id": $0["id"]!, "status": "accepted"] }, "complete": rows.count <= 100, "reset": after == nil]
+        if local != nil {
+            response["library"] = library
+            response["serverTime"] = RatingChange.now
+        }
         response["cursor"] = rows.prefix(100).last?["id"] ?? payload["cursor"]
         return response
     }
@@ -261,4 +269,82 @@ func checkOfflineCopies(_ root: URL, jpeg: Data) throws {
     expect(browser.list.map(\.main) == ["独有.JPG"] && browser.current?.browseID != nil,
            "共享清单排除不可能相同的本机独有照片，无须打开整库原片")
     print("PASS · 已配对的共享索引离线去重，不读取无关本机原片")
+}
+
+func testRatedUpload(_ parent: URL, image: CGImage) throws {
+    let base = parent.appendingPathComponent("RatedUpload")
+    let local = base.appendingPathComponent("Mac"), nas = base.appendingPathComponent("NAS")
+    for folder in [local, nas] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+    let raw = local.appendingPathComponent("Local.ARW")
+    try Data("local-only".utf8).write(to: raw)
+    let jpg = local.appendingPathComponent("Local.JPG")
+    let out = CGImageDestinationCreateWithURL(jpg as CFURL, "public.jpeg" as CFString, 1, nil)!
+    let tags = [kCGImagePropertyExifDictionary: [kCGImagePropertyExifDateTimeOriginal: "2025:11:01 12:34:56"]]
+    CGImageDestinationAddImage(out, image, tags as CFDictionary)
+    guard CGImageDestinationFinalize(out) else { throw TestError("临时照片写入失败") }
+    let peer = StarPeer(), digest = try streamHash(raw).base64EncodedString()
+    let known = nas.appendingPathComponent("Other.JPG")
+    try Data("another".utf8).write(to: known)
+    peer.groups = [["location": "other", "revision": 1,
+                    "files": [["path": "Other.JPG", "sha256": try streamHash(known).base64EncodedString()]]]]
+    peer.local = digest
+    var settings = LibrarySettings()
+    settings.source = nas.path
+    settings.destination = local.path
+    settings.save()
+    defer { LibrarySettings.reset() }
+    let client = try Browser(Ratings(base.appendingPathComponent("paired.sqlite")))
+    client.ratingPeer = { peer }
+    client.configureMacRatings(.automatic, pairing: peer.pairingID)
+    client.startLibrary()
+    waitForPhotos(client)
+    func sync() {
+        client.resumePairedLibrary()
+        let end = Date().addingTimeInterval(5)
+        while Date() < end && (client.checkingProtection || client.macLoading || client.scanning != nil || client.copying != nil) {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        expect(client.sharedCheckpoint?.ratingsReconciled == true, "评分未合并 " + client.sharedRatingStatus)
+    }
+    sync()
+    guard let shot = client.mac.managedPhotos.first(where: { $0.main == "Local.ARW" }) else {
+        throw TestError("未载入本机原片")
+    }
+    var now = Date()
+    client.transfers.clock = { now }
+    client.transfers.volumes.writableNAS = { _ in throw DeviceFailure.connection }
+    _ = try client.db.set(shot, 1)
+    sync()
+    now.addTimeInterval(8)
+    _ = try client.db.set(shot, 4)
+    now.addTimeInterval(2)
+    sync()
+    let latest = peer.sent.last?["after"] as? [String: [String: Int]]
+    expect(peer.sent.last?["photo"] as? String == digest && latest?["choices"] == ["Mac": 4],
+           "仅本机原片评分应先于传输送达 " + client.sharedRatingStatus)
+    now.addTimeInterval(7)
+    sync()
+    func uploads() -> [TransferJob] { client.transfers.jobs.filter { $0.destination == nas.path } }
+    expect(uploads().isEmpty, "末次评分尚未稳定即传输")
+    now.addTimeInterval(1)
+    sync()
+    guard uploads().count == 1, let interrupted = uploads().first, interrupted.resumePending == true,
+          interrupted.proofs.isEmpty else { throw TestError("SMB 断线后未保留一次待重试上传 " + client.transfers.status) }
+    client.transfers.volumes.writableNAS = { dir($0) }
+    _ = try client.db.set(shot, 0)
+    sync()
+    expect(uploads().first?.resumePending == false && uploads().first?.proofs.isEmpty == true,
+           "清分应撤销尚未回读的独立评分上传")
+    _ = try client.db.set(shot, 4)
+    sync()
+    now.addTimeInterval(10)
+    sync()
+    sync()
+    guard uploads().count == 1, let job = uploads().first, job.id == interrupted.id,
+          job.items.first?.rating == 4, job.complete, job.proofs[shot.id]?.count == 2,
+          try Data(contentsOf: nas.appendingPathComponent("2025/2025-11-01/Local.ARW")) == Data(contentsOf: raw),
+          try Data(contentsOf: nas.appendingPathComponent("2025/2025-11-01/Local.JPG")) == Data(contentsOf: jpg)
+    else { throw TestError("重连后复用上传并保留 Mac 原片 " + client.transfers.status + client.transfers.details) }
+    try fm.removeItem(at: job.url)
+    print("PASS · 配对 Mac 先同步评分，末次评分稳定十秒后上传，SMB 断线恢复仅一份整组回执")
 }

@@ -107,6 +107,7 @@ extension Browser {
             var watch = false, watchPeople = false
             var reconciled: String?
             var archives = [String: Set<UUID>]()
+            var uploads = [String: Shot]()
             defer {
                 DispatchQueue.main.async { [self] in
                     checkingProtection = false
@@ -134,7 +135,10 @@ extension Browser {
                         pollPairedLibrary()
                     } else if let paired, watch, !denied && !retry {
                         watchRatings(paired, root: path, people: watchPeople)
-                        receiveRatedOriginals()
+                        if !flag.value {
+                            receiveRatedOriginals()
+                            uploadRatedOriginals(uploads)
+                        }
                     }
                 }
             }
@@ -203,6 +207,8 @@ extension Browser {
                     for archive in RecycledCopies(directory: db.directory).records.compactMap(\.archivedRating) {
                         archives[archive.digest] = archive.version
                     }
+                    let photos = Set(snapshot.photos.compactMap { $0.evidence?.digest })
+                    uploads = try localRatingPhotos(excluding: photos, flag: flag)
                 }
                 let selection = SharedResultSelection(gemma: true, meshes: snapshot.state.resultSelection?.meshes == true)
                 try exchangeResults(shared, device: connection, snapshot: snapshot, selection: selection,

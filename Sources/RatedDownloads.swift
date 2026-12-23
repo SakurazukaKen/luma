@@ -57,7 +57,8 @@ extension Browser {
                   let versions = db.identities.version[id], let stars = ratings.knownStars(shot), stars > 0,
                   queue.archives[id] != versions, complete[id] != shot.sharedDigests, next[id] == nil else { continue }
             let request = queue.requests[id].flatMap { $0.versions == versions ? $0 : nil }
-                ?? RatedDownloads.Request(versions: versions, ready: now.addingTimeInterval(10))
+                ?? RatedDownloads.Request(versions: versions, ready:
+                    versions.compactMap { transfers.ratingDeadlines[$0] }.max() ?? now.addingTimeInterval(10))
             next[id] = request
             if request.ready > now {
                 earliest = min(earliest ?? request.ready, request.ready)

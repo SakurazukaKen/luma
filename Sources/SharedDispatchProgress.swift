@@ -142,6 +142,10 @@ struct NASDispatchProgress: View {
                     ProgressView(value: Double(row.completed), total: Double(row.total))
                         .accessibilityLabel(row.title + "进度")
                     counts(row)
+                    if let pending = row.originals, let verified = row.originalsVerified {
+                        Text("等待原片同步 · 已核验 \(verified) / \(verified + pending) 组")
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
                     if let summary = row.outputSummary {
                         Text(summary).font(.caption.monospacedDigit())
                             .foregroundStyle(row.module == .pose && row.outputs != row.completed ? Color.orange : .secondary)

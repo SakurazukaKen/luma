@@ -15,10 +15,14 @@ final class Manager: ObservableObject {
     @Published var busy = false
     var retries = [UUID: Int]()
     private var recovery: DispatchWorkItem?
+    var volumes = TransferVolumes()
 
     #if LUMA2
     let rated = RatedDownloads()
     var clock: () -> Date = Date.init
+    var uploadWakeup: DispatchWorkItem?
+    var ratingDeadlines = [UUID: Date]()
+    var uploadHeads = [String: (versions: Set<UUID>, ready: Date)]()
 
     func resumeAfterScan() {
         recovery?.cancel()
@@ -33,6 +37,7 @@ final class Manager: ObservableObject {
         if job.id == active { return paused ? "已暂停" : "执行中" }
         if waiting.contains(where: { $0.id == job.id }) { return "等待中" }
         if job.cleared { return "已清卡" }
+        if job.ratingWithdrawn == true { return "已取消评分同步" }
         return job.complete ? "已校验" : "待重试"
     }
     func show() {
@@ -108,7 +113,20 @@ struct ManagerView: View {
                                 do { NSWorkspace.shared.open(try job.log()) }
                                 catch { model.browser.alert("无法打开记录", error.localizedDescription) }
                             }
-                            if !job.complete { Button("重试 / 恢复") { model.browser.enqueue(job) } }
+                            if !job.complete && job.ratingWithdrawn != true {
+                                Button("重试 / 恢复") {
+                                    model.retries[job.id] = nil
+                                    if job.automatic == true && (job.route == .download || job.resumePending == true) {
+                                        #if LUMA2
+                                        if job.route == .download, let id = job.items.first?.photo.evidence?.digest,
+                                           model.rated.requests[id]?.versions == job.ratingVersions {
+                                            model.rated.requests[id]?.ready = model.clock()
+                                        }
+                                        #endif
+                                        model.browser.pollProtection()
+                                    } else { model.browser.enqueue(job) }
+                                }
+                            }
                             if job.route == .card && job.complete && !job.cleared {
                                 Button("手动清卡…") { model.browser.clearCard(job) }
                             }
@@ -195,9 +213,15 @@ extension Browser {
         let m = transfers
         if m.busy { toast("请等待清理或恢复完成"); return }
         guard m.active != task.id && !m.waiting.contains(where: { $0.id == task.id }) else { return }
-        do { try task.save() } catch { alert("无法保存任务", error.localizedDescription); return }
-        m.retries[task.id] = nil
-        if task.automatic != true { m.show() }
+        do { try task.save() } catch {
+            if task.automatic == true { m.status = "无法保存任务 · " + error.localizedDescription }
+            else { alert("无法保存任务", error.localizedDescription) }
+            return
+        }
+        if task.automatic != true {
+            m.retries[task.id] = nil
+            m.show()
+        }
         m.waiting.append(task)
         m.jobs.removeAll { $0.id == task.id }
         m.jobs.insert(task, at: 0)
@@ -239,6 +263,7 @@ extension Browser {
                 self.needsDisplay = true
             }
         }
+        let volumes = m.volumes
         DispatchQueue.global(qos: task.automatic == true ? .background : .userInitiated).async { [self] in
             var run = task
             var problem = ""
@@ -246,7 +271,7 @@ extension Browser {
             var checked = Date.distantPast
             do {
                 let access = try DispatchQueue.main.sync { try self.currentAnalysisAccess() }
-                try run.execute(meter, limit: limit, localPhotos: local, access: access, confirmAI: { source, destination in
+                try run.execute(meter, limit: limit, volumes: volumes, localPhotos: local, access: access, confirmAI: { source, destination in
                     DispatchQueue.main.sync {
                         let panel = NSAlert()
                         panel.messageText = "目标副本可能进入 AI 分析范围"
@@ -260,6 +285,13 @@ extension Browser {
                     if task.route == .download && task.automatic == true { try confirmRatedDownload(task, item: item, folder: folder) }
                     #endif
                 }, validate: { item in
+                    #if LUMA2
+                    if task.route == .backup && task.automatic == true {
+                        guard DispatchQueue.main.sync(execute: { self.canUpload(item, destination: task.destination) }) else {
+                            throw ImportConflict(message: "评分已撤销或待核对")
+                        }
+                    }
+                    #endif
                     if task.requireZero {
                         if Date().timeIntervalSince(checked) > 20 {
                             guard let url = task.catalog, Lightroom.selectedCatalog() == url else { throw fault("请检查 LrC 目录") }
@@ -286,6 +318,13 @@ extension Browser {
                     }
                 })
             } catch { problem = error.localizedDescription }
+            #if LUMA2
+            if task.automatic == true, flag.value,
+               let item = task.items.first, DispatchQueue.main.sync(execute: { self.db.knownStars(item.photo) == 0 }) {
+                run.ratingWithdrawn = true
+                run.resumePending = false
+            }
+            #endif
             do {
                 try run.save()
                 _ = try run.log()
@@ -320,7 +359,8 @@ extension Browser {
                     if count < 3 {
                         m.retries[result.id] = count + 1
                         DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(2 << count)) { [weak self] in
-                            self?.resumeTransfers()
+                            if result.automatic == true && result.route == .backup { self?.pollPairedLibrary() }
+                            else { self?.resumeTransfers() }
                         }
                     }
                 } else { m.retries[result.id] = nil }
@@ -329,8 +369,14 @@ extension Browser {
                 }
                 #endif
                 if result.route == .backup {
-                    if root == result.destination { load() }
-                    loadMac()
+                    if result.automatic == true {
+                        if result.resumePending != true {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.pollProtection() }
+                        }
+                    } else {
+                        if root == result.destination { load() }
+                        loadMac()
+                    }
                 } else if result.route == .card && !onMac { switchLibrary(true) }
                 else { loadMac() }
                 needsDisplay = true

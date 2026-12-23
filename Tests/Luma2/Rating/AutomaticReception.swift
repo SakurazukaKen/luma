@@ -145,6 +145,8 @@ func testAutomaticReception(_ base: URL) throws {
     guard let photo = client.library.first(where: { $0.stem == "Clear" }),
           client.db.knownStars(photo) == 0, !fm.fileExists(atPath: cancelled.path),
           fm.fileExists(atPath: raw.path) else { throw TestError("传输中 Web 清分应安全停止，保留已接收副本") }
+    expect(client.transfers.jobs.contains { $0.items.first?.photo.stem == "Clear" &&
+           $0.ratingWithdrawn == true && $0.resumePending != true }, "撤销的自动下载不能继续显示为待重试")
     try client.db.set(photo, 2)
     sync()
     time.addTimeInterval(11)
