@@ -43,6 +43,13 @@ final class DispatchDevice: MacRatingDevice {
                 "files": [["path": "private/C.jpg", "sha256": digest]]]
             return ["online": true, "reset": true, "count": 3, "groups": [group, extra, blocked], "invalidate": [],
                     "complete": true, "cursor": "catalog", "excluded": [], "aiExcluded": ["private"]]
+        case "jobs.overview":
+            let photo = Data(repeating: 7, count: 32).base64EncodedString()
+            return ["state": "ok", "policy": "9", "selectionWait": 0, "tasks": [
+                ["queue": "pose", "frame": photo, "state": "completed"],
+                ["queue": "face", "frame": photo, "state": "failed", "reason": "decode"],
+                ["queue": "gemma", "frame": photo, "state": "active", "device": worker, "node": "Studio"]
+            ]]
         case "jobs.status", "jobs.enqueue":
             beforeResponse?()
             if let responseState { return ["state": responseState] }
@@ -287,8 +294,25 @@ func checkBrowsing(_ directory: URL) throws {
     try db.index(browser.library, receipts: [:])
     browser.recount()
     browser.rebuild()
+    let position = browser.current?.id
+    browser.filter = .three
+    browser.gridY = 37
+    browser.stripX = 19
+    let shortcut = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+        windowNumber: 0, context: nil, characters: "t", charactersIgnoringModifiers: "t", isARepeat: false, keyCode: 17)!
+    guard browser.performKeyEquivalent(with: shortcut), browser.workspace?.title == "后台任务",
+          browser.inspectorMode != .tasks else { throw fault("⌘T 未打开独立任务页") }
+    guard let page = browser.workspace?.tool as? TaskWorkspace else { throw fault("找不到任务总览") }
+    try waitUntil { page.overview.tasks.count == 3 }
+    let summary = page.overview
+    guard summary.photos == 1, summary.running == 1, summary.issues == 1, summary.completed == 1,
+          summary.queues[.gemma]?.count == 1, summary.queues[.face]?.count == 1,
+          summary.queues[.pose]?.count == 1, summary.queues[.semanticSync] == nil,
+          summary.queues[.cluster] == nil else { throw fault("总览应按身份去重，模块工作和失败独立统计") }
     browser.toggleTasks()
-    browser.toggleTasks()
+    guard browser.workspace == nil, browser.current?.id == position, browser.filter == .three,
+          browser.gridY == 37, browser.stripX == 19 else { throw fault("返回选片改变了筛选或位置") }
+    browser.filter = .all
     browser.select(0, reset: true)
     RunLoop.main.run(until: Date().addingTimeInterval(0.5))
     guard !device.activity else { throw fault("Background selection or tasks delayed analysis") }
@@ -393,15 +417,15 @@ func checkPanel(_ directory: URL) throws {
     browser.singlePhoto = false
     browser.grid = true
     browser.showNASDispatch(paired: { device })
-    guard let panel = browser.dispatchSession, let host = browser.dispatchView,
-          host.superview === browser, host.frame == browser.inspectorBody, browser.workspace == nil
-    else { throw fault("Expected inline tasks inspector") }
+    guard let panel = browser.dispatchSession, browser.workspace?.title == "后台任务",
+          browser.inspectorMode == nil
+    else { throw fault("Expected integrated dispatch in background tasks") }
     panel.showManual(true)
     panel.setVisible(true)
     browser.setFrameSize(.init(width: 1050, height: 680))
     browser.layoutSubtreeIfNeeded()
     try waitUntil { !panel.busy }
-    guard host.frame == browser.inspectorBody, host.frame.width == 319,
+    guard browser.workspace?.content.frame == browser.workspaceFrame,
           panel.report == nil, panel.checked.isEmpty, panel.options.count == 2 else {
         throw fault("Grid view must not auto-select a photo")
     }
@@ -420,9 +444,9 @@ func checkPanel(_ directory: URL) throws {
         throw fault("Expected an explicit two-photo automatic assignment")
     }
     browser.toggleTasks()
-    guard host.superview == nil, browser.dispatchSession == nil, browser.dispatchView == nil,
+    guard browser.workspace == nil, browser.dispatchSession == nil,
           panel.report == nil, browser.inspectorMode == nil else { throw fault("Closing tasks left a hidden session") }
-    print("PASS · inline inspector, explicit grid selection, preserved single-file mode and return path")
+    print("PASS · full task page, explicit grid selection, preserved single-file mode and return path")
 }
 
 do {

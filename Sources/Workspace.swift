@@ -29,7 +29,11 @@ extension Browser {
         closeNASDispatch()
         #endif
         stopSlide()
+        #if LUMA2
+        if !(tool is TaskWorkspace) { cancelPhotoPose() }
+        #else
         cancelPhotoPose()
+        #endif
         window?.makeFirstResponder(self)
         workspace?.tool?.stop()
         workspace?.content.removeFromSuperview()

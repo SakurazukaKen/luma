@@ -93,6 +93,22 @@ func checkGroupTransfers(in base: URL) throws {
     guard ambiguous.failures[shot.id]?.contains("待核对") == true, ambiguous.proofs.isEmpty,
           !fm.fileExists(atPath: uncertain.appendingPathComponent(day + "/A.ARW").path)
     else { throw fault("只有孤立附属文件时不能推断原片归属") }
+    try fresh.save()
+    try ambiguous.save()
+    defer {
+        try? fm.removeItem(at: fresh.url)
+        try? fm.removeItem(at: ambiguous.url)
+    }
+    let monitor = try Browser(Ratings(root.appendingPathComponent("monitor.sqlite")))
+    monitor.transfers.refresh()
+    monitor.toggleTasks()
+    guard let page = monitor.workspace?.tool as? TaskWorkspace,
+          page.overview.queues[.download]?.contains(where: { $0.state == .completed }) == true,
+          page.overview.queues[.upload]?.contains(where: { $0.state.issue }) == true,
+          page.overview.completed < page.overview.tasks.count else {
+        throw fault("任务总览只可将取得整组回执的传输计入完成，需保留其他组的异常")
+    }
+    monitor.toggleTasks()
     print("PASS · 归属不明保留原位")
 
     for route in [Route.backup, .download] {

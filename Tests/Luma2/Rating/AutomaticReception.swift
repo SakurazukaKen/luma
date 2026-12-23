@@ -77,6 +77,11 @@ func testAutomaticReception(_ base: URL) throws {
     time.addTimeInterval(1)
     sync()
     expect(!fm.fileExists(atPath: raw.path) && client.transfers.status.contains("空间"), "空间不足应暂停")
+    client.toggleTasks()
+    let status = (client.workspace?.tool as? TaskWorkspace)?.overview
+    expect(status?.queues[.download]?.contains(where: { $0.photo == id && $0.state == .held }) == true,
+           "任务总览保留因空间不足而暂停的接收请求")
+    client.toggleTasks()
     settings.minimumFreeGB = 1
     settings.save()
     client.applySettings()

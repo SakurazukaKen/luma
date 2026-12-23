@@ -99,6 +99,8 @@ extension Browser {
         let capabilities = try device.call("protection.check", ["token": token, "capabilities": true])
         guard capabilities["current"] as? Bool == true else { throw SharedResultFailure.changed }
         guard capabilities["faceExchange"] as? Int == 1 else { return }
+        db.owner { faceSync = flag }
+        defer { db.owner { if faceSync === flag { faceSync = nil } } }
         let (local, corrections, exclusions, generation) = db.owner {
             (mac.photos, db.identities.corrections, localAIExcluded, macGeneration)
         }
@@ -106,13 +108,18 @@ extension Browser {
                                   photos: local, corrections: corrections,
                                   access: policy.access(local: exclusions), exclusions: exclusions)
         let directory = try LocalPeople(library: input, flag: flag)
-        try directory.exchange(device: device, snapshot: snapshot, flag: flag) { [self] in
+        let result = try directory.exchange(device: device, snapshot: snapshot, flag: flag) { [self] in
             guard db.owner({
                 root == policy.root && macGeneration == generation && localAIExcluded == exclusions &&
                     db.identities.corrections.events.count == corrections.events.count && pairedSync === flag &&
                     !clearingAnalysis && copying == nil
             }), try store.checkpoint()?.cursor == snapshot.state.cursor,
                   !policy.hasLocalChanges(directory: db.directory) else { throw SharedResultFailure.changed }
+        }
+        db.owner {
+            if root == policy.root, pairedSync === flag {
+                faceExchange = (root, result.frames, result.review)
+            }
         }
     }
 }

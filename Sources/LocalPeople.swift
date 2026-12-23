@@ -528,7 +528,8 @@ extension LocalPeople {
     }
 
     func exchange(device: LibraryDevice, snapshot: SharedSnapshot, flag: StopFlag,
-                  verify: () throws -> Void) throws {
+                  verify: () throws -> Void) throws -> (frames: Set<String>, review: Set<String>) {
+        var exchanged = Set<String>()
         guard let token = library.access.token else { throw SharedResultFailure.changed }
         let profile = "face/" + FaceDetection.version
         var journal = choices.exchange ?? FaceExchange(service: device.serviceID)
@@ -614,6 +615,7 @@ extension LocalPeople {
             if (response["review"] as? Int ?? 0) > 0 { journal.review.insert(frame) }
             else { journal.review.remove(frame) }
             journal.published[frame] = digest
+            exchanged.insert(frame)
         }
         // Each accepted page commits the cursor, decisions and descriptors
         // together. A crash can replay the last upload but never skip a page.
@@ -649,6 +651,7 @@ extension LocalPeople {
                     try flag.checkpoint()
                     guard let photo = targets[row.frame] else { continue }
                     try accept(row, photo: photo, saved: &saved, journal: &journal)
+                    exchanged.insert(row.frame)
                 }
                 journal.version = page.version
                 journal.after = page.complete ? nil : page.rows.last?.frame
@@ -664,6 +667,7 @@ extension LocalPeople {
                 try save(saved)
             }
         } while journal.after != nil || journal.version == nil
+        return (exchanged, journal.review.intersection(targets.keys))
     }
 
     private func accept(_ row: FaceExchange.Frame, photo: Shot, saved: inout Choices,

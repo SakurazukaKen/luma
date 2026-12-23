@@ -379,3 +379,109 @@ def choose(offers, loaded):
             return (2, -priority, profile != loaded, scheduler.AUTOMATIC.index(profile))
         return (0 if focused else 1, profile != jobs.POSE_V4, -priority, added, profile)
     return min(offers, key=rank)
+
+
+def overview(db, device, payload):
+    """Read current dispatch rows, including manual and backfill work, never enrolling a photo."""
+    cursor = payload.get("after", "")
+    if (payload.keys() - {"after", "badge"} or not isinstance(cursor, str)
+            or len(cursor) > 128 or "\0" in cursor or type(payload.get("badge", False)) is not bool):
+        return dict(state="invalid")
+    epoch, token = protection.head(db)
+    enabled = profiles(jobs.approvals(db))
+    if not enabled:
+        return dict(state="disabled")
+    if db.execute("SELECT online FROM public.nas_volume").fetchone() != (True,):
+        return dict(state="offline")
+    badge = payload.get("badge")
+    if not badge and not protection.check(db, device, dict(token=token))["current"]:
+        return dict(state="changed")
+    blocked = sorted(jobs.exclusions(db))
+    wait = scheduler.selection_wait(db)
+    rows = []
+    running = failed = 0
+    more = None
+    for module, model in sorted(enabled.items()):
+        if not badge and cursor and cursor.partition(":")[0] > module:
+            continue
+        after = cursor.partition(":")[2] if cursor.startswith(module + ":") else ""
+        state = jobs.state_sql(db, model, dispatch=True)
+        if module == "pose" and jobs.surface_store.installed(db):
+            state = f"""CASE WHEN j.rated AND EXISTS (SELECT FROM luma_ai.surface_views s
+                WHERE s.frame=j.frame AND s.origin='mac') THEN 'completed' ELSE {state} END"""
+        query = f"""
+            SELECT j.frame,j.device::text,j.transferred,j.input_bytes,j.reason,
+                   NOT {jobs.manual_request(model)} AS automatic,{state} AS state
+            FROM luma_ai.jobs j
+            WHERE j.profile=%s AND j.frame>%s AND EXISTS(
+                SELECT FROM {jobs.INPUTS[model]} i JOIN public.nas_groups g
+                    ON g.location=i.location AND g.revision=i.revision
+                WHERE i.frame=j.frame AND g.state='ready' AND g.photo=split_part(i.frame,'.',1)
+                    AND NOT (i.parents && %s::text[])
+                    AND NOT EXISTS (SELECT FROM public.ai_deletions d WHERE d.location=i.location
+                        AND d.frame=i.frame AND d.revision=i.revision AND d.action<>'restore'))
+        """
+        # semantic.publish uses the same result store as inference. The
+        # publishing Mac is recorded as the writer, never as a worker.
+        if module == "gemma":
+            query += """ AND (j.vector IS NULL OR NOT EXISTS (
+                SELECT FROM public.devices d WHERE d.id=j.device AND d.role='mac'))"""
+        params = (model, after, blocked)
+        if badge:
+            active, errors = db.execute(f"""
+                SELECT count(*) FILTER (WHERE state='active'),count(*) FILTER (WHERE state='failed')
+                FROM ({query}) t
+            """, params).fetchone()
+            running += active
+            failed += errors
+            continue
+        records = db.execute(query + " ORDER BY j.frame LIMIT 501", params).fetchall()
+        schedule = scheduler.read(db, jobs.policy_profile(model))
+        nodes = scheduler.nodes(db, model)
+        available = any(node["online"] and node["compatible"] for node in nodes)
+        names = {node["id"]: node["name"] for node in nodes}
+        pending = set()
+        cluster = module == "face" and db.execute("SELECT to_regclass('luma_ai.face_pending')").fetchone()[0]
+        if cluster:
+            pending = {frame for frame, in db.execute(
+                "SELECT frame FROM luma_ai.face_pending WHERE frame=ANY(%s::text[])",
+                ([record[0] for record in records],))}
+        for frame, worker, offset, size, reason, automatic, status in records[:500]:
+            if status == "waiting":
+                if schedule["paused"]:
+                    status, reason = "held", schedule["reason"]
+                elif automatic and wait:
+                    status = "selection"
+                elif not available:
+                    status = "node"
+            task = dict(frame=frame, queue=module, state=status)
+            if status in ("active", "completed") and worker:
+                task.update(device=worker, node=names.get(worker))
+            if status == "active":
+                task.update(transferred=offset, inputBytes=size)
+            if status in ("held", "failed"):
+                task["reason"] = reason
+            rows.append(task)
+            if cluster and status == "completed":
+                rows.append(dict(frame=frame, queue="cluster", node="NAS",
+                                 state="completed" if frame not in pending else
+                                 "held" if schedule["paused"] else "waiting"))
+        if len(records) > 500:
+            more = module + ":" + records[499][0]
+            break
+    if badge:
+        return dict(state="ok", running=running, failed=failed)
+    if more is None:
+        after = cursor.partition(":")[2] if cursor.startswith("since:") else ""
+        pending = db.execute(f"""
+            SELECT DISTINCT photo FROM public.rating_events o WHERE active AND local_original
+              AND photo>%s AND {positive("o.photo")}
+              AND NOT EXISTS(SELECT FROM public.nas_groups g WHERE g.photo=o.photo AND g.state='ready')
+            ORDER BY photo LIMIT 501
+        """, (after,)).fetchall()
+        for photo, in pending[:500]:
+            for module in enabled:
+                rows.append(dict(queue=module, frame=photo, state="original"))
+        if len(pending) > 500:
+            more = "since:" + pending[499][0]
+    return dict(state="ok", policy=str(epoch), tasks=rows, after=more, selectionWait=wait)

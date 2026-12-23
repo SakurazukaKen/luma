@@ -19,14 +19,13 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
             .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .magnify, .rotate, .swipe
         ]) { [weak self] event in
             guard let self, worker.status.running, let browser, let window else { return event }
-            let inGallery = (event.window ?? NSApp.keyWindow) === window
+            let inGallery = (event.window ?? NSApp.keyWindow) === window && !(browser.workspace?.tool is TaskWorkspace)
             let main = browser.workspace == nil
             let input = MacWorkerInput(gallery: inGallery, taskButton: main ? browser.taskButton : .zero,
                 taskTab: main ? browser.inspectorTasksTab : .zero,
-                tasks: main && browser.inspectorMode == .tasks ? browser.inspector : .zero)
+                tasks: main ? browser.sidebarTaskButton : .zero)
             let selecting = event.type == .keyDown
-                ? input.key(event.keyCode, command: event.modifierFlags.contains(.command),
-                            taskControl: !input.tasks.isEmpty && window.firstResponder !== browser)
+                ? input.key(event.keyCode, command: event.modifierFlags.contains(.command))
                 : inGallery && input.pointer(at: browser.convert(event.locationInWindow, from: nil))
             if selecting { worker.activity.editing() }
             return event
@@ -102,6 +101,10 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         browser.startLibrary()
         #if LUMA2
         startIdleWorker()
+        browser.refreshTaskBadge()
+        Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            self?.browser?.refreshTaskBadge()
+        }
         network.pathUpdateHandler = { [weak self] path in
             if path.status == .satisfied { self?.browser?.resumePairedLibrary() }
         }
@@ -224,7 +227,11 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         #if !LUMA_PREVIEW
         add(library, "拷到 Mac 或同步到 NAS…", "e", 5, [.command, .shift])
         add(library, "从存储卡导入…", "i", 23, [.command, .shift])
+        #if LUMA2
+        add(library, "传输管理器与回收站…", "", 24)
+        #else
         add(library, "传输管理器与回收站…", "t", 24)
+        #endif
         add(library, "删除当前照片及已核验副本…", "", 25)
         add(library, "打开接收目录", "", 6)
         add(library, "LrC 主照片评分核对…", "", 37)
@@ -249,7 +256,11 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add(view, "切换胶片带  F", "", 13)
         add(view, "切换照片信息栏  I", "", 22)
         add(view, "人物标注  M", "", 92)
+        #if LUMA2
+        add(view, "后台任务", "t", 93)
+        #else
         add(view, "查看任务", "", 93)
+        #endif
         add(view, "评分后前进  A", "", 14)
         add(view, "预读设置与按日缓存…", "p", 16)
         view.addItem(.separator())
@@ -270,6 +281,7 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         #endif
         if sender.tag == 82 { return PoseWindow.shared.show(from: window, db: b.db) }
         guard !PoseWindow.shared.isPresenting else { return }
+        if sender.tag == 93 { b.toggleTasks(); return }
         if b.workspace != nil {
             if sender.tag == 7, let editor = window.firstResponder as? NSTextView, editor.isEditable {
                 editor.undoManager?.undo()
@@ -280,7 +292,6 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         switch sender.tag {
         case 91: b.showPhotoPose()
         case 92: b.togglePeople()
-        case 93: b.toggleTasks()
         case 43: b.sharedDialog()
         case 44: b.showSharedRatingSync()
         #if LUMA2
