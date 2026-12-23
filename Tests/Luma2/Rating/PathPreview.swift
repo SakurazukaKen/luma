@@ -236,6 +236,8 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
     defer { try? fm.removeItem(at: retired) }
     let sourceFiles = ["Test.MPG", "Test.MPG.SRT"]
     for name in sourceFiles { try Data(name.utf8).write(to: retired.appendingPathComponent(name)) }
+    let large = Data(repeating: 77, count: 3 * 1024 * 1024)
+    try large.write(to: retired.appendingPathComponent("Test.MPG"))
     let marker = retired.appendingPathComponent(TransferReceipt.name("Test"))
     var previous = TransferReceipt(files: sourceFiles, complete: true, attempt: UUID(), aiExcluded: true, videoDay: "2024-01-02")
     for name in sourceFiles { previous.sha256[name] = try streamHash(retired.appendingPathComponent(name)) }
@@ -264,8 +266,28 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
         child.waitUntilExit()
         guard child.terminationStatus == 91 else { throw fault("未在预定写入点中断") }
     }
+    try interrupt("--path-prefix-interruption")
+    let partial = try FileStamp.read(movie.targets[0])
+    guard partial.size > 0, partial.size < large.count, fm.fileExists(atPath: movie.id) else {
+        throw fault("应在写入中途退出并保留源文件")
+    }
+    func replaceFirstByte(_ value: UInt8) throws {
+        let file = try FileHandle(forWritingTo: movie.targets[0])
+        try file.write(contentsOf: Data([value]))
+        try file.close()
+    }
+    try replaceFirstByte(78)
+    cross.resume(interrupted)
+    try settle(cross)
+    guard !cross.notice.isEmpty, try FileStamp.read(movie.targets[0]).size == partial.size,
+          try Data(contentsOf: movie.targets[0]).first == 78, fm.fileExists(atPath: movie.id)
+    else { throw fault("不能续写已改变的前缀") }
+    try replaceFirstByte(77)
     try interrupt("--path-copy-interruption")
     let pendingStamp = try FileStamp.read(movie.targets[0])
+    guard pendingStamp.inode == partial.inode, try Data(contentsOf: movie.targets[0]) == large else {
+        throw fault("须续写原有预留文件")
+    }
     guard fm.fileExists(atPath: movie.id), !fm.fileExists(atPath: movie.targets[1].path),
           try TransferReceipt.read(movie.destination!.appendingPathComponent(TransferReceipt.name("Test")))?.complete == false
     else { throw fault("未完成的跨卷组不得回收原件或发布回执") }

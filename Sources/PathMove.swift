@@ -73,6 +73,12 @@ struct PathMove: Codable {
         versions = item.versions
     }
 
+    mutating func failed(_ error: Error, undo: Bool) {
+        try? releaseUnmoved()
+        let photo = undo || reversing ? output : shot
+        issue = "待核对 · " + photo.path(photo.main) + " · " + error.localizedDescription
+    }
+
     mutating func prepare(_ flag: StopFlag) throws {
         try requireLiveLibrary()
         guard shot.validTransferGroup, stamps.count == shot.files.count,
@@ -245,9 +251,7 @@ struct PathBatch: Codable, Identifiable {
                     if moves[i].copying && !reverse { try moves[i].writeCopies(record, flag: flag) }
                     ready.append(i)
                 } catch {
-                    try? moves[i].releaseUnmoved()
-                    let photo = undo || moves[i].reversing ? moves[i].output : moves[i].shot
-                    moves[i].issue = "待核对 · " + photo.path(photo.main) + " · " + error.localizedDescription
+                    moves[i].failed(error, undo: undo)
                     try moves[i].save(record)
                 }
             }
@@ -271,9 +275,7 @@ struct PathBatch: Codable, Identifiable {
                     moves[i].reversing = false
                     moves[i].issue = nil
                 } catch {
-                    try? moves[i].releaseUnmoved()
-                    let photo = undo || moves[i].reversing ? moves[i].output : moves[i].shot
-                    moves[i].issue = "待核对 · " + photo.path(photo.main) + " · " + error.localizedDescription
+                    moves[i].failed(error, undo: undo)
                 }
                 try moves[i].save(record)
             }

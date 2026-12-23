@@ -17,9 +17,60 @@ extension PathMove {
             nanos = held.st_birthtimespec.tv_nsec
         }
 
-        func matches(_ url: URL, _ stamp: FileStamp) -> Bool {
-            target == url && device == stamp.device && inode == stamp.inode &&
-                birth == stamp.birth && nanos == stamp.birthNanos
+        // Recovery reopens only the reserved inode, for append only. Verify
+        // the source version and every byte already present before writing.
+        func resume(_ pinned: PinnedFile, from member: BinMember, flag: StopFlag) throws -> FileStamp {
+            try requireLiveLibrary()
+            guard target == pinned.url else { throw fault("中断写入的目标已变化") }
+            let fd = openat(pinned.fd, pinned.name, O_RDWR | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            guard fd >= 0 else { throw fault("无法复核中断写入的目标") }
+            let out = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? out.close() }
+            func checked() throws -> stat {
+                var held = stat(), path = stat()
+                guard fstat(fd, &held) == 0, held.st_mode & S_IFMT == S_IFREG, held.st_nlink == 1,
+                      held.st_dev == device, held.st_ino == inode,
+                      held.st_birthtimespec.tv_sec == birth, held.st_birthtimespec.tv_nsec == nanos,
+                      fstatat(pinned.fd, pinned.name, &path, AT_SYMLINK_NOFOLLOW) == 0,
+                      path.st_dev == device, path.st_ino == inode, held.st_size <= member.stamp.size
+                else { throw fault("中断写入的目标身份或大小不符") }
+                return held
+            }
+            let prefix = try checked()
+            try member.verify(at: member.original)
+            let source = try FileHandle(forReadingFrom: member.original)
+            defer { try? source.close() }
+            var count: Int64 = 0
+            while count < member.stamp.size {
+                try flag.checkpoint()
+                let stop = count < prefix.st_size ? prefix.st_size : member.stamp.size
+                try autoreleasepool {
+                    let size = Int(min(2 * 1024 * 1024, stop - count))
+                    guard let block = try source.read(upToCount: size), !block.isEmpty else { throw fault("来源文件不完整") }
+                    if count < prefix.st_size {
+                        guard try out.read(upToCount: block.count) == block else { throw fault("中断写入的文件前缀已变化") }
+                    } else {
+                        let now = try checked()
+                        guard now.st_size == count, count != prefix.st_size ||
+                            (now.st_mtimespec.tv_sec == prefix.st_mtimespec.tv_sec &&
+                             now.st_mtimespec.tv_nsec == prefix.st_mtimespec.tv_nsec) else { throw fault("续写目标已变化") }
+                        try out.write(contentsOf: block)
+                    }
+                    count += Int64(block.count)
+                }
+            }
+            if count > prefix.st_size {
+                try out.synchronize()
+                var times = [timeval(), timeval(tv_sec: member.stamp.seconds, tv_usec: Int32(member.stamp.nanos / 1000))]
+                gettimeofday(&times[0], nil)
+                guard futimes(fd, &times) == 0 else { throw fault("无法保留文件时间") }
+            }
+            let stamp = try FileStamp(checked())
+            guard stamp.size == member.stamp.size, try FileStamp.read(member.original) == member.stamp else {
+                throw fault("续写时文件已变化")
+            }
+            try pinned.verify(stamp, member.digest)
+            return stamp
         }
     }
 
@@ -153,18 +204,18 @@ extension PathMove {
             let pinned = try PinnedFile(url, allowVideo: shot.isVideo)
             let digest: Data
             if let reservation, fm.fileExists(atPath: url.path) {
-                let existing = try FileStamp.read(url)
-                guard reservation.matches(url, existing), existing.size == member.stamp.size else {
-                    throw fault("中断写入的目标身份或大小不符 · " + url.path)
-                }
-                try pinned.verify(existing, member.digest)
-                stamp = existing
+                stamp = try reservation.resume(pinned, from: member, flag: flag)
                 digest = member.digest
             } else {
                 digest = try streamHash(member.original, to: url, pinned: pinned, reserved: { held in
                     reservation = CopyReservation(url, held)
                     try save(record)
-                }, created: { stamp = $0 }, traffic: { _, _ in try flag.checkpoint() })
+                }, created: { stamp = $0 }, traffic: { _, _ in
+                    #if LUMA_TESTING
+                    if CommandLine.arguments.dropFirst().first == "--path-prefix-interruption" { _exit(91) }
+                    #endif
+                    try flag.checkpoint()
+                })
             }
             guard let stamp, digest == member.digest else { throw fault("复制时源文件已变化") }
             #if LUMA_TESTING
