@@ -65,6 +65,7 @@ let jpeg = image.representation(using: .jpeg, properties: [:])!
 try testLocalBackfill(temporary, jpeg: jpeg)
 try testRatedUpload(temporary, image: image.cgImage!)
 try testRatedUpload(temporary, image: image.cgImage!, early: true)
+try testRatedUpload(temporary, image: image.cgImage!, early: true, matrix: true)
 try checkVideos(in: temporary.appendingPathComponent("video-archive"))
 try checkPathPreview(in: temporary.appendingPathComponent("path-preview"), image: image.cgImage!)
 try checkImportPhotos(in: temporary.appendingPathComponent("archive"), image: image.cgImage!)

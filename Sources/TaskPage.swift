@@ -7,6 +7,32 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
 
     @Published private(set) var overview = TaskOverview([])
     @Published private(set) var connection = ""
+    @Published private(set) var matrix: TaskMatrix?
+    @Published private var expanded: String?
+    var inspected: GalleryTask? {
+        guard let expanded else { return nil }
+        return overview.tasks.first { $0.id == expanded }
+    }
+
+    func showPhotos(_ queue: TaskQueue? = nil) {
+        expanded = nil
+        matrix = TaskMatrix(overview, focus: queue)
+    }
+
+    func inspect(_ item: GalleryTask) { expanded = expanded == item.id ? nil : item.id }
+
+    func showOverview() {
+        expanded = nil
+        matrix = nil
+    }
+
+    func handle(_ event: NSEvent) -> Bool {
+        guard event.keyCode == 53, matrix != nil else { return false }
+        if expanded != nil { expanded = nil }
+        else { showOverview() }
+        return true
+    }
+
     private var remote = [GalleryTask]()
     private var local = [GalleryTask]()
     private var flag: StopFlag?
@@ -25,7 +51,17 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
         let next = browser.localTasks()
         guard force || browser.transfers.active != nil || next != local else { return }
         local = next
-        overview = TaskOverview(remote + local)
+        // Another Mac may own the only original. Mirror the NAS dependency
+        // once until a matching local transfer can supply its progress.
+        var tasks = remote + local
+        var uploads = Set(local.filter { $0.queue == .upload && $0.destination == browser.root }.compactMap(\.photo))
+        for item in remote where item.state == .original {
+            guard let photo = item.photo, uploads.insert(photo).inserted else { continue }
+            tasks.append(GalleryTask(id: "upload:" + photo, queue: .upload, state: .waiting, photo: photo,
+                                     detail: "等待持有原片的 Mac 上传并整组核验", destination: browser.root))
+        }
+        overview = TaskOverview(tasks)
+        if let matrix { self.matrix = TaskMatrix(overview, focus: matrix.focus) }
     }
 
     func start() {
@@ -162,7 +198,8 @@ struct TaskPage: View {
                 Text(group.rawValue).font(.title3.bold()).padding(.top, 6)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 318), spacing: 14)], spacing: 14) {
                     ForEach(visible, id: \.self) { queue in
-                        QueueCard(queue: queue, items: overview.queues[queue] ?? [], browser: page.browser) { showPaths = true }
+                        QueueCard(queue: queue, items: overview.queues[queue] ?? [], browser: page.browser,
+                                  openPhotos: { page.showPhotos(queue) }, openPaths: { showPaths = true })
                     }
                 }
             }
@@ -175,6 +212,7 @@ struct TaskPage: View {
                 HStack {
                     Text(issues ? "待处理" : category?.rawValue ?? "队列总览").font(.title2.bold())
                     Spacer()
+                    Button { page.showPhotos() } label: { Label("照片明细", systemImage: "photo.stack") }
                     Button { page.refresh() } label: { Label("刷新", systemImage: "arrow.clockwise") }
                 }
                 summary
@@ -200,7 +238,14 @@ struct TaskPage: View {
             NASDispatchPanel(session: session, rated: session.rated) { page.browser?.closeNASDispatch() }
                 .frame(maxWidth: 680)
         } else {
+            // Keep the overview mounted, including its exact scroll offset and filters.
             HStack(spacing: 0) { sidebar; Divider(); content }
+                .opacity(page.matrix == nil ? 1 : 0)
+                .allowsHitTesting(page.matrix == nil)
+                .accessibilityHidden(page.matrix != nil)
+                .overlay {
+                    if let matrix = page.matrix { TaskMatrixView(page: page, matrix: matrix) }
+                }
         }
     }
 }
@@ -210,6 +255,7 @@ private struct QueueCard: View {
     let items: [GalleryTask]
     weak var browser: Browser?
 
+    let openPhotos: () -> Void
     let openPaths: () -> Void
 
     private var prominent: GalleryTask? {
@@ -276,12 +322,16 @@ private struct QueueCard: View {
                 if tally.issues > 0 { Text("\(tally.issues) 异常").foregroundStyle(.red) }
                 Spacer()
                 controls
+                Button(action: openPhotos) { Image(systemName: "chevron.right") }
+                    .accessibilityLabel("查看" + queue.title + "照片明细")
             }.font(.callout).controlSize(.small)
         }
         .monospacedDigit().padding(16)
         .frame(maxWidth: .infinity, minHeight: queue.category == .files ? 218 : 166, alignment: .topLeading)
         .background(Color(nsColor: panelColor), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(tally.issues > 0 ? .red.opacity(0.6) : Color(nsColor: line)))
+        .contentShape(Rectangle())
+        .onTapGesture(perform: openPhotos)
     }
 }
 #endif
