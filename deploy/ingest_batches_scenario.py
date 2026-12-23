@@ -79,7 +79,7 @@ with TemporaryDirectory() as tmp:
     (recent / "IMG32.ARW").write_bytes(b"abc")
     print("PASS · only a verified complete transfer is visible before the first traversal ends")
 
-    os.environ.pop("LUMA_AUTO_ENQUEUE", None)
+    os.environ.pop("LUMA_GEMMA_AUTO_ENQUEUE", None)
     os.environ["LUMA_IO_PRESSURE"] = os.devnull
     scan = partial(ingest.scan, root)
     # A previous successful check of an empty directory is not the first

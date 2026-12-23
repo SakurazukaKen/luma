@@ -2,7 +2,7 @@
 
 适合没有 Python 3.11 的计算节点。另备已核验的 [Windows 节点源码套件](JOBS.md#分发独立源码套件)。
 运行库只提供 Python 和依赖。模型、配对凭据、照片和源码套件均单独保管。
-完整包用于语义任务，不含[可选姿态任务](WINDOWS_WORKER.md#5-可选的姿态任务)所需的 OpenCV 和 ONNX Runtime GPU。姿态依赖请单独准备，保留现有运行库。
+此处记录的 `windows-runtime.lock.json` 固定在旧依赖版本，仅供历史运行库核验。当前计算节点请按[Gemma 节点说明](WINDOWS_WORKER.md)用 Python 3.11 和 `requirements-windows-gemma.txt` 另备运行环境。
 普通用户只在新的本地目录解压，无需系统安装、pip、管理员权限或修改 PATH。
 
 ## 在 Mac 上制作
@@ -72,21 +72,4 @@ $python = Join-Path $runtime "python.exe"
 & $python -I -B .\deploy\windows_worker.py --check-node
 ```
 
-完整包应显示 `ready: true`、`dpapi: ok`、`cuda.state: ok` 和 CUDA 12.8，退出码 0。
-预检包应显示 `dpapi: ok` 和 `cuda.state: missing`，退出码 1，此时停止。
-这两项检查均不读取配对凭据、连接服务器或加载模型。
-同一套完整运行库可供 Large 256 和 Base 224 共用。通过后按[节点说明](WINDOWS_WORKER.md#离线模型和推理预检)运行 `--check-model`，核对 Large 256 输出，再独立配对。
-沿用此处的 `$python`，给 Python 命令加 `-I -B`，避免生成字节码缓存。
-
-## 实机核验
-
-以下历史数据使用 Base 224。Large 256 的 CUDA 推理须另行验证。
-
-2026-12-20，Windows x64 在本地新目录逐一回读了 `2f3ac0e` 生成的运行包内 19,237 个文件
-和另行准备的 6 个固定模型文件。使用嵌入版 Python 3.11.9 和 torch 2.11.0+cu128，
-`--check-runtime` 返回 `dependencies ready`，`--check-node` 报告已就绪、无缺失依赖、DPAPI 正常。
-RTX 4080 SUPER 的 CUDA 版本为 12.8，计算能力为 8.9。PyTorch 报告总显存 16,375 MiB。
-
-随后以随机测试数据验证了节点凭据的 DPAPI 写入和读回，删除临时文件后，
-用独立的内存配对凭据完成了 [SigLIP 2 实机推理](JOBS.md#siglip-2-实机推理)。
-本次只在合成图片上核验运行库、模型和设备协议，未使用生产图库或已有设备凭据。
+预检不读取配对凭据、连接服务器或加载模型。当前 Gemma 版本会报告旧运行库依赖不满足要求，请按[节点说明](WINDOWS_WORKER.md)准备独立环境，完成依赖、GPU 和模型校验后再配对。
