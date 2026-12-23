@@ -260,6 +260,9 @@ def panel(data):
     if not isinstance(data, dict) or "action" not in data:
         raise ValueError
     action = data["action"]
+    if action == "early":
+        with database() as db:
+            return rated_jobs.early(db, None, {k: v for k, v in data.items() if k != "action"})
     if action == "rated":
         payload = {k: v for k, v in data.items() if k != "action"}
         if not rated_jobs.valid(payload):

@@ -384,6 +384,14 @@ def admit(db, device, payload, profile, *, probe=False):
             decision["batch"] = min(size, rule["sample"] or size)
         else:
             decision["batch"] = 1
+    if not rule["node"] and pressure == "foreground" and backend == "mac":
+        # Let an idle peer take only the formats it can actually decode.
+        # Explicit targets remain authoritative in candidates().
+        peers = [n for n in nodes(db, profile) if n["id"] != str(device) and n["online"]
+                 and n["compatible"] and not n["pressure"]]
+        if peers:
+            decision["reserved"] = sorted({ext for n in peers for ext in n["extensions"] or []}) \
+                if all(n["extensions"] for n in peers) else []
     if rule["node"] and rule["node"] != device:
         # A manual assignment reserves only formats the chosen node can read.
         pinned = preferred(db, rule["node"], profile)

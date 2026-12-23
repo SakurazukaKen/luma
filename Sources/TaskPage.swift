@@ -102,6 +102,7 @@ struct TaskPage: View {
                         selected: issues) { category = nil; issues = true }
             destination("传输记录与回收站", "clock") { page.browser?.transfers.show() }
             if page.browser?.singlePhoto == false {
+                destination("提前执行分析…", "forward.fill") { page.browser?.showEarlyAnalysis() }
                 destination("NAS 分析与派单", "network") { page.browser?.showNASDispatch() }
             }
             Divider().padding(.vertical, 8)

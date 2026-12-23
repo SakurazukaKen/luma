@@ -183,6 +183,7 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add(library, "摄影相似检索…", "", 86)
         add(library, "姿势参考库…", "", 87)
         #if LUMA2
+        add(library, "提前执行分析…", "", 169)
         add(library, "全部人脸管理", "", 163)
         #endif
         add(library, "模特档案…", "", 160)
@@ -273,6 +274,7 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func act(_ sender: NSMenuItem) {
         let b = browser!
         #if LUMA2
+        if sender.tag == 169 { b.showEarlyAnalysis(); return }
         switch sender.tag {
         case 1, 3, 7...14, 18, 20, 22, 54, 70, 72, 77, 78, 86, 87, 91, 92, 94, 159, 160, 163:
             worker.activity.editing()

@@ -92,6 +92,15 @@ def frame_format(photo, files):
 def upgrade(db):
     """Routing metadata only. Never approve a model or enroll a copy during installation."""
     db.execute("ALTER TABLE luma_ai.jobs ADD COLUMN IF NOT EXISTS backfill boolean NOT NULL DEFAULT false")
+    db.execute("""
+        ALTER TABLE luma_ai.jobs ADD COLUMN IF NOT EXISTS early boolean NOT NULL DEFAULT false;
+        CREATE INDEX IF NOT EXISTS dispatch_early ON luma_ai.jobs(
+            profile,focus DESC,early DESC,priority DESC,added,frame) WHERE NOT held;
+        CREATE TABLE IF NOT EXISTS luma_ai.early_originals(
+            profile text NOT NULL, frame text NOT NULL, device uuid NOT NULL, PRIMARY KEY(profile,frame,device));
+        REVOKE ALL ON luma_ai.early_originals FROM PUBLIC;
+        CREATE INDEX IF NOT EXISTS early_photos ON luma_ai.early_originals(split_part(frame,'.',1));
+    """)
     if db.execute("SELECT to_regclass('luma_ai.pose_inputs')").fetchone()[0]:
         db.execute(f"""
             CREATE INDEX IF NOT EXISTS dispatch_sam_jobs
@@ -134,6 +143,8 @@ def reconcile(db, blocked, clearing):
     previous, current = db.execute("""
         SELECT exclusions,(SELECT count(*) FROM public.nas_exclusions WHERE ai) FROM luma_ai.rated_queue
     """).fetchone()
+    if clearing:
+        db.execute("DELETE FROM luma_ai.early_originals")
     if blocked or clearing or previous != current:
         db.execute("DELETE FROM luma_ai.rated_inputs")
         db.execute("UPDATE luma_ai.rated_queue SET models='{}',exclusions=%s", (current,))
@@ -256,7 +267,96 @@ def enroll(db, model, inputs):
         jobs.surface_store.enroll_missing(db, frames)
 
 
+def early_inputs(db, photos):
+    rows = db.execute("""
+        SELECT location,revision,photo,files FROM public.nas_groups
+        WHERE state='ready' AND photo=ANY(%s::text[]) ORDER BY location
+    """, (photos,)).fetchall()
+    allowed = jobs.eligible_inputs(db, [r for r in rows if frame_format(r[2], r[3]) in jobs.WORKER_FORMATS],
+                                   jobs.exclusions(db))
+    return {r[2] for r in rows}, allowed
+
+
+def release_early(db, photos, models):
+    # Only exact frame matches can promote pending work. Use the same
+    # approved inputs and pose prerequisite as normal enrollment.
+    requests = db.execute("""
+        SELECT profile,frame FROM luma_ai.early_originals
+        WHERE split_part(frame,'.',1)=ANY(%s::text[]) AND profile=ANY(%s::text[])
+    """, (photos, models)).fetchall()
+    if not requests:
+        return
+    _, allowed = early_inputs(db, photos)
+    for model in models:
+        inputs = [row for row in allowed if (model, row[3]) in requests]
+        if not inputs:
+            continue
+        enroll(db, model, inputs)
+        db.execute("""
+            WITH released AS (
+                DELETE FROM luma_ai.early_originals WHERE profile=%s AND frame=ANY(%s::text[]) RETURNING frame
+            ) UPDATE luma_ai.jobs SET early=true WHERE profile=%s AND frame IN (SELECT frame FROM released)
+        """, (model, [row[3] for row in inputs], model))
+
+
+def early(db, device, payload):
+    frames, module = payload.get("frames"), payload.get("module")
+    cancel = payload.get("cancel", False)
+    if (payload.keys() - {"module", "frames", "token", "cancel"} or type(cancel) is not bool
+            or module not in (*MODULES, "all") or ("frames" in payload and
+            (module == "all" or not device or not isinstance(frames, list) or not 1 <= len(frames) <= 100
+             or not all(isinstance(f, str) and f.count(".") <= 1 and all(map(ratings._digest, f.split(".")))
+                        for f in frames)))):
+        return dict(state="invalid")
+    if device and not protection.check(db, device, dict(token=payload.get("token")))["current"]:
+        return dict(state="changed")
+    enabled = profiles(jobs.approvals(db))
+    if not enabled or (module != "all" and module not in enabled):
+        return dict(state="disabled")
+    db.execute("SELECT singleton FROM luma_ai.rated_queue FOR UPDATE")
+    if not frames:
+        changed = 0
+        for name, model in enabled.items():
+            if module not in (name, "all"):
+                continue
+            if cancel:
+                changed += db.execute("""
+                    UPDATE luma_ai.jobs SET early=false WHERE profile=%s AND early
+                """, (model,)).rowcount
+            elif scheduler.selection_wait(db) and not scheduler.read(db, jobs.policy_profile(model))["paused"]:
+                # A snapshot of currently waiting work, never a persistent
+                # switch for future arrivals or a way to extend a lease.
+                changed += db.execute(f"""
+                    UPDATE luma_ai.jobs j SET early=true WHERE profile=%s
+                      AND NOT {jobs.manual_request(model)} AND NOT held
+                      AND j.{jobs.RESULT[model]} IS NULL AND attempts<{jobs.MAX_ATTEMPTS}
+                      AND (expires IS NULL OR expires<=now())
+                      AND (j.backfill OR {positive("split_part(j.frame,'.',1)")})
+                      AND EXISTS (SELECT FROM {jobs.INPUTS[model]} i JOIN public.nas_groups g
+                          ON g.location=i.location AND g.revision=i.revision
+                          WHERE i.frame=j.frame AND g.state='ready')
+                """, (model,)).rowcount
+        return dict(state="ok", changed=changed)
+    model = enabled[module]
+    db.execute("LOCK TABLE public.nas_groups IN SHARE MODE")
+    if cancel:
+        db.execute("DELETE FROM luma_ai.early_originals WHERE profile=%s AND frame=ANY(%s::text[])", (model, frames))
+        db.execute("UPDATE luma_ai.jobs SET early=false WHERE profile=%s AND frame=ANY(%s::text[])", (model, frames))
+    else:
+        photos = [f.partition(".")[0] for f in frames]
+        present, inputs = early_inputs(db, photos)
+        allowed = {row[3] for row in inputs}
+        if any(photo in present and frame not in allowed for photo, frame in zip(photos, frames)):
+            return dict(state="unavailable")
+        db.execute("""
+            INSERT INTO luma_ai.early_originals SELECT %s,unnest(%s::text[]),%s ON CONFLICT DO NOTHING
+        """, (model, frames, device))
+        release_early(db, photos, [model])
+    return dict(state="ok")
+
+
 def refresh(db, photos, models):
+    release_early(db, photos, models)
     rows = db.execute(f"""
         SELECT g.location,g.revision,g.photo,g.files FROM public.nas_groups g
         WHERE g.state='ready' AND g.photo=ANY(%s::text[]) AND {positive("g.photo")}
@@ -293,7 +393,7 @@ def refresh(db, photos, models):
                 protect = " AND NOT EXISTS (SELECT FROM luma_ai.surface_views v WHERE v.frame=j.frame)"
             db.execute(f"""
                 DELETE FROM luma_ai.jobs j WHERE j.profile=%s AND j.frame=ANY(%s::text[])
-                AND j.rated AND NOT j.held AND j.target IS NULL AND j.{jobs.RESULT[model]} IS NULL
+                AND j.rated AND NOT j.early AND NOT j.held AND j.target IS NULL AND j.{jobs.RESULT[model]} IS NULL
                 AND j.attempts<{jobs.MAX_ATTEMPTS} AND (j.expires IS NULL OR j.expires<=now())
             """ + protect, (model, removed))
         enroll(db, model, supported)
@@ -413,7 +513,10 @@ def overview(db, device, payload):
             SELECT j.frame,j.device::text,j.transferred,j.input_bytes,j.reason,
                    NOT {jobs.manual_request(model)} AS automatic,{state} AS state
             FROM luma_ai.jobs j
-            WHERE j.profile=%s AND j.frame>%s AND EXISTS(
+            WHERE j.profile=%s AND j.frame>%s
+              AND (NOT j.rated OR j.early OR j.backfill OR j.{jobs.RESULT[model]} IS NOT NULL
+                   OR j.expires>now() OR {positive("split_part(j.frame,'.',1)")})
+              AND EXISTS(
                 SELECT FROM {jobs.INPUTS[model]} i JOIN public.nas_groups g
                     ON g.location=i.location AND g.revision=i.revision
                 WHERE i.frame=j.frame AND g.state='ready' AND g.photo=split_part(i.frame,'.',1)
@@ -474,14 +577,18 @@ def overview(db, device, payload):
     if more is None:
         after = cursor.partition(":")[2] if cursor.startswith("since:") else ""
         pending = db.execute(f"""
-            SELECT DISTINCT photo FROM public.rating_events o WHERE active AND local_original
-              AND photo>%s AND {positive("o.photo")}
-              AND NOT EXISTS(SELECT FROM public.nas_groups g WHERE g.photo=o.photo AND g.state='ready')
-            ORDER BY photo LIMIT 501
-        """, (after,)).fetchall()
-        for photo, in pending[:500]:
-            for module in enabled:
-                rows.append(dict(queue=module, frame=photo, state="original"))
+            WITH waiting AS (
+                SELECT DISTINCT photo AS frame,NULL::text AS profile FROM public.rating_events o
+                WHERE active AND local_original AND photo>%s AND {positive("o.photo")}
+                  AND NOT EXISTS(SELECT FROM public.nas_groups g WHERE g.photo=o.photo AND g.state='ready')
+                UNION SELECT split_part(frame,'.',1),profile FROM luma_ai.early_originals
+                WHERE split_part(frame,'.',1)>%s AND device=%s
+            ) SELECT frame,array_agg(profile) FROM waiting GROUP BY frame ORDER BY frame LIMIT 501
+        """, (after, after, device)).fetchall()
+        for frame, requests in pending[:500]:
+            for module, model in enabled.items():
+                if None in requests or model in requests:
+                    rows.append(dict(queue=module, frame=frame, state="original"))
         if len(pending) > 500:
             more = "since:" + pending[499][0]
     return dict(state="ok", policy=str(epoch), tasks=rows, after=more, selectionWait=wait)
