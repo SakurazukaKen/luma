@@ -105,6 +105,7 @@ struct BatchInput: Codable {
     var catalogDate: String? = nil
     var bytes: Int64 = 0
     var outputStem: String?
+    var video: VideoArchive?
 }
 
 // On SMB a destination can be visible before readback. Leave pending
@@ -115,6 +116,7 @@ struct TransferReceipt: Codable {
     var sha256 = [String: Data]()
     var attempt: UUID?
     var aiExcluded: Bool?
+    var videoDay: String?
 
     static func name(_ stem: String) -> String {
         ".luma-transfer-" + hashName(stem.lowercased().precomposedStringWithCanonicalMapping)
@@ -179,7 +181,7 @@ struct TransferReceipt: Codable {
             let folder = url.deletingLastPathComponent()
             for (name, original) in previous.stamps {
                 guard let digest = previous.record.sha256[name] else { return }
-                let file = try PinnedFile(folder.appendingPathComponent(name, isDirectory: false))
+                let file = try PinnedFile(folder.appendingPathComponent(name, isDirectory: false), allowVideo: true)
                 try file.verify(original, digest)
             }
             try checkMembers(in: folder, stem: stem, expected: previous.record.files)
@@ -255,11 +257,8 @@ final class StagedGroup {
         self.direct = nas && direct
         self.input = input
         let s = input.photo
-        guard !s.files.isEmpty, s.files.allSatisfy({ validMember($0, stem: s.stem) }),
-              s.id == s.folder + "/" + s.stem.lowercased(), !isRecyclePath(s.folder),
-              [s.raw, s.jpg].compactMap({ $0 }).allSatisfy(s.files.contains)
-        else { throw fault("无效照片组") }
-        guard s.files.allSatisfy({ validMember(input.destinationName($0), stem: input.destinationStem) }) else {
+        guard s.validTransferGroup else { throw fault("无效传输清单") }
+        guard s.files.allSatisfy({ s.validTransferMember(input.destinationName($0), stem: input.destinationStem) }) else {
             throw fault("目标组名无效")
         }
         let path = try plan?.folder ?? Self.directory(input, base: base)
@@ -271,7 +270,7 @@ final class StagedGroup {
     static func directory(_ input: BatchInput, base: URL) throws -> URL {
         let s = input.photo
         let day = try captureDay(input)
-        let components = [String(day.prefix(4)), day]
+        let components = [String(day.prefix(4)), day] + (s.isVideo ? ["video"] : [])
         var path = base
         for component in components {
             path = path.appendingPathComponent(component, isDirectory: true)
@@ -286,7 +285,7 @@ final class StagedGroup {
         var written = false
         defer { if !written { rollback() } }
         let s = input.photo
-        try checkMembers(in: dir(s.folder), stem: s.stem, expected: s.files)
+        try checkMembers(in: dir(s.folder), stem: s.stem, expected: s.files, source: true)
         let edit = !nas && editRating && input.rating > 0 && s.raw.map { ext($0) != "dng" } == true
         var names = s.files
         if preserveEdits {
@@ -307,7 +306,7 @@ final class StagedGroup {
                 reused[name] = try FileStamp(st)
             } else if errno != ENOENT { throw fault("无效目标 · " + dst.path) }
         }
-        if !reused.isEmpty && !reused.keys.contains(where: { rawTypes.contains(ext($0)) || otherTypes.contains(ext($0)) }) {
+        if !reused.isEmpty && !reused.keys.contains(where: { rawTypes.contains(ext($0)) || otherTypes.contains(ext($0)) || VideoArchive.formats.contains(ext($0)) }) {
             // A sidecar alone cannot identify a photo. Only a surviving receipt
             // can still establish which original is missing.
             let name = input.destinationName(s.main)
@@ -417,7 +416,7 @@ final class StagedGroup {
         guard !names.isEmpty, Set(input.photo.files.map(input.destinationName)).isSubset(of: Set(names)) else { throw fault("照片组未完整校验") }
         let shot = input.photo
         try beforePublish()
-        try checkMembers(in: dir(shot.folder), stem: shot.stem, expected: shot.files)
+        try checkMembers(in: dir(shot.folder), stem: shot.stem, expected: shot.files, source: true)
         try checkMembers(in: folder, stem: input.destinationStem, expected: names, allowMissing: !direct && !existing)
         if !nas && !reuseOnly {
             // Each individual rename is exclusive, but a crash between two
@@ -437,6 +436,7 @@ final class StagedGroup {
         }
         if let publishing {
             var record = TransferReceipt(files: names, complete: true, aiExcluded: publishing.aiExcluded)
+            if shot.isVideo { record.videoDay = folder.deletingLastPathComponent().lastPathComponent }
             record.sha256 = edits
             for proof in proofs { record.sha256[proof.destination.lastPathComponent] = proof.digest }
             let data = try JSONEncoder().encode(record)
@@ -459,7 +459,7 @@ final class StagedGroup {
         var clean = true
         for (url, stamp) in pending {
             guard !direct || publishing?.owns(receipt) == true else { return }
-            do { try PinnedFile(url).remove(stamp) }
+            do { try PinnedFile(url, allowVideo: input.photo.isVideo).remove(stamp) }
             catch { clean = false }
         }
         if !direct && rmdir(stage.path) != 0 && errno != ENOENT { clean = false }
@@ -469,10 +469,25 @@ final class StagedGroup {
     deinit { rollback() }
 }
 
-func checkMembers(in folder: URL, stem: String, expected: [String], allowMissing: Bool = false) throws {
+func checkMembers(in folder: URL, stem: String, expected: [String], allowMissing: Bool = false, source: Bool = false) throws {
     let prefix = stem.lowercased() + "."
-    let current = try fm.contentsOfDirectory(atPath: folder.path).filter {
-        $0.lowercased().hasPrefix(prefix) && validMember($0, stem: stem)
+    let video = expected.contains { VideoArchive.formats.contains(ext($0)) }
+    let files = try fm.contentsOfDirectory(atPath: folder.path).filter { $0.lowercased().hasPrefix(prefix) }
+    if video && source, let main = expected.first {
+        guard VideoArchive.ownership(files).members[main] == expected else {
+            throw ImportConflict(message: "视频伴随文件归属待核对 · " + folder.path + "/" + main)
+        }
+        return
+    }
+    let current = files.filter {
+        if video {
+            let key = VideoArchive.stem($0)
+            if VideoArchive.companions.contains(ext($0)) {
+                return key == stem.lowercased() || (VideoArchive.formats.contains(ext(key)) && VideoArchive.stem(key) == stem.lowercased())
+            }
+            return key == stem.lowercased() && VideoArchive.formats.contains(ext($0))
+        }
+        return validMember($0, stem: stem)
     }
     guard (allowMissing || current.count == expected.count), Set(current).isSubset(of: Set(expected)) else {
         throw ImportConflict(message: "照片组成员已变化，请重新扫描 · " + folder.path + "/" + stem)

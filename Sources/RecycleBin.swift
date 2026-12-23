@@ -11,12 +11,13 @@ final class PinnedFile {
     let url: URL
     let fd: Int32
     let name: String
-    init(_ url: URL) throws {
+    init(_ url: URL, allowVideo: Bool = false) throws {
         self.url = url
         name = url.lastPathComponent
         guard url.isFileURL, url.standardizedFileURL.path == url.path, !name.hasPrefix("."),
             !name.contains("/"), !url.path.utf8.contains(0),
-            validMember(name, stem: (name as NSString).deletingPathExtension) else { throw fault("文件名无效") }
+            validMember(name, stem: (name as NSString).deletingPathExtension) ||
+                (allowVideo && (VideoArchive.formats.contains(ext(name)) || VideoArchive.companions.contains(ext(name)))) else { throw fault("文件名无效") }
         let parent = url.deletingLastPathComponent().path
         let path = safeParentPath(parent)
         fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY)
@@ -272,7 +273,7 @@ extension Proof {
 
 extension TransferJob {
     func verifiedMembers(_ s: Shot) throws -> [Proof] {
-        guard let group = proofs[s.id], let first = group.first, let name = s.photoName,
+        guard let group = proofs[s.id], let first = group.first, let name = s.transferName, s.validTransferGroup,
               s.files.contains(name), failures[s.id] == nil else { throw fault("无法确认整组副本 · " + s.main) }
         let folder = first.destination.deletingLastPathComponent().path
         let localCopy = route == .download && reused.contains(s.id) && localCopies?[s.id] == first.destinationID
@@ -290,7 +291,7 @@ extension TransferJob {
         guard group.count == expected.count, Set(group.map { $0.source.path }) == expected,
               (localCopy || folder.hasPrefix(destination + "/")), !isRecyclePath(folder), group.allSatisfy({
                   let name = $0.source.lastPathComponent
-                  return validMember(name, stem: s.stem) && $0.destination.path == folder + "/" + target.destinationName(name) &&
+                  return s.validTransferMember(name, stem: s.stem) && $0.destination.path == folder + "/" + target.destinationName(name) &&
                       $0.digest.count == 32 && ($0.sourceDigest == nil ||
                           (route == .download && ["xmp", "acr"].contains(ext(name)) && $0.sourceDigest?.count == 32))
               }) else { throw fault("无法确认整组副本 · " + s.main) }
@@ -317,8 +318,8 @@ extension TransferJob {
             for proof in try verifiedMembers(s) {
                 guard proof.original.device == device, destinations.insert(proof.destination.path).inserted,
                       try volumes.outsideCard(device, proof.destination) else { throw fault("卡外副本无效") }
-                try proof.localSource.verify(at: proof.source)
-                try proof.savedCopy.verify(at: proof.destination)
+                try PinnedFile(proof.source, allowVideo: s.isVideo).verify(proof.original, proof.digest)
+                try PinnedFile(proof.destination, allowVideo: s.isVideo).verify(proof.copy, proof.digest)
             }
         }
         try checkCard(source, cardID, volumes)
@@ -326,11 +327,11 @@ extension TransferJob {
         for item in items {
             let shot = item.photo
             let group = try verifiedMembers(shot)
-            try checkMembers(in: dir(shot.folder), stem: shot.stem, expected: shot.files)
+            try checkMembers(in: dir(shot.folder), stem: shot.stem, expected: shot.files, source: true)
             try checkMembers(in: group[0].destination.deletingLastPathComponent(), stem: group[0].destinationStem,
                              expected: group.map { $0.destination.lastPathComponent })
         }
-        for item in items {
+        for item in items where !item.photo.isVideo {
             for proof in try verifiedMembers(item.photo) {
                 try PinnedFile(proof.destination).check(proof.copy)
                 try PinnedFile(proof.source).remove(proof.original)

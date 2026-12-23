@@ -73,10 +73,14 @@ extension Browser {
             let running = manager.active == job.id
             let retry = job.resumePending == true && manager.retries[job.id, default: 0] < 3
             var active = running && !manager.paused
+            for path in job.reviewFiles ?? [] {
+                result.append(GalleryTask(id: job.id.uuidString + ":review:" + path, queue: queue, state: .review,
+                                          node: "Mac", detail: "伴随文件归属待核对 · " + path))
+            }
             for item in job.items {
                 let shot = item.photo
                 let evidence = running ? manager.verifiedPhotos[shot.id] :
-                    queued.contains(job.id) ? nil : job.photoProof(for: shot)?.digest.base64EncodedString()
+                    queued.contains(job.id) ? nil : job.transferProof(for: shot)?.digest.base64EncodedString()
                 let issue = running ? manager.groupErrors[shot.id] : queued.contains(job.id) ? nil : job.failures[shot.id]
                 let state: GalleryTask.State
                 if evidence != nil { state = .completed }
@@ -88,6 +92,11 @@ extension Browser {
                 } else if running || queued.contains(job.id) || retry {
                     state = !online && job.route != .card ? .network : .waiting
                 } else { state = .failed }
+                if shot.isVideo {
+                    result.append(GalleryTask(id: job.id.uuidString + ":" + shot.id, queue: queue, state: state,
+                                              node: "Mac", detail: issue ?? shot.main))
+                    continue
+                }
                 let identity = db.identities.corrections.identity(shot)
                 let photo = identity == shot.id || identity == shot.browseID ? evidence ?? identity : identity
                 result.append(GalleryTask(id: job.id.uuidString + ":" + shot.id, queue: queue, state: state,

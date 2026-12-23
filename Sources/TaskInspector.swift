@@ -145,7 +145,7 @@ extension Browser {
         if !m.waiting.isEmpty { item("等待传输  \(m.waiting.count) 项") }
         if m.active == nil, let job = m.jobs.first(where: { !$0.complete }) {
             item("待重试 · " + job.route.rawValue, job.summary, gold)
-            if !m.busy { button(row(28), "arrow.clockwise", "重试此任务") { [unowned self] in enqueue(job) } }
+            if !m.busy { button(row(28), "arrow.clockwise", "重试此任务") { [unowned self] in retryTransfer(job) } }
         }
         button(row(30), "list.bullet", "传输记录与回收站") { [unowned self] in transfers.show() }
         #endif

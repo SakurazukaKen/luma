@@ -53,6 +53,11 @@ func canonicalDate(_ value: String) -> String? {
 
 func captureDay(_ input: BatchInput) throws -> String {
     let shot = input.photo
+    if shot.isVideo {
+        if let day = input.catalogDate.flatMap(canonicalDate), shot.sharedDigests?[shot.main] != nil { return day }
+        if let day = input.video?.captureDay(of: file(shot.path(shot.main))) { return day }
+        throw ImportConflict(message: VideoArchive.dateIssue + " · " + shot.main)
+    }
     for name in [shot.photoName, shot.paired ? shot.jpg : nil].compactMap({ $0 }) {
         if let day = Capture.read(file(shot.path(name)))?.day { return day }
     }

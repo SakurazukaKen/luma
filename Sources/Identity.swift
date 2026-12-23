@@ -705,7 +705,11 @@ extension Browser {
 
 extension TransferJob {
     func photoProof(for shot: Shot) -> Proof? {
-        guard let name = shot.photoName, let group = try? verifiedMembers(shot),
+        shot.isVideo ? nil : transferProof(for: shot)
+    }
+
+    func transferProof(for shot: Shot) -> Proof? {
+        guard let name = shot.transferName, let group = try? verifiedMembers(shot),
               let proof = group.first(where: { $0.source.path == shot.path(name) }) else { return nil }
         return proof
     }
