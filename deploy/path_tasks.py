@@ -31,6 +31,10 @@ def install(db):
           state text DEFAULT 'preview', reason text, selected boolean DEFAULT false,
           PRIMARY KEY(batch,n));
         CREATE INDEX IF NOT EXISTS path_queue ON public.path_items(batch,state,n);
+        -- A cursor over the full queue can walk every finished row before
+        -- it reaches the next eligible group. Keep that prefix out entirely.
+        CREATE INDEX IF NOT EXISTS path_pending ON public.path_items(batch,state,n)
+            WHERE state IN ('moving','waiting');
         DO $$ BEGIN
             IF to_regclass('luma_ai.jobs') IS NOT NULL THEN
                 CREATE INDEX IF NOT EXISTS path_job_location ON luma_ai.jobs(location) WHERE location IS NOT NULL;
