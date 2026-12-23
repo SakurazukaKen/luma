@@ -103,14 +103,15 @@ def version(db):
     # All revision columns are indexed. Never send journal contents, device
     # identities or paths on the socket. bigint values must survive JS intact.
     # A group can become browseable before the next scan publishes a batch.
-    journal, inventory, annotations, online, settled = db.execute(f"""
+    journal, inventory, annotations, online, settled, library = db.execute(f"""
         SELECT (SELECT coalesce(max(revision),0)::text FROM public.rating_events),
                (SELECT coalesce(max(revision),0)::text FROM public.nas_groups),
                (SELECT coalesce(max(seq),0)::text FROM public.people_events),
                (SELECT online FROM public.nas_volume),
-               (SELECT max(observed)::text FROM public.nas_groups g WHERE {SETTLED})
+               (SELECT max(observed)::text FROM public.nas_groups g WHERE {SETTLED}),
+               (SELECT id::text FROM public.rating_library WHERE singleton)
     """).fetchone()
-    return dict(journal=journal, inventory=inventory, people=annotations, online=bool(online), settled=settled)
+    return dict(journal=journal, inventory=inventory, people=annotations, online=bool(online), settled=settled, library=library)
 
 
 def add_states(db, photos):
@@ -422,8 +423,10 @@ async def photos(request):
     if collection and not ratings.mark_field(collection):
         raise web.HTTPBadRequest()
     try:
-        return web.json_response(await asyncio.to_thread(listing, offset, limit, collection, request.query.get("view"),
-                                                        request.query.get("focus") == "1", day=request.query.get("day")))
+        page = await asyncio.to_thread(listing, offset, limit, collection, request.query.get("view"),
+                                       request.query.get("focus") == "1", day=request.query.get("day"))
+        return web.json_response(page, headers={"X-Luma-Library": page["version"]["library"],
+                                                 "X-Luma-Time": str(ratings.now_ms())})
     except ValueError:
         raise web.HTTPBadRequest()
 
@@ -454,7 +457,7 @@ async def saved_items(request):
         raise web.HTTPBadRequest()
 
 
-def write_rating(data):
+def write_rating(data, sent_at=None, connection=None):
     def identifier(value):
         if not isinstance(value, str):
             raise ValueError
@@ -464,6 +467,10 @@ def write_rating(data):
         if not isinstance(data, dict) or not isinstance(data.get("base"), list):
             raise ValueError
         data = data.copy()
+        scope = data.pop("library", None)
+        clock = {name: data.pop(name) for name in ("at", "offset", "device") if name in data}
+        if clock and (not scope or not {"at", "device"} <= clock.keys()):
+            raise ValueError
         source = "Web · 批量 " + identifier(data.pop("batch")) if "batch" in data else "Web"
         photo, uid = data["photo"], identifier(data["id"])
         if not isinstance(photo, str) or len(base64.b64decode(photo, validate=True)) != 32:
@@ -485,7 +492,9 @@ def write_rating(data):
             raise ValueError
     except (KeyError, ValueError):
         raise web.HTTPBadRequest()
-    with database() as db:
+    with (nullcontext(connection) if connection else database()) as db:
+        if scope is not None and scope != ratings.library(db):
+            raise web.HTTPConflict()
         db.execute("SELECT pg_advisory_xact_lock(260044)")
         rows = db.execute("""
             SELECT files FROM public.nas_groups, public.nas_volume
@@ -525,7 +534,10 @@ def write_rating(data):
             edit.update(undoOf=target, after=prior[0]["before"])
         else:
             edit["after"] = dict(choices={source: value})
-        status = ratings.submit(db, "Web", edit)
+        edit.update(clock)
+        status = ratings.submit(db, "Web", edit, sent_at)
+        if status == "invalid":
+            raise web.HTTPBadRequest()
         journal, = db.execute("SELECT max(revision)::text FROM public.rating_events").fetchone()
         heads = ratings.current(db, [photo], field)[photo]
         if field != "rating":
@@ -541,6 +553,25 @@ def write_rating(data):
         return dict(id=uid, status=status, rating=rating(heads)), journal
 
 
+def write_ratings(data, sent_at):
+    if not isinstance(data, dict) or set(data) != {"edits"}:
+        return write_rating(data, sent_at)
+    edits = data["edits"]
+    if not isinstance(edits, list) or not 1 <= len(edits) <= 100:
+        raise web.HTTPBadRequest()
+    # A burst commits once. A missing photo or bad base leaves only that
+    # entry pending. Return per-edit positions for the offline preview cache.
+    receipts = []
+    with database() as db:
+        for edit in edits:
+            try:
+                receipt, journal = write_rating(edit, sent_at, db)
+                receipts.append(dict(receipt, journal=journal))
+            except web.HTTPClientError as error:
+                receipts.append(dict(error=error.status))
+    return dict(receipts=receipts), next((r["journal"] for r in reversed(receipts) if "journal" in r), "0")
+
+
 async def rate(request):
     if request.content_type != "application/json":
         raise web.HTTPUnsupportedMediaType()
@@ -548,7 +579,11 @@ async def rate(request):
         data = await request.json()
     except ValueError:
         raise web.HTTPBadRequest()
-    receipt, journal = await asyncio.to_thread(write_rating, data)
+    try:
+        sent_at = int(request.headers["X-Luma-Sent-At"]) if "X-Luma-Sent-At" in request.headers else None
+    except ValueError:
+        raise web.HTTPBadRequest()
+    receipt, journal = await asyncio.to_thread(write_ratings, data, sent_at)
     return web.json_response(receipt, headers={"X-Luma-Journal": journal})
 
 

@@ -18,7 +18,8 @@ extension RatingChange {
             return RatingState(choices: values)
         }
         return RatingChange(id: id, photo: photo, base: base, source: sharedSource(source),
-                            before: redact(before), after: redact(after), undoOf: undoOf, field: field)
+                            before: redact(before), after: redact(after), undoOf: undoOf, field: field,
+                            at: at, offset: offset, device: device)
     }
 }
 
@@ -31,13 +32,15 @@ struct RatingPage: Decodable {
         let edit: RatingChange
         let actor: String
         let accepted: Bool
+        let retired: [UUID]
         let metadata: Metadata
 
-        enum CodingKeys: CodingKey { case edit, actor, accepted }
+        enum CodingKeys: CodingKey { case edit, actor, accepted, retired }
         init(from decoder: Decoder) throws {
             let data = try decoder.container(keyedBy: CodingKeys.self)
             edit = try data.decode(RatingChange.self, forKey: .edit)
             metadata = try data.decode(Metadata.self, forKey: .edit)
+            retired = try data.decodeIfPresent([UUID].self, forKey: .retired) ?? []
             actor = try data.decode(String.self, forKey: .actor)
             accepted = try data.decode(Bool.self, forKey: .accepted)
         }
@@ -257,9 +260,22 @@ extension Ratings {
             if starsOnly { request["scope"] = "stars" }
             try beforeSending()
             if flag.value { return }
+            let sentAt = RatingChange.now
+            if let library = owner({ identities.ratingLibrary }) {
+                request["library"] = library.uuidString.lowercased()
+                request["sentAt"] = sentAt
+            }
             let response = try device.call("ratings.sync", request)
             if flag.value { return }
             if starsOnly { try beforeSending() }
+            if response["state"] as? String == "wrong-library" { throw DeviceFailure.identity }
+            if let id = response["library"] as? String, let library = UUID(uuidString: id),
+               let server = (response["serverTime"] as? NSNumber)?.int64Value {
+                let received = RatingChange.now
+                try owner {
+                    try identities.calibrate(library, offset: server - (sentAt + received) / 2)
+                }
+            }
             if protection != nil {
                 if response["changed"] as? Bool == true { throw RatingExchangeInterrupted.protection }
                 // An older server can answer a pull, but cannot safely accept

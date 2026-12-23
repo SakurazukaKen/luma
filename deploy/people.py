@@ -15,6 +15,7 @@ def install(db):
         CREATE TABLE IF NOT EXISTS public.people_events(
             seq bigserial PRIMARY KEY, version uuid UNIQUE NOT NULL,
             entity uuid NOT NULL, frame text, model uuid, edit jsonb NOT NULL, active boolean NOT NULL);
+        ALTER TABLE public.people_events ADD COLUMN IF NOT EXISTS actor text;
         CREATE UNIQUE INDEX IF NOT EXISTS people_heads ON public.people_events(entity) WHERE active;
         CREATE INDEX IF NOT EXISTS people_frame ON public.people_events(frame) WHERE active;
         CREATE INDEX IF NOT EXISTS people_model ON public.people_events(model) WHERE active;
@@ -191,7 +192,9 @@ def valid(edit):
     if (not isinstance(edit, dict) or not identifier(edit.get("id")) or not identifier(edit.get("version"))
             or ("base" in edit and not identifier(edit["base"]))):
         return False
-    keys = set(edit) - {"id", "version", "base"}
+    if not ratings.valid_clock(edit):
+        return False
+    keys = set(edit) - {"id", "version", "base", "at", "device", "offset"}
     if keys == {"profile"}:
         p = edit["profile"]
         return (isinstance(p, dict) and set(p) == {"cn", "aliases", "homepage", "notes"}
@@ -216,7 +219,7 @@ def valid(edit):
             and box[0] < box[2] and box[1] < box[3])
 
 
-def submit(db, source, edit, current=None):
+def submit(db, source, edit, current=None, actor=None):
     if not valid(edit):
         return "invalid"
     target = edit.get("person", {}).get("frame")
@@ -280,9 +283,14 @@ def submit(db, source, edit, current=None):
     elif "base" in edit or "pose" in person or "colors" in person:
         return "stale"
     db.execute("""
-        INSERT INTO public.people_events(version,entity,frame,model,edit,active) VALUES (%s,%s,%s,%s,%s,true)
-    """, (edit["version"], edit["id"], target, model, Jsonb(edit)))
+        INSERT INTO public.people_events(version,entity,frame,model,edit,active,actor) VALUES (%s,%s,%s,%s,%s,true,%s)
+    """, (edit["version"], edit["id"], target, model, Jsonb(edit), actor or edit.get("device")))
+    db.execute("NOTIFY luma_manual")
     return "accepted"
+
+
+def public_edit(edit):
+    return {key: value for key, value in edit.items() if key not in ("device", "offset", "at")}
 
 
 def page(db, revision, model, edit):
@@ -295,12 +303,17 @@ def page(db, revision, model, edit):
         return None
     current = frame(*row)
     if edit is not None:
+        edit = edit.copy()
+        scope = edit.pop("library", None)
+        if scope is not None or "at" in edit or "device" in edit:
+            if scope != ratings.library(db):
+                return dict(status="stale")
         return dict(status=submit(db, "Web", edit, current))
     profiles, people, records = [], [], []
     for data, in db.execute("""
         SELECT edit FROM public.people_events WHERE active AND (frame IS NULL OR frame=%s) ORDER BY entity
     """, (current,)):
-        (profiles if "profile" in data else people).append(data)
+        (profiles if "profile" in data else people).append(public_edit(data))
     if model:
         if not identifier(model):
             return dict(status="invalid")
@@ -312,7 +325,7 @@ def page(db, revision, model, edit):
         """, (model,)):
             if frame(photo, files) == target and data["id"] not in seen:
                 seen.add(data["id"])
-                records.append(dict(revision=str(rev), edit=data))
+                records.append(dict(revision=str(rev), edit=public_edit(data)))
     catalog = [row[0] for row in db.execute("SELECT entry FROM public.cos_library ORDER BY id")]
     return dict(frame=current, profiles=profiles, people=people, records=records, cos=catalog)
 
@@ -324,9 +337,11 @@ def sync(db, device, payload):
     edits = payload.get("edits", [])
     if not isinstance(edits, list) or len(edits) > 64 or (cursor is not None and not identifier(cursor)):
         return dict(error="invalid")
+    if "library" in payload and payload["library"] != ratings.library(db):
+        return dict(error="wrong-library")
     after = db.execute("SELECT seq FROM public.people_events WHERE version=%s", (cursor,)).fetchone()
     reset = cursor is not None and not after
-    receipts = [] if reset else [submit(db, "Mac", edit) for edit in edits]
+    receipts = [] if reset else [submit(db, "Mac", edit, actor=device) for edit in edits]
     events = [edit for edit, in db.execute("""
         SELECT edit FROM public.people_events WHERE seq>%s ORDER BY seq LIMIT 129
     """, (after[0] if after else 0,))]

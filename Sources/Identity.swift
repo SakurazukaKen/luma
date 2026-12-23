@@ -92,7 +92,10 @@ extension Shot {
 final class PhotoIdentities {
     // Wake the shared client only for local journal commits. Applying remote
     // pages or acknowledging a catalog echo must never schedule another send.
+    var localPeopleCommitted: (() -> Void)?
     var localRatingsCommitted: (([RatingChange]) -> Void)?
+    private(set) var ratingLibrary: UUID?
+    private(set) var clockOffset: Int64?
     private let db: OpaquePointer
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private var ready = false
@@ -169,6 +172,12 @@ final class PhotoIdentities {
         guard sqlite3_table_column_metadata(db, nil, "photo_copy", nil, nil, nil, nil, nil, nil) == SQLITE_OK else { return }
         ready = true
         try prepareJournal()
+        if sqlite3_table_column_metadata(db, nil, "rating_clock", nil, nil, nil, nil, nil, nil) == SQLITE_OK {
+            try rows("SELECT library,correction FROM rating_clock WHERE service=(SELECT service FROM rating_service)") {
+                ratingLibrary = UUID(uuidString: String(cString: sqlite3_column_text($0, 0)))
+                clockOffset = sqlite3_column_int64($0, 1)
+            }
+        }
         try rows("SELECT payload FROM photo_correction ORDER BY sequence") { q in
             let data = Data(bytes: sqlite3_column_blob(q, 0), count: Int(sqlite3_column_bytes(q, 0)))
             corrections.apply(try JSONDecoder().decode(PhotoCorrection.self, from: data))
@@ -823,6 +832,8 @@ extension PhotoIdentities {
         var seeds = [RatingChange]()
         do {
             try execute("""
+                CREATE TABLE IF NOT EXISTS rating_clock(service TEXT PRIMARY KEY, library TEXT, correction INTEGER);
+                CREATE TABLE IF NOT EXISTS rating_retired(target TEXT PRIMARY KEY, decision TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS rating_progress(id INTEGER PRIMARY KEY, cursor TEXT, projection INTEGER DEFAULT 2);
                 CREATE TABLE IF NOT EXISTS rating_receipt(
                     id TEXT PRIMARY KEY, initial INTEGER NOT NULL, actor TEXT, accepted INTEGER, local INTEGER NOT NULL
@@ -882,6 +893,17 @@ extension PhotoIdentities {
         }
     }
 
+    func calibrate(_ library: UUID, offset: Int64) throws {
+        guard ratingLibrary == nil || ratingLibrary == library else { throw DeviceFailure.identity }
+        try statement("INSERT OR REPLACE INTO rating_clock SELECT service,?,? FROM rating_service") { q in
+            sqlite3_bind_text(q, 1, library.uuidString, -1, transient)
+            sqlite3_bind_int64(q, 2, offset)
+            try check(sqlite3_step(q) == SQLITE_DONE)
+        }
+        ratingLibrary = library
+        clockOffset = offset
+    }
+
     func ratingService() throws -> String? {
         var service: String?
         try rows("SELECT service FROM rating_service WHERE id=1") {
@@ -923,6 +945,10 @@ extension PhotoIdentities {
                     """)
             }
             try execute("COMMIT")
+            if prior != service {
+                ratingLibrary = nil
+                clockOffset = nil
+            }
         } catch {
             try? execute("ROLLBACK")
             throw error
@@ -988,6 +1014,14 @@ extension PhotoIdentities {
                     sqlite3_bind_int(q, 5, prior == nil ? 0 : 1)
                     try check(sqlite3_step(q) == SQLITE_DONE)
                 }
+                for id in event.retired {
+                    try statement("UPDATE rating_change SET active=0 WHERE digest=? AND id=?") { q in
+                        sqlite3_bind_text(q, 1, edit.key, -1, transient)
+                        sqlite3_bind_text(q, 2, id.uuidString, -1, transient)
+                        try check(sqlite3_step(q) == SQLITE_DONE && sqlite3_changes(db) == 1)
+                    }
+                    try execute("INSERT OR REPLACE INTO rating_retired VALUES('\(id.uuidString)','\(edit.id.uuidString)')")
+                }
                 if !event.accepted { try restoreHeads(edit.key) }
                 latest[edit.key] = try changes(edit.key, active: true)
             }
@@ -1024,6 +1058,20 @@ extension PhotoIdentities {
                 let edit = try decode(q)
                 heads.subtract(edit.base)
                 heads.insert(edit.id)
+            }
+        }
+        // A rejected undo must not bring back a sibling already superseded
+        // by a confirmed clock decision, even if it was created locally first.
+        try statement("""
+            SELECT t.target FROM rating_change c JOIN rating_retired t ON t.target=c.id
+            JOIN rating_receipt r ON r.id=t.decision WHERE c.digest=? AND r.accepted=1
+            """) { q in
+            sqlite3_bind_text(q, 1, photo, -1, transient)
+            while true {
+                let step = sqlite3_step(q)
+                if step == SQLITE_DONE { break }
+                try check(step == SQLITE_ROW)
+                if let id = UUID(uuidString: String(cString: sqlite3_column_text(q, 0))) { heads.remove(id) }
             }
         }
         try statement("UPDATE rating_change SET active=0 WHERE digest=?") { q in

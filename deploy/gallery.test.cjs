@@ -1343,6 +1343,69 @@ test("auto advance, unrated selection and successive undo return to the actual p
   await until(() => visible() === "B.JPG" && get("#sync").textContent.includes("已保存"));
 });
 
+test("a paired gallery saves before batching and replays original times after reopening", async t => {
+  const storage = new IDBFactory(), library = crypto.randomUUID();
+  const calls = [];
+  function paired() {
+    const normal = global.fetch;
+    global.fetch = async (url, options) => {
+      if (url === "/api/ratings") {
+        calls.push(JSON.parse(options.body));
+        throw new TypeError("offline");
+      }
+      const result = await normal(url, options);
+      result.headers.set("X-Luma-Library", library);
+      result.headers.set("X-Luma-Time", String(Date.now() + 30000));
+      return result;
+    };
+  }
+  const a = await openGallery(t, undefined, storage, undefined, paired);
+  const before = Date.now();
+  a.key("3");
+  a.key("5");
+  await until(() => a.get("#sync").textContent.includes("待同步 · 2"));
+  const after = Date.now();
+  assert.equal(calls.length, 0);
+  await new Promise(resolve => setTimeout(resolve, 2150));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].edits.length, 2);
+  for (const edit of calls[0].edits) {
+    assert.equal(edit.library, library);
+    assert.ok(edit.at >= before && edit.at <= after && Math.abs(edit.offset - 30000) < 1000);
+    assert.ok(edit.device && edit.device === calls[0].edits[0].device);
+  }
+  await a.window.happyDOM.close();
+  await openGallery(t, undefined, storage, undefined, paired);
+  await until(() => calls.length === 2);
+  assert.deepEqual(calls[1], calls[0]);
+});
+
+test("a different library on the same origin never receives a previous offline edit", async t => {
+  const storage = new IDBFactory(), calls = [];
+  async function open() {
+    const library = crypto.randomUUID();
+    return openGallery(t, edit => { calls.push(edit); throw Error("offline"); }, storage, undefined, () => {
+      const normal = global.fetch;
+      global.fetch = async (...args) => {
+        const result = await normal(...args);
+        result.headers.set("X-Luma-Library", library);
+        result.headers.set("X-Luma-Time", String(Date.now()));
+        return result;
+      };
+    });
+  }
+  const a = await open();
+  a.key("3");
+  await until(() => a.get("#sync").textContent.includes("待同步 · 1"));
+  await a.window.happyDOM.close();
+  const b = await open();
+  b.get("#resend").click();
+  await tick();
+  assert.equal(calls.length, 0);
+  assert.doesNotMatch(b.get("#frames button").textContent, /★/);
+  assert.match(b.get("#sync").textContent, /图库/);
+});
+
 test("after a lost response reopening replays the original change and reports a conflict", async t => {
   const storage = new IDBFactory();
   let first;
@@ -3719,6 +3782,46 @@ test("the annotation inspector edits one person's colors and separate whole-phot
   assert.ok(get("#inspector").hidden);
   get("#people").click();
   assert.ok(!get("#viewer").hidden && !get("#people-panel").hidden);
+});
+
+test("save an inspected person's offline correction and replay it after restarting", async t => {
+  const storage = new IDBFactory(), library = crypto.randomUUID();
+  const frame = Buffer.alloc(32).toString("base64"), id = crypto.randomUUID().toUpperCase();
+  const version = crypto.randomUUID().toUpperCase(), sent = [];
+  function paired() {
+    const normal = global.fetch;
+    global.fetch = async (url, options) => {
+      if (url === "/api/people/1") {
+        if (options.body) {
+          sent.push(JSON.parse(options.body));
+          return Response.json({ status: "accepted" });
+        }
+        return Response.json({ frame, profiles: [], cos: [], people: [{ id, version, source: "Mac",
+          person: { frame, role: "primary", box: [0,0,1,1], model: "", look: "旧妆造", session: "" } }] });
+      }
+      const response = await normal(url, options);
+      response.headers.set("X-Luma-Library", library);
+      response.headers.set("X-Luma-Time", String(Date.now()));
+      return response;
+    };
+  }
+  const a = await openGallery(t, undefined, storage, undefined, paired);
+  a.key("e");
+  a.get("#people").click();
+  await until(() => a.get("#people-canvas img"));
+  a.get("#people-canvas img").dispatchEvent(new a.window.Event("load"));
+  a.window.dispatchEvent(new a.window.Event("offline"));
+  a.get("#person-look").value = "夜景";
+  a.get("#person-save").click();
+  await until(() => a.get("#sync").textContent.includes("待同步 · 1"));
+  assert.equal(sent.length, 0);
+  await a.window.happyDOM.close();
+  const b = await openGallery(t, undefined, storage, undefined, paired);
+  await until(() => sent.length && b.get("#sync").textContent.includes("已保存"));
+  assert.equal(sent[0].person.look, "夜景");
+  assert.equal(sent[0].base, version);
+  assert.equal(sent[0].library, library);
+  assert.ok(sent[0].device && sent[0].at);
 });
 
 test("person and profile drafts stay with their photo and person while rating and navigating", async t => {

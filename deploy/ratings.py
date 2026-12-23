@@ -1,6 +1,7 @@
 """Versioned rating journal. Call inside the authenticated request transaction."""
 import base64
 import json
+import time
 import uuid
 import unicodedata
 
@@ -13,11 +14,39 @@ def install(db):
             revision bigserial PRIMARY KEY, id uuid UNIQUE NOT NULL,
             photo text NOT NULL, field text NOT NULL, actor text NOT NULL,
             edit jsonb NOT NULL, active boolean NOT NULL, accepted boolean NOT NULL);
+        ALTER TABLE public.rating_events ADD COLUMN IF NOT EXISTS corrected bigint;
+        ALTER TABLE public.rating_events ADD COLUMN IF NOT EXISTS retired uuid[];
+        CREATE TABLE IF NOT EXISTS public.rating_library(
+            singleton boolean PRIMARY KEY CHECK(singleton), id uuid NOT NULL DEFAULT gen_random_uuid());
+        INSERT INTO public.rating_library(singleton) VALUES(true) ON CONFLICT DO NOTHING;
+        REVOKE ALL ON public.rating_library FROM PUBLIC;
         CREATE INDEX IF NOT EXISTS rating_heads ON public.rating_events(photo, field) WHERE active;
         CREATE INDEX IF NOT EXISTS rating_copies ON public.nas_groups USING gin(files jsonb_path_ops)
             WHERE state='ready';
         REVOKE ALL ON public.rating_events FROM PUBLIC
     """)
+
+
+def library(db):
+    return db.execute("SELECT id::text FROM public.rating_library WHERE singleton").fetchone()[0]
+
+
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+
+def corrected_time(edit, sent_at):
+    # Capture the correction once. A missing legacy timestamp, clock jump,
+    # large skew or operation in the future cannot order concurrent branches.
+    stamp = edit.get("at")
+    if stamp is None:
+        return None
+    now = now_ms()
+    drift = now - sent_at if type(sent_at) is int else 0
+    offset = edit.get("offset", drift)
+    if abs(offset) > 300_000 or abs(offset - drift) > 5_000 or stamp + offset > now + 1000:
+        return None
+    return stamp + offset
 
 
 def current(db, photos, field="rating"):
@@ -41,6 +70,20 @@ def mark_field(field):
             and name.strip() == name and unicodedata.is_normalized("NFC", name))
 
 
+def valid_clock(edit):
+    if "at" in edit and (type(edit["at"]) is not int or not 0 < edit["at"] < 2**53):
+        return False
+    if "offset" in edit and ("at" not in edit or type(edit["offset"]) is not int or abs(edit["offset"]) >= 2**53):
+        return False
+    if "device" in edit:
+        try:
+            value = edit["device"]
+            return isinstance(value, str) and str(uuid.UUID(value)) == value.lower()
+        except ValueError:
+            return False
+    return True
+
+
 def valid(edit):
     def identifier(value):
         return isinstance(value, str) and str(uuid.UUID(value)).upper() == value.upper()
@@ -52,7 +95,9 @@ def valid(edit):
         if edit["field"] != "rating" and not mark_field(edit["field"]):
             return False
         highest = 5 if edit["field"] == "rating" else 1
-        if (set(edit) - {"photo", "id", "field", "initial", "base", "source", "before", "after", "undoOf"}
+        if (set(edit) - {"photo", "id", "field", "initial", "base", "source", "before", "after", "undoOf",
+                         "at", "offset", "device"}
+                or not valid_clock(edit)
                 or not identifier(edit["id"]) or not label(edit["source"])
                 or type(edit["initial"]) is not bool
                 or len(base64.b64decode(edit["photo"], validate=True)) != 32
@@ -131,7 +176,7 @@ def match(db, device, payload):
     return dict(state="ok", known=[p for p in photos if p in known])
 
 
-def submit(db, actor, edit):
+def submit(db, actor, edit, sent_at=None):
     if not valid(edit):
         return "invalid"
     edit = dict(edit, id=edit["id"].upper(), base=sorted(i.upper() for i in edit["base"]))
@@ -178,11 +223,52 @@ def submit(db, actor, edit):
     if accepted and edit["base"]:
         db.execute("UPDATE public.rating_events SET active=false WHERE id=ANY(%s::uuid[])",
                    (edit["base"],))
+    corrected = corrected_time(edit, sent_at)
+    retired = []
+    # The observed parents above always lose, even across a clock rollback.
+    # For the remaining siblings, overlapping times and undated changes stay
+    # visible together. Keep the decision separate from the immutable edit.
+    if accepted and corrected is not None:
+        for other, stamp in db.execute("""
+            SELECT id,corrected FROM public.rating_events
+            WHERE photo=%s AND field=%s AND active AND corrected IS NOT NULL
+        """, key):
+            if stamp > corrected + 1000:
+                retired = [uuid.UUID(edit["id"])]
+                break
+            if corrected > stamp + 1000:
+                retired.append(other)
     db.execute("""
-        INSERT INTO public.rating_events(id,photo,field,actor,edit,active,accepted)
-        VALUES (%s,%s,%s,%s,%s,%s,%s)
-    """, (edit["id"], *key, actor, Jsonb(edit), accepted, accepted))
+        INSERT INTO public.rating_events(id,photo,field,actor,edit,active,accepted,corrected,retired)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+    """, (edit["id"], *key, actor, Jsonb(edit), accepted, accepted, corrected, retired or None))
+    if retired:
+        db.execute("UPDATE public.rating_events SET active=false WHERE id=ANY(%s)", (retired,))
+    db.execute("NOTIFY luma_manual")
     return "accepted" if accepted else "stale"
+
+
+def watch(db, actor, payload):
+    # A notification carries no photo data. The next pull still has to pass
+    # all protection checks. Never hold the device row lock while waiting.
+    if payload.get("library") != library(db):
+        return {"state": "wrong-library"}
+    db.execute("LISTEN luma_manual")
+    db.commit()
+    deadline = time.monotonic() + 7
+    while True:
+        rating, person = db.execute("""
+            SELECT (SELECT upper(id::text) FROM public.rating_events ORDER BY revision DESC LIMIT 1),
+                   (SELECT upper(version::text) FROM public.people_events ORDER BY seq DESC LIMIT 1)
+        """).fetchone()
+        db.commit()
+        if payload.get("cursor") != rating or (payload.get("people", person) or None) != person:
+            return {"changed": True}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {"changed": False}
+        # Recheck the cursor also after a lost signal or a database restore.
+        next(db.notifies(timeout=min(remaining, 2), stop_after=1), None)
 
 
 def sync(db, actor, payload):
@@ -193,11 +279,14 @@ def sync(db, actor, payload):
     stars = "scope" in payload
     if stars:
         if (payload["scope"] != "stars" or not _stamp(payload.get("protection"))
-                or set(payload) - {"scope", "protection", "edits", "cursor"}
+                or set(payload) - {"scope", "protection", "edits", "cursor", "library", "sentAt"}
                 or any(edit.get("field") != "rating" for edit in edits)):
             return {"state": "invalid"}
         if not _current(db, actor, payload["protection"]):
             return {"changed": True}
+    scope = library(db)
+    if payload.get("library", scope) != scope:
+        return {"state": "wrong-library"}
     db.execute("SELECT pg_advisory_xact_lock(260044)")
     try:
         cursor = uuid.UUID(str(payload.get("cursor")))
@@ -205,13 +294,19 @@ def sync(db, actor, payload):
         cursor = None
     field = " AND field='rating'" if stars else ""
     row = db.execute("SELECT revision FROM public.rating_events WHERE id=%s" + field, (cursor,)).fetchone()
-    receipts = [dict(id=e.get("id"), status=submit(db, actor, e)) for e in edits]
+    receipts = [dict(id=e.get("id"), status=submit(db, actor, e, payload.get("sentAt"))) for e in edits]
     rows = db.execute("""
-        SELECT edit,actor,accepted FROM public.rating_events
+        SELECT edit,actor,accepted,retired FROM public.rating_events
         WHERE revision>%s
     """ + field + " ORDER BY revision LIMIT 101", (row[0] if row else 0,)).fetchall()
-    events = [dict(edit=edit, actor=author, accepted=accepted) for edit, author, accepted in rows[:100]]
-    page = dict(reset=row is None, complete=len(rows) <= 100, receipts=receipts, events=events,
+    events = []
+    for edit, author, accepted, retired in rows[:100]:
+        event = dict(edit=edit, actor=author, accepted=accepted)
+        if retired:
+            event["retired"] = [str(i).upper() for i in retired]
+        events.append(event)
+    page = dict(library=scope, serverTime=now_ms(), reset=row is None, complete=len(rows) <= 100,
+                receipts=receipts, events=events,
                 cursor=events[-1]["edit"]["id"] if events else str(cursor).upper() if row else None)
     if stars:
         page["scope"] = "stars"
