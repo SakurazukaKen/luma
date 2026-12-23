@@ -149,4 +149,176 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
     try wait()
     expect(preview.items.first?.category == .conflict, "同名替换后原核验回执不可复用，需待核对")
     print("PASS · 复核视频内容后沿用已指定归档日，发现同名替换则标记冲突")
+
+    preview.start(.folder(copies))
+    try wait()
+    let planned = item("correct.JPG")!
+    let oldStamp = try FileStamp.read(planned.files[0])
+    let rated = planned.group!.photo.browsed(nil)
+    try client.db.index([rated], receipts: [:])
+    try client.db.set(rated, 4)
+    var firstBackup = TransferJob(route: .backup, source: local.path, destination: nas.path,
+                                  items: [BatchInput(photo: rated, rating: 4)])
+    try firstBackup.execute(TransferMeter(StopFlag()) { _,_,_ in }, limit: 1, volumes: TransferVolumes(writableNAS: { dir($0) }),
+                            validate: { _ in }, accepted: { _,_ in })
+    defer { try? fm.removeItem(at: firstBackup.url) }
+    guard firstBackup.complete else { throw fault("整理前的同名样本缺少备份回执") }
+    client.mac.photos = [rated]
+    preview.set(planned, selected: true)
+    preview.execute()
+    try wait()
+    guard try FileStamp.read(planned.targets[0]) == oldStamp,
+          try Data(contentsOf: planned.targets[1]) == Data("edits".utf8),
+          !fm.fileExists(atPath: planned.id),
+          fm.fileExists(atPath: day.path + "/correct.JPG"),
+          fm.fileExists(atPath: copies.path + "/other.JPG"),
+          fm.fileExists(atPath: copies.path + "/renamed.JPG")
+    else { throw fault("仅移动所选组，整组同卷改名，保留其他副本") }
+    guard let new = client.mac.photos.first, new.stem == stem, client.db.value(new) == 4,
+          let task = TransferJob.history().first(where: { $0.id == firstBackup.id }), task.complete,
+          task.photoProof(for: new)?.source.path == planned.targets[0].path else {
+        throw fault("整组改名时保留未提升的选片评分和已有备份回执")
+    }
+    print("PASS · 执行所选照片组，同卷保留文件身份及未选范围")
+
+    let videos = try folder(local.appendingPathComponent("Clips"))
+    for name in ["One.MPG", "One.MPG.SRT", "Two.MPG", "Two.xml", "Three.MPG", "Three.xml"] {
+        try Data(name.utf8).write(to: videos.appendingPathComponent(name))
+    }
+    preview.start(.folder(videos), options: VideoArchive(fallbackDay: "2024-06-06"))
+    try wait()
+    preview.filter = .scattered
+    preview.selectSafe()
+    let newDay = local.appendingPathComponent("2024/2024-06-06/video")
+    try Data("改动".utf8).write(to: videos.appendingPathComponent("Three.xml"))
+    preview.execute()
+    preview.cancel()
+    func settle(_ page: PathPreview) throws {
+        let deadline = Date().addingTimeInterval(10)
+        while page.running && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        guard !page.running else { throw fault("路径整理超时") }
+    }
+    try settle(preview)
+    let reopened = PathPreview(client)
+    guard let batch = reopened.history.first else { throw fault("未记录中断批次") }
+    reopened.resume(batch)
+    try settle(reopened)
+    guard try Data(contentsOf: newDay.appendingPathComponent("One.MPG.SRT")) == Data("One.MPG.SRT".utf8),
+          try Data(contentsOf: newDay.appendingPathComponent("Two.MPG")) == Data("Two.MPG".utf8),
+          try Data(contentsOf: videos.appendingPathComponent("Three.xml")) == Data("改动".utf8),
+          fm.fileExists(atPath: videos.path + "/Three.MPG"), !reopened.notice.isEmpty
+    else { throw fault("续跑执行安全组，跳过预览后已改动的组 · " + reopened.notice) }
+    try Data("用户新字幕".utf8).write(to: newDay.appendingPathComponent("One.MPG.SRT"))
+    reopened.undo(batch)
+    try settle(reopened)
+    guard !reopened.notice.isEmpty, fm.fileExists(atPath: newDay.path + "/One.MPG"),
+          try Data(contentsOf: newDay.appendingPathComponent("One.MPG.SRT")) == Data("用户新字幕".utf8),
+          try Data(contentsOf: videos.appendingPathComponent("Two.MPG")) == Data("Two.MPG".utf8),
+          try Data(contentsOf: videos.appendingPathComponent("Two.xml")) == Data("Two.xml".utf8),
+          !fm.fileExists(atPath: newDay.path + "/Two.xml"), fm.fileExists(atPath: planned.targets[0].path)
+    else { throw fault("按批撤销保留后续编辑及其视频，不影响其他批次 · " + reopened.notice) }
+    print("PASS · 重开任务继续中断批次，撤销跳过已修改组，视频伴随文件保留关联")
+    // With an attached scratch image this exercises real device boundaries.
+    // Otherwise substitute volume discovery only. All writes, checksums,
+    // recycle receipts, restarts and restores still go through the app.
+    let mounted = environment["LUMA_TEST_PATH_VOLUME"].map(dir)
+    if let mounted {
+        guard mounted.path.hasPrefix("/private/tmp/luma"), try volumeDevice(mounted) != volumeDevice(base)
+        else { throw fault("跨卷测试须挂载独立的临时卷") }
+    }
+    let otherVolume = try folder((mounted ?? base).appendingPathComponent(UUID().uuidString))
+    let retired = try folder(home.appendingPathComponent("Pictures/Luma/Mixed"))
+    defer { try? fm.removeItem(at: retired) }
+    let sourceFiles = ["Test.MPG", "Test.MPG.SRT"]
+    for name in sourceFiles { try Data(name.utf8).write(to: retired.appendingPathComponent(name)) }
+    client.target = otherVolume
+    let cross = mounted == nil ? PathPreview(client, sameVolume: { _, _ in false }) : PathPreview(client)
+    cross.start(.folder(retired), options: VideoArchive(fallbackDay: "2024-01-02"))
+    try settle(cross)
+    guard let movie = cross.items.first, movie.destination?.path == otherVolume.path + "/2024/2024-01-02/video"
+    else { throw fault("跨卷迁移预览应使用当前接收目录") }
+    cross.selectSafe()
+    let detached = otherVolume.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+    try fm.moveItem(at: otherVolume, to: detached)
+    cross.execute()
+    try settle(cross)
+    guard let interrupted = cross.history.first, !cross.notice.isEmpty,
+          !fm.fileExists(atPath: otherVolume.path), fm.fileExists(atPath: movie.id)
+    else { throw fault("断开的目标不得在原卷重建，保留整组源文件") }
+    try fm.moveItem(at: detached, to: otherVolume)
+    cross.resume(interrupted)
+    try settle(cross)
+    let bin = BinEntry.history().first { $0.members.first?.original.path == movie.id }
+    guard let bin, bin.members.count == 2, !fm.fileExists(atPath: movie.id),
+          let latest = cross.history.first,
+          let receipt = try TransferReceipt.read(movie.destination!.appendingPathComponent(TransferReceipt.name("Test"))),
+          receipt.complete, receipt.videoDay == "2024-01-02", Set(receipt.files) == Set(sourceFiles)
+    else { throw fault("跨卷写入整组回执后在原卷回收 · " + cross.notice) }
+    for member in bin.members {
+        try PinnedFile(member.location(bin.id), allowVideo: true).verify(member.stamp, member.digest)
+        guard try streamHash(movie.destination!.appendingPathComponent(member.original.lastPathComponent)) == member.digest,
+              receipt.sha256[member.original.lastPathComponent] == member.digest else { throw fault("回收和归档内容须与回执一致") }
+    }
+    cross.undo(latest)
+    try settle(cross)
+    guard !fm.fileExists(atPath: movie.targets[0].path), try Data(contentsOf: movie.files[1]) == Data("Test.MPG.SRT".utf8),
+          !BinEntry.history().contains(where: { $0.id == bin.id }),
+          BinEntry.history().contains(where: { $0.members.first?.original == movie.targets[0] })
+    else { throw fault("跨卷撤销恢复原件并回收新副本 · " + cross.notice) }
+    print("PASS · 跨卷整组独占写入并回读，逐文件原卷回收，撤销保留副本")
+    client.target = local
+    let savedPhoto = copies.appendingPathComponent("other.JPG")
+    let savedShot = assemble([["","other.JPG"]], root: copies.path)[0].browsed(nil).identified(nil, checkGroup: true)
+    let owned = try folder(local.appendingPathComponent("Personal"))
+    try photo(owned.appendingPathComponent("Registered.JPG"), "2024:12:31 15:00:00")
+    let registered = assemble([["","Registered.JPG"]], root: owned.path)[0]
+    client.mac.catalogIndex.data[registered.id] = CatalogGroup(originals: [CatalogPhoto(id: 8, name: "Registered.JPG", rating: 2, date: "")])
+    client.mac.photos = [savedShot, registered]
+    try client.db.index([savedShot], receipts: [:])
+    try client.db.set(savedShot, 5)
+    for field in ["favorite", "tag:灯光", "album:精选"] { try client.db.mark(savedShot, field, true) }
+    var backup = TransferJob(route: .backup, source: local.path, destination: nas.path, items: [BatchInput(photo: savedShot, rating: 5)])
+    try backup.execute(TransferMeter(StopFlag()) { _,_,_ in }, limit: 1, volumes: TransferVolumes(writableNAS: { dir($0) }),
+                       validate: { _ in }, accepted: { _,_ in })
+    defer { try? fm.removeItem(at: backup.url) }
+    guard backup.complete else { throw fault("整理前的备份验证失败") }
+    client.transfers.refresh()
+    preview.start(.mac)
+    try wait()
+    for item in preview.items where [savedPhoto.path, registered.path(registered.main)].contains(item.id) {
+        preview.set(item, selected: true)
+    }
+    preview.execute()
+    try settle(preview)
+    guard fm.fileExists(atPath: registered.path(registered.main)), preview.notice.contains("Lightroom"),
+          let moved = client.mac.photos.first(where: { $0.folder == day.path && $0.main == "other.JPG" }),
+          !client.mac.photos.contains(where: { $0.id == savedShot.id }),
+          client.db.value(moved) == 5, client.db.identity(moved) == client.db.identity(savedShot),
+          client.db.collections(moved) == ["favorite", "tag:灯光", "album:精选"],
+          let verified = TransferJob.history().first(where: { $0.id == backup.id }), verified.complete,
+          verified.photoProof(for: moved)?.source.path == moved.path(moved.main)
+    else { throw fault("暂缓 Lightroom 登记组，增量迁移身份、评分、收藏及核验记录 · " + preview.notice) }
+    print("PASS · 暂缓 Lightroom 引用，保留迁移照片的身份、标注和备份证据")
+
+    let race = try folder(local.appendingPathComponent("Race"))
+    let edit = race.appendingPathComponent("Edited.xmp")
+    try photo(race.appendingPathComponent("Edited.JPG"), "2024:12:31 18:08:02")
+    try photo(race.appendingPathComponent("New.JPG"), "2024:12:31 18:08:03")
+    try Data("before".utf8).write(to: edit)
+    let fixedTime = Date(timeIntervalSince1970: 1700000000)
+    try fm.setAttributes([.modificationDate: fixedTime], ofItemAtPath: edit.path)
+    preview.start(.folder(race))
+    try wait()
+    preview.selectSafe()
+    let handle = try FileHandle(forWritingTo: edit)
+    try handle.write(contentsOf: Data("after!".utf8))
+    try handle.close()
+    try fm.setAttributes([.modificationDate: fixedTime], ofItemAtPath: edit.path)
+    try Data("race".utf8).write(to: day.appendingPathComponent("New.JPG"))
+    preview.execute()
+    try settle(preview)
+    guard fm.fileExists(atPath: edit.path), try Data(contentsOf: edit) == Data("after!".utf8),
+          fm.fileExists(atPath: race.path + "/New.JPG"), try Data(contentsOf: day.appendingPathComponent("New.JPG")) == Data("race".utf8),
+          !preview.notice.isEmpty else { throw fault("预览后同大小、同修改时间的编辑和并发占位均阻止整组") }
+    print("PASS · 预览后原位修图与同名占位均不被覆盖")
 }

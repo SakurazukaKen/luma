@@ -10,6 +10,10 @@ import protection
 import ratings
 
 
+class PendingTransfer(ingest.Changed):
+    """Keep queued work intact while the Mac owns the group."""
+
+
 @contextmanager
 def source(db, location, revision, frame, epoch):
     files = protection.authorize(db, location, revision, epoch)
@@ -53,7 +57,9 @@ def source(db, location, revision, frame, epoch):
                 if not os.path.samestat(os.fstat(child), os.stat(part, dir_fd=directory, follow_symlinks=False)):
                     raise ingest.Changed("Folder changed")
             record = ingest.receipt(parent, location.rpartition("/")[2])
-            if record == {} or (record and record.get("aiExcluded")):
+            if record == {}:
+                raise PendingTransfer("Waiting for group readback")
+            if record and record.get("aiExcluded"):
                 raise ingest.Changed("Incomplete transfer")
             for item in (primary, selected):
                 leaf = item["path"].rpartition("/")[2]
