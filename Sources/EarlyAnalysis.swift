@@ -57,6 +57,7 @@ extension Browser {
                     guard root == path else { return }
                     let count = (reply["changed"] as? Int).map { " · \($0) 项" } ?? ""
                     toast((cancel ? "已撤销提前执行" : "已请求提前执行，仍需核验原片并满足运行条件") + count)
+                    (workspace?.tool as? TaskWorkspace)?.refresh()
                     if checkingProtection { pendingRatingCheck = true }
                     else { pollPairedLibrary() }
                 }

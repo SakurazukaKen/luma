@@ -582,7 +582,7 @@ def overview(db, device, payload):
                 elif not available:
                     status = "node"
             task = dict(frame=frame, queue=module, state=status)
-            if status in ("active", "completed") and worker:
+            if status in ("active", "completed", "failed") and worker:
                 task.update(device=worker, node=names.get(worker))
             if status == "active":
                 task.update(transferred=offset, inputBytes=size)
@@ -612,7 +612,7 @@ def overview(db, device, payload):
         for frame, requests in pending[:500]:
             for module, model in enabled.items():
                 if None in requests or model in requests:
-                    rows.append(dict(queue=module, frame=frame, state="original"))
+                    rows.append(dict(queue=module, frame=frame, state="original", early=model in requests))
         if len(pending) > 500:
             more = "since:" + pending[499][0]
     return dict(state="ok", policy=str(epoch), tasks=rows, after=more, selectionWait=wait)

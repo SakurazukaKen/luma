@@ -19,6 +19,7 @@ final class DispatchDevice: MacRatingDevice {
     var paused = false
     var requests = [(String, [String: Any])]()
     var activity = false
+    var queuePage: [String: Any]?
 
     func call(_ operation: String, _ fields: [String: Any]) throws -> [String: Any] {
         if operation == "jobs.selection" {
@@ -44,6 +45,7 @@ final class DispatchDevice: MacRatingDevice {
             return ["online": true, "reset": true, "count": 3, "groups": [group, extra, blocked], "invalidate": [],
                     "complete": true, "cursor": "catalog", "excluded": [], "aiExcluded": ["private"]]
         case "jobs.overview":
+            if let queuePage { return queuePage }
             let photo = Data(repeating: 7, count: 32).base64EncodedString()
             return ["state": "ok", "policy": "9", "selectionWait": 0, "tasks": [
                 ["queue": "pose", "frame": photo, "state": "completed"],
@@ -309,6 +311,54 @@ func checkBrowsing(_ directory: URL) throws {
           summary.queues[.gemma]?.count == 1, summary.queues[.face]?.count == 1,
           summary.queues[.pose]?.count == 1, summary.queues[.semanticSync] == nil,
           summary.queues[.cluster] == nil else { throw fault("总览应按身份去重，模块工作和失败独立统计") }
+    page.showPhotos(.gemma)
+    guard let matrix = page.matrix, matrix.focus == .gemma, matrix.rows.count == 1,
+          let row = matrix.rows.first, row.items[.pose]?.first?.state == .completed,
+          row.items[.gemma]?.first?.node == "Studio", let face = row.items[.face]?.first else {
+        throw fault("从 Gemma 卡片进入照片明细时应高亮该列、保留同一组白模和人脸状态")
+    }
+    page.inspect(face)
+    guard page.inspected?.state == .failed, page.inspected?.detail == "无法解码原片" else {
+        throw fault("展开人脸检测应出现该项失败原因")
+    }
+    let other = Data(repeating: 8, count: 32).base64EncodedString()
+    let frame = face.frame!
+    device.queuePage = ["state": "ok", "policy": "9", "selectionWait": 89, "tasks": [
+        ["queue": "gemma", "frame": frame, "state": "selection"],
+        ["queue": "face", "frame": frame, "state": "node"],
+        ["queue": "pose", "frame": other, "state": "held", "reason": "manual"]
+    ]]
+    page.refresh()
+    try waitUntil { page.inspected?.state == .node }
+    guard page.matrix?.rows.count == 1, let gemma = page.matrix?.rows.first?.items[.gemma]?.first,
+          let until = gemma.selectionUntil, (85...90).contains(until.timeIntervalSinceNow) else {
+        throw fault("刷新应保留已展开照片、过滤其他照片并更新选片倒计时")
+    }
+    page.inspect(gemma)
+    device.queuePage = ["state": "ok", "policy": "9", "selectionWait": 0, "tasks": [
+        ["queue": "gemma", "frame": frame, "state": "active", "node": "Studio", "transferred": 10, "inputBytes": 40],
+        ["queue": "pose", "frame": other, "state": "held", "reason": "manual"]
+    ]]
+    page.refresh()
+    try waitUntil { page.inspected?.state == .active }
+    guard page.inspected?.detail == "读取 25%", page.inspected?.selectionUntil == nil else {
+        throw fault("自动领取后进度应替换选片倒计时")
+    }
+    page.showPhotos()
+    guard page.matrix?.focus == nil, page.matrix?.rows.count == 2, page.inspected == nil else {
+        throw fault("全部照片不应继续聚焦某列")
+    }
+    let pending = Data(repeating: 9, count: 32).base64EncodedString()
+    device.queuePage = ["state": "ok", "policy": "9", "selectionWait": 60, "tasks":
+        ["pose", "gemma", "face"].map { ["queue": $0, "frame": pending, "state": "original"] }]
+    page.refresh()
+    try waitUntil { page.matrix?.rows.first?.photo == pending }
+    guard let row = page.matrix?.rows.first, let task = row.items[.face]?.first,
+          row.items[.upload]?.count == 1, page.prerequisite(task)?.state == .waiting,
+          !page.canRunEarly(task) else { throw fault("其他 Mac 的未入库照片应显示同一个同步依赖，不得借用当前照片提前执行") }
+    page.showOverview()
+    guard page.matrix == nil else { throw fault("未返回总览") }
+    print("PASS · 卡片聚焦与全部照片，展开同组任务的失败原因和实际节点")
     browser.toggleTasks()
     guard browser.workspace == nil, browser.current?.id == position, browser.filter == .three,
           browser.gridY == 37, browser.stripX == 19 else { throw fault("返回选片改变了筛选或位置") }
