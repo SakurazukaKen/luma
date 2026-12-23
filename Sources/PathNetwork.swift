@@ -2,6 +2,9 @@
 import Foundation
 
 extension PathMove {
+    #if LUMA_TESTING
+    static var beforeNetworkRetirement: (() throws -> Void)?
+    #endif
     // On SMB neither hard links nor RENAME_EXCL are reliable. Create both
     // destinations exclusively in the write pass, including the recovery copy
     // on the original volume. No source is removed until both groups verify.
@@ -46,7 +49,7 @@ extension PathMove {
         if recorded { try entry.requireManifest(in: directory) }
         try checkMembers(in: source.original.deletingLastPathComponent(), stem: reversing ? input.destinationStem : shot.stem,
                          expected: leaving.map { $0.original.lastPathComponent }, allowMissing: recorded)
-        var pending = [(PinnedFile, FileStamp)]()
+        var pending = [(PinnedFile, BinMember)]()
         for i in leaving.indices {
             try flag.checkpoint()
             let from = leaving[i], to = arriving[i], backup = recycle.members[i]
@@ -59,9 +62,12 @@ extension PathMove {
             var info = stat()
             if recorded && fstatat(pinned.fd, pinned.name, &info, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT { continue }
             try pinned.verify(from.stamp, from.digest)
-            pending.append((pinned, from.stamp))
+            pending.append((pinned, from))
         }
         try recheck()
+        #if LUMA_TESTING
+        try Self.beforeNetworkRetirement?()
+        #endif
         if !recorded {
             if reversing { reversed = entry } else { retired = entry }
             try save(record)
@@ -73,7 +79,12 @@ extension PathMove {
             try PinnedFile(copy.original, allowVideo: true).check(copy.stamp)
             try PinnedFile(saved.location(entry.id), allowVideo: true).check(saved.stamp)
         }
-        for (pinned, stamp) in pending { try pinned.remove(stamp) }
+        // A sidecar editor may have restored mtime during the group checks.
+        // Rehash immediately before unlinking each individually pinned member.
+        for (pinned, original) in pending {
+            try pinned.verify(original.stamp, original.digest)
+            try pinned.remove(original.stamp)
+        }
         if reversing, let retired {
             // Only the exact old recovery copies are consumed by restoration.
             // The archived group remains recoverable in the new manifest.

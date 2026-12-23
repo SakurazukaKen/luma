@@ -403,6 +403,15 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
     print("PASS · 预览后原位修图与同名占位均不被覆盖")
 
     let peer = StarPeer()
+    let changing = group.files[0]
+    let payload = try Data(contentsOf: changing)
+    try fm.setAttributes([.modificationDate: fixedTime], ofItemAtPath: changing.path)
+    func changePreservingStamp(_ data: Data) throws {
+        let file = try FileHandle(forWritingTo: changing)
+        try file.write(contentsOf: data)
+        try file.close()
+        try fm.setAttributes([.modificationDate: fixedTime], ofItemAtPath: changing.path)
+    }
     let sourceGroup = try group.files.map { url in
         ["path": "241231/" + url.lastPathComponent, "sha256": try streamHash(url).base64EncodedString()]
     }
@@ -415,7 +424,18 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
     preview.start(.folder(old))
     try wait()
     preview.selectSafe()
+    let replacementBytes = Data(repeating: 12, count: payload.count)
+    PathMove.beforeNetworkRetirement = { try changePreservingStamp(replacementBytes) }
+    defer { PathMove.beforeNetworkRetirement = nil }
     preview.execute()
+    try settle(preview)
+    PathMove.beforeNetworkRetirement = nil
+    guard !preview.notice.isEmpty, try Data(contentsOf: changing) == replacementBytes,
+          let unfinished = preview.history.first, unfinished.canResume else {
+        throw fault("NAS 整理回读后发生等长原位修改，必须保留最新内容")
+    }
+    try changePreservingStamp(payload)
+    preview.resume(unfinished)
     try settle(preview)
     let offline = try SharedLibrary(client.db.url).snapshot(root: nas.path)
     guard let current = offline?.photos.first, current.id == nas.path + "/2025/2025-01-01/a",
