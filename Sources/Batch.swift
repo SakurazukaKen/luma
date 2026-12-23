@@ -244,9 +244,8 @@ final class StagedGroup {
               s.id == s.folder + "/" + s.stem.lowercased(), !isRecyclePath(s.folder),
               [s.raw, s.jpg].compactMap({ $0 }).allSatisfy(s.files.contains)
         else { throw fault("无效照片组") }
-        let day = try input.catalogDate.flatMap(canonicalDate) ?? captureDay(s, staged: dir(s.folder))
-        let components = nas ? [String(day.dropFirst(2)).replacingOccurrences(of: "-", with: "")]
-                             : [String(day.prefix(4)), day]
+        let day = try captureDay(input)
+        let components = [String(day.prefix(4)), day]
         var path = base
         for component in components {
             path = path.appendingPathComponent(component, isDirectory: true)

@@ -629,7 +629,7 @@ nonce='替换成随机标记'
 sh test_web.sh roundtrip --pwa --mounted-smb "$scratch" "$share" "$nonce"
 ```
 
-Swift 在新建的 `roundtrip/260105` 下独占写入 A.JPG、A.xmp 和 B.JPG，分批回读并生成两份传输记录。
+Swift 在新建的 `roundtrip/2026/2026-01-05` 下独占写入 A.JPG、A.xmp 和 B.JPG，分批回读并生成两份传输记录。
 设备服务只扫描预留的 `roundtrip` 子目录。卡、Mac 原片、预览、服务、证书、数据库和模拟 SDK 均留在本机临时目录。
 各阶段核对照片组、文件位置、内容、身份和传输记录。脚本退出后保留 SMB 测试目录。
 

@@ -93,7 +93,7 @@ func transferTests(_ root: URL) throws {
         try Data(name.utf8).write(to: source.appendingPathComponent(name))
     }
     let local = assemble([["260101", "A.JPG","A.ARW","B.JPG"]], root: folder.path)
-    let items = local.map { BatchInput(photo: $0, rating: 0, bytes: 6) }
+    let items = local.map { BatchInput(photo: $0, rating: 0, catalogDate: "2026-01-01", bytes: 6) }
     precondition(batches(items, limit: 10).count == 2)
     precondition(batches(items, limit: 12).count == 1)
     let share = folder.appendingPathComponent("share")
@@ -141,7 +141,7 @@ func transferTests(_ root: URL) throws {
     precondition(browser.library.count == 2)
     try Data("A.xmp".utf8).write(to: source.appendingPathComponent("A.xmp"))
     let updated = assemble([["", "A.JPG", "A.ARW", "A.xmp"]], root: source.path)[0]
-    let supplement = try StagedGroup(BatchInput(photo: updated, rating: 0), base: share, nas: true, direct: true)
+    let supplement = try StagedGroup(BatchInput(photo: updated, rating: 0, catalogDate: "2026-01-01"), base: share, nas: true, direct: true)
     try supplement.write(editRating: false) { _, _ in }
     browser.load()
     waitFor { browser.scanning == nil }
@@ -174,7 +174,7 @@ func transferTests(_ root: URL) throws {
     } catch {}
     precondition(fm.fileExists(atPath: newFile.path))
     try fm.removeItem(at: companion)
-    let takeover = share.appendingPathComponent("260101/B.JPG")
+    let takeover = share.appendingPathComponent("2026/2026-01-01/B.JPG")
     do {
         let group = try StagedGroup(items[1], base: share, nas: true, direct: true)
         try group.write(editRating: false) { _, bytes in
@@ -251,7 +251,7 @@ func transferTests(_ root: URL) throws {
     try fm.createDirectory(at: dest, withIntermediateDirectories: true)
     let groups = try items.map { try StagedGroup($0, base: dest, nas: true) }
     for g in groups { try g.write(editRating: false) { _,_ in } }
-    precondition(!fm.fileExists(atPath: dest.path + "/260101/A.JPG"))
+    precondition(!fm.fileExists(atPath: dest.path + "/2026/2026-01-01/A.JPG"))
     let proof = try groups[0].verify { _,_ in }
     try Data("wrong".utf8).write(to: groups[1].parts[0].temp!)
     do {
@@ -260,7 +260,7 @@ func transferTests(_ root: URL) throws {
     } catch {}
     let exclusive = folder.appendingPathComponent("exclusive")
     try fm.createDirectory(at: exclusive, withIntermediateDirectories: true)
-    let targetDay = exclusive.appendingPathComponent("260101")
+    let targetDay = exclusive.appendingPathComponent("2026/2026-01-01")
     let firstFile = targetDay.appendingPathComponent("A.ARW")
     let otherFile = targetDay.appendingPathComponent("A.JPG")
     do {
@@ -287,7 +287,7 @@ func transferTests(_ root: URL) throws {
     precondition(protected == keep)
     print("PASS · exclusive destination, cancellation and conflict rollback")
     try fm.removeItem(at: firstFile)
-    let rated = try StagedGroup(BatchInput(photo: items[0].photo, rating: 5), base: exclusive, nas: true, direct: true)
+    let rated = try StagedGroup(BatchInput(photo: items[0].photo, rating: 5, catalogDate: "2026-01-01"), base: exclusive, nas: true, direct: true)
     try rated.write(editRating: true) { _,_ in }
     let backups = try rated.verify { _,_ in }
     guard backups.count == 2 && !fm.fileExists(atPath: targetDay.appendingPathComponent("A.xmp").path)
@@ -412,7 +412,7 @@ func checkCardRemoval(_ folder: URL) throws {
     let other = ["First.MOV", "Other.bin"]
     for name in files + other { try Data(name.utf8).write(to: source.appendingPathComponent(name)) }
     let rows = try scan(card.path, progress: { _ in }, cancelled: { false })
-    let items = assemble(rows, root: card.path).map { BatchInput(photo: $0, rating: 0) }
+    let items = assemble(rows, root: card.path).map { BatchInput(photo: $0, rating: 0, catalogDate: "2026-01-01") }
     let destination = folder.appendingPathComponent("import")
     var job = TransferJob(route: .card, source: card.path, destination: destination.path, items: items, cardID: "A")
     var mounted = "A"
@@ -500,7 +500,7 @@ func checkBackupLifecycle(_ folder: URL) throws {
     let rated = browser.candidates(.ratedBackup, backup: true).photos
     precondition(Set(rated.map(\.stem)) == Set((1...5).map { "IMG\($0)" }))
     let records = folder.appendingPathComponent("backup-records")
-    let items = photos.map { BatchInput(photo: $0, rating: browser.db.value($0)) }
+    let items = photos.map { BatchInput(photo: $0, rating: browser.db.value($0), catalogDate: "2026-01-02") }
     var task = TransferJob(route: .backup, source: mac.path, destination: share.path, items: items)
     try task.execute(TransferMeter(StopFlag()) { _, _, _ in }, limit: 24, records: records,
                      volumes: TransferVolumes(writableNAS: { _ in share }), validate: { _ in },
@@ -538,7 +538,7 @@ func checkBackupLifecycle(_ folder: URL) throws {
     precondition(review.releases.map(\.shot.stem) == ["IMG0"])
     precondition(fm.fileExists(atPath: day.appendingPathComponent("IMG0.ARW").path))
     let unsigned = day.appendingPathComponent("IMG0.ARW")
-    let retained = share.appendingPathComponent("260102/IMG0.JPG")
+    let retained = share.appendingPathComponent("2026/2026-01-02/IMG0.JPG")
     let bin = folder.appendingPathComponent("recycle")
     func release() -> Bool {
         var result: Bool?
@@ -576,9 +576,9 @@ func checkBackupLifecycle(_ folder: URL) throws {
     try concurrent.set(review.releases[0].shot, 5)
     precondition(!release() && fm.fileExists(atPath: unsigned.path), "另一连接已有新评分，旧列表不得回收")
     print("PASS · review without side effects, changed NAS, exclusion, concurrent rating, confirmed Mac-only release and restore")
-    let sidecar = share.appendingPathComponent("260102/IMG5.xmp")
+    let sidecar = share.appendingPathComponent("2026/2026-01-02/IMG5.xmp")
     try Data("changed".utf8).write(to: sidecar)
-    try fm.removeItem(at: share.appendingPathComponent("260102/IMG4.JPG"))
+    try fm.removeItem(at: share.appendingPathComponent("2026/2026-01-02/IMG4.JPG"))
     browser.load()
     waitFor { browser.scanning == nil }
     guard !browser.library.contains(where: { $0.stem == "IMG4" }) else { throw fault("缓存仍展示缺少配对 JPG 的传输组") }
