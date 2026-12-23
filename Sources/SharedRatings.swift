@@ -177,8 +177,13 @@ extension Browser {
                      protection: ProtectionPage? = nil, incremental: Bool = false) throws -> [String] {
         let corrections = DispatchQueue.main.sync { db.identities.corrections }
         let photos = Set(snapshot.photos.compactMap(corrections.sharedDigest))
+        var local = Set<String>()
         #if LUMA2
-        if mode != .off { try prepareSharedEdits(photos, flag: flag, includePrevious: true) }
+        if mode != .off {
+            let paired = mode == .automatic && protection != nil
+            try prepareSharedEdits(photos, flag: flag, includePrevious: true, includeManaged: paired)
+            if paired { local = Set(try localRatingPhotos(excluding: photos, flag: flag).keys) }
+        }
         #endif
         if incremental && mode != .off {
             try db.owner {
@@ -204,7 +209,7 @@ extension Browser {
             defer {
                 if refresh { db.owner { rebuild(current?.id, at: index, preserveView: true) } }
             }
-            try db.exchange(device, flag: flag, accepts: photos.contains, protection: protection, afterPull: {
+            try db.exchange(device, flag: flag, accepts: photos.contains, localOriginals: local, protection: protection, afterPull: {
                 #if LUMA2
                 try preparePreviousRatings(photos, flag: flag)
                 #endif
@@ -239,7 +244,7 @@ extension Ratings {
     }
 
     func exchange(_ device: LibraryDevice, flag: StopFlag, accepts: (String) -> Bool,
-                  protection: ProtectionPage? = nil, beforeSending: () throws -> Void = {},
+                  localOriginals: Set<String> = [], protection: ProtectionPage? = nil, beforeSending: () throws -> Void = {},
                   starsOnly: Bool = false, afterPull: () throws -> Void = {},
                   apply: ((RatingPage, UUID?) throws -> Void)? = nil) throws {
         try owner {
@@ -255,7 +260,7 @@ extension Ratings {
                 prepared = true
             }
             let cursor = try owner { try identities.ratingCursor(starsOnly: starsOnly) }
-            let batch = try pull ? [] : journal.pendingRatings(where: accepts, flag: flag, starsOnly: starsOnly)
+            let batch = try pull ? [] : journal.pendingRatings(where: accepts, flag: flag, starsOnly: starsOnly, localOriginals: localOriginals)
             if flag.value || (!pull && batch.isEmpty) { return }
             let edits = try batch.map { edit, initial -> [String: Any] in
                 var data = try JSONSerialization.jsonObject(with: JSONEncoder().encode(edit.shared)) as! [String: Any]
@@ -264,6 +269,8 @@ extension Ratings {
                 return data
             }
             var request: [String: Any] = ["edits": edits]
+            let originals = Set(batch.map { $0.0.photo }).intersection(localOriginals)
+            if !originals.isEmpty { request["localOriginals"] = originals.sorted() }
             request["cursor"] = cursor?.uuidString
             request["protection"] = protection?.stamp
             if starsOnly { request["scope"] = "stars" }

@@ -16,6 +16,8 @@ def install(db):
             edit jsonb NOT NULL, active boolean NOT NULL, accepted boolean NOT NULL);
         ALTER TABLE public.rating_events ADD COLUMN IF NOT EXISTS corrected bigint;
         ALTER TABLE public.rating_events ADD COLUMN IF NOT EXISTS retired uuid[];
+        ALTER TABLE public.rating_events ADD COLUMN IF NOT EXISTS local_original boolean NOT NULL DEFAULT false;
+        CREATE INDEX IF NOT EXISTS rating_originals ON public.rating_events(photo) WHERE active AND local_original;
         CREATE TABLE IF NOT EXISTS public.rating_library(
             singleton boolean PRIMARY KEY CHECK(singleton), id uuid NOT NULL DEFAULT gen_random_uuid());
         INSERT INTO public.rating_library(singleton) VALUES(true) ON CONFLICT DO NOTHING;
@@ -176,7 +178,7 @@ def match(db, device, payload):
     return dict(state="ok", known=[p for p in photos if p in known])
 
 
-def submit(db, actor, edit, sent_at=None):
+def submit(db, actor, edit, sent_at=None, *, local=False):
     if not valid(edit):
         return "invalid"
     edit = dict(edit, id=edit["id"].upper(), base=sorted(i.upper() for i in edit["base"]))
@@ -193,7 +195,7 @@ def submit(db, actor, edit, sent_at=None):
     copies = db.execute("""
         SELECT files FROM public.nas_groups WHERE state='ready' AND photo=%s
     """, (key[0],))
-    if not any(identity(files) == key[0] for files, in copies):
+    if not local and not any(identity(files) == key[0] for files, in copies):
         return "unavailable"
     if edit["base"]:
         parents = db.execute("""
@@ -239,9 +241,9 @@ def submit(db, actor, edit, sent_at=None):
             if corrected > stamp + 1000:
                 retired.append(other)
     db.execute("""
-        INSERT INTO public.rating_events(id,photo,field,actor,edit,active,accepted,corrected,retired)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
-    """, (edit["id"], *key, actor, Jsonb(edit), accepted, accepted, corrected, retired or None))
+        INSERT INTO public.rating_events(id,photo,field,actor,edit,active,accepted,corrected,retired,local_original)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+    """, (edit["id"], *key, actor, Jsonb(edit), accepted, accepted, corrected, retired or None, local))
     if retired:
         db.execute("UPDATE public.rating_events SET active=false WHERE id=ANY(%s)", (retired,))
     db.execute("NOTIFY luma_manual")
@@ -287,6 +289,14 @@ def sync(db, actor, payload):
     scope = library(db)
     if payload.get("library", scope) != scope:
         return {"state": "wrong-library"}
+    # A protected, paired Mac may share stars for a primary it verified
+    # locally. This never creates inventory, analysis inputs or a lease.
+    originals = payload.get("localOriginals", [])
+    if (not isinstance(originals, list) or len(originals) > len(edits)
+            or not all(map(_digest, originals)) or len(set(originals)) != len(originals)
+            or originals and (payload.get("library") != scope or not _stamp(payload.get("protection"))
+                              or not _current(db, actor, payload["protection"]))):
+        return {"state": "invalid"}
     db.execute("SELECT pg_advisory_xact_lock(260044)")
     try:
         cursor = uuid.UUID(str(payload.get("cursor")))
@@ -294,7 +304,9 @@ def sync(db, actor, payload):
         cursor = None
     field = " AND field='rating'" if stars else ""
     row = db.execute("SELECT revision FROM public.rating_events WHERE id=%s" + field, (cursor,)).fetchone()
-    receipts = [dict(id=e.get("id"), status=submit(db, actor, e, payload.get("sentAt"))) for e in edits]
+    receipts = [dict(id=e.get("id"), status=submit(
+        db, actor, e, payload.get("sentAt"), local=e.get("field") == "rating" and e.get("photo") in originals
+    )) for e in edits]
     rows = db.execute("""
         SELECT edit,actor,accepted,retired FROM public.rating_events
         WHERE revision>%s
@@ -314,7 +326,7 @@ def sync(db, actor, payload):
 
 
 def check(db, device, payload):
-    """Read-only guard for one Mac archive. Never accept a cached zero alone."""
+    """Unrated release by default. A rated archive requires explicit matching stars."""
     cursor, location = payload.get("cursor"), payload.get("location")
     if not isinstance(cursor, str) or not isinstance(location, str):
         return {"current": False}
@@ -329,5 +341,7 @@ def check(db, device, payload):
     if not row or not (photo := identity(row[0])) or payload.get("photo") != photo:
         return {"current": False}
     heads = current(db, [photo])[photo]
-    return {"current": payload.get("versions") == sorted(edit["id"] for edit in heads)
-            and all(not any(edit["after"]["choices"].values()) for edit in heads)}
+    stars = payload.get("expectedStars", 0)
+    return {"current": type(stars) is int and 0 <= stars <= 5 and (stars == 0 or bool(heads))
+            and payload.get("versions") == sorted(edit["id"] for edit in heads)
+            and all(set(edit["after"]["choices"].values() or [0]) == {stars} for edit in heads)}

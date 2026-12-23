@@ -98,12 +98,16 @@ extension Browser {
         } == true
         checkOriginals()
         guard pairedRetry == nil else { return }
+        transfers.rated.cursor = nil
         checkingProtection = true
         pairedSync = flag
         DispatchQueue.global(qos: .utility).async { [self] in
             var message = "", retry = false, denied = false
             var paired: MacRatingDevice?
             var watch = false, watchPeople = false
+            var reconciled: String?
+            var archives = [String: Set<UUID>]()
+            var uploads = [String: Shot]()
             defer {
                 DispatchQueue.main.async { [self] in
                     checkingProtection = false
@@ -116,6 +120,11 @@ extension Browser {
                         stopSemanticAnalysis()
                         peopleAccessChanged()
                     }
+                    if !retry && !denied && !flag.value {
+                        transfers.rated.cursor = reconciled
+                        transfers.rated.pairing = paired?.pairingID
+                        transfers.rated.archives = archives
+                    }
                     if refresh || denied { load(checkShared: false) }
                     if retry { retryPairedLibrary() }
                     else { pairedFailures = 0 }
@@ -126,6 +135,10 @@ extension Browser {
                         pollPairedLibrary()
                     } else if let paired, watch, !denied && !retry {
                         watchRatings(paired, root: path, people: watchPeople)
+                        if !flag.value {
+                            receiveRatedOriginals()
+                            uploadRatedOriginals(uploads)
+                        }
                     }
                 }
             }
@@ -189,12 +202,18 @@ extension Browser {
                 watchPeople = !deferred.contains { $0.hasPrefix("人物标注") }
                 try flag.checkpoint()
                 if !unchanged { try shared.finishRatings(cursor: snapshot.state.cursor, mode: mode) }
-                if mode != .off {
+                if watch {
                     do {
                         try exchangeFaces(shared, device: connection, snapshot: snapshot, policy: policy, flag: flag)
                     } catch DeviceFailure.unauthorized { throw DeviceFailure.unauthorized }
                     catch is CancellationError { throw CancellationError() }
                     catch { message += (message.isEmpty ? "" : " · ") + "人脸待同步 · " + error.localizedDescription }
+                    reconciled = snapshot.state.cursor
+                    for archive in RecycledCopies(directory: db.directory).records.compactMap(\.archivedRating) {
+                        archives[archive.digest] = archive.version
+                    }
+                    let photos = Set(snapshot.photos.compactMap { $0.evidence?.digest })
+                    uploads = try localRatingPhotos(excluding: photos, flag: flag)
                 }
                 let selection = SharedResultSelection(gemma: true, meshes: snapshot.state.resultSelection?.meshes == true)
                 try exchangeResults(shared, device: connection, snapshot: snapshot, selection: selection,

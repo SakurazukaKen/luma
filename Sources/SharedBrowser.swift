@@ -91,8 +91,9 @@ extension Browser {
             guard macRatingGrant != nil, edits.contains(where: { $0.field == nil }) else { return }
         } else {
             guard sharedCheckpoint?.ratingsReconciled == true,
-                  edits.contains(where: { $0.localOnly || combined.shares($0.photo) }) else { return }
+                  edits.contains(where: { $0.field == nil || combined.shares($0.photo) }) else { return }
         }
+        if sharedRatingMode == .automatic { ratedOriginalsEdited(edits) }
         #else
         guard sharedCheckpoint?.ratingsReconciled == true, sharedRatingMode != .off,
               edits.contains(where: { combined.shares($0.photo) }) else { return }

@@ -19,6 +19,7 @@ struct NASRatedQueue: Decodable {
         let enabled: Bool
         let total, completed, active, waiting, failed, held: Int
         let outputs: Int?
+        let originals, originalsVerified: Int?
         let workers: [Worker]
 
         var valid: Bool {
@@ -28,6 +29,10 @@ struct NASRatedQueue: Decodable {
                 remaining -= value
             }
             guard remaining == 0, Set(workers.map(\.id)).count == workers.count else { return false }
+            if let originals {
+                guard originals > 0, originals <= waiting,
+                      let originalsVerified, originalsVerified >= 0, originalsVerified <= Int.max - originals else { return false }
+            }
             var leases = active
             for worker in workers {
                 guard UUID(uuidString: worker.id)?.uuidString.lowercased() == worker.id,

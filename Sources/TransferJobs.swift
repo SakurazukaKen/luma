@@ -15,6 +15,8 @@ struct TransferJob: Codable {
     var catalog: URL?
     var cardID: String?
     var automatic: Bool?
+    var ratingVersions: Set<UUID>?
+    var ratingWithdrawn: Bool?
     var requireZero = false
     var requireCatalogued: Bool? = nil
     var proofs = [String: [Proof]]()
@@ -155,6 +157,7 @@ final class TransferMeter {
     var name = ""
     var total = 0, written = 0, verified = 0
     var bytes: Int64 = 0, volume: Int64 = 0
+    var background = false
     private var phase: String?
     private var checking = false
     private var route = Route.backup
@@ -184,7 +187,7 @@ final class TransferMeter {
 
     func start(_ route: Route) {
         self.route = route
-        activity = process.beginActivity(options: .userInitiated, reason: "Luma · " + route.rawValue)
+        activity = process.beginActivity(options: background ? .background : .userInitiated, reason: "Luma · " + route.rawValue)
     }
 
     func finish() {
@@ -246,6 +249,7 @@ extension TransferJob {
                           localPhotos: [Shot] = [],
                           access: AnalysisAccess = AnalysisAccess(folders: Set(LibrarySettings().aiExclusions)),
                           confirmAI: (String, String) -> Bool = { _,_ in false },
+                          beforePublish: (BatchInput, URL) throws -> Void = { _,_ in },
                           validate: (BatchInput) throws -> Void,
                           accepted: (BatchInput, URL) throws -> Void) throws {
         try requireLiveLibrary()
@@ -253,6 +257,7 @@ extension TransferJob {
         // concurrent callers enter directly for the same destination disk.
         Self.writer.lock()
         defer { Self.writer.unlock() }
+        meter.background = automatic == true
         meter.start(route)
         defer { meter.finish() }
         previousProofs = (previousProofs ?? [:]).merging(proofs) { _, latest in latest }
@@ -266,7 +271,8 @@ extension TransferJob {
         try save(in: records)
         do {
             try transferBatches(meter, limit: limit, records: records, volumes: volumes,
-                                localPhotos: localPhotos, access: access, confirmAI: confirmAI, validate: validate, accepted: accepted)
+                                localPhotos: localPhotos, access: access, confirmAI: confirmAI,
+                                beforePublish: beforePublish, validate: validate, accepted: accepted)
         } catch {
             if meter.flag.value { resumePending = false }
             // A stop can arrive between two groups in the same readback pass.
@@ -280,7 +286,8 @@ extension TransferJob {
 
     private mutating func transferBatches(_ meter: TransferMeter, limit: Int64, records: URL?,
                                           volumes: TransferVolumes, localPhotos: [Shot], access: AnalysisAccess,
-                                          confirmAI: (String, String) -> Bool, validate: (BatchInput) throws -> Void,
+                                          confirmAI: (String, String) -> Bool, beforePublish: (BatchInput, URL) throws -> Void,
+                                          validate: (BatchInput) throws -> Void,
                                           accepted: (BatchInput, URL) throws -> Void) throws {
         let nas = route == .backup
         if route == .card { try checkCard(source, cardID, volumes) }
@@ -373,7 +380,12 @@ extension TransferJob {
                 meter.name = s.main
                 try meter.update()
                 do {
-                    let result = try autoreleasepool { try stage.verify { try meter.update($0, $1) } }
+                    let result = try autoreleasepool {
+                        try stage.verify(beforePublish: {
+                            try beforePublish(stage.input, stage.folder)
+                            try meter.update()
+                        }) { try meter.update($0, $1) }
+                    }
                     try meter.update()
                     if previousProofs?[s.id] != result { try accepted(stage.input, stage.folder) }
                     previousProofs?[s.id] = nil

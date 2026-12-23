@@ -58,6 +58,25 @@ def control(db, payload):
                                           pressure=n["pressure"], active=0, compatible=bool(n["compatible"]))
                                      for n in workers]))
     count = counts(db, enabled, modules)
+    # Until readback there is no trustworthy frame or model input. Show
+    # one shared transfer dependency per identity, never a claimable job.
+    pending, verified = db.execute(f"""
+        WITH originals AS (
+            SELECT DISTINCT photo FROM public.rating_events WHERE active AND local_original
+        ), progress AS (
+            SELECT EXISTS(SELECT FROM public.nas_groups g WHERE g.photo=o.photo AND g.state='ready') AS ready
+            FROM originals o WHERE {positive("o.photo")}
+        )
+        SELECT count(*) FILTER (WHERE NOT ready),count(*) FILTER (WHERE ready) FROM progress
+    """).fetchone()
+    if pending:
+        count += pending
+        for row in modules:
+            if row["enabled"]:
+                row["originals"] = pending
+                row["originalsVerified"] = verified
+                row["waiting"] += pending
+                row["total"] += pending
     report = dict(state="ok", paused=paused, policy=f"{epoch}.{generation}", rated=count, modules=modules)
     if remaining := scheduler.selection_wait(db):
         report["selectionWait"] = remaining
@@ -72,6 +91,7 @@ def frame_format(photo, files):
 
 def upgrade(db):
     """Routing metadata only. Never approve a model or enroll a copy during installation."""
+    db.execute("ALTER TABLE luma_ai.jobs ADD COLUMN IF NOT EXISTS backfill boolean NOT NULL DEFAULT false")
     if db.execute("SELECT to_regclass('luma_ai.pose_inputs')").fetchone()[0]:
         db.execute(f"""
             CREATE INDEX IF NOT EXISTS dispatch_sam_jobs
@@ -79,6 +99,11 @@ def upgrade(db):
                 WHERE profile='{jobs.POSE_V4}' AND pose IS NULL AND attempts<{jobs.MAX_ATTEMPTS} AND NOT held
         """)
     if db.execute("SELECT to_regclass('luma_ai.rated_queue')").fetchone()[0]:
+        db.execute("""
+            ALTER TABLE luma_ai.rated_queue ADD COLUMN IF NOT EXISTS initial_revision bigint;
+            UPDATE luma_ai.rated_queue SET initial_revision=(SELECT coalesce(max(revision),0)
+                FROM public.rating_events),models='{}' WHERE initial_revision IS NULL
+        """)
         return
     db.execute("""
         ALTER TABLE luma_ai.jobs ADD COLUMN rated boolean NOT NULL DEFAULT false;
@@ -88,9 +113,10 @@ def upgrade(db):
             generation bigint NOT NULL DEFAULT 0, journal bigint NOT NULL DEFAULT 0,
             inventory bigint NOT NULL DEFAULT 0, models text[] NOT NULL DEFAULT '{}',
             exclusions bigint NOT NULL DEFAULT 0, checked bigint NOT NULL DEFAULT 0,
-            next_check timestamptz NOT NULL DEFAULT now());
-        INSERT INTO luma_ai.rated_queue(singleton,exclusions)
-            SELECT true,count(*) FROM public.nas_exclusions WHERE ai;
+            next_check timestamptz NOT NULL DEFAULT now(),initial_revision bigint NOT NULL);
+        INSERT INTO luma_ai.rated_queue(singleton,exclusions,initial_revision)
+            SELECT true,count(*),(SELECT coalesce(max(revision),0) FROM public.rating_events)
+            FROM public.nas_exclusions WHERE ai;
         CREATE TABLE luma_ai.rated_inputs(
             revision bigint PRIMARY KEY, location text UNIQUE NOT NULL,
             frame text NOT NULL, supported boolean NOT NULL);
@@ -215,9 +241,16 @@ def enroll(db, model, inputs):
         held = f"""EXISTS (SELECT FROM luma_ai.jobs base
                    WHERE base.profile='{jobs.POSE_PROFILE}' AND base.frame=f.frame AND base.held)"""
     db.execute(f"""
-        INSERT INTO luma_ai.jobs(profile,frame,rated,held,priority)
-        SELECT %s,f.frame,true,{held},-1 FROM unnest(%s::text[]) f(frame)
-        ON CONFLICT(profile,frame) DO NOTHING
+        INSERT INTO luma_ai.jobs AS j(profile,frame,rated,held,priority)
+        SELECT %s,f.frame,true,{held},CASE WHEN EXISTS (
+            SELECT FROM public.rating_events r WHERE r.photo=split_part(f.frame,'.',1)
+                AND r.active AND r.field='rating' AND r.edit->>'initial'='false'
+                AND r.revision>(SELECT initial_revision FROM luma_ai.rated_queue)
+            ) THEN -1 ELSE -2 END
+        FROM unnest(%s::text[]) f(frame)
+        ON CONFLICT(profile,frame) DO UPDATE SET priority=excluded.priority,rated=true
+        WHERE (j.rated OR (j.backfill AND NOT j.focus AND j.target IS NULL))
+            AND j.priority<>excluded.priority
     """, (model, frames))
     if model == jobs.POSE_V4:
         jobs.surface_store.enroll_missing(db, frames)
@@ -248,6 +281,11 @@ def refresh(db, photos, models):
     removed = sorted(old - {row[3] for row in supported})
     for model in models:
         if removed:
+            if model == jobs.GEMMA_PROFILE:
+                db.execute("""
+                    UPDATE luma_ai.jobs SET rated=false,priority=-3
+                    WHERE profile=%s AND frame=ANY(%s::text[]) AND rated AND backfill
+                """, (model, removed))
             # Retire only pending automatic requests. Keep user holds,
             # failed attempts, live leases, completed jobs and Mac views.
             protect = ""
@@ -338,6 +376,6 @@ def choose(offers, loaded):
     def rank(profile):
         focused, priority, added, rated = offers[profile]
         if rated and not focused:
-            return (2, profile != loaded, scheduler.AUTOMATIC.index(profile))
+            return (2, -priority, profile != loaded, scheduler.AUTOMATIC.index(profile))
         return (0 if focused else 1, profile != jobs.POSE_V4, -priority, added, profile)
     return min(offers, key=rank)

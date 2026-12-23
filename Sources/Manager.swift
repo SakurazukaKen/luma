@@ -15,8 +15,15 @@ final class Manager: ObservableObject {
     @Published var busy = false
     var retries = [UUID: Int]()
     private var recovery: DispatchWorkItem?
+    var volumes = TransferVolumes()
 
     #if LUMA2
+    let rated = RatedDownloads()
+    var clock: () -> Date = Date.init
+    var uploadWakeup: DispatchWorkItem?
+    var ratingDeadlines = [UUID: Date]()
+    var uploadHeads = [String: (versions: Set<UUID>, ready: Date)]()
+
     func resumeAfterScan() {
         recovery?.cancel()
         let retry = DispatchWorkItem { [weak self] in self?.browser.resumeTransfers() }
@@ -30,6 +37,7 @@ final class Manager: ObservableObject {
         if job.id == active { return paused ? "已暂停" : "执行中" }
         if waiting.contains(where: { $0.id == job.id }) { return "等待中" }
         if job.cleared { return "已清卡" }
+        if job.ratingWithdrawn == true { return "已取消评分同步" }
         return job.complete ? "已校验" : "待重试"
     }
     func show() {
@@ -105,7 +113,20 @@ struct ManagerView: View {
                                 do { NSWorkspace.shared.open(try job.log()) }
                                 catch { model.browser.alert("无法打开记录", error.localizedDescription) }
                             }
-                            if !job.complete { Button("重试 / 恢复") { model.browser.enqueue(job) } }
+                            if !job.complete && job.ratingWithdrawn != true {
+                                Button("重试 / 恢复") {
+                                    model.retries[job.id] = nil
+                                    if job.automatic == true && (job.route == .download || job.resumePending == true) {
+                                        #if LUMA2
+                                        if job.route == .download, let id = job.items.first?.photo.evidence?.digest,
+                                           model.rated.requests[id]?.versions == job.ratingVersions {
+                                            model.rated.requests[id]?.ready = model.clock()
+                                        }
+                                        #endif
+                                        model.browser.pollProtection()
+                                    } else { model.browser.enqueue(job) }
+                                }
+                            }
                             if job.route == .card && job.complete && !job.cleared {
                                 Button("手动清卡…") { model.browser.clearCard(job) }
                             }
@@ -192,9 +213,15 @@ extension Browser {
         let m = transfers
         if m.busy { toast("请等待清理或恢复完成"); return }
         guard m.active != task.id && !m.waiting.contains(where: { $0.id == task.id }) else { return }
-        do { try task.save() } catch { alert("无法保存任务", error.localizedDescription); return }
-        m.retries[task.id] = nil
-        m.show()
+        do { try task.save() } catch {
+            if task.automatic == true { m.status = "无法保存任务 · " + error.localizedDescription }
+            else { alert("无法保存任务", error.localizedDescription) }
+            return
+        }
+        if task.automatic != true {
+            m.retries[task.id] = nil
+            m.show()
+        }
         m.waiting.append(task)
         m.jobs.removeAll { $0.id == task.id }
         m.jobs.insert(task, at: 0)
@@ -216,7 +243,7 @@ extension Browser {
         let task = m.waiting.removeFirst()
         let flag = StopFlag()
         copying = flag
-        cancelWarm()
+        if task.automatic != true { cancelWarm() }
         m.active = task.id
         m.selected = task.id
         m.status = task.route.rawValue
@@ -236,14 +263,15 @@ extension Browser {
                 self.needsDisplay = true
             }
         }
-        DispatchQueue.global(qos: .userInitiated).async { [self] in
+        let volumes = m.volumes
+        DispatchQueue.global(qos: task.automatic == true ? .background : .userInitiated).async { [self] in
             var run = task
             var problem = ""
             var ratings = [String: CatalogGroup]()
             var checked = Date.distantPast
             do {
                 let access = try DispatchQueue.main.sync { try self.currentAnalysisAccess() }
-                try run.execute(meter, limit: limit, localPhotos: local, access: access, confirmAI: { source, destination in
+                try run.execute(meter, limit: limit, volumes: volumes, localPhotos: local, access: access, confirmAI: { source, destination in
                     DispatchQueue.main.sync {
                         let panel = NSAlert()
                         panel.messageText = "目标副本可能进入 AI 分析范围"
@@ -252,7 +280,18 @@ extension Browser {
                         panel.addButton(withTitle: "继续传输")
                         return panel.runModal() == .alertSecondButtonReturn
                     }
+                }, beforePublish: { item, folder in
+                    #if LUMA2
+                    if task.route == .download && task.automatic == true { try confirmRatedDownload(task, item: item, folder: folder) }
+                    #endif
                 }, validate: { item in
+                    #if LUMA2
+                    if task.route == .backup && task.automatic == true {
+                        guard DispatchQueue.main.sync(execute: { self.canUpload(item, destination: task.destination) }) else {
+                            throw ImportConflict(message: "评分已撤销或待核对")
+                        }
+                    }
+                    #endif
                     if task.requireZero {
                         if Date().timeIntervalSince(checked) > 20 {
                             guard let url = task.catalog, Lightroom.selectedCatalog() == url else { throw fault("请检查 LrC 目录") }
@@ -273,12 +312,19 @@ extension Browser {
                             try self.db.link(dst, s.id)
                         case .download:
                             try self.db.link(s.id, dst)
-                            try self.db.set(s.id, item.rating, export: true)
+                            if task.automatic != true { try self.db.set(s.id, item.rating, export: true) }
                         case .card: break
                         }
                     }
                 })
             } catch { problem = error.localizedDescription }
+            #if LUMA2
+            if task.automatic == true, flag.value,
+               let item = task.items.first, DispatchQueue.main.sync(execute: { self.db.knownStars(item.photo) == 0 }) {
+                run.ratingWithdrawn = true
+                run.resumePending = false
+            }
+            #endif
             do {
                 try run.save()
                 _ = try run.log()
@@ -308,12 +354,13 @@ extension Browser {
                     + (result.failures.values.first ?? "") + message
                 m.refresh()
                 #if LUMA2
-                if result.resumePending == true {
+                if result.resumePending == true, result.automatic != true || result.route == .backup {
                     let count = m.retries[result.id, default: 0]
                     if count < 3 {
                         m.retries[result.id] = count + 1
                         DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(2 << count)) { [weak self] in
-                            self?.resumeTransfers()
+                            if result.automatic == true && result.route == .backup { self?.pollPairedLibrary() }
+                            else { self?.resumeTransfers() }
                         }
                     }
                 } else { m.retries[result.id] = nil }
@@ -322,8 +369,14 @@ extension Browser {
                 }
                 #endif
                 if result.route == .backup {
-                    if root == result.destination { load() }
-                    loadMac()
+                    if result.automatic == true {
+                        if result.resumePending != true {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.pollProtection() }
+                        }
+                    } else {
+                        if root == result.destination { load() }
+                        loadMac()
+                    }
                 } else if result.route == .card && !onMac { switchLibrary(true) }
                 else { loadMac() }
                 needsDisplay = true
@@ -349,7 +402,7 @@ private struct TransferReviewView: View {
             return
         }
         review = browser.transferReview()
-        message = browser.mac.catalog == nil ? "未读取 LrC 目录，待导入项需核对" : "仅供核对，改分不会自动处理文件"
+        message = browser.mac.catalog == nil ? "未读取 LrC 目录，待导入项需核对" : "回收和导入 LrC 须手动确认"
     }
 
     private func row(_ shot: Shot) -> some View {
@@ -363,6 +416,9 @@ private struct TransferReviewView: View {
                 Text("待导入 LrC \(review.imports.count)").tag(1)
                 Text("评分变化 \(review.changes.count)").tag(2)
                 Text("释放空间 \(review.releases.count)").tag(3)
+                #if LUMA2
+                Text("主动归档 \(review.ratedReleases.count)").tag(4)
+                #endif
             }.pickerStyle(.segmented)
             switch tab {
             case 0:
@@ -380,6 +436,11 @@ private struct TransferReviewView: View {
                         Text("\(change.previous) 星 → " + (change.stars.map { "\($0) 星" } ?? "冲突"))
                     }
                 }
+            case 4:
+                Text("只回收已核验的 Mac 副本。保留 NAS 原片及评分，改星后可再次自动接收。")
+                List(review.ratedReleases, id: \.shot.id, selection: $selected) { choice in
+                    row(choice.shot).tag(choice.shot.id)
+                }
             default:
                 Text("未评分且有备份记录。共享图库须在线对账，确认后复核 NAS，回收仅涉及 Mac。")
                 List(review.releases, id: \.shot.id, selection: $selected) { choice in
@@ -390,14 +451,16 @@ private struct TransferReviewView: View {
                 Button("刷新候选") { refresh() }
                 Text(message).font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                if tab == 3 {
+                if tab == 3 || tab == 4 {
                     Button("回收所选 \(selected.count) 组…") {
-                        model.browser.archive(review.releases.filter { selected.contains($0.shot.id) })
+                        let choices = tab == 4 ? review.ratedReleases : review.releases
+                        model.browser.archive(choices.filter { selected.contains($0.shot.id) })
                     }.disabled(selected.isEmpty)
                 }
             }
         }.padding(10).disabled(model.busy || model.active != nil)
             .onAppear { refresh() }
+            .onChange(of: tab) { _, _ in selected.removeAll() }
             .onChange(of: model.busy) { _, busy in
                 if busy { selected.removeAll(); review = TransferReview(); message = "任务结束后请刷新候选" }
             }
