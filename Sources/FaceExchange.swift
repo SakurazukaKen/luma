@@ -1,0 +1,115 @@
+#if LUMA2
+import Foundation
+
+// The journal contains opaque identities and decisions only. Descriptors
+// share the existing disposable face_frame store and its erasure policy.
+struct FaceExchange: Codable {
+    let service: String
+    var version: String?
+    var after: String?
+    var previous: Set<String>?
+    var received = Set<String>()
+    var published = [String: String]()
+    var members = [String: String]()
+    var aliases = [String: [String]]()
+    var previousCovers = [String: Set<String>]()
+    var review = Set<String>()
+
+    struct Edit: Codable {
+        let id: String
+        let result: String
+        let fields: Data
+    }
+    var pending = [Edit]()
+
+    mutating func enqueue(_ edit: PeopleChange, target: String) throws {
+        let fields: [String: Any]
+        // Only send confirmed NAS identities. Purely local choices migrate
+        // with the corresponding detections once their frame is verified.
+        func known(_ group: String) -> Bool {
+            aliases[group] != nil || pending.contains { $0.result == group }
+        }
+        switch edit {
+        case let .rename(group, name):
+            guard known(group) else { return }
+            fields = ["action":"rename", "group":group, "name":name.trimmingCharacters(in: .whitespacesAndNewlines)]
+        case let .cover(group, member):
+            guard known(group), let face = members[member] else { return }
+            fields = ["action":"cover", "group":group, "member":face]
+        case let .split(group, selected):
+            let ids = selected.compactMap { members[$0] }
+            guard known(group), !ids.isEmpty else { return }
+            fields = ["action":"split", "group":group, "members":ids]
+        case let .merge(groups):
+            let selected = groups.filter(known)
+            guard selected.first == target, selected.count > 1 else { return }
+            fields = ["action":"merge", "groups":selected]
+        }
+        pending.append(Edit(id: UUID().uuidString.lowercased(), result: target,
+                            fields: try JSONSerialization.data(withJSONObject: fields)))
+    }
+
+    struct Correction: Codable {
+        let id: UUID
+        let action: FaceAction
+    }
+    var corrections = [String: [Correction]]()
+    var localIDs = [String: String]()
+
+    struct Features: Codable {
+        let digest: String
+        let width, height: Int
+        let detections: [FaceDetection]
+    }
+
+    struct Member: Decodable {
+        let id, group, name: String
+        let aliases: [String]
+        let corrections: [Correction]?
+        let cover, previousCover: Bool
+        let box: [Double]
+    }
+
+    struct Frame: Decodable {
+        let frame, revision: String
+        let faces: Features
+        let members: [Member]
+        let review: Int?
+    }
+
+    struct Page: Decodable {
+        let token, version, profile: String
+        let complete: Bool
+        let rows: [Frame]
+    }
+}
+
+extension Browser {
+    func exchangeFaces(_ store: SharedLibrary, device: LibraryDevice, snapshot: SharedSnapshot,
+                       policy: SharedProtection, flag: StopFlag) throws {
+        guard let token = policy.page?.token, policy.quarantineToken == nil, !policy.pending,
+              policy.service == device.serviceID, policy.root == snapshot.state.root,
+              snapshot.state.complete, snapshot.state.protected == true,
+              snapshot.state.ratingService == device.serviceID, !policy.hasLocalChanges(directory: db.directory)
+        else { throw SharedResultFailure.changed }
+        let capabilities = try device.call("protection.check", ["token": token, "capabilities": true])
+        guard capabilities["current"] as? Bool == true else { throw SharedResultFailure.changed }
+        guard capabilities["faceExchange"] as? Int == 1 else { return }
+        let (local, corrections, exclusions, generation) = db.owner {
+            (mac.photos, db.identities.corrections, localAIExcluded, macGeneration)
+        }
+        let input = PeopleLibrary(url: db.url, root: policy.root, checkpoint: snapshot.state,
+                                  photos: local, corrections: corrections,
+                                  access: policy.access(local: exclusions), exclusions: exclusions)
+        let directory = try LocalPeople(library: input, flag: flag)
+        try directory.exchange(device: device, snapshot: snapshot, flag: flag) { [self] in
+            guard db.owner({
+                root == policy.root && macGeneration == generation && localAIExcluded == exclusions &&
+                    db.identities.corrections.events.count == corrections.events.count && pairedSync === flag &&
+                    !clearingAnalysis && copying == nil
+            }), try store.checkpoint()?.cursor == snapshot.state.cursor,
+                  !policy.hasLocalChanges(directory: db.directory) else { throw SharedResultFailure.changed }
+        }
+    }
+}
+#endif

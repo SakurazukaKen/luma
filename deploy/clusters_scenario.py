@@ -142,6 +142,20 @@ submit("b", a)
 submit("c", b)
 submit("scope/pair", b, a)
 submit("empty")
+assert devices.dispatch(dict(token="worker", op="faces.sync", payload={})) == {"error": "forbidden"}
+def sync(**params):
+    return call("owner", "faces.sync", **dict(auth, profile=FACE, **params))
+
+
+assert sync(token="stale")["state"] == "changed"
+shared = sync()
+assert shared["state"] == "ok" and shared["complete"]
+paired = next(r for r in shared["rows"] if r["frame"] == digest(pixel(4)))
+assert paired["faces"]["detections"] == [b, a]
+assert len({m["group"] for m in paired["members"]}) == 2
+assert next(m["group"] for m in paired["members"] if m["box"] == a["box"]) == A
+assert sync(version=shared["version"])["rows"] == []
+print("PASS authorized face exchange returns distinct stable groups with descriptors, unchanged replay")
 assert mac(version=first["version"]) == first
 # Metadata edits keep both the existing page boundary and its matching frames.
 renamed = mac("rename", version=first["version"], group=A, name="初选")
@@ -387,3 +401,76 @@ assert next(g for g in restored["groups"] if g["id"] == reference["id"]) == refe
 assert next(g for g in restored["groups"] if g["id"] == fixed["id"]) == dict(fixed, name="固定")
 assert len([g for g in restored["groups"] if g["cover"]["revision"] == rev["rivals"]]) == 2
 print("PASS an exactly restored rival still participates in reverse matching")
+
+# A pre-upgrade Mac has its own names and cover choices, and detector order.
+def upload(name, detections, changes, **kwargs):
+    n = images[name]
+    faces = dict(width=1, height=1, digest=digest(rgb(n)), detections=detections)
+    row = dict(revision=rev[name], frame=digest(pixel(n)), faces=faces, choices=changes)
+    return call("owner", "faces.publish", **dict(auth, profile=FACE, row=dict(row, **kwargs)))
+
+
+first_choice = dict(box=strong["box"], local=uuid.uuid4().hex, name="本机", cover=True)
+other_choice = dict(box=weak["box"], local=uuid.uuid4().hex, name="本机", cover=True)
+for _ in range(2):
+    result = upload("rivals", [strong, weak], [first_choice, other_choice])
+    assert result["state"] == "ok" and result["review"] == 0, result
+    synced = next(row for row in sync()["rows"] if row["revision"] == rev["rivals"])
+    assert len(synced["members"]) == 2
+    kept = next(m for m in synced["members"] if m["group"] == fixed["id"])
+    assert kept["name"] == "固定" and kept["aliases"] == ["本机"] and kept["cover"]
+    assert next(m for m in synced["members"] if m["group"] != fixed["id"])["name"] == "本机"
+    assert web(q="本机")["total"] == 2
+assert upload("rivals", [strong, weak], [first_choice], revision=rev["z"])["state"] == "stale"
+unseen = face(25, .1)
+choice = dict(first_choice, local=uuid.uuid4().hex, name="旅拍")
+assert upload("copy", [unseen], [choice])["state"] == "ok"
+assert web(q="旅拍")["total"] == 1
+assert next(row for row in sync()["rows"] if row["revision"] == rev["copy"])["faces"]["detections"] == [unseen]
+print("PASS first exchange preserves independent names and covers, publishes verified Mac faces once")
+
+operation = str(uuid.uuid4())
+pending = dict(action="rename", group=fixed["id"], name="离线改名")
+for attempt in range(2):
+    assert call("owner", "faces.apply", **auth, id=operation, change=pending)["group"] == fixed["id"]
+    assert web(q="离线改名")["total"] == web(q="固定")["total"] == 1
+    if not attempt:
+        applied = web()["version"]
+assert web()["version"] == applied
+print("PASS durable offline edit receipts survive lost replies, old names remain searchable")
+
+# Erase the last permitted descriptor, not its human corrections.
+before = web(q="旅拍")["groups"][0]
+assert panel("clear", "copy")["held"] == 1
+auth, rev = inventory()
+assert web(q="旅拍")["total"] == 0
+assert not any(row["revision"] == rev["copy"] for row in sync()["rows"])
+assert panel("rebuild", "copy")["waiting"] == 1
+submit("copy", unseen)
+assert web(q="旅拍")["groups"] == [before]
+assert panel("rebuild", "copy")["waiting"] == 1
+submit("copy", unseen, unseen)
+assert web(q="旅拍")["total"] == 0
+assert next(row for row in sync()["rows"] if row["revision"] == rev["copy"])["review"] == 1
+assert panel("rebuild", "copy")["waiting"] == 1
+submit("copy", unseen)
+assert web(q="旅拍")["groups"] == [before]
+print("PASS last-copy erasure hides a group, ambiguous redetection awaits review, exact restoration relinks")
+
+removed = dict(id=str(uuid.uuid4()), location="copy", frame=digest(pixel(4)), revision=int(rev["copy"]),
+               action="soft", files=["copy.png"])
+call("owner", "protection.sync", records=[removed])
+assert web(q="旅拍")["total"] == 0
+call("owner", "protection.sync", records=[dict(removed, action="restore")])
+assert ingest.scan(root) and ingest.scan(root, settle=0)
+auth, rev = inventory()
+submit("copy", unseen)
+assert web(q="旅拍")["groups"][0]["id"] == before["id"]
+print("PASS reverified soft-deleted frame requires new descriptors and recovers the same manual group")
+
+record = dict(id=str(uuid.uuid4()), box=unseen["box"], action={"reject": {"_0": str(uuid.uuid4())}})
+for _ in range(2):
+    assert upload("copy", [unseen], [], corrections=[record])["state"] == "ok"
+    restored = next(row for row in sync()["rows"] if row["revision"] == rev["copy"])
+    assert restored["members"][0]["corrections"] == [dict(id=record["id"], action=record["action"])]
+print("PASS legacy manual correction travels with its uniquely matched member without duplicating on retry")
