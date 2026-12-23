@@ -197,16 +197,33 @@ func testAutomaticReception(_ base: URL) throws {
     else { throw TestError("关闭的 Mac 只同步评分") }
     var manual = TransferJob(route: .download, source: source.path, destination: second.path,
                              items: [BatchInput(photo: image, rating: 0)])
-    try manual.execute(TransferMeter(StopFlag()) { _,_,_ in }, limit: 1024, records: root,
+    try manual.execute(TransferMeter(StopFlag()) { _,_,_ in }, limit: 1024,
                        validate: { _ in }, accepted: { _,_ in })
     expect(manual.complete && manual.proofs[image.id]?.count == 3, "关闭后可手动下载")
     print("PASS · 第二台 Mac 关闭自动接收，评分和手动下载可用")
+
+    settings.receiveRated = true
+    settings.save()
+    client = try Browser(Ratings(root.appendingPathComponent("B/B.sqlite")))
+    client.ratingPeer = { peer }
+    client.transfers.clock = { time }
+    client.startLibrary()
+    waitForPhotos(client)
+    sync()
+    time.addTimeInterval(11)
+    sync()
+    let received = client.transfers.jobs.filter { $0.destination == second.path }
+    expect(received.count == 1 && received.first?.id == manual.id && client.mac.photos.count == 1,
+           "重新启用接收后已有手动整组回执不得重复入队")
+    print("PASS · 启用接收跳过已有手动整组回执")
 
     let third = root.appendingPathComponent("Mac C")
     let fresh = try seed("ZNew")
     peer.history = []
     peer.put(id, stars: 4)
     peer.history[0]["initial"] = true
+    peer.put(cleared, stars: 1)
+    peer.history[1]["at"] = RatingChange.now - 86_400_000
     peer.put(fresh, stars: 2)
     settings.receiveRated = true
     settings.destination = third.path
@@ -221,6 +238,9 @@ func testAutomaticReception(_ base: URL) throws {
     time.addTimeInterval(11)
     sync()
     let completed = client.transfers.jobs.filter { $0.complete && $0.destination == third.path }
+    expect(Set(completed.filter { $0.historical == true }.compactMap { $0.items.first?.photo.stem }) == ["A", "Clear"],
+           "首次接入前 Web 已评分的照片与旧评分都应进入历史补齐")
+
     expect(completed.min(by: { $0.date < $1.date })?.items.first?.photo.stem == "ZNew",
            "可用传输槽应先接收新评分，历史原片排在后面")
     print("PASS · 新评分和历史评分同时可接收时优先新照片")

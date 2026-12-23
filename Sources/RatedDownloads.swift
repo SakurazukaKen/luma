@@ -17,6 +17,7 @@ final class RatedDownloads {
         return Int64(free) >= Int64(minimumGB) * 1_000_000_000
     }
 
+    var history: (cursor: UUID?, versions: Set<UUID>)?
     var requests = [String: Request]()
     var spaceRequired: Int?
     var archives = [String: Set<UUID>]()
@@ -60,14 +61,18 @@ extension Browser {
         // go back through transfer planning and readback.
         let copies = Dictionary(uniqueKeysWithValues: mac.managedPhotos.map { ($0.id, $0) })
         var complete = [String: [String: String]]()
-        for job in transfers.jobs where job.route == .download && job.automatic == true &&
-            job.source == root && job.destination == target.path && job.complete {
-            guard let shot = job.items.first?.photo, let id = shot.evidence?.digest, complete[id] == nil,
-                  let proof = job.photoProof(for: shot), let copy = copies[proof.destinationID],
-                  copy.browseVersion?.primary.stamp == proof.copy,
-                  let group = job.proofs[shot.id],
-                  group.allSatisfy({ copy.files.contains($0.destination.lastPathComponent) }) else { continue }
-            complete[id] = shot.sharedDigests
+        // A manual batch may already have delivered some (but not all)
+        // groups. Judge each verified group independently of its trigger.
+        for job in transfers.jobs where job.route == .download && job.source == root && job.destination == target.path {
+            for item in job.items {
+                let shot = item.photo
+                guard let id = shot.evidence?.digest, complete[id] == nil,
+                      let proof = job.photoProof(for: shot), let copy = copies[proof.destinationID],
+                      copy.browseVersion?.primary.stamp == proof.copy,
+                      let group = job.proofs[shot.id],
+                      group.allSatisfy({ copy.files.contains($0.destination.lastPathComponent) }) else { continue }
+                complete[id] = shot.sharedDigests
+            }
         }
         let ratings = RatingSnapshot(db)
         for shot in library {
@@ -77,7 +82,7 @@ extension Browser {
             let request = queue.requests[id].flatMap { $0.versions == versions ? $0 : nil }
                 ?? RatedDownloads.Request(versions: versions, ready:
                     versions.compactMap { transfers.ratingDeadlines[$0] }.max() ?? now.addingTimeInterval(10),
-                    historical: (try? db.identities.ratingOrigins(id).allSatisfy { $0.initial }) == true)
+                    historical: queue.history.map { versions.isSubset(of: $0.versions) } ?? false)
             next[id] = request
             if request.ready > now {
                 earliest = min(earliest ?? request.ready, request.ready)
