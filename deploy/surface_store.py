@@ -269,6 +269,32 @@ def save(db, revision, result, guide, mesh, *, automatic=False):
     return True
 
 
+def relocate_views(db, old_revision, new_revision):
+    """Rekey a renamed copy before updating pose_inputs fires drop_surface_copy."""
+    if not installed(db):
+        return
+    views = db.execute("""
+        SELECT profile,frame,origin,focal35,pose,version FROM luma_ai.surface_views
+        WHERE revision=%s FOR UPDATE
+    """, (old_revision,))
+    for profile, frame, origin, focal35, pose, key in views:
+        result = dict(profile=profile, frame=frame, origin=origin, focal35=focal35, pose=json.loads(pose))
+        if version(old_revision, result) != key:
+            raise ValueError("Inconsistent surface version")
+        # Move both ends of the foreign key in one statement. A bad seal
+        # leaves a reference to the old key, aborting the move instead of
+        # certifying damaged geometry under the new revision.
+        db.execute("""
+            WITH moved AS (
+                UPDATE luma_ai.surface_views SET revision=%s, version=%s
+                WHERE version=%s RETURNING version
+            )
+            UPDATE luma_ai.surface_meshes m
+            SET version=moved.version, seal=sha256(moved.version || m.person || m.vertices)
+            FROM moved WHERE m.version=%s AND m.seal=sha256(m.version || m.person || m.vertices)
+        """, (new_revision, version(new_revision, result), key, key))
+
+
 def finish_meshes(db, revision, result, key):
     """A manual submission can also fill the last gap in this exact worker view."""
     row = db.execute("""
