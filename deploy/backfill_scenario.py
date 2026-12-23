@@ -1,0 +1,207 @@
+"""sh deploy/test_gemma_pg.sh backfill — disposable paired library and real worker requests."""
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import uuid
+from unittest.mock import patch
+
+from PIL import Image
+
+import analysis_admin
+import devices
+import ingest
+import jobs
+import rated_jobs
+import ratings
+from server import database
+from test_gemma_semantic import GEMMA, FIRST
+
+
+scratch = Path(sys.argv[1]).resolve(strict=True)
+if (scratch.parent != Path("/tmp").resolve() or Path(os.environ["PGHOST"]).resolve() != scratch
+        or any(os.getenv(name) for name in ("PGHOSTADDR", "PGSERVICE"))):
+    raise RuntimeError("Expected private scratch directory and socket")
+root, local = scratch / "originals", scratch / "Mac"
+os.environ.update(LUMA_JOB_ORIGINALS=str(root), LUMA_IO_PRESSURE=str(scratch / "io"))
+root.mkdir()
+local.mkdir()
+
+
+def call(who, op, **fields):
+    response = devices.dispatch(dict(token=who, op=op, payload=fields))
+    assert "result" in response, response
+    return response["result"]
+
+
+def inventory():
+    policy = call("owner", "protection.sync")
+    assert call("owner", "protection.ack", token=policy["token"], epoch=policy["epoch"])["accepted"]
+    page = call("owner", "library.sync", policy=policy["epoch"])
+    assert page["complete"]
+    return dict(token=policy["token"], inventory=page["cursor"], profile=GEMMA), {
+        row["location"]: row for row in page["groups"]}
+
+
+def claim(worker="win", formats=("png",)):
+    return call(worker, "jobs.claim", profile=GEMMA, backend="mac" if worker == "apple" else "cuda",
+                extensions=list(formats))
+
+
+with database() as db:
+    if (db.execute("SELECT inet_server_addr() IS NULL, current_setting('listen_addresses')").fetchone() != (True, "")
+            or db.execute("SELECT FROM pg_tables WHERE schemaname IN ('public','luma_ai') LIMIT 1").fetchone()):
+        raise RuntimeError("Expected an empty, private test database")
+    ingest.install(db)
+    ratings.install(db)
+    db.execute("""
+        CREATE TABLE public.devices(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), name text, role text,
+            revoked timestamptz, digest text, last_seen timestamptz, worker_seen timestamptz, joined_epoch bigint DEFAULT 0)
+    """)
+    for who in ("owner", "apple", "win"):
+        db.execute("INSERT INTO public.devices(name,role,digest) VALUES (%s,%s,%s)",
+                   (who, "mac" if who == "owner" else "worker", devices.digest(who)))
+    jobs.install(db, GEMMA)
+
+for n in range(3000):
+    Image.new("RGB", (4, 4), (n // 256, n % 256, 70)).save(local / f"{n:04}.png")
+assert ingest.scan(root)
+auth, groups = inventory()
+assert not groups and jobs.auto_enqueue() == "ok"
+assert "backfillPaused" not in call("owner", "jobs.rated")
+assert call("owner", "jobs.overview")["tasks"] == [] and not any(root.iterdir())
+assert claim()["state"] == claim("apple")["state"] == "waiting"
+print("PASS 3,000 local originals, no uploads, no waits, no Mac or remote leases")
+
+
+def copy(number, complete=False):
+    name = f"{number:04}.png"
+    source = (local / name).read_bytes()
+    (root / name).write_bytes(source)
+    sidecar = f"{number:04}.xmp"
+    (root / sidecar).write_bytes(b"edits")
+    receipt = root / (".luma-transfer-" + hashlib.sha256(name[:-4].encode()).hexdigest()[:32])
+    digests = {p: base64.b64encode(hashlib.sha256((root / p).read_bytes()).digest()).decode()
+               for p in (name, sidecar)}
+    receipt.write_text(json.dumps(dict(complete=complete, sha256=digests)))
+    return digests[name]
+
+
+# Interrupt the second group in the same folder, after its image but before
+# the sidecar has passed readback. Earlier groups must already be eligible.
+os.environ["LUMA_GEMMA_AUTO_ENQUEUE"] = "experimental"
+copy(0)
+copy(1, True)
+first = copy(2, True)
+open_file = os.open
+
+
+class Interrupted(Exception):
+    pass
+
+
+def interrupt(name, *args, **kwargs):
+    if name == "0001.xmp":
+        raise Interrupted
+    return open_file(name, *args, **kwargs)
+
+
+with patch("os.open", interrupt):
+    try:
+        ingest.scan(root, automatic=True)
+    except Interrupted:
+        pass
+    else:
+        raise AssertionError("Did not reach the second readback")
+assert [task["frame"] for task in call("owner", "jobs.overview")["tasks"]] == [first]
+print("PASS only the complete group is eligible before the adjacent sidecar has passed readback")
+
+start = call("owner", "jobs.rated")
+assert start["backfillPaused"] is False
+pause = analysis_admin.panel(dict(action="rated", backfillPaused=True, policy=start["policy"]))
+assert pause["backfillPaused"] and not pause["paused"]
+assert call("owner", "jobs.rated", backfillPaused=False, policy=start["policy"])["state"] == "stale"
+assert claim()["state"] == claim("apple")["state"] == "waiting"
+assert call("owner", "jobs.overview")["tasks"][0]["state"] == "held"
+assert jobs.auto_enqueue() == "manual"
+assert ingest.scan(root, automatic=True)
+assert len(call("owner", "jobs.overview")["tasks"]) == 1
+global_pause = call("owner", "jobs.rated", paused=True, policy=pause["policy"])
+assert claim()["state"] == "paused"
+resume = call("owner", "jobs.rated", paused=False, policy=global_pause["policy"])
+assert resume["backfillPaused"] and claim()["state"] == "waiting"
+print("PASS separate pause survives a global pause and blocks both enqueue and dispatch")
+
+# Ordinary backup continues while inference is paused. The Mac can publish
+# already computed results immediately, including a previously queued frame.
+frames = [copy(n, True) for n in range(100)]
+assert ingest.scan(root)
+auth, groups = inventory()
+assert len(groups) == 100 and len(list(root.glob("*.png"))) == 100
+vector = base64.b64encode(FIRST).decode()
+rows = [dict(location=f"{n:04}", frame=frame, vector=vector) for n, frame in enumerate(frames[:80])]
+assert call("owner", "semantic.publish", **auth, rows=rows)["accepted"] == 80
+assert not call("owner", "jobs.rated", backfillPaused=False, policy=resume["policy"])["backfillPaused"]
+with ThreadPoolExecutor(3) as pool:
+    scans = [pool.submit(jobs.auto_enqueue) for _ in range(3)]
+    assert [run.result() for run in scans] == ["ok"] * 3
+tasks = call("owner", "jobs.overview")["tasks"]
+assert len(tasks) == 20 and {row["queue"] for row in tasks} == {"gemma"}
+assert {row["frame"] for row in tasks} == set(frames[80:])
+assert claim(formats=["jpg"])["state"] == "waiting"
+print("PASS 100 verified groups, 80 reused, only 20 claimable after concurrent scans")
+
+# Yield while a paired Mac exchanges existing vectors. Its manifest alone
+# does not grant a worker any authority to open originals.
+assert call("owner", "semantic.sync", **auth, manifest=True, exchanging=True)["state"] == "ok"
+assert claim()["state"] == "waiting"
+assert call("owner", "semantic.sync", **auth, exchanging=False)["state"] == "ok"
+print("PASS an active Gemma vector exchange has priority over whole-library backfill")
+
+
+def rate(frame, historical):
+    edit = dict(id=str(uuid.uuid4()).upper(), field="rating", photo=frame, base=[], initial=historical,
+                source="Mac", before=dict(choices={}), after=dict(choices={"Mac": 4}))
+    assert call("owner", "ratings.sync", edits=[edit])["receipts"][0]["status"] == "accepted"
+    assert not rated_jobs.advance()
+
+
+rate(frames[99], True)
+rate(frames[98], False)
+with patch("time.time", return_value=time.time() - 150) as clock:
+    call("owner", "jobs.selection", active=True)
+    assert claim()["state"] == claim("apple")["state"] == "waiting"
+    assert call("owner", "jobs.early", module="gemma", frames=[frames[97]], token=auth["token"])["state"] == "ok"
+    urgent = claim()
+    assert urgent["manual"] and urgent["frame"] == frames[97]
+    assert claim()["state"] == "waiting"
+    clock.return_value += 121
+    leased = [urgent, claim(), claim()]
+    assert [row["frame"] for row in leased] == [frames[97], frames[98], frames[99]]
+    leased.extend(claim() for _ in range(17))
+    assert {row["frame"] for row in leased} == set(frames[80:])
+    assert jobs.auto_enqueue() == "ok"
+    assert claim()["state"] == claim("apple")["state"] == "waiting"
+for row in leased:
+    task = dict(profile=GEMMA, lease=row["lease"])
+    assert call("win", "jobs.input", **task, offset=0)["digest"] == row["frame"]
+    assert call("win", "jobs.submit", **task, vector=vector)["state"] == "accepted"
+assert jobs.auto_enqueue() == "ok"
+assert claim()["state"] == claim("apple")["state"] == "waiting"
+assert len(call("owner", "semantic.sync", **auth, manifest=True)["rows"]) == 100
+print("PASS manual, new stars, historical stars then backfill. Only 20 Gemma leases, 2,900 skipped")
+
+blocked = copy(100, True)
+marker = root / (".luma-transfer-" + hashlib.sha256(b"0100").hexdigest()[:32])
+marker.write_text(json.dumps(dict(json.loads(marker.read_text()), aiExcluded=True)))
+partial = copy(101)
+(root / "not-yet-verified.png").write_bytes((local / "0102.png").read_bytes())
+assert ingest.scan(root, automatic=True)
+assert jobs.auto_enqueue() == "ok"
+assert claim()["state"] == claim("apple")["state"] == "waiting"
+assert not any(task["frame"] in (blocked, partial) for task in call("owner", "jobs.overview")["tasks"])
+print("PASS AI-excluded receipt, pending transfer and filename alone cannot authorize a job")

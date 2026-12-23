@@ -71,8 +71,13 @@ struct NASDispatchProgress: View {
                 .disabled(session.busy)
                 .help("控制全部 NAS 分析任务，保留各模块原有的运行设置")
             }
+            if let paused = queue.backfillPaused {
+                Button(paused ? "继续全库语义补齐" : "暂停全库语义补齐") { session.toggle(queue, backfill: true) }
+                    .disabled(session.busy)
+                    .help("只补齐已在 NAS 整组核验入库的 Gemma 缺项，暂停不影响评分、手动请求和已有向量同步")
+            }
             if session.changing {
-                Text(queue.paused ? "正在继续…" : "正在暂停…")
+                Text("正在更新队列设置…")
             } else if queue.paused {
                 Text("已暂停领取，当前这张仍可完成。").foregroundStyle(.orange)
             } else if let wait = queue.selectionWait, wait > 0, let updated = session.updated {

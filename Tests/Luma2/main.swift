@@ -12,6 +12,8 @@ guard let path = environment["CFFIXED_USER_HOME"], environment["HOME"] == path,
           url.path.hasPrefix(path + "/") || url.path.hasPrefix(String(path.dropFirst(8)) + "/")
       }) else { throw TestError("需要独立临时目录") }
 
+if CommandLine.arguments.dropFirst().first == "--semantic-worker" { SemanticService.runWorker() }
+
 struct TestError: Error {
     let message: String
     init(_ message: String) { self.message = message }
@@ -60,6 +62,7 @@ func waitForPhotos(_ browser: Browser = browser) {
 let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 8, bitsPerSample: 8,
     samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
 let jpeg = image.representation(using: .jpeg, properties: [:])!
+try testLocalBackfill(temporary, jpeg: jpeg)
 try testRatedUpload(temporary, image: image.cgImage!)
 try testRatedUpload(temporary, image: image.cgImage!, early: true)
 try checkVideos(in: temporary.appendingPathComponent("video-archive"))

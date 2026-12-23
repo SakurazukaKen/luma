@@ -136,8 +136,10 @@ extension Browser {
         let verifiedRoots = scanned
         let settings = semantic.settings
         let service = semantic, source = combined.photos
+        #if !LUMA2
         let visible = selectionPhotos
         let scope = SearchScope(self), present = db.present, connected = online, url = db.url
+        #endif
         let flag = StopFlag()
         semanticTask = flag
         let policy = Result { (try currentAnalysisAccess(), try SharedLibrary(db.url).protection()) }
@@ -148,7 +150,8 @@ extension Browser {
                 let lifecycle = AnalysisLifecycle(directory: service.directory)
                 guard settings != nil || SemanticIndex.exists(in: service.directory) ||
                     fm.fileExists(atPath: lifecycle.versions.path) else { return }
-                let (inventory, expiry) = try lifecycle.reconcile(source, access: access, protection: protection, scanned: verifiedRoots)
+                let result = try lifecycle.reconcile(source, access: access, protection: protection, scanned: verifiedRoots)
+                let expiry = result.nextExpiry
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !flag.value else { return }
                     self.analysisExpiry?.invalidate()
@@ -160,12 +163,17 @@ extension Browser {
                         RunLoop.main.add(timer, forMode: .common)
                     }
                 }
+                // Luma 2 keeps index expiry local. Only the NAS can authorize
+                // a whole-library job, including jobs assigned to this Mac.
+                #if !LUMA2
+                let inventory = result.visible
                 try flag.checkpoint()
                 guard let settings, !settings.paused else { return }
                 let selection = prioritize ? try scope.withPeople(from: url).run(visible, keep: nil, flag: flag, access: access)?.photos ?? [] : []
                 let offline = connected ? [] : Set(inventory.lazy.map(\.id).filter { !present.contains($0) })
                 _ = try service.launch(inventory, access: access, priority: Set(selection.map(\.id)),
                                        offline: offline, flag: flag)
+                #endif
             } catch {
                 DispatchQueue.main.async { [weak self] in
                     if !flag.value { self?.toast(error.localizedDescription) }
@@ -444,10 +452,11 @@ private struct SemanticPanel: View {
     private var scope: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label("分析范围", systemImage: "folder").font(.headline)
-            Text("启用后，后台会处理本机和已连接图库中允许分析的现有与新增照片。离线来源重新连接后再补齐。")
             #if LUMA2
+            Text("本机模型用于编码搜索条件。全库语义补齐只处理已在 NAS 整组核验入库、允许分析且缺少 Gemma 向量的照片。")
             Text("已配对图库自动交换符合 AI 排除规则的 Gemma 向量。").foregroundStyle(.secondary)
             #else
+            Text("启用后，后台会处理本机和已连接图库中允许分析的现有与新增照片。离线来源重新连接后再补齐。")
             Text("照片和查询只在本机处理。可同步 NAS 上的 Gemma 语义索引。").foregroundStyle(.secondary)
             #endif
             Divider()
@@ -479,6 +488,18 @@ private struct SemanticPanel: View {
         VStack(alignment: .leading, spacing: 12) {
             details(settings.profile)
             environmentPath(settings.runtime)
+            #if LUMA2
+            Text("已启用本机查询编码。可在「后台任务」管理 NAS 全库语义补齐，在「设备」设置本机空闲接单。")
+                .foregroundStyle(.secondary)
+            HStack {
+                Button(settings.paused ? "继续本机手动分析" : "暂停本机手动分析") {
+                    var new = settings
+                    new.paused.toggle()
+                    save(new)
+                }
+                Button("停用本机模型") { save(nil) }
+            }
+            #else
             TimelineView(.periodic(from: .now, by: 1)) { _ in
                 let current = (try? browser.semantic.progress()) ?? SemanticProgress()
                 let p = current.profile == settings.profile ? current : SemanticProgress()
@@ -501,9 +522,6 @@ private struct SemanticPanel: View {
                 Spacer()
                 Button("停用") { save(nil) }
             }
-            #if LUMA2
-            Text("已配对图库自动同步获准的 Gemma 向量。").foregroundStyle(.secondary)
-            #else
             if settings.profile == .shared {
                 Toggle("随共享图库同步 NAS 语义索引", isOn: Binding(
                     get: { settings.syncEnabled }, set: { enabled in
@@ -517,9 +535,9 @@ private struct SemanticPanel: View {
                          + (checkpoint?.complete == false ? " · 待续传" : ""))
                 }
             }
-            #endif
             Toggle("电池供电时仍分析", isOn: toggle(\.allowBattery))
             Toggle("退出 Luma 后继续本轮分析", isOn: toggle(\.continueAfterExit))
+            #endif
         }
     }
 
