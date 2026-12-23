@@ -71,6 +71,18 @@ struct TransferJob: Codable {
     }
 
     var failures = [String: String]()
+    var failureKinds: [String: TransferFailureKind]?
+
+    func failureKind(_ id: String) -> TransferFailureKind? {
+        failures[id].map { failureKinds?[id] ?? .legacy($0) }
+    }
+
+    private mutating func failed(_ id: String, _ error: ImportConflict, _ meter: TransferMeter) {
+        failures[id] = error.message
+        if failureKinds == nil { failureKinds = [:] }
+        failureKinds?[id] = error.kind
+        meter.progress?(id, nil, error)
+    }
     var reused = Set<String>()
     var localCopies: [String: String]?
     var resumePending: Bool?
@@ -166,7 +178,7 @@ struct TransferTiming {
 final class TransferMeter {
     let flag: StopFlag
     let publish: (String, String, Double) -> Void
-    var progress: ((String, String?, String?) -> Void)?
+    var progress: ((String, String?, ImportConflict?) -> Void)?
     var currentID = ""
     var parked: ((String) -> Bool)?
     var deferred = Set<String>()
@@ -287,6 +299,7 @@ extension TransferJob {
         let current = Set(items.map { $0.photo.id })
         proofs = proofs.filter { current.contains($0.key) }
         failures = failures.filter { current.contains($0.key) }
+        failureKinds = failureKinds?.filter { current.contains($0.key) }
         reused.formIntersection(current)
         localCopies = localCopies?.filter { current.contains($0.key) }
         previousProofs = previousProofs?.filter { current.contains($0.key) }
@@ -297,6 +310,7 @@ extension TransferJob {
             reused.remove(id)
             localCopies?[id] = nil
             failures[id] = nil
+            failureKinds?[id] = nil
         }
         if localCopies == nil { localCopies = [:] }
         lastProblem = nil
@@ -367,8 +381,7 @@ extension TransferJob {
                     let local = (candidates[size] ?? []) + (candidates[nil] ?? [])
                     planned.append(try TransferDestination.plan(item, base: base, local: local) { _,_ in try meter.update() })
                 } catch let error as ImportConflict {
-                    failures[item.photo.id] = error.message
-                    meter.progress?(item.photo.id, nil, error.message)
+                    failed(item.photo.id, error, meter)
                 }
             }
             try meter.beginPass(part, checking: false)
@@ -411,15 +424,14 @@ extension TransferJob {
                     }
                     #endif
                     guard targets.insert(destination + "/" + item.destinationStem.lowercased()).inserted else {
-                        throw ImportConflict(message: "本批次内目标重名，请核对后重试")
+                        throw ImportConflict(message: "本批次内目标重名，请核对后重试", kind: .review)
                     }
                     let editRating = route == .download && !plan.reuseOnly && automatic != true
                     try autoreleasepool { try stage.write(editRating: editRating, checkMount: volumes.checkMount) { try meter.update($0, $1) } }
                     staged.append(stage)
                     meter.written += 1
                 } catch let e as ImportConflict {
-                    failures[s.id] = e.message
-                    meter.progress?(s.id, nil, e.message)
+                    failed(s.id, e, meter)
                 }
             }
             try meter.beginPass(part, checking: true)
@@ -449,8 +461,7 @@ extension TransferJob {
                         report(s.id, receipt.digest.base64EncodedString(), nil)
                     }
                 } catch let e as ImportConflict {
-                    failures[s.id] = e.message
-                    meter.progress?(s.id, nil, e.message)
+                    failed(s.id, e, meter)
                 }
             }
             try autoreleasepool { try save(in: records) }

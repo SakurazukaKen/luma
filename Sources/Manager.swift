@@ -20,7 +20,7 @@ final class Manager: ObservableObject {
     #if LUMA2
     var activePhoto = ""
     var verifiedPhotos = [String: String]()
-    var groupErrors = [String: String]()
+    var groupErrors = [String: ImportConflict]()
     let rated = RatedDownloads()
     var clock: () -> Date = Date.init
     var earlyFrames = Set<String>()
@@ -343,7 +343,7 @@ extension Browser {
                     #if LUMA2
                     if task.route == .backup && task.automatic == true {
                         guard DispatchQueue.main.sync(execute: { self.canUpload(item, destination: task.destination) }) else {
-                            throw ImportConflict(message: "评分已撤销或待核对")
+                            throw ImportConflict(message: "评分已撤销或待核对", kind: .review)
                         }
                     }
                     #endif

@@ -39,7 +39,7 @@ extension BatchInput {
         let existing = try streamHash(target, traffic: traffic)
         guard source != existing else { return self }
         guard prior?.complete != false, prior?.sha256[primary].map({ $0 == existing }) ?? true else {
-            throw ImportConflict(message: "已有副本待核对 · " + target.path)
+            throw ImportConflict(message: "已有副本待核对 · " + target.path, kind: .review)
         }
         var result = self
         result.outputStem = Self.disambiguate(photo.stem, digest: source)

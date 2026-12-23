@@ -56,7 +56,7 @@ func captureDay(_ input: BatchInput) throws -> String {
     if shot.isVideo {
         if let day = input.catalogDate.flatMap(canonicalDate), shot.sharedDigests?[shot.main] != nil { return day }
         if let day = input.video?.captureDay(of: file(shot.path(shot.main))) { return day }
-        throw ImportConflict(message: VideoArchive.dateIssue + " · " + shot.main)
+        throw ImportConflict(message: VideoArchive.dateIssue + " · " + shot.main, kind: .videoDate)
     }
     for name in [shot.photoName, shot.paired ? shot.jpg : nil].compactMap({ $0 }) {
         if let day = Capture.read(file(shot.path(name)))?.day { return day }
@@ -65,11 +65,21 @@ func captureDay(_ input: BatchInput) throws -> String {
     // capture metadata bound to this photo or its matched catalog master.
     if let date = input.catalogDate.flatMap(canonicalDate) ?? shot.capture?.day.flatMap(canonicalDate)
         ?? shot.capture?.captured.flatMap({ canonicalDate(String($0.prefix(10))) }) { return date }
-    throw ImportConflict(message: "拍摄日期待核对 · " + shot.main)
+    throw ImportConflict(message: "拍摄日期待核对 · " + shot.main, kind: .review)
+}
+
+enum TransferFailureKind: String, Codable {
+    case failed, review, videoDate
+
+    static func legacy(_ message: String) -> Self {
+        if message.hasPrefix("视频开录日期待核对") { return .videoDate }
+        return message.contains("核对") ? .review : .failed
+    }
 }
 
 struct ImportConflict: LocalizedError {
     let message: String
+    var kind: TransferFailureKind = .failed
     var errorDescription: String? { message }
 }
 

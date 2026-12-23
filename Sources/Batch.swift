@@ -153,7 +153,7 @@ struct TransferReceipt: Codable, Equatable {
               Set(prior.sha256.keys).isSubset(of: Set(prior.files)),
               prior.sha256.values.allSatisfy({ $0.count == 32 }),
               !prior.complete || prior.sha256.count == prior.files.count
-        else { throw ImportConflict(message: "有待核对的传输记录 · " + url.path) }
+        else { throw ImportConflict(message: "有待核对的传输记录 · " + url.path, kind: .review) }
         return (prior, data, try FileStamp(st))
     }
 
@@ -216,7 +216,7 @@ struct TransferReceipt: Codable, Equatable {
         if let prior = try Self.snapshot(url) {
             let names = Set(prior.record.files)
             guard prior.record.complete ? names.isSubset(of: Set(files)) : names == Set(files)
-            else { throw ImportConflict(message: "有待核对的传输记录 · " + url.path) }
+            else { throw ImportConflict(message: "有待核对的传输记录 · " + url.path, kind: .review) }
             if prior.record.complete {
                 if !adding { return nil }
                 if names == Set(existing.keys) { previous = (prior.record, prior.data, existing) }
@@ -330,12 +330,12 @@ final class StagedGroup {
             let name = input.destinationName(s.main)
             guard let prior = try TransferReceipt.read(receipt), let expected = prior.sha256[name],
                   try streamHash(file(s.path(s.main)), traffic: traffic) == expected else {
-                throw ImportConflict(message: "附属文件归属待核对 · " + folder.path)
+                throw ImportConflict(message: "附属文件归属待核对 · " + folder.path, kind: .review)
             }
         }
         if reuseOnly {
             guard reused.count == destinations.count, try TransferReceipt.read(receipt)?.complete != false else {
-                throw ImportConflict(message: "本机副本待核对")
+                throw ImportConflict(message: "本机副本待核对", kind: .review)
             }
         }
         if nas {
@@ -494,7 +494,7 @@ func checkMembers(in folder: URL, stem: String, expected: [String], allowMissing
     let files = try fm.contentsOfDirectory(atPath: folder.path).filter { $0.lowercased().hasPrefix(prefix) }
     if video && source, let main = expected.first {
         guard VideoArchive.ownership(files).members[main] == expected else {
-            throw ImportConflict(message: "视频伴随文件归属待核对 · " + folder.path + "/" + main)
+            throw ImportConflict(message: "视频伴随文件归属待核对 · " + folder.path + "/" + main, kind: .review)
         }
         return
     }
