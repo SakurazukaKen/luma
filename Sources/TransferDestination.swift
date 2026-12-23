@@ -20,6 +20,10 @@ extension BatchInput {
         }
         let marker = folder.appendingPathComponent(TransferReceipt.name(photo.stem))
         let prior = try TransferReceipt.read(marker)
+        // A known matching digest only rules out choosing a different stem.
+        // It never allows us to skip either pass of this transfer.
+        let expected = photo.sharedDigests?[primary] ?? photo.evidence?.digest
+        if let expected, expected == prior?.sha256[primary]?.base64EncodedString() { return self }
         let source = try streamHash(file(photo.path(primary)), traffic: traffic)
         let existing = try streamHash(target, traffic: traffic)
         guard source != existing else { return self }

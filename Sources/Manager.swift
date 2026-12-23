@@ -14,6 +14,16 @@ final class Manager: ObservableObject {
     @Published var selected: UUID?
     @Published var busy = false
     var retries = [UUID: Int]()
+    private var recovery: DispatchWorkItem?
+
+    #if LUMA2
+    func resumeAfterScan() {
+        recovery?.cancel()
+        let retry = DispatchWorkItem { [weak self] in self?.browser.resumeTransfers() }
+        recovery = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(1), execute: retry)
+    }
+    #endif
     var current: TransferJob? { jobs.first { $0.id == selected } }
     init(_ browser: Browser) { self.browser = browser }
     func label(_ job: TransferJob) -> String {
@@ -153,6 +163,12 @@ extension Browser {
     func resumeTransfers() {
         let manager = transfers
         guard !singlePhoto, !manager.busy else { return }
+        // The opening scan supplies both the selected local copies and the
+        // paired library checkpoint. Never race it on relaunch.
+        if scanning != nil || macLoading {
+            if manager.jobs.contains(where: { $0.resumePending == true }) { manager.resumeAfterScan() }
+            return
+        }
         for job in manager.jobs.reversed() where job.resumePending == true && job.automatic != true && !job.finished && !job.cleared {
             guard manager.active != job.id, !manager.waiting.contains(where: { $0.id == job.id }),
                   !job.items.contains(where: { mac.previousOnly.contains($0.photo.id) }) else { continue }
@@ -191,7 +207,7 @@ extension Browser {
         #if LUMA2
         if let task = m.waiting.first, task.route != .card, sharedCheckpoint != nil,
            task.source == root || task.destination == root {
-            guard online, sharedSync == nil, pairedSync == nil, pairedRetry == nil else {
+            guard online, sharedCheckpoint?.revoked != true, sharedSync == nil, pairedSync == nil, pairedRetry == nil else {
                 m.status = online ? "等待共享保护记录" : "等待原片连接"
                 return
             }
