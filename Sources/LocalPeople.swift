@@ -769,7 +769,7 @@ extension LocalPeople {
         }
         // Apply pending decisions only after publishing any newly verified
         // corrections so a late merge cannot override a manual veto.
-        for edit in journal.pending {
+        for edit in journal.pending where journal.receipts?.contains(edit.id) != true {
             guard let change = try JSONSerialization.jsonObject(with: edit.fields) as? [String:Any] else {
                 throw SharedResultFailure.incompatible
             }
@@ -785,8 +785,12 @@ extension LocalPeople {
             guard let id = result["group"] as? String, UUID(uuidString: id) != nil else {
                 throw SharedResultFailure.incompatible
             }
+            // A receipt can refer to a review, even when the group is unchanged.
+            // Fetch the projection from its start before retiring this operation.
+            journal.receipts = (journal.receipts ?? []).union([edit.id])
+            journal.after = nil
+            journal.version = nil
         }
-        journal.pending.removeAll()
         if manualOnly {
             var saved = choices
             saved.exchange = journal
@@ -833,7 +837,11 @@ extension LocalPeople {
                     exchanged.insert(row.frame)
                 }
                 journal.version = page.version
-                if page.complete { journal.head = page.head }
+                if page.complete {
+                    journal.head = page.head
+                    journal.pending.removeAll()
+                    journal.receipts = nil
+                }
                 journal.after = page.complete ? nil : page.rows.last?.frame
                 if page.complete {
                     let local = Set(copies.values.flatMap { $0 }.compactMap { $0.sharedRevision == nil ? $0.frameVersion : nil })

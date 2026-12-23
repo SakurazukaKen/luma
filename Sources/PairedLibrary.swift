@@ -39,7 +39,10 @@ extension Browser {
         guard !watchingRatings, !singlePhoto, root == path, sharedCheckpoint?.revoked != true,
               sharedCheckpoint?.ratingMode != .off, let library = db.identities.ratingLibrary else { return }
         let peer = ratingPeer, url = db.url
-        let cursor = try? db.identities.ratingCursor()
+        let paused = holds.holds(.ratings), manual = !holds.holds(.manual)
+        guard !paused || manual else { return }
+        let stream: RatingStream = paused ? .marks : manual ? .all : .stars
+        let cursor = try? db.identities.ratingCursor(stream: stream)
         watchingRatings = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let changed: Bool?
@@ -47,7 +50,8 @@ extension Browser {
                 guard try peer()?.pairingID == device.pairingID else { throw CancellationError() }
                 var request = ["library": library.uuidString.lowercased()]
                 request["cursor"] = cursor?.uuidString
-                if people { request["people"] = try SyncJournal(url).peopleCheckpoint().cursor ?? "" }
+                if stream != .all { request["scope"] = stream.rawValue }
+                if manual && people { request["people"] = try SyncJournal(url).peopleCheckpoint().cursor ?? "" }
                 changed = try device.call("ratings.watch", request)["changed"] as? Bool
             } catch DeviceFailure.unauthorized { changed = true }
             catch { changed = nil }
@@ -55,7 +59,7 @@ extension Browser {
                 guard let self else { return }
                 self.watchingRatings = false
                 guard self.root == path, let changed else { return }
-                if changed {
+                if changed || self.holds.holds(.ratings) != paused || self.holds.holds(.manual) == manual {
                     if self.checkingProtection { self.pendingRatingCheck = true }
                     else { self.pollPairedLibrary() }
                 } else {
@@ -68,19 +72,20 @@ extension Browser {
     private func checkOriginals() {
         guard !checkingMount, sharedCheckpoint != nil, sharedCheckpoint?.revoked != true else { return }
         checkingMount = true
-        let path = root
+        let path = root, mount = transfers.volumes.mount, service = sharedCheckpoint?.ratingService
         // A stale SMB mount can block access(2) for longer than a sync cycle.
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let readable = access(path, R_OK) == 0
+            let actual = mount(path)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.checkingMount = false
+                let readable = OriginalMount.matches(actual, service: service, path: path)
                 guard self.root == path, self.sharedCheckpoint != nil, self.sharedCheckpoint?.revoked != true, self.online != readable else { return }
                 self.online = readable
                 self.status = readable ? "来源已连接" : "原片离线"
                 if !self.searching { self.updateAvailability() }
                 self.needsDisplay = true
-                if readable { self.resumeTransfers() }
+                if readable { self.resumeTransfers(); self.receiveRatedOriginals() }
             }
         }
     }
@@ -90,18 +95,16 @@ extension Browser {
     func pollPairedLibrary() {
         guard !singlePhoto, !root.isEmpty, LibrarySettings().source == root, !macLoading,
               !checkingProtection, sharedSync == nil, resultSync == nil, scanning == nil,
-              ratingExchange == nil, copying == nil, !clearingAnalysis, !clearingPoseCache else { return }
+              ratingExchange == nil, !clearingAnalysis, !clearingPoseCache else { return }
         let path = root, peer = ratingPeer, grant = macRatingGrant, flag = StopFlag()
         let started = RatingChange.now
         let priority = !folderPath.isEmpty ? folderPath : current?.folder ??
             prefs.string(forKey: lastKey).map { ($0 as NSString).deletingLastPathComponent }
-        let network = networkFolder || LibrarySettings().share.map {
-            let mount = "/Volumes/" + String($0.path.split(separator: "/").first ?? "")
-            return root == mount || root.hasPrefix(mount + "/")
-        } == true
+        let mount = transfers.volumes.mount
         checkOriginals()
         guard pairedRetry == nil else { return }
-        transfers.rated.cursor = nil
+        let eventsOnly = copying != nil
+        if !eventsOnly { transfers.rated.cursor = nil }
         checkingProtection = true
         resultProgress = ""
         pairedSync = flag
@@ -125,7 +128,7 @@ extension Browser {
                         stopSemanticAnalysis()
                         peopleAccessChanged()
                     }
-                    if !retry && !denied && !flag.value {
+                    if !eventsOnly && !retry && !denied && !flag.value {
                         transfers.rated.cursor = reconciled
                         transfers.rated.pairing = paired?.pairingID
                         transfers.rated.archives = archives
@@ -138,9 +141,9 @@ extension Browser {
                     if pendingRatingCheck && !denied && !retry {
                         pendingRatingCheck = false
                         pollPairedLibrary()
-                    } else if let paired, watch, !denied && !retry {
-                        watchRatings(paired, root: path, people: watchPeople)
-                        if !flag.value {
+                    } else if let paired, !denied && !retry {
+                        if watch || watchPeople { watchRatings(paired, root: path, people: watchPeople) }
+                        if !eventsOnly && !flag.value && (watch || !early.isEmpty) {
                             transfers.earlyFrames = early
                             receiveRatedOriginals(uploads: uploads)
                         }
@@ -163,7 +166,30 @@ extension Browser {
                 }
                 // A grant from the earlier stars-only client identifies this
                 // exact database, source and device even when SMB is absent.
-                guard network || saved != nil || state != nil || grant?.pairing == device.pairingID else { return }
+                let known = saved?.service == device.serviceID || state?.ratingService == device.serviceID ||
+                    grant?.pairing == device.pairingID
+                let key = OriginalMount.key(device.serviceID, path: path)
+                // A service may change its original root without changing its
+                // certificate. Refresh that declaration on every paired pull.
+                let expected = try OriginalMount.verified(device, path: path)
+                if !known {
+                    let actual = mount(path)
+                    guard let expected, expected == actual else {
+                        if actual != .local { message = "无法核对共享图库根目录，自动关联已暂停" }
+                        return
+                    }
+                }
+                if device.smbHost != nil || prefs.string(forKey: key) != nil {
+                    let pin = expected?.identifier ?? "unverified"
+                    if prefs.string(forKey: key) != pin {
+                        prefs.set(pin, forKey: key)
+                        db.owner {
+                            guard root == path else { return }
+                            online = false
+                            checkOriginals()
+                        }
+                    }
+                }
                 if !db.owner({ pairedBackupChecked }) {
                     try shared.prepare(automatic: true)
                     db.owner { pairedBackupChecked = true }
@@ -172,12 +198,12 @@ extension Browser {
                     guard !flag.value, try peer()?.pairingID == device.pairingID,
                           db.owner({ root == path && !singlePhoto && pairedSync === flag && scanning == nil &&
                               resultSync == nil && (sharedSync == nil || sharedSync === flag) &&
-                              copying == nil && !clearingAnalysis && !clearingPoseCache })
+                              (eventsOnly || copying == nil) && !clearingAnalysis && !clearingPoseCache })
                     else { throw CancellationError() }
                 }
                 let mode: SharedRatingMode = (state?.ratingMode ?? grant?.mode) == .off ? .off : .automatic
                 var unchanged = false, supportsThumbnails = false
-                if let state, state.complete, state.ratingMode == mode,
+                if !eventsOnly, let state, state.complete, state.ratingMode == mode,
                    mode == .off || state.ratingsReconciled == true,
                    let saved, !saved.pending, let page = saved.page,
                    !saved.hasLocalChanges(directory: db.directory),
@@ -187,6 +213,18 @@ extension Browser {
                     let response = try connection.call("protection.check", check)
                     supportsThumbnails = response["thumbnails"] as? Int == 1
                     unchanged = response["current"] as? Bool == true && response["inventoryCurrent"] as? Bool == true
+                }
+                if eventsOnly {
+                    // The transfer owns its inventory cursor through publication.
+                    // An inventory addition can wait, but never send events using
+                    // a stale protection page or advance that cursor here.
+                    guard let state, state.complete, state.ratingService == device.serviceID,
+                          let saved, !saved.pending, let page = saved.page,
+                          !saved.hasLocalChanges(directory: db.directory),
+                          db.owner({ sharedCheckpoint?.cursor == state.cursor }),
+                          try connection.call("protection.check", page.stamp)["current"] as? Bool == true
+                    else { return }
+                    unchanged = true
                 }
                 if !unchanged {
                     try db.owner {
@@ -222,8 +260,15 @@ extension Browser {
                 if !deferred.isEmpty { message = deferred.joined(separator: " · ") }
                 let ratingPaused = db.owner { holds.holds(.ratings) }
                 watch = mode == .automatic && !ratingPaused
-                watchPeople = !deferred.contains { $0.hasPrefix("人物标注") }
+                watchPeople = mode == .automatic && db.owner { !holds.holds(.manual) } && !deferred.contains { $0.hasPrefix("人物标注") }
                 try flag.checkpoint()
+                if eventsOnly {
+                    if watchPeople {
+                        try exchangeFaces(shared, device: connection, snapshot: snapshot, policy: policy,
+                                          flag: flag, editsOnly: true)
+                    }
+                    return
+                }
                 if !unchanged && !ratingPaused { try shared.finishRatings(cursor: snapshot.state.cursor, mode: mode) }
                 if watch {
                     reconciled = snapshot.state.cursor
@@ -232,7 +277,7 @@ extension Browser {
                     // across relaunches, even while reception is turned off.
                     let key = "ratedSince." + hashName(db.url.path + "\0" + device.serviceID)
                     let (cursor, offset, prior) = try db.owner {
-                        (try db.identities.ratingCursor(), db.identities.clockOffset ?? 0, transfers.rated.history)
+                        (try db.identities.ratingCursor(stream: holds.holds(.manual) ? .stars : .all), db.identities.clockOffset ?? 0, transfers.rated.history)
                     }
                     let start = (prefs.object(forKey: key) as? Int64) ?? (started + offset)
                     if prefs.object(forKey: key) == nil { prefs.set(start, forKey: key) }
@@ -243,18 +288,21 @@ extension Browser {
                     for archive in RecycledCopies(directory: db.directory).records.compactMap(\.archivedRating) {
                         archives[archive.digest] = archive.version
                     }
+                }
+                let status = try connection.call("protection.check", ["token": page.token, "early": true])
+                guard status["current"] as? Bool == true else { throw SharedResultFailure.changed }
+                early = Set(status["early"] as? [String] ?? [])
+                db.owner { transfers.earlyFrames = early }
+                if watch || !early.isEmpty {
                     let photos = Set(snapshot.photos.compactMap { $0.evidence?.digest })
-                    let status = try connection.call("protection.check", ["token": page.token, "early": true])
-                    guard status["current"] as? Bool == true else { throw SharedResultFailure.changed }
-                    early = Set(status["early"] as? [String] ?? [])
                     uploads = try localRatingPhotos(excluding: photos, flag: flag, early: early)
+                    if !watch { uploads = uploads.filter { early.contains($0.value.frameVersion ?? "") } }
                     // Check the actual next eligible transfer after ratings and
                     // manual edits. A failed index exchange must not strand it.
                     // The defer above still rechecks live state before starting.
                     let urgent = db.owner { () -> Bool in
                         guard root == path, online, !pendingRatingCheck, !flag.value,
                               !transfers.busy, !transfers.waiting.contains(where: canStart) else { return false }
-                        transfers.earlyFrames = early
                         if !uploads.isEmpty, let task = readyUpload(uploads, policy: policy.access(local: localAIExcluded)),
                            task.historical != true { return true }
                         let now = transfers.clock()

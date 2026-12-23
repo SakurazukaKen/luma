@@ -11,7 +11,7 @@ extension BatchInput {
 
     // Resolve ownership before creating a pending marker or adding any member
     // to a partial group. The write and readback passes still recheck every file.
-    func planned(in folder: URL, traffic: Traffic) throws -> BatchInput {
+    func planned(in folder: URL, traffic: Traffic?) throws -> BatchInput {
         let primary = photo.main
         let target = folder.appendingPathComponent(primary, isDirectory: false)
         var st = stat()
@@ -22,6 +22,7 @@ extension BatchInput {
             if photo.isVideo, try fm.contentsOfDirectory(atPath: folder.path).contains(where: {
                 VideoArchive.formats.contains(ext($0)) && VideoArchive.stem($0) == photo.stem.lowercased()
             }) {
+                guard let traffic else { throw TransferDestination.NeedsComparison() }
                 var result = self
                 let digest = try streamHash(file(photo.path(primary)), traffic: traffic)
                 result.outputStem = Self.disambiguate(photo.stem, digest: digest)
@@ -35,11 +36,12 @@ extension BatchInput {
         // It never allows us to skip either pass of this transfer.
         let expected = photo.sharedDigests?[primary] ?? photo.evidence?.digest
         if let expected, expected == prior?.sha256[primary]?.base64EncodedString() { return self }
+        guard let traffic else { throw TransferDestination.NeedsComparison() }
         let source = try streamHash(file(photo.path(primary)), traffic: traffic)
         let existing = try streamHash(target, traffic: traffic)
         guard source != existing else { return self }
         guard prior?.complete != false, prior?.sha256[primary].map({ $0 == existing }) ?? true else {
-            throw ImportConflict(message: "已有副本待核对 · " + target.path)
+            throw ImportConflict(message: "已有副本待核对 · " + target.path, kind: .review)
         }
         var result = self
         result.outputStem = Self.disambiguate(photo.stem, digest: source)
@@ -61,7 +63,9 @@ struct TransferDestination {
     let folder: URL
     var reuseOnly = false
 
-    static func plan(_ item: BatchInput, base: URL, local: [Shot], traffic: Traffic) throws -> Self {
+    struct NeedsComparison: Error {}
+
+    static func plan(_ item: BatchInput, base: URL, local: [Shot], traffic: Traffic? = nil) throws -> Self {
         let source = item.photo
         let standard = try StagedGroup.directory(item, base: base)
         let planned = try item.planned(in: standard, traffic: traffic)
@@ -71,6 +75,7 @@ struct TransferDestination {
         for name in source.files where fm.fileExists(atPath: standard.appendingPathComponent(planned.destinationName(name)).path) {
             return result
         }
+        guard let traffic else { throw NeedsComparison() }
         let original = file(source.path(source.main))
         let digest = try streamHash(original, traffic: traffic)
         for candidate in local where candidate.folder != source.folder && !isRecyclePath(candidate.folder) {

@@ -55,6 +55,7 @@ class Stack(unittest.TestCase):
     def test_compose_manager_finds_the_project_and_all_seven_self_hosted_icons_and_links(self):
         stack = self.compose()
         self.assertEqual(stack["name"], "luma")
+        self.assertEqual(stack["services"]["server"]["environment"]["LUMA_SMB_ROOT"], "library/photos")
         self.assertEqual((self.project / "name").read_text().strip(), "luma")
         self.assertIn("照片", (self.project / "description").read_text())
         self.assertEqual((self.project / "autostart").read_text().strip(), "false")

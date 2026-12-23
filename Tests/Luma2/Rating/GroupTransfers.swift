@@ -49,6 +49,26 @@ func checkGroupTransfers(in base: URL) throws {
     }
     print("PASS · 同名异片整组改名，重传复用")
 
+    let compareRoot = root.appendingPathComponent("Compare")
+    let compareFolder = compareRoot.appendingPathComponent(day)
+    try seed(compareFolder, ["A.ARW"])
+    let primary = compareFolder.appendingPathComponent("A.ARW")
+    var replaced = false
+    let meter = TransferMeter(StopFlag()) { phase, _, _ in
+        if phase.contains("回读校验") && !replaced {
+            replaced = true
+            try? Data("another".utf8).write(to: primary, options: .atomic)
+        }
+    }
+    var compared = job(.download, compareRoot)
+    try compared.execute(meter, limit: 100, records: root, validate: { _ in }, accepted: { _,_ in })
+    guard replaced, compared.complete,
+          try Data(contentsOf: primary) == Data("another".utf8),
+          compared.proofs[shot.id]?.allSatisfy({ $0.destinationStem != "A" }) == true,
+          !fm.fileExists(atPath: compareFolder.appendingPathComponent("A.JPG").path) else {
+        throw fault("已有主片须在批次读取时比对，再为异片单独写入并回读整组")
+    }
+
     let other = root.appendingPathComponent("Edited")
     let local = root.appendingPathComponent("Mac")
     try seed(other, names)

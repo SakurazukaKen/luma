@@ -8,7 +8,7 @@ import stat
 import sys
 import time
 import unicodedata
-from datetime import date
+from datetime import date, datetime
 from fractions import Fraction
 from pathlib import Path
 
@@ -348,7 +348,14 @@ def capture(fd, files, photo):
             try:
                 value = str(tags[tag]).strip()
                 if key == "day":
-                    value = date.fromisoformat(value[:10].replace(":", "-")).isoformat()
+                    day = date.fromisoformat(value[:10].replace(":", "-")).isoformat()
+                    info.setdefault("day", day)
+                    # Null distinguishes a checked date-only tag from the old index.
+                    info.setdefault("captured", None)
+                    if info["day"] == day and not info["captured"]:
+                        stamp = datetime.strptime(value, "%Y:%m:%d %H:%M:%S")
+                        info["captured"] = stamp.strftime("%Y:%m:%d %H:%M:%S")
+                    continue
                 elif key in ("focalLength", "equivalent"):
                     value = float(Fraction(value))
                     if not math.isfinite(value) or value <= 0:
@@ -373,7 +380,8 @@ def verify_members(fd, groups):
 def observe_batch(db, fd, folder, found, full, settle, check, markers, *, backfill=False):
     previous = {location: ((state, stamps, observed, files), indexed, deleted)
                 for location, state, stamps, observed, files, indexed, deleted in db.execute("""
-        SELECT location, state, stamps, observed, files, capture IS NOT NULL,
+        SELECT location, state, stamps, observed, files,
+            capture IS NOT NULL AND (NOT (capture ? 'day') OR capture ? 'captured'),
             state='removed' AND EXISTS (
                 SELECT FROM public.ai_deletions d WHERE d.location=g.location
                 AND d.action<>'restore' AND (

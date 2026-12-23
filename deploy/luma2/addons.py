@@ -67,7 +67,8 @@ def server_bundle(revision, scratch):
             for page in ("deploy/web/index.html", "deploy/web/pose.html"):
                 files[page] = subprocess.run([*command, "--require-sam", "-"], cwd=scratch, check=True,
                                              input=files[page], stdout=subprocess.PIPE).stdout
-    files["README.md"] = files.pop("deploy/luma2/UNRAID.md")
+    # The exported guide lives at the archive root.
+    files["README.md"] = files.pop("deploy/luma2/UNRAID.md").replace(b"](../../Semantic/", b"](Semantic/")
     files["REVISION"] = (revision + "\n").encode()
     files["SHA256SUMS"] = checksums(files)
     buffer = io.BytesIO()

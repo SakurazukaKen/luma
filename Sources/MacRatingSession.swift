@@ -3,8 +3,10 @@ import AppKit
 
 protocol MacRatingDevice: LibraryDevice {
     var pairingID: String { get }
+    var smbHost: String? { get }
 }
-extension MacDevice: MacRatingDevice {}
+extension MacRatingDevice { var smbHost: String? { nil } }
+extension MacDevice: MacRatingDevice { var smbHost: String? { host } }
 
 struct MacRatingGrant: Codable, Equatable {
     let source: String

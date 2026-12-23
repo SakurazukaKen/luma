@@ -968,7 +968,7 @@ def submit(db, device, payload):
             return dict(state="invalid")
     credit = "transferred=input_bytes," if direct else ""
     accepted = db.execute(f"""
-        UPDATE luma_ai.jobs SET {credit} {RESULT[profile]}=%s, expires=NULL,rerun=false,archived=false,
+        UPDATE luma_ai.jobs SET {credit} {RESULT[profile]}=%s, expires=NULL,rerun=false,archived=false,early=false,early_by=ARRAY[]::text[],
             seconds=extract(epoch FROM clock_timestamp()-started)
         WHERE lease=%s AND expires>clock_timestamp()
     """, (result, payload["lease"])).rowcount

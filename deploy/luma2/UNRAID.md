@@ -51,11 +51,13 @@ mkdir -m 0700 "$R/surface" &&
 
 **全库补齐另行启用**。管理员确认授权且已初始化 Gemma 后，可在生成的 Compose 项目中把 `server` 的环境变量 `LUMA_GEMMA_AUTO_ENQUEUE` 从 `off` 改为 `experimental`，核对最终配置并重建 Server。渲染脚本直接写入固定值，单改 `.env` 不会生效，重新渲染后需复核。只补齐已在 NAS 整组核验入库的照片，不触发仅在 Mac 的原片上传或本机推理。
 
-- 先在同平台准备 Linux x86_64、Python 3.11 环境。沿用 Web 的固定 Python 镜像与 `R/runtime/encoder/torch` 中的 `torch==2.11.0+cpu`。将 [依赖清单](Semantic/requirements-gemma560.txt) 中除 torch、torchvision 外的包及 `torchvision==0.26.0+cpu` 放在独立的 `R/runtime/gemma/packages`。不要替换 Gemma 的依赖。
-- `R/models/gemma-560` 只能放获准使用的 `google/embeddinggemma-2` 修订 `f9972ac22e696a105c482202646979e33e4b5a1e` 的 14 个文件。按 [模型清单](Semantic/embedding_gemma.py) 的 `FILES` 核对相对路径和 SHA-256，保留子目录，不用链接。模型和依赖只读，允许 22627 进入及读取。
+- 先在同平台准备 Linux x86_64、Python 3.11 环境。沿用 Web 的固定 Python 镜像与 `R/runtime/encoder/torch` 中的 `torch==2.11.0+cpu`。将 [依赖清单](../../Semantic/requirements-gemma560.txt) 中除 torch、torchvision 外的包及 `torchvision==0.26.0+cpu` 放在独立的 `R/runtime/gemma/packages`。不要替换 Gemma 的依赖。
+- `R/models/gemma-560` 只能放获准使用的 `google/embeddinggemma-2` 修订 `f9972ac22e696a105c482202646979e33e4b5a1e` 的 14 个文件。按 [模型清单](../../Semantic/embedding_gemma.py) 的 `FILES` 核对相对路径和 SHA-256，保留子目录，不用链接。模型和依赖只读，允许 22627 进入及读取。
 - 容器用 22627:22627，限制 2 CPU、5 GiB，不挂原片、数据库或设备凭据。仅套接字目录 `R/encoder` 可写，Gemma 使用 `/encoder/gemma.sock`。Web 文字查询和 Mac 无法编码时的文字回退使用此服务。升级时请核对 `R/encoder` 的所有者、组和 setgid 位，确保套接字继承 Server 组且权限为 0660。临时截图只在 Mac 编码。按已有向量搜相似和查看缺口无需编码服务。
 
 ### 渲染和启动
+
+当原片目录在 `/mnt/user/` 下时，渲染器会把后面的共享名和相对目录写入 Server 的 `LUMA_SMB_ROOT`。其他布局请在 Server 上填入实际 SMB 路径，例如 `library/photos`，省略主机和开头的斜杠。Mac 会核对已配对主机名、挂载的共享和原片根目录。无法确认时暂停自动关联和原片写入。
 
 在 Mac 的发行包根目录用 Python 3.9+ 执行。输出位置必须是全新的目录，默认使用 `deploy/web/luma.png`，也可用 `--icon` 指定核验过的同一图标。
 

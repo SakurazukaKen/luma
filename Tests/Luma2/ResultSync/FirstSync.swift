@@ -498,6 +498,28 @@ func checkAutomaticFaces(_ directory: URL) throws {
         }, authorized: { true })
         return actual
     }
+    let original = try detect("inherited", [4])
+    var blocked = assemble([["ordinary", "inherited.jpg"]], root: directory.path)[0]
+    blocked.evidence = original.evidence
+    blocked.inheritedAIExclusion = true
+    let lifecycle = AnalysisLifecycle(directory: directory)
+    try lifecycle.reconcile([original, blocked], access: access)
+    guard try index.faceFrame(on: original, access: access) != nil else { throw fault("还有合规副本时不可清除人脸") }
+    try lifecycle.reconcile([original], access: AnalysisAccess(folders: [original.folder]))
+    guard try SemanticIndex(directory: directory).faceFrame(on: original, access: access) == nil else {
+        throw fault("离线的继承排除副本不能保留旧人脸")
+    }
+    let cached = try detect("known-restriction", [5])
+    var unverified = assemble([["ordinary", "known-restriction.jpg"]], root: directory.path)[0]
+    unverified.evidence = cached.evidence
+    try lifecycle.reconcile([cached, unverified], access: access)
+    unverified.inheritedAIExclusion = true
+    unverified.evidence = nil
+    try lifecycle.reconcile([cached, unverified], access: access)
+    try lifecycle.reconcile([cached], access: AnalysisAccess(folders: [cached.folder]))
+    guard try SemanticIndex(directory: directory).faceFrame(on: cached, access: access) == nil else {
+        throw fault("仅有浏览元数据的继承排除也必须限制已记住的画面")
+    }
     let pair = try detect("pair", [0,1]), solo = try detect("private", [2])
     let originals = [pair, solo]
     device.digest = pair.frameVersion!
@@ -517,6 +539,7 @@ func checkAutomaticFaces(_ directory: URL) throws {
     let groupIDs = [UUID().uuidString.lowercased(), UUID().uuidString.lowercased()]
     let ids = [UUID().uuidString.lowercased(), UUID().uuidString.lowercased()]
     let frame = try index.faceFrame(on: pair, access: shared.protection()!.access(local: []))!
+    var reviewCount = 0
     var name = "甲"
     device.faces = { op, data in
         guard data["token"] as? String == "approved", data["inventory"] as? String == "done",
@@ -537,6 +560,10 @@ func checkAutomaticFaces(_ directory: URL) throws {
         if op == "faces.apply", let change = data["change"] as? [String:Any],
            change["action"] as? String == "rename", change["group"] as? String == groupIDs[0],
            let updated = change["name"] as? String {
+            if updated == "新的冲突" {
+                reviewCount += 1
+                return ["state":"ok", "group":groupIDs[0], "review":true]
+            }
             name = updated
             return ["state":"ok", "group":groupIDs[0]]
         }
@@ -547,7 +574,7 @@ func checkAutomaticFaces(_ directory: URL) throws {
             ["box":frame.detections[i].box, "corrections":i == 0 ? returned : [], "name":i == 0 ? name : "乙", "group":groupIDs[i], "id":ids[i],
              "cover":true, "managed":true, "aliases":i == 0 ? ["本机甲"] : [], "previousCover":false]
         }
-        let rows: [[String:Any]] = [["frame":frame.source, "revision":"1", "faces":features, "members":members]]
+        let rows: [[String:Any]] = [["frame":frame.source, "revision":"1", "faces":features, "members":members, "decisionReview":reviewCount > 0]]
         return ["state":"ok", "version":name, "complete":true, "profile":data["profile"]!, "token":"approved",
                 "rows":data["version"] as? String == name ? [] : rows]
     }
@@ -612,6 +639,28 @@ func checkAutomaticFaces(_ directory: URL) throws {
         }
     }
     print("PASS · 离线改名持久保存，重连后自动补传并保留稳定组身份")
+    tasks.perform(.pause, queue: .people)
+    let conflict = PeopleSession(browser)
+    conflict.start()
+    try wait { !conflict.busy && !browser.checkingProtection }
+    conflict.rename(conflict.groups.first { $0.id == groupIDs[0] }!, "新的冲突")
+    try wait { !conflict.busy }
+    browser.pollPairedLibrary()
+    try wait { !browser.checkingProtection }
+    guard reviewCount == 1 else { throw fault("暂停人脸特征时应发送人工操作") }
+    let reopened = Browser(try Ratings(db.url))
+    reopened.root = paired.source
+    reopened.mac.photos = originals
+    reopened.ratingPeer = { device }
+    reopened.pollPairedLibrary()
+    try wait { !reopened.checkingProtection && reopened.scanning == nil }
+    reopened.toggleTasks()
+    (reopened.workspace!.tool as! TaskWorkspace).perform(.resume, queue: .people)
+    try wait { !reopened.checkingProtection && reopened.scanning == nil }
+    guard reviewCount == 1, reopened.localTasks().contains(where: {
+        $0.queue == .people && $0.state == .review && $0.frame == frame.source
+    }) else { throw fault("回执后重启须接受待核对页，不能重复发出或遗漏冲突 · \(reviewCount) · " + reopened.sharedRatingStatus + String(describing: reopened.localTasks().map { $0.detail })) }
+    print("PASS · 暂停人脸特征时保留已回执操作，重启并恢复后显示待核对")
 }
 
 func checkMissedGemmaDeletion(_ db: Ratings, root: String, target: Shot) throws {

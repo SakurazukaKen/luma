@@ -148,6 +148,8 @@ def compose(args):
         "umask 077; exec caddy run --config /etc/caddy/Caddyfile"
     ])
     configure_clients(services, args.ip)
+    if args.originals.startswith("/mnt/user/"):
+        services["server"]["environment"]["LUMA_SMB_ROOT"] = args.originals[len("/mnt/user/"):]
     checks(services)
     volumes = mounts(args)
     for role, item in services.items():

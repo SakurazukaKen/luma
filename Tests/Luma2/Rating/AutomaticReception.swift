@@ -117,7 +117,7 @@ func testAutomaticReception(_ base: URL) throws {
           try Data(contentsOf: raw) == Data("A/A.ARW".utf8),
           try Data(contentsOf: raw.deletingPathExtension().appendingPathExtension("xmp")) == Data("A/A.xmp".utf8),
           fm.fileExists(atPath: source.appendingPathComponent("A/A.ARW").path), peer.sent.isEmpty
-    else { throw TestError("评分稳定后须原样自动接收整组 " + client.transfers.details + client.sharedRatingStatus) }
+    else { throw TestError("评分稳定后须原样自动接收整组 · \(client.transfers.jobs.filter { $0.complete }.map { $0.destination }) · \(client.transfers.status) · \(peer.sent.count) · " + client.transfers.details + client.sharedRatingStatus) }
     waitForPhotos(client)
     sync()
     expect(client.transfers.jobs.filter { $0.destination == local.path }.count == 1 &&
@@ -149,6 +149,24 @@ func testAutomaticReception(_ base: URL) throws {
     change(id, 4)
     sync()
     time.addTimeInterval(11)
+    var capacity: Int64 = 1_000_000_001
+    var checks = 0
+    client.transfers.volumes.available = { _ in capacity }
+    peer.onRatingCheck = {
+        checks += 1
+        capacity = 999_999_999
+    }
+    sync()
+    expect(checks == 0 && !fm.fileExists(atPath: raw.path) && client.localTasks().contains {
+        $0.photo == id && $0.state == .held
+    }, "应在写入前为缺件预留空间")
+    capacity = 1_000_001_000
+    sync()
+    expect(checks == 1 && !fm.fileExists(atPath: raw.path) && client.transfers.jobs.contains {
+        !$0.complete && $0.resumePending == true && ($0.retryCount ?? 0) == 0
+    }, "写入后空间不足应等待，不能计入故障重试")
+    peer.onRatingCheck = nil
+    client.transfers.volumes.available = RatedDownloads.available
     sync()
     let changed = Date().addingTimeInterval(3)
     while !fm.fileExists(atPath: raw.path) && Date() < changed { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
@@ -333,6 +351,15 @@ func testAutomaticReception(_ base: URL) throws {
         }
     }
     client.rate(5)
+    peer.put(skip, stars: 4)
+    let publishDeadline = Date().addingTimeInterval(5)
+    while Date() < publishDeadline && (!peer.sent.contains { $0["photo"] as? String == live } ||
+           !client.library.contains { $0.evidence?.digest == skip && client.db.value($0) == 4 }) {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    expect(client.copying != nil && peer.sent.contains { $0["photo"] as? String == live } &&
+           client.library.contains { $0.evidence?.digest == skip && client.db.value($0) == 4 },
+           "大组回读结束前 Mac 和 Web 的改星都要送达")
     client.toggleTasks()
     let history = client.workspace!.tool as! TaskWorkspace
     let active = history.overview.queues[.historical]?.first { $0.photo == promote && $0.state == .active }
@@ -403,4 +430,45 @@ func testAutomaticReception(_ base: URL) throws {
            Data(contentsOf: promoted) == Data("Old1/Old1.ARW".utf8) && Data(contentsOf: legacy) == Data("older".utf8),
            "恢复只补剩余缺件，保留清分后的副本、已存在原片与旧目录")
     print("PASS · 历史补齐跨重启保留暂停，空间恢复后只补缺件并保留旧目录")
+}
+
+func testUnverifiedNAS(_ base: URL) throws {
+    LibrarySettings.reset()
+    defer { LibrarySettings.reset() }
+    let root = base.appendingPathComponent("UnrelatedSMB")
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    var settings = LibrarySettings()
+    settings.source = root.path
+    settings.address = "smb://studio.invalid/library"
+    settings.save()
+    let peer = StarPeer()
+    let client = try Browser(Ratings(base.appendingPathComponent("unrelated.sqlite")))
+    client.ratingPeer = { peer }
+    client.networkFolder = true
+    peer.smbHost = "studio.invalid"
+    for (host, relative) in [("studio.invalid", "library/photos/2026"), ("other.invalid", "library/photos"),
+                             ("studio.invalid", "archive/photos"), ("studio.invalid", "library/photos")] {
+        client.transfers.volumes.mount = { _ in .smb(host: host, root: relative) }
+        client.resumePairedLibrary()
+        let deadline = Date().addingTimeInterval(5)
+        while client.checkingProtection && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        let matched = host == "studio.invalid" && relative == "library/photos"
+        expect(!client.checkingProtection && peer.requestedInventory == matched && peer.sent.isEmpty,
+               "仅配对服务声明的准确 SMB 图库根可自动绑定")
+    }
+    waitForPhotos(client)
+    for declared in ["library/moved", ""] {
+        let previous = peer.smbChecks
+        peer.smbRoot = declared
+        client.online = true
+        client.resumePairedLibrary()
+        let deadline = Date().addingTimeInterval(5)
+        while (client.checkingProtection || client.checkingMount || client.scanning != nil) && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        expect(peer.smbChecks > previous && !client.online, "服务声明的 SMB 根已变更或缺失，旧挂载必须暂停原片访问")
+    }
+    waitForPhotos(client)
 }

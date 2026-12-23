@@ -13,14 +13,14 @@ guard let path = environment["CFFIXED_USER_HOME"], environment["HOME"] == path,
       }) else { throw TestError("需要独立临时目录") }
 
 if let stage = CommandLine.arguments.dropFirst().first,
-   ["--path-copy-interruption", "--path-undo-interruption"].contains(stage) {
+   ["--path-prefix-interruption", "--path-copy-interruption", "--path-undo-interruption"].contains(stage) {
     let database = file(CommandLine.arguments[2])
     NSApplication.shared.setActivationPolicy(.prohibited)
     guard safeParentPath(database.path).hasPrefix(safeParentPath(environment["TMPDIR"]!)) else { throw fault("需要隔离的路径整理图库") }
     let client = try Browser(Ratings(database))
     let page = PathPreview(client)
     guard let batch = page.history.first else { throw fault("缺少中断测试的整理批次") }
-    if stage == "--path-copy-interruption" { page.resume(batch) }
+    if stage != "--path-undo-interruption" { page.resume(batch) }
     else { page.undo(batch) }
     while page.running { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
     throw fault("未到达强退位置 · " + page.notice)
@@ -76,10 +76,12 @@ func waitForPhotos(_ browser: Browser = browser) {
 let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 8, bitsPerSample: 8,
     samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
 let jpeg = image.representation(using: .jpeg, properties: [:])!
+try testUnverifiedNAS(temporary)
 try testLocalBackfill(temporary, jpeg: jpeg)
 try testRatedUpload(temporary, image: image.cgImage!)
 try testRatedUpload(temporary, image: image.cgImage!, early: true)
 try testRatedUpload(temporary, image: image.cgImage!, early: true, matrix: true)
+try testRatedUpload(temporary, image: image.cgImage!, early: true, paused: true)
 try checkVideos(in: temporary.appendingPathComponent("video-archive"))
 try checkPathPreview(in: temporary.appendingPathComponent("path-preview"), image: image.cgImage!)
 try checkPathCatalog(in: temporary.appendingPathComponent("path-catalog"), jpeg: jpeg)

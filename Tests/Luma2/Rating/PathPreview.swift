@@ -236,6 +236,8 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
     defer { try? fm.removeItem(at: retired) }
     let sourceFiles = ["Test.MPG", "Test.MPG.SRT"]
     for name in sourceFiles { try Data(name.utf8).write(to: retired.appendingPathComponent(name)) }
+    let large = Data(repeating: 77, count: 3 * 1024 * 1024)
+    try large.write(to: retired.appendingPathComponent("Test.MPG"))
     let marker = retired.appendingPathComponent(TransferReceipt.name("Test"))
     var previous = TransferReceipt(files: sourceFiles, complete: true, attempt: UUID(), aiExcluded: true, videoDay: "2024-01-02")
     for name in sourceFiles { previous.sha256[name] = try streamHash(retired.appendingPathComponent(name)) }
@@ -264,8 +266,28 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
         child.waitUntilExit()
         guard child.terminationStatus == 91 else { throw fault("未在预定写入点中断") }
     }
+    try interrupt("--path-prefix-interruption")
+    let partial = try FileStamp.read(movie.targets[0])
+    guard partial.size > 0, partial.size < large.count, fm.fileExists(atPath: movie.id) else {
+        throw fault("应在写入中途退出并保留源文件")
+    }
+    func replaceFirstByte(_ value: UInt8) throws {
+        let file = try FileHandle(forWritingTo: movie.targets[0])
+        try file.write(contentsOf: Data([value]))
+        try file.close()
+    }
+    try replaceFirstByte(78)
+    cross.resume(interrupted)
+    try settle(cross)
+    guard !cross.notice.isEmpty, try FileStamp.read(movie.targets[0]).size == partial.size,
+          try Data(contentsOf: movie.targets[0]).first == 78, fm.fileExists(atPath: movie.id)
+    else { throw fault("不能续写已改变的前缀") }
+    try replaceFirstByte(77)
     try interrupt("--path-copy-interruption")
     let pendingStamp = try FileStamp.read(movie.targets[0])
+    guard pendingStamp.inode == partial.inode, try Data(contentsOf: movie.targets[0]) == large else {
+        throw fault("须续写原有预留文件")
+    }
     guard fm.fileExists(atPath: movie.id), !fm.fileExists(atPath: movie.targets[1].path),
           try TransferReceipt.read(movie.destination!.appendingPathComponent(TransferReceipt.name("Test")))?.complete == false
     else { throw fault("未完成的跨卷组不得回收原件或发布回执") }
@@ -381,6 +403,15 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
     print("PASS · 预览后原位修图与同名占位均不被覆盖")
 
     let peer = StarPeer()
+    let changing = group.files[0]
+    let payload = try Data(contentsOf: changing)
+    try fm.setAttributes([.modificationDate: fixedTime], ofItemAtPath: changing.path)
+    func changePreservingStamp(_ data: Data) throws {
+        let file = try FileHandle(forWritingTo: changing)
+        try file.write(contentsOf: data)
+        try file.close()
+        try fm.setAttributes([.modificationDate: fixedTime], ofItemAtPath: changing.path)
+    }
     let sourceGroup = try group.files.map { url in
         ["path": "241231/" + url.lastPathComponent, "sha256": try streamHash(url).base64EncodedString()]
     }
@@ -393,11 +424,44 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
     preview.start(.folder(old))
     try wait()
     preview.selectSafe()
+    let replacementBytes = Data(repeating: 12, count: payload.count)
+    PathMove.beforeNetworkRetirement = { try changePreservingStamp(replacementBytes) }
+    defer { PathMove.beforeNetworkRetirement = nil }
     preview.execute()
+    try settle(preview)
+    PathMove.beforeNetworkRetirement = nil
+    guard !preview.notice.isEmpty, try Data(contentsOf: changing) == replacementBytes,
+          let unfinished = preview.history.first, unfinished.canResume else {
+        throw fault("NAS 整理回读后发生等长原位修改，必须保留最新内容")
+    }
+    try changePreservingStamp(payload)
+    preview.resume(unfinished)
     try settle(preview)
     let offline = try SharedLibrary(client.db.url).snapshot(root: nas.path)
     guard let current = offline?.photos.first, current.id == nas.path + "/2025/2025-01-01/a",
           current.frameVersion == previousFrame, current.sharedRevision == nil, peer.sent.isEmpty,
           client.library.first?.id == current.id else { throw fault("路径整理后离线索引需保留原画面，待 NAS 确认新版本 · " + preview.notice) }
     print("PASS · 配对图库离线重开保留已整理路径和画面，未向 NAS 发送评分或旧路径版本")
+    guard let networkBatch = preview.history.first, let recycle = BinEntry.history().first(where: {
+        $0.pathBatch == networkBatch.id && $0.members.count == 3
+    }) else { throw fault("NAS 同卷整理应独占创建、回读并在原卷回收") }
+    for member in recycle.members { try member.verify(at: member.location(recycle.id)) }
+    for target in group.targets { guard fm.fileExists(atPath: target.path) else { throw fault("缺少归档成员") } }
+    let occupied = old.appendingPathComponent("A.xmp")
+    try Data("other edit".utf8).write(to: occupied, options: .withoutOverwriting)
+    preview.undo(networkBatch)
+    try settle(preview)
+    guard !preview.notice.isEmpty, try Data(contentsOf: occupied) == Data("other edit".utf8),
+          !fm.fileExists(atPath: original.path) else { throw fault("撤销不能覆盖已有文件") }
+    try fm.moveItem(at: occupied, to: base.appendingPathComponent("other.xmp"))
+    preview.undo(networkBatch)
+    try settle(preview)
+    guard preview.notice.isEmpty, try Data(contentsOf: original) == before,
+          try Data(contentsOf: occupied) == Data("edit".utf8),
+          !group.targets.contains(where: { fm.fileExists(atPath: $0.path) }),
+          !BinEntry.history().contains(where: { $0.id == recycle.id }),
+          BinEntry.history().contains(where: { $0.pathBatch == networkBatch.id && $0.members.count == 3 }) else {
+        throw fault("NAS 组应可恢复原位置并回收归档副本 · " + preview.notice)
+    }
+    print("PASS · NAS 同卷整组回读后回收，撤销不覆盖并恢复原路径")
 }

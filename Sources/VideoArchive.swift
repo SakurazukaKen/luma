@@ -123,7 +123,7 @@ extension Shot {
 
 extension TransferJob {
     var videosNeedingDates: [Int] {
-        items.indices.filter { items[$0].photo.isVideo && failures[items[$0].photo.id]?.hasPrefix(VideoArchive.dateIssue) == true }
+        items.indices.filter { items[$0].photo.isVideo && failureKind(items[$0].photo.id) == .videoDate }
     }
 
     mutating func assignVideoDates(_ options: VideoArchive) {

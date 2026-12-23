@@ -9,12 +9,26 @@ final class RatedDownloads {
         var ready: Date
         var historical: Bool = false
     }
-    static func hasSpace(_ target: URL, minimumGB: Int) -> Bool {
+    static func available(_ target: URL) -> Int64? {
         var volume = target
         while volume.path != "/" && !fm.fileExists(atPath: volume.path) { volume.deleteLastPathComponent() }
         guard let values = try? volume.resourceValues(forKeys: [.volumeIsLocalKey, .volumeAvailableCapacityKey]),
-              values.volumeIsLocal == true, let free = values.volumeAvailableCapacity else { return false }
-        return Int64(free) >= Int64(minimumGB) * 1_000_000_000
+              values.volumeIsLocal == true, let free = values.volumeAvailableCapacity else { return nil }
+        return Int64(free)
+    }
+
+    struct InsufficientSpace: Error {
+        static func matches(_ error: Error) -> Bool {
+            if error is Self { return true }
+            let issue = error as NSError
+            if issue.domain == NSPOSIXErrorDomain { return issue.code == ENOSPC }
+            return issue.domain == NSCocoaErrorDomain && issue.code == NSFileWriteOutOfSpaceError
+        }
+    }
+
+    static func reserve(_ bytes: Int64, on folder: URL, available: (URL) -> Int64?) throws {
+        let minimum = Int64(LibrarySettings().minimumFreeGB) * 1_000_000_000
+        guard let free = available(folder), free - minimum >= bytes else { throw InsufficientSpace() }
     }
 
     var history: (cursor: UUID?, versions: Set<UUID>)?
@@ -45,10 +59,10 @@ extension Browser {
     func readyDownload(preparing cursor: String? = nil) -> TransferJob? {
         let queue = transfers.rated
         let settings = LibrarySettings()
-        guard settings.receiveRated, settings.source == root, settings.destination == target.path,
+        guard !holds.holds(.ratings), settings.receiveRated, settings.source == root, settings.destination == target.path,
               let state = sharedCheckpoint, state.cursor == (cursor ?? queue.cursor),
               state.root == root, state.ratingsReconciled == true, state.ratingMode == .automatic,
-              state.revoked != true, online, !singlePhoto, !macLoading, scanning == nil,
+              state.revoked != true, !singlePhoto, !macLoading, scanning == nil,
               (pairedSync == nil || cursor != nil), pairedRetry == nil, !pendingRatingCheck,
               copying == nil, !transfers.busy, !transfers.waiting.contains(where: canStart) else { return nil }
         let now = transfers.clock()
@@ -107,8 +121,8 @@ extension Browser {
             queue.wakeup = work
             DispatchQueue.main.asyncAfter(deadline: .now() + earliest.timeIntervalSince(now), execute: work)
         }
-        guard let candidate, let id = candidate.photo.evidence?.digest, let request = next[id] else { return nil }
-        guard RatedDownloads.hasSpace(target, minimumGB: settings.minimumFreeGB) else {
+        guard online, let candidate, let id = candidate.photo.evidence?.digest, let request = next[id] else { return nil }
+        guard (transfers.volumes.available(target) ?? 0) >= Int64(settings.minimumFreeGB) * 1_000_000_000 else {
             PreviewBudget.refresh()
             queue.spaceRequired = settings.minimumFreeGB
             transfers.status = "自动接收已暂停 · 本机可用空间不足 " + String(settings.minimumFreeGB) + " GB"
@@ -127,7 +141,7 @@ extension Browser {
 
     // Run after readback, before the first final rename. A Web clear can
     // arrive while the transfer worker is holding the writer lock.
-    func confirmRatedDownload(_ task: TransferJob, item: BatchInput, folder: URL) throws {
+    func confirmRatedDownload(_ task: TransferJob, item: BatchInput, folder: URL, available: (URL) -> Int64?) throws {
         guard let id = item.photo.evidence?.digest, let version = task.ratingVersions,
               let (cursor, pairing, peer) = db.owner({ () -> (String, String, () throws -> MacRatingDevice?)? in
                   guard let cursor = transfers.rated.cursor, let pairing = transfers.rated.pairing,
@@ -140,10 +154,10 @@ extension Browser {
         ])
         guard result["current"] as? Bool == true else { throw fault("评分或图库已变化，等待重新核对") }
         let settings = LibrarySettings()
-        guard settings.receiveRated, settings.source == task.source, settings.destination == task.destination,
-              RatedDownloads.hasSpace(folder, minimumGB: settings.minimumFreeGB) else {
-            throw fault("自动接收已关闭、目录改变或可用空间不足")
+        guard settings.receiveRated, settings.source == task.source, settings.destination == task.destination else {
+            throw fault("自动接收已关闭或目录改变")
         }
+        try RatedDownloads.reserve(0, on: folder, available: available)
         try db.owner {
             guard root == task.source, sharedCheckpoint?.cursor == cursor, !singlePhoto,
                   sharedRatingMode == .automatic, sharedCheckpoint?.revoked != true,

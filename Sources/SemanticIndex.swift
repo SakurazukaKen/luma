@@ -92,6 +92,7 @@ final class SemanticIndex {
             CREATE TABLE IF NOT EXISTS face_frame(source TEXT PRIMARY KEY, payload BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS pose_frame(source TEXT PRIMARY KEY, payload BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS origin(path TEXT PRIMARY KEY, source TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS restricted_origin(path TEXT PRIMARY KEY, source TEXT NOT NULL);
             """)
         try retireSemanticIndexes()
         try FaceIndexMigration.upgrade(db!)
@@ -242,21 +243,36 @@ final class SemanticIndex {
 
     // A missing scan row does not revoke a copy. Keep its last verified
     // frame until a positive replacement or recycle record supersedes it.
-    func origins(_ photos: [Shot]) throws -> (known: [String: String], replaced: [String: Set<String>]) {
+    func origins(_ photos: [Shot]) throws -> (known: [String: String], replaced: [String: Set<String>], restricted: Set<String>) {
         var replaced = [String: Set<String>]()
         var known = [String: String]()
-        try statement("SELECT path,source FROM origin") { q in
+        var restricted = Set<String>()
+        try statement("SELECT o.path,o.source,r.path FROM origin o LEFT JOIN restricted_origin r USING(path,source)") { q in
             while true {
                 let step = sqlite3_step(q)
                 if step == SQLITE_DONE { break }
                 try check(step == SQLITE_ROW)
-                known[String(cString: sqlite3_column_text(q, 0))] = String(cString: sqlite3_column_text(q, 1))
+                let path = String(cString: sqlite3_column_text(q, 0))
+                known[path] = String(cString: sqlite3_column_text(q, 1))
+                if sqlite3_column_type(q, 2) != SQLITE_NULL { restricted.insert(path) }
             }
         }
         try transaction {
             try statement("INSERT OR REPLACE INTO origin VALUES (?,?)") { q in
                 for shot in photos {
-                    guard let source = shot.frameVersion, known[shot.id] != source else { continue }
+                    // A receipt can carry an inherited exclusion before
+                    // browsing has verified the current file again.
+                    guard let source = shot.frameVersion ??
+                        (shot.inheritedAIExclusion == true ? known[shot.id] : nil) else { continue }
+                    let changed = known[shot.id] != source
+                    if shot.inheritedAIExclusion == true {
+                        if restricted.insert(shot.id).inserted || changed {
+                            try rememberRestriction(shot.id, source)
+                        }
+                    } else if (changed || shot.inheritedAIExclusion == false), restricted.remove(shot.id) != nil {
+                        try statement("DELETE FROM restricted_origin WHERE path=?") { _ = try row($0, shot.id) }
+                    }
+                    guard changed else { continue }
                     sqlite3_reset(q)
                     sqlite3_bind_text(q, 1, shot.id, -1, transient)
                     sqlite3_bind_text(q, 2, source, -1, transient)
@@ -265,10 +281,21 @@ final class SemanticIndex {
                 }
             }
         }
-        return (known, replaced)
+        return (known, replaced, restricted)
+    }
+
+    private func rememberRestriction(_ path: String, _ source: String) throws {
+        try statement("INSERT OR REPLACE INTO restricted_origin VALUES (?,?)") { q in
+            sqlite3_bind_text(q, 1, path, -1, transient)
+            sqlite3_bind_text(q, 2, source, -1, transient)
+            try check(sqlite3_step(q) == SQLITE_DONE)
+        }
     }
 
     func rememberPreview(_ shot: Shot) throws {
+        if shot.inheritedAIExclusion == true, let source = shot.frameVersion {
+            try rememberRestriction(shot.id, source)
+        }
         // Preserve an earlier vector origin so replacement cleanup can compare
         // the two versions on the next scan.
         try statement("INSERT OR IGNORE INTO origin VALUES (?,?)") { q in
@@ -320,7 +347,7 @@ final class SemanticIndex {
     func clear() throws {
         try transaction {
             try execute("UPDATE pose_epoch SET generation=generation+1")
-            try execute("DELETE FROM cos_seen; DELETE FROM face_sample; DELETE FROM face_frame; DELETE FROM pose_frame; DELETE FROM origin")
+            try execute("DELETE FROM cos_seen; DELETE FROM face_sample; DELETE FROM face_frame; DELETE FROM pose_frame; DELETE FROM restricted_origin; DELETE FROM origin")
             for profile in SemanticProfile.allCases {
                 try execute("DELETE FROM \(profile.tables.frames); DELETE FROM \(profile.tables.images)")
             }
@@ -988,7 +1015,7 @@ extension SemanticIndex {
         var current = [String: String]()
         for copy in local { current[copy.id] = copy.frameVersion }
         for copy in remote { current[copy.id] = copy.frameVersion }
-        return try statement("SELECT path,source FROM origin") { q in
+        return try statement("SELECT path,source FROM origin o WHERE NOT EXISTS (SELECT 1 FROM restricted_origin r WHERE r.path=o.path AND r.source=o.source)") { q in
             var frames = Set<String>(), offset = 0
             while true {
                 if offset % 512 == 0 { try flag.checkpoint() }

@@ -65,7 +65,9 @@ private struct PathRoots {
             }
             for group in photos + videos.items {
                 try request.checkpoint()
-                items.append(PathSuggestion(group, archive: archive, options: options, request: request))
+                var item = PathSuggestion(group, archive: archive, options: options, request: request)
+                item.network = owner == nas
+                items.append(item)
             }
             items += videos.review.map { PathSuggestion(unassigned: file($0)) }
         }
@@ -89,6 +91,7 @@ struct PathSuggestion: Identifiable {
         case scattered = "散放视频", ambiguous = "伴随文件归属不明"
     }
     var group: BatchInput?
+    var network = false
     var id: String { files[0].path }
     let files: [URL]
     let destination: URL?

@@ -71,6 +71,18 @@ struct TransferJob: Codable {
     }
 
     var failures = [String: String]()
+    var failureKinds: [String: TransferFailureKind]?
+
+    func failureKind(_ id: String) -> TransferFailureKind? {
+        failures[id].map { failureKinds?[id] ?? .legacy($0) }
+    }
+
+    private mutating func failed(_ id: String, _ error: ImportConflict, _ meter: TransferMeter) {
+        failures[id] = error.message
+        if failureKinds == nil { failureKinds = [:] }
+        failureKinds?[id] = error.kind
+        meter.progress?(id, nil, error)
+    }
     var reused = Set<String>()
     var localCopies: [String: String]?
     var resumePending: Bool?
@@ -166,7 +178,7 @@ struct TransferTiming {
 final class TransferMeter {
     let flag: StopFlag
     let publish: (String, String, Double) -> Void
-    var progress: ((String, String?, String?) -> Void)?
+    var progress: ((String, String?, ImportConflict?) -> Void)?
     var currentID = ""
     var parked: ((String) -> Bool)?
     var deferred = Set<String>()
@@ -284,13 +296,21 @@ extension TransferJob {
         defer { meter.finish() }
         // A scoped retry must not read, overwrite or revoke any other
         // group's successful receipt. Only this pass's groups need readback.
-        let selected = (requestedGroups ?? Set(items.map { $0.photo.id })).subtracting(meter.deferred)
+        let current = Set(items.map { $0.photo.id })
+        proofs = proofs.filter { current.contains($0.key) }
+        failures = failures.filter { current.contains($0.key) }
+        failureKinds = failureKinds?.filter { current.contains($0.key) }
+        reused.formIntersection(current)
+        localCopies = localCopies?.filter { current.contains($0.key) }
+        previousProofs = previousProofs?.filter { current.contains($0.key) }
+        let selected = (requestedGroups ?? current).subtracting(meter.deferred)
         previousProofs = (previousProofs ?? [:]).merging(proofs.filter { selected.contains($0.key) }) { _, latest in latest }
         for id in selected {
             proofs[id] = nil
             reused.remove(id)
             localCopies?[id] = nil
             failures[id] = nil
+            failureKinds?[id] = nil
         }
         if localCopies == nil { localCopies = [:] }
         lastProblem = nil
@@ -321,6 +341,7 @@ extension TransferJob {
                                           accepted: (BatchInput, URL) throws -> Void) throws {
         let nas = route == .backup
         if route == .card { try checkCard(source, cardID, volumes) }
+        try volumes.checkMount()
         let base = try nas ? volumes.writableNAS(destination) : prepareDestination(dir(destination), root: source)
         guard !isRecyclePath(base.path) else { throw fault("回收站不能用作接收目录") }
         if route == .card {
@@ -351,6 +372,7 @@ extension TransferJob {
         #endif
         for (index, group) in groups.enumerated() {
             let part = "第 \(index+1)/\(groups.count) 批"
+            var compare = [(BatchInput, [Shot])]()
             var planned = [TransferDestination]()
             for item in group {
                 meter.currentID = item.photo.id
@@ -358,93 +380,112 @@ extension TransferJob {
                     try meter.update()
                     let size = try FileStamp.read(file(item.photo.path(item.photo.main))).size
                     let local = (candidates[size] ?? []) + (candidates[nil] ?? [])
-                    planned.append(try TransferDestination.plan(item, base: base, local: local) { _,_ in try meter.update() })
+                    do { planned.append(try TransferDestination.plan(item, base: base, local: local)) }
+                    catch is TransferDestination.NeedsComparison { compare.append((item, local)) }
                 } catch let error as ImportConflict {
-                    failures[item.photo.id] = error.message
-                    meter.progress?(item.photo.id, nil, error.message)
+                    failed(item.photo.id, error, meter)
                 }
             }
-            try meter.beginPass(part, checking: false)
-            var staged = [StagedGroup]()
             var targets = Set<String>()
-            for plan in planned {
-                let item = plan.item
-                let s = item.photo
-                meter.currentID = s.id
-                meter.name = s.main
-                try meter.update()
-                do {
-                    try validate(item)
-                    let stage = try autoreleasepool {
-                        try StagedGroup(item, base: base, nas: nas, direct: nas, plan: plan,
-                                        preserveEdits: route == .download)
-                    }
-                    let destination = stage.folder.path
-                    #if LUMA2
-                    let marker = dir(s.folder).appendingPathComponent(TransferReceipt.name(s.stem))
-                    let receipt = try TransferReceipt.read(marker)
-                    guard access.visible(s), receipt?.complete != false else {
-                        throw ImportConflict(message: "来源已删除或尚未核验")
-                    }
-                    stage.excludeAI = s.isVideo || receipt?.aiExcluded == true || s.inheritedAIExclusion == true ||
-                        access.exclusion(s.folder) != nil || access.exclusion(dir(s.folder).resolvingSymlinksInPath().path) != nil
-                    #else
-                    if !s.isVideo && !access.folders.isEmpty {
-                        let agreed: Bool
-                        if let previous = decisions[s.folder]?[destination] {
-                            agreed = previous
-                        } else {
-                            let resolved = dir(s.folder).resolvingSymlinksInPath().path
-                            let excluded = access.exclusion(s.folder) != nil || access.exclusion(resolved) != nil
-                            agreed = !excluded || access.exclusion(destination) != nil || confirmAI(s.folder, destination)
-                            decisions[s.folder, default: [:]][destination] = agreed
-                        }
-                        guard agreed else { throw ImportConflict(message: "目标允许 AI 分析，已按选择跳过") }
-                    }
-                    #endif
-                    guard targets.insert(destination + "/" + item.destinationStem.lowercased()).inserted else {
-                        throw ImportConflict(message: "本批次内目标重名，请核对后重试")
-                    }
-                    let editRating = route == .download && !plan.reuseOnly && automatic != true
-                    try autoreleasepool { try stage.write(editRating: editRating) { try meter.update($0, $1) } }
-                    staged.append(stage)
-                    meter.written += 1
-                } catch let e as ImportConflict {
-                    failures[s.id] = e.message
-                    meter.progress?(s.id, nil, e.message)
-                }
-            }
-            try meter.beginPass(part, checking: true)
-            for stage in staged {
-                let s = stage.input.photo
-                meter.currentID = s.id
-                meter.name = s.main
-                try meter.update()
-                do {
-                    let result = try autoreleasepool {
-                        try stage.verify(beforePublish: {
-                            try beforePublish(stage.input, stage.folder)
-                            try meter.update()
-                        }) { try meter.update($0, $1) }
-                    }
+            // Resolve ownership in the first read pass, after all unambiguous
+            // writes. A repair or renamed group gets its own write and readback.
+            repeat {
+                try meter.beginPass(part, checking: false)
+                var staged = [StagedGroup]()
+                for plan in planned {
+                    let item = plan.item
+                    let s = item.photo
+                    meter.currentID = s.id
+                    meter.name = s.main
                     try meter.update()
-                    if !s.isVideo && previousProofs?[s.id] != result { try accepted(stage.input, stage.folder) }
-                    previousProofs?[s.id] = nil
-                    proofs[s.id] = result
-                    if stage.existing {
-                        reused.insert(s.id)
-                        if stage.reuseOnly { localCopies?[s.id] = result.first?.destinationID }
+                    do {
+                        try volumes.checkMount()
+                        try validate(item)
+                        let stage = try autoreleasepool {
+                            try StagedGroup(item, base: base, nas: nas, direct: nas, plan: plan,
+                                            preserveEdits: route == .download)
+                        }
+                        let destination = stage.folder.path
+                        #if LUMA2
+                        let marker = dir(s.folder).appendingPathComponent(TransferReceipt.name(s.stem))
+                        let receipt = try TransferReceipt.read(marker)
+                        guard access.visible(s), receipt?.complete != false else {
+                            throw ImportConflict(message: "来源已删除或尚未核验")
+                        }
+                        stage.excludeAI = s.isVideo || receipt?.aiExcluded == true || s.inheritedAIExclusion == true ||
+                            access.exclusion(s.folder) != nil || access.exclusion(dir(s.folder).resolvingSymlinksInPath().path) != nil
+                        #else
+                        if !s.isVideo && !access.folders.isEmpty {
+                            let agreed: Bool
+                            if let previous = decisions[s.folder]?[destination] {
+                                agreed = previous
+                            } else {
+                                let resolved = dir(s.folder).resolvingSymlinksInPath().path
+                                let excluded = access.exclusion(s.folder) != nil || access.exclusion(resolved) != nil
+                                agreed = !excluded || access.exclusion(destination) != nil || confirmAI(s.folder, destination)
+                                decisions[s.folder, default: [:]][destination] = agreed
+                            }
+                            guard agreed else { throw ImportConflict(message: "目标允许 AI 分析，已按选择跳过") }
+                        }
+                        #endif
+                        guard targets.insert(destination + "/" + item.destinationStem.lowercased()).inserted else {
+                            throw ImportConflict(message: "本批次内目标重名，请核对后重试", kind: .review)
+                        }
+                        let editRating = route == .download && !plan.reuseOnly && automatic != true
+                        try autoreleasepool { try stage.write(editRating: editRating, checkMount: volumes.checkMount,
+                                                             reserve: volumes.reserveDownload) { try meter.update($0, $1) } }
+                        staged.append(stage)
+                        meter.written += 1
+                    } catch let e as ImportConflict {
+                        failed(s.id, e, meter)
                     }
-                    meter.verified += 1
-                    if let report = meter.progress, let receipt = transferProof(for: s) {
-                        report(s.id, receipt.digest.base64EncodedString(), nil)
-                    }
-                } catch let e as ImportConflict {
-                    failures[s.id] = e.message
-                    meter.progress?(s.id, nil, e.message)
                 }
-            }
-            try autoreleasepool { try save(in: records) }
+                try meter.beginPass(part, checking: true)
+                for stage in staged {
+                    let s = stage.input.photo
+                    meter.currentID = s.id
+                    meter.name = s.main
+                    try meter.update()
+                    do {
+                        let result = try autoreleasepool {
+                            try stage.verify(beforePublish: {
+                                try volumes.checkMount()
+                                try beforePublish(stage.input, stage.folder)
+                                try meter.update()
+                            }) { try meter.update($0, $1) }
+                        }
+                        try meter.update()
+                        if !s.isVideo && previousProofs?[s.id] != result { try accepted(stage.input, stage.folder) }
+                        previousProofs?[s.id] = nil
+                        proofs[s.id] = result
+                        if stage.existing {
+                            reused.insert(s.id)
+                            if stage.reuseOnly { localCopies?[s.id] = result.first?.destinationID }
+                        }
+                        meter.verified += 1
+                        if let report = meter.progress, let receipt = transferProof(for: s) {
+                            report(s.id, receipt.digest.base64EncodedString(), nil)
+                        }
+                    } catch let e as ImportConflict {
+                        failed(s.id, e, meter)
+                    }
+                }
+                planned.removeAll()
+                for (item, local) in compare {
+                    meter.currentID = item.photo.id
+                    meter.name = item.photo.main
+                    do {
+                        try volumes.checkMount()
+                        planned.append(try TransferDestination.plan(item, base: base, local: local) {
+                            try meter.update($0, $1)
+                        })
+                    } catch let error as ImportConflict {
+                        failed(item.photo.id, error, meter)
+                    }
+                }
+                compare.removeAll()
+                try autoreleasepool { try save(in: records) }
+            } while !planned.isEmpty
         }
         try meter.update(force: true)
     }

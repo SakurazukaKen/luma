@@ -102,7 +102,8 @@ extension Browser {
             if !running, job.route == .download, job.automatic == true, !job.complete,
                job.source == root, job.destination == target.path, downloads.cursor != nil,
                let shot = job.items.first?.photo, let photo = shot.evidence?.digest,
-               let request = downloads.requests[photo], request.versions != job.ratingVersions {
+               let request = downloads.requests[photo], request.versions != job.ratingVersions ||
+                   (downloads.spaceRequired != nil && job.resumePending == true) {
                 pendingDownload(photo, request, replacing: job)
                 continue
             }
@@ -118,10 +119,12 @@ extension Browser {
                 let executing = selected && (running || queued.contains(job.id))
                 let evidence = executing ? (running ? manager.verifiedPhotos[shot.id] : nil)
                     : job.transferProof(for: shot)?.digest.base64EncodedString()
-                let issue = executing ? (running ? manager.groupErrors[shot.id] : nil) : job.failures[shot.id]
+                let liveIssue = running ? manager.groupErrors[shot.id] : nil
+                let issue = executing ? liveIssue?.message : job.failures[shot.id]
+                let kind = executing ? liveIssue?.kind : job.failureKind(shot.id)
                 let state: GalleryTask.State
                 if evidence != nil { state = .completed }
-                else if let issue { state = issue.contains("核对") ? .review : .failed }
+                else if let kind { state = kind == .failed ? .failed : .review }
                 else if running && manager.paused { state = .held }
                 else if active && (manager.activePhoto.isEmpty || manager.activePhoto == shot.id) {
                     state = .active

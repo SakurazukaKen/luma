@@ -78,6 +78,13 @@ func checkVideos(in path: URL) throws {
     guard !pending.complete, pending.proofs.count == 1, pending.failures.count == 3,
           try Data(contentsOf: local.appendingPathComponent("2024/2024-12-31/video/Midnight.MOV")) == clip
     else { throw fault("跨午夜必须用原始时区和开录时间，UTC、异常和缺失时间须待核对") }
+    var legacy = pending
+    legacy.failureKinds = nil
+    guard legacy.videosNeedingDates.count == 3 else { throw fault("旧版日期错误仍可修正") }
+    var localized = pending
+    localized.failures = localized.failures.mapValues { _ in "Needs date" }
+    let reloaded = try JSONDecoder().decode(TransferJob.self, from: JSONEncoder().encode(localized))
+    guard reloaded.videosNeedingDates.count == 3 else { throw fault("改写提示文字不能改变日期修正操作") }
     var resolved = pending
     resolved.assignVideoDates(VideoArchive(timeZone: TimeZone(identifier: "America/Los_Angeles"), fallbackDay: "2024-12-30"))
     try run(&resolved)

@@ -9,6 +9,7 @@ from psycopg.types.json import Jsonb
 
 import devices
 import ingest
+import people
 import protection
 import ratings
 from server import database
@@ -25,6 +26,7 @@ with database() as db:
         raise RuntimeError("Expected empty private database")
     ingest.install(db)
     ratings.install(db)
+    people.install(db)
     db.execute("""
         CREATE TABLE public.devices(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), name text, role text,
             revoked timestamptz, digest text, last_seen timestamptz, worker_seen timestamptz, joined_epoch bigint DEFAULT 0);
@@ -79,6 +81,7 @@ assert len(history["events"]) == 2 and "scope" not in history
 pull = call("ratings.sync", **star, edits=[])
 assert pull["scope"] == "stars" and pull["protected"] and pull["cursor"] == clear["id"]
 assert [row["edit"] for row in pull["events"]] == [clear]
+assert call("ratings.watch", scope="stars", library=pull["library"], cursor=pull["cursor"]) == {"changed": False}
 assert call("ratings.sync", **star, edits=[edit(b, 1, "favorite")])["state"] == "invalid"
 marks = dict(scope="marks", protection=stamp)
 marked = call("ratings.sync", **marks, edits=[])

@@ -24,52 +24,13 @@ struct FaceExchange: Codable {
         let at, offset, base: Int64?
     }
     var pending = [Edit]()
+    var receipts: Set<String>?
 
     mutating func enqueue(_ edit: PeopleChange, target: String, replacement: String?, offset: Int64?) throws {
-        var fields: [String: Any]
-        // Only send confirmed NAS identities. Purely local choices migrate
-        // with the corresponding detections once their frame is verified.
-        func known(_ group: String) -> Bool {
-            aliases[group] != nil || pending.contains { $0.result == group }
-        }
-        switch edit {
-        case let .rename(group, name):
-            guard known(group) else { return }
-            fields = ["action":"rename", "group":group, "name":name.trimmingCharacters(in: .whitespacesAndNewlines)]
-        case let .cover(group, member):
-            guard known(group), let face = members[member] else { return }
-            fields = ["action":"cover", "group":group, "member":face]
-        case let .split(group, selected, destination):
-            let ids = selected.compactMap { members[$0] }
-            guard known(group), !ids.isEmpty else { return }
-            switch destination {
-            case .existing(let destination):
-                guard known(destination) else { return }
-                fields = ["action":"move", "group":group, "members":ids, "target":destination]
-            case .new(let name):
-                fields = ["action":"split", "group":group, "members":ids, "newGroup":target]
-                if !name.isEmpty { fields["name"] = name }
-            }
-            if let replacement { fields["replacement"] = members[replacement] }
-        case let .link(group, choice):
-            guard known(group), case let .existing(model) = choice else { return }
-            fields = ["action":"link", "group":group, "model":model.uuidString.lowercased()]
-        case let .visibility(group, selected, ignored):
-            guard known(group) else { return }
-            fields = ["action": ignored ? "ignore" : "restore", "group":group]
-            if let selected {
-                let ids = selected.compactMap { members[$0] }
-                guard !ids.isEmpty else { return }
-                fields["members"] = ids
-            }
-        case let .deny(groups):
-            guard groups.count == 2, groups.allSatisfy(known) else { return }
-            fields = ["action":"deny", "groups":groups]
-        case let .merge(groups):
-            let selected = groups.filter(known)
-            guard selected.first == target, selected.count > 1 else { return }
-            fields = ["action":"merge", "groups":selected]
-        }
+        guard let (fields, result) = try edit.command(known: { id in
+            aliases[id] != nil || pending.contains { $0.result == id }
+        }, member: { members[$0] }, newGroup: target, replacement: replacement),
+              result == target else { return }
         pending.append(Edit(id: UUID().uuidString.lowercased(), result: target,
                             fields: try JSONSerialization.data(withJSONObject: fields),
                             at: RatingChange.now, offset: offset, base: head ?? 0))
@@ -115,9 +76,31 @@ struct FaceExchange: Codable {
     }
 }
 
+struct SharedAnalysisScope {
+    let photos: [Shot]
+    let corrections: PhotoCorrections
+    let exclusions: Set<String>
+    private let generation: UUID
+    private let root: String
+
+    init(_ browser: Browser) {
+        photos = browser.mac.photos
+        corrections = browser.db.identities.corrections
+        exclusions = browser.localAIExcluded
+        generation = browser.macGeneration
+        root = browser.root
+    }
+
+    func matches(_ browser: Browser, root expected: String) -> Bool {
+        root == expected && browser.root == root && browser.macGeneration == generation &&
+            browser.localAIExcluded == exclusions && !browser.clearingAnalysis &&
+            browser.db.identities.corrections.events.count == corrections.events.count
+    }
+}
+
 extension Browser {
     func exchangeFaces(_ store: SharedLibrary, device: LibraryDevice, snapshot: SharedSnapshot,
-                       policy: SharedProtection, flag: StopFlag) throws {
+                       policy: SharedProtection, flag: StopFlag, editsOnly: Bool = false) throws {
         guard let token = policy.page?.token, policy.quarantineToken == nil, !policy.pending,
               policy.service == device.serviceID, policy.root == snapshot.state.root,
               snapshot.state.complete, snapshot.state.protected == true,
@@ -128,19 +111,15 @@ extension Browser {
         guard capabilities["faceExchange"] as? Int == 1 else { return }
         db.owner { faceSync = flag }
         defer { db.owner { if faceSync === flag { faceSync = nil } } }
-        let (local, corrections, exclusions, generation) = db.owner {
-            (mac.photos, db.identities.corrections, localAIExcluded, macGeneration)
-        }
+        let scope = db.owner { SharedAnalysisScope(self) }
         let input = PeopleLibrary(url: db.url, root: policy.root, checkpoint: snapshot.state,
-                                  photos: local, corrections: corrections,
-                                  access: policy.access(local: exclusions), exclusions: exclusions)
+                                  photos: scope.photos, corrections: scope.corrections,
+                                  access: policy.access(local: scope.exclusions), exclusions: scope.exclusions)
         let directory = try LocalPeople(library: input, flag: flag)
-        let manualOnly = db.owner { holds.holds(.people) }
+        let manualOnly = editsOnly || db.owner { holds.holds(.people) }
         let result = try directory.exchange(device: device, snapshot: snapshot, flag: flag, manualOnly: manualOnly) { [self] in
             guard db.owner({
-                root == policy.root && macGeneration == generation && localAIExcluded == exclusions &&
-                    db.identities.corrections.events.count == corrections.events.count && pairedSync === flag &&
-                    !clearingAnalysis && copying == nil
+                scope.matches(self, root: policy.root) && pairedSync === flag && (editsOnly || copying == nil)
             }), try store.checkpoint()?.cursor == snapshot.state.cursor,
                   !policy.hasLocalChanges(directory: db.directory) else { throw SharedResultFailure.changed }
         }

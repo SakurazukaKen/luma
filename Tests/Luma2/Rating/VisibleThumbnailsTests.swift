@@ -1,6 +1,12 @@
 import AppKit
 
 func testVisibleThumbnails(in temporary: URL, jpeg: Data) throws {
+    try fm.createDirectory(at: OfflineThumbnails.directory, withIntermediateDirectories: true)
+    let preview = OfflineThumbnails.file("temporary")
+    try jpeg.write(to: preview)
+    let access = AnalysisAccess(folders: [])
+    expect((try? access.reference(preview)) == nil && (try? access.temporaryInput(preview)) == nil,
+           "离线缩略图不可用作角色参考或临时截图")
     let root = temporary.appendingPathComponent("可见缩图")
     let day = root.appendingPathComponent("260201")
     try fm.createDirectory(at: day, withIntermediateDirectories: true)

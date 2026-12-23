@@ -20,7 +20,7 @@ final class Manager: ObservableObject {
     #if LUMA2
     var activePhoto = ""
     var verifiedPhotos = [String: String]()
-    var groupErrors = [String: String]()
+    var groupErrors = [String: ImportConflict]()
     let rated = RatedDownloads()
     var clock: () -> Date = Date.init
     var earlyFrames = Set<String>()
@@ -300,7 +300,22 @@ extension Browser {
             }
         }
         #endif
-        let volumes = m.volumes
+        var volumes = m.volumes
+        #if LUMA2
+        if task.automatic == true {
+            if task.route == .download {
+                let available = volumes.available
+                volumes.reserveDownload = { try RatedDownloads.reserve($1, on: $0, available: available) }
+            }
+            let service = sharedCheckpoint?.ratingService, path = root, read = volumes.mount
+            volumes.checkMount = {
+                guard OriginalMount.matches(read(path), service: service, path: path) else {
+                    throw fault("原片挂载已改变，请重新核对配对 NAS")
+                }
+            }
+        }
+        #endif
+        let verifiedVolumes = volumes
         // Leave user-initiated QoS for preview and search. New ratings
         // share the manual transfer class, ahead of historical copies.
         #if LUMA2
@@ -311,11 +326,12 @@ extension Browser {
         DispatchQueue.global(qos: qos).async { [self] in
             var run = task
             var problem = ""
+            var spaceLimit: Int?
             var ratings = [String: CatalogGroup]()
             var checked = Date.distantPast
             do {
                 let access = try DispatchQueue.main.sync { try self.currentAnalysisAccess() }
-                try run.execute(meter, limit: limit, volumes: volumes, localPhotos: local, access: access, confirmAI: { source, destination in
+                try run.execute(meter, limit: limit, volumes: verifiedVolumes, localPhotos: local, access: access, confirmAI: { source, destination in
                     DispatchQueue.main.sync {
                         let panel = NSAlert()
                         panel.messageText = "目标副本可能进入 AI 分析范围"
@@ -326,13 +342,13 @@ extension Browser {
                     }
                 }, beforePublish: { item, folder in
                     #if LUMA2
-                    if task.route == .download && task.automatic == true { try confirmRatedDownload(task, item: item, folder: folder) }
+                    if task.route == .download && task.automatic == true { try confirmRatedDownload(task, item: item, folder: folder, available: verifiedVolumes.available) }
                     #endif
                 }, validate: { item in
                     #if LUMA2
                     if task.route == .backup && task.automatic == true {
                         guard DispatchQueue.main.sync(execute: { self.canUpload(item, destination: task.destination) }) else {
-                            throw ImportConflict(message: "评分已撤销或待核对")
+                            throw ImportConflict(message: "评分已撤销或待核对", kind: .review)
                         }
                     }
                     #endif
@@ -361,9 +377,19 @@ extension Browser {
                         }
                     }
                 })
-            } catch { problem = error.localizedDescription }
+            } catch {
+                problem = error.localizedDescription
+                #if LUMA2
+                if task.automatic == true, task.route == .download, RatedDownloads.InsufficientSpace.matches(error) {
+                    spaceLimit = LibrarySettings().minimumFreeGB
+                }
+                #endif
+            }
             #if LUMA2
-            if meter.suspended {
+            if spaceLimit != nil {
+                run.resumePending = true
+                run.lastProblem = nil
+            } else if meter.suspended {
                 run.resumePending = true
                 run.requestedGroups = Set(task.items.map { $0.photo.id }.filter {
                     task.requestedGroups?.contains($0) != false && run.proofs[$0] == nil && run.failures[$0] == nil
@@ -401,7 +427,7 @@ extension Browser {
                     problem += Lightroom.awaitReport(job, expected: count, catalog: catalog)
                 }
             } catch { problem += " 未提交到 LrC · " + error.localizedDescription }
-            let result = run, message = problem
+            let result = run, message = problem, waitingForSpace = spaceLimit
             DispatchQueue.main.async { [self] in
                 copying = nil
                 batchStatus = ""
@@ -413,6 +439,15 @@ extension Browser {
                 m.refresh()
                 #if LUMA2
                 m.retries[result.id] = result.retryCount
+                if let limit = waitingForSpace, let photo = result.items.first?.photo.evidence?.digest {
+                    m.rated.spaceRequired = limit
+                    m.rated.requests[photo]?.ready = m.clock()
+                    m.status = "自动接收已暂停 · 写入后需保留 " + String(limit) + " GB"
+                    m.details = "空间恢复后重新核验"
+                    needsDisplay = true
+                    nextTask()
+                    return
+                }
                 if result.resumePending == true, (result.retryCount ?? 0) < 3 {
                     let delay = result.lastProblem == nil ? 0 : 1 << (result.retryCount ?? 0)
                     DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay)) { [weak self] in

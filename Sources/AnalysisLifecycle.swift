@@ -147,7 +147,9 @@ struct AnalysisLifecycle {
                 continue
             }
             if !dates.isEmpty { held.insert(original(source)) }
-            if access.exclusion((id as NSString).deletingLastPathComponent) == nil { allowed.insert(source) }
+            if !origins.restricted.contains(id), access.exclusion((id as NSString).deletingLastPathComponent) == nil {
+                allowed.insert(source)
+            }
             else {
                 excluded.insert(source)
                 excludedCopies.insert(id)
@@ -183,7 +185,7 @@ struct AnalysisLifecycle {
             // Legacy previews may have no origin. When exclusions are active
             // only keep hashes attributable to a still-permitted source.
             let retained = Set(known.compactMap { id, source -> String? in
-                if missing.contains(id) || clear.contains(source) || access.exclusion((id as NSString).deletingLastPathComponent) != nil { return nil }
+                if missing.contains(id) || excludedCopies.contains(id) || clear.contains(source) || access.exclusion((id as NSString).deletingLastPathComponent) != nil { return nil }
                 return hashName(id) + ".json"
             })
             for name in try fm.contentsOfDirectory(atPath: versions.path)

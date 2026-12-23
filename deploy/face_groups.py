@@ -283,6 +283,20 @@ def cluster_paused(db, frame):
     """, (frame,)).fetchone())
 
 
+def annotation_frame(frame):
+    """Map a trusted SQL frame expression to the corresponding annotation key."""
+    # Face inputs use a full-file digest. Only an exact, verified paired
+    # member can supply the metadata-independent JPEG digest used by people.
+    return f"""CASE WHEN position('.' IN {frame})=0 THEN {frame} ELSE coalesce((
+        SELECT g.photo || '.' || (f->>'frame')
+        FROM luma_ai.face_inputs i JOIN public.nas_groups g
+            ON g.location=i.location AND g.revision=i.revision
+        CROSS JOIN LATERAL jsonb_array_elements(g.files) f
+        WHERE i.frame={frame} AND g.state='ready' AND f->>'frame' IS NOT NULL
+          AND g.photo || '.' || (f->>'sha256')=i.frame
+        LIMIT 1), {frame}) END"""
+
+
 def index(db, frame, result):
     """Serialize only commits to the index, never the worker's image read or inference."""
     # The detector trigger already journalled this frame. Leave it pending
@@ -313,9 +327,9 @@ def index(db, frame, result):
     # Exact restorations still compete for the reverse match. Only unplaced
     # detections can consume an assignment, indexed by this run's slot.
     groups = assign([face["vector"] for face in detections], representatives(db, frame))
-    annotations = db.execute("""
-        SELECT model::text,edit->'person' FROM public.people_events
-        WHERE frame=%s AND active AND model IS NOT NULL AND edit->'person'->>'role' IN ('primary','secondary')
+    annotations = db.execute(f"""
+        SELECT model::text,edit->'person' FROM public.people_events, (SELECT %s::text AS source) input
+        WHERE frame={annotation_frame("input.source")} AND active AND model IS NOT NULL AND edit->'person'->>'role' IN ('primary','secondary')
     """, (frame,)).fetchall()
     if annotations:
         decisions = model_decisions(db, [str(group) for group in groups if group])
@@ -641,7 +655,7 @@ def consolidation_inputs(db):
                        NOT c.managed AND c.name='' AND c.sample IS NOT NULL
                        AND bool_or(r.id=c.seed) AND bool_and(r.ready)
                        AND NOT bool_or(EXISTS(SELECT FROM public.people_events e
-                                              WHERE e.frame=r.frame AND e.active AND e.model IS NOT NULL)) AS eligible
+                                              WHERE e.frame={annotation_frame("r.frame")} AND e.active AND e.model IS NOT NULL)) AS eligible
                 FROM luma_ai.face_clusters c JOIN records r ON r.cluster=c.id
                 GROUP BY c.id
             )
@@ -828,7 +842,7 @@ def model_decisions(db, groups, members=(), *, per_member=False):
     key = "m.id" if per_member else "m.cluster"
     for group, box, model, person in db.execute(f"""
         SELECT {key},m.box,e.model,e.edit->'person' FROM luma_ai.face_members m
-        JOIN public.people_events e ON e.frame=m.frame AND e.active AND e.model IS NOT NULL
+        JOIN public.people_events e ON e.frame={annotation_frame("m.frame")} AND e.active AND e.model IS NOT NULL
         WHERE (m.cluster=ANY(%s::uuid[]) OR m.id=ANY(%s::uuid[])) AND m.slot IS NOT NULL
           AND e.edit->'person'->>'role' IN ('primary','secondary')
     """, (groups, list(members))):
@@ -1334,7 +1348,7 @@ def publish(db, device, payload):
                 VALUES(%s,%s,%s,%s,%s,%s,%s)
                 ON CONFLICT(profile,frame) DO UPDATE SET device=excluded.device, location=excluded.location,
                     revision=excluded.revision,epoch=excluded.epoch,faces=excluded.faces,lease=NULL,expires=NULL,
-                    attempts=0,reason=NULL,started=NULL,seconds=NULL,transferred=0,input_bytes=0
+                    early=false,early_by=ARRAY[]::text[],attempts=0,reason=NULL,started=NULL,seconds=NULL,transferred=0,input_bytes=0
             """, (FACE_PROFILE, frame, device, path, revision, epoch, json.dumps(row["faces"]).encode()))
             index(db, frame, row["faces"])
         existing = row["faces"] if new else validate_faces(json.loads(prior[0]))

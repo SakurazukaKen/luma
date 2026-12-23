@@ -5,6 +5,9 @@ import AppKit
 final class StarPeer: MacRatingDevice {
     let serviceID = "test-rating-service"
     let pairingID = "test-mac"
+    var smbHost: String?
+    var smbRoot = "library/photos"
+    var smbChecks = 0
     let page = ProtectionPage(epoch: 2, token: "approved", folders: [], history: [:], cleared: 0, deletions: [])
     var known = Set<String>()
     var local: String?
@@ -16,6 +19,9 @@ final class StarPeer: MacRatingDevice {
     var groups = [[String: Any]]()
     var history = [[String: Any]]()
     var sent = [[String: Any]]()
+    var requestedInventory = false
+    var starsOnly = false
+    var watched: (([String:Any]) -> Void)?
     var onRatingCheck: (() -> Void)?
     var disconnect = false
     var failBeforeCommit = false
@@ -27,6 +33,11 @@ final class StarPeer: MacRatingDevice {
     }
 
     func call(_ operation: String, _ payload: [String: Any]) throws -> [String: Any] {
+        if operation == "status", smbHost != nil { smbChecks += 1; return ["smbRoot": smbRoot] }
+        if operation == "ratings.watch" {
+            watched?(payload)
+            throw DeviceFailure.connection
+        }
         if operation == "ratings.check" {
             onRatingCheck?()
             let event = history.last { $0["photo"] as? String == payload["photo"] as? String }
@@ -62,6 +73,7 @@ final class StarPeer: MacRatingDevice {
             return payload["early"] as? Bool == true ? ["current": true, "early": earlyFrames] : ["current": true]
         }
         if operation == "library.sync" {
+            requestedInventory = true
             return ["online": true, "count": groups.count, "groups": groups, "invalidate": [], "complete": payload["cursor"] != nil,
                     "reset": payload["cursor"] == nil, "cursor": UUID().uuidString, "excluded": [], "aiExcluded": []]
         }
@@ -84,7 +96,7 @@ final class StarPeer: MacRatingDevice {
             guard (payload["edits"] as? [[String: Any]])?.isEmpty == true else { throw TestError("暂停时提交了评分") }
             return ["scope": "marks", "events": [], "protected": true, "receipts": [], "complete": true, "reset": true]
         }
-        guard operation == "ratings.sync", (payload["scope"] as? String) == (groups.isEmpty ? "stars" : nil),
+        guard operation == "ratings.sync", (payload["scope"] as? String) == (groups.isEmpty || starsOnly ? "stars" : nil),
               let edits = payload["edits"] as? [[String: Any]], edits.count <= 100 else { throw TestError("越权同步") }
         let after = (payload["cursor"] as? String).flatMap { cursor in
             history.firstIndex { $0["id"] as? String == cursor }
@@ -299,8 +311,8 @@ func checkOfflineCopies(_ root: URL, jpeg: Data) throws {
     print("PASS · 已配对的共享索引离线去重，不读取无关本机原片")
 }
 
-func testRatedUpload(_ parent: URL, image: CGImage, early: Bool = false, matrix: Bool = false) throws {
-    let base = parent.appendingPathComponent(matrix ? "PhotoTasks" : early ? "EarlyUpload" : "RatedUpload")
+func testRatedUpload(_ parent: URL, image: CGImage, early: Bool = false, matrix: Bool = false, paused: Bool = false) throws {
+    let base = parent.appendingPathComponent(paused ? "PausedEarly" : matrix ? "PhotoTasks" : early ? "EarlyUpload" : "RatedUpload")
     let local = base.appendingPathComponent("Mac"), nas = base.appendingPathComponent("NAS")
     for folder in [local, nas] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
     let raw = local.appendingPathComponent("Local.ARW")
@@ -372,6 +384,16 @@ func testRatedUpload(_ parent: URL, image: CGImage, early: Bool = false, matrix:
             guard page.inspected?.queue == .upload else { throw TestError("前置同步未展开") }
             client.toggleTasks()
         } else {
+            if paused {
+                client.toggleTasks()
+                (client.workspace!.tool as! TaskWorkspace).perform(.pause, queue: .ratings)
+                client.toggleTasks()
+                let wait = Date().addingTimeInterval(5)
+                while (client.checkingProtection || client.scanning != nil) && Date() < wait {
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                }
+                expect(client.holds.holds(.ratings), "评分应保持暂停")
+            }
             client.runEarly([shot], module: .pose)
         }
         let end = Date().addingTimeInterval(8)
@@ -390,6 +412,12 @@ func testRatedUpload(_ parent: URL, image: CGImage, early: Bool = false, matrix:
         print(matrix ? "PASS · 照片明细中白模、Gemma 与人脸检测共用同一个完整原片回执" : "PASS · 手动白模独立于评分，整组回读后保留本机原片")
         return
     }
+    client.toggleTasks()
+    (client.workspace!.tool as! TaskWorkspace).perform(.pause, queue: .manual)
+    client.toggleTasks()
+    peer.starsOnly = true
+    var lastWatch = [String:Any]()
+    peer.watched = { request in DispatchQueue.main.async { lastWatch = request } }
     client.transfers.volumes.writableNAS = { _ in throw DeviceFailure.connection }
     _ = try client.db.set(shot, 1)
     sync()
@@ -400,6 +428,14 @@ func testRatedUpload(_ parent: URL, image: CGImage, early: Bool = false, matrix:
     let latest = peer.sent.last?["after"] as? [String: [String: Int]]
     expect(peer.sent.last?["photo"] as? String == digest && latest?["choices"] == ["Mac": 4],
            "仅本机原片评分应先于传输送达 " + client.sharedRatingStatus)
+    let deadline = Date().addingTimeInterval(2)
+    while client.watchingRatings && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    expect(lastWatch["scope"] as? String == "stars" && lastWatch["people"] == nil &&
+           lastWatch["cursor"] as? String == peer.sent.last?["id"] as? String, "单独暂停人工修改后仅监听最新星级游标")
+    client.toggleTasks()
+    peer.starsOnly = false
+    (client.workspace!.tool as! TaskWorkspace).perform(.resume, queue: .manual)
+    client.toggleTasks()
     now.addTimeInterval(7)
     sync()
     func uploads() -> [TransferJob] { client.transfers.jobs.filter { $0.destination == nas.path } }

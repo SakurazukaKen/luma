@@ -45,13 +45,21 @@ private struct InterruptedConnection: MacRatingDevice {
                 throw fault("离线图库验收超时 " + client.sharedRatingStatus + " " + (client.accessibilityLabel() ?? ""))
             }
         }
+        func searchByTime(_ expected: Int) throws {
+            client.applySearch(PhotoSearch(include: [.day("2026-10-28 09:15:02", "2026-10-28 09:15:02")]))
+            try wait { !client.searching && client.list.count == expected }
+            client.applySearch(PhotoSearch(include: [.day("2026-10-28 09:15:03", "2026-10-28 09:16")]))
+            try wait { !client.searching && client.list.isEmpty }
+        }
         if phase == "interrupt" || phase == "offline" {
-            try wait { client.indexCoverage == "共享索引 250 / 252" && !client.checkingProtection && !client.searching }
+            try wait { client.indexCoverage == "共享索引 250 / 252（99%）" && !client.checkingProtection && !client.searching }
+            try searchByTime(250)
             client.applySearch(PhotoSearch(include: [.text(args[3])]))
             try wait { !client.searching && client.current != nil && client.library.count == 250 }
             guard client.accessibilityLabel()?.contains("原片暂不可用") == true else { throw fault("未标明缺图") }
         } else {
             try wait { client.sharedCheckpoint?.complete == true && client.library.count == 252 && !client.searching }
+            try searchByTime(251)
             client.applySearch(PhotoSearch(include: [.text("first.jpg")]))
             try wait { !client.searching && client.list.count == 1 }
             client.pipe.update(client.list, 0, 1, [], false, false)
