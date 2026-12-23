@@ -199,7 +199,7 @@ extension Browser {
         copyCheck = nil
         guard !singlePhoto, !macLoading, scanning == nil, loadedSource?.firstScreen != true,
               !mac.photos.isEmpty, !combined.source.photos.isEmpty else { return }
-        let flag = StopFlag(), previous = RatingSnapshot(db), path = root, generation = macGeneration
+        let flag = holds.flag(.verify), previous = RatingSnapshot(db), path = root, generation = macGeneration
         let local = mac, source = combined.source.photos, overlap = combined.overlap
         copyCheck = flag
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -217,11 +217,11 @@ extension Browser {
                 verified[shot.cacheID] = photo
             }
             for shot in managed {
-                guard !flag.value else { return }
+                guard (try? flag.checkpoint()) != nil else { return }
                 check(shot, againstIndex: shared)
             }
             for shot in source {
-                guard !flag.value else { return }
+                guard (try? flag.checkpoint()) != nil else { return }
                 check(shot, againstIndex: false)
             }
             let checked = verified

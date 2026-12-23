@@ -74,6 +74,9 @@ struct TransferJob: Codable {
     var reused = Set<String>()
     var localCopies: [String: String]?
     var resumePending: Bool?
+    var requestedGroups: Set<String>?
+    var retryCount: Int?
+    var lastProblem: String?
     var finished = false
     var cleared = false
     var date = Date()
@@ -165,6 +168,9 @@ final class TransferMeter {
     let publish: (String, String, Double) -> Void
     var progress: ((String, String?, String?) -> Void)?
     var currentID = ""
+    var parked: ((String) -> Bool)?
+    var deferred = Set<String>()
+    private(set) var suspended = false
     var name = ""
     var total = 0, written = 0, verified = 0
     var bytes: Int64 = 0, volume: Int64 = 0
@@ -216,6 +222,10 @@ final class TransferMeter {
     }
 
     func update(_ r: Int64 = 0, _ w: Int64 = 0, force: Bool = false) throws {
+        if parked?(currentID) == true {
+            suspended = true
+            throw fault("传输已暂停")
+        }
         if sleeping.value { throw fault("休眠中断传输，唤醒后重新核验") }
         if flag.isPaused || flag.value {
             let pause = process.systemUptime
@@ -272,11 +282,18 @@ extension TransferJob {
         meter.background = automatic == true
         meter.start(route)
         defer { meter.finish() }
-        previousProofs = (previousProofs ?? [:]).merging(proofs) { _, latest in latest }
-        proofs.removeAll()
-        reused.removeAll()
-        localCopies = [:]
-        failures.removeAll()
+        // A scoped retry must not read, overwrite or revoke any other
+        // group's successful receipt. Only this pass's groups need readback.
+        let selected = (requestedGroups ?? Set(items.map { $0.photo.id })).subtracting(meter.deferred)
+        previousProofs = (previousProofs ?? [:]).merging(proofs.filter { selected.contains($0.key) }) { _, latest in latest }
+        for id in selected {
+            proofs[id] = nil
+            reused.remove(id)
+            localCopies?[id] = nil
+            failures[id] = nil
+        }
+        if localCopies == nil { localCopies = [:] }
+        lastProblem = nil
         finished = false
         resumePending = true
         guard Set(items.map { $0.photo.id }).count == items.count else { throw fault("传输清单重复") }
@@ -291,8 +308,9 @@ extension TransferJob {
             try save(in: records)
             throw error
         }
-        finished = true
-        resumePending = false
+        finished = meter.deferred.isEmpty
+        resumePending = !finished
+        requestedGroups = finished ? nil : meter.deferred
         try save(in: records)
     }
 
@@ -308,9 +326,11 @@ extension TransferJob {
         if route == .card {
             guard try volumes.outsideCard(volumeDevice(dir(source)), base) else { throw fault("接收目录必须在存储卡之外") }
         }
-        meter.total = items.count
         var pending = [BatchInput]()
         for i in items.indices {
+            let id = items[i].photo.id
+            if requestedGroups?.contains(id) == false || meter.deferred.contains(id) { continue }
+            meter.currentID = id
             try meter.update()
             let s = items[i].photo
             if route != .backup && !(s.folder == source || s.folder.hasPrefix(source + "/")) { throw fault("来源已切换") }
@@ -322,6 +342,7 @@ extension TransferJob {
             meter.volume += items[i].bytes
             pending.append(items[i])
         }
+        meter.total = pending.count
         let candidates = Dictionary(grouping: route == .download ? localPhotos : [], by: \.transferSize)
         let groups = batches(pending, limit: limit)
         #if !LUMA2
@@ -332,6 +353,7 @@ extension TransferJob {
             let part = "第 \(index+1)/\(groups.count) 批"
             var planned = [TransferDestination]()
             for item in group {
+                meter.currentID = item.photo.id
                 do {
                     try meter.update()
                     let size = try FileStamp.read(file(item.photo.path(item.photo.main))).size

@@ -80,6 +80,10 @@ final class StarPeer: MacRatingDevice {
                   photos.allSatisfy({ Data(base64Encoded: $0)?.count == 32 }) else { throw TestError("核对请求越界") }
             return ["state": "ok", "known": photos.filter(known.contains)]
         }
+        if operation == "ratings.sync", !groups.isEmpty, payload["scope"] as? String == "marks" {
+            guard (payload["edits"] as? [[String: Any]])?.isEmpty == true else { throw TestError("暂停时提交了评分") }
+            return ["scope": "marks", "events": [], "protected": true, "receipts": [], "complete": true, "reset": true]
+        }
         guard operation == "ratings.sync", (payload["scope"] as? String) == (groups.isEmpty ? "stars" : nil),
               let edits = payload["edits"] as? [[String: Any]], edits.count <= 100 else { throw TestError("越权同步") }
         let after = (payload["cursor"] as? String).flatMap { cursor in

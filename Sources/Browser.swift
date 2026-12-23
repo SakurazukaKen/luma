@@ -126,6 +126,7 @@ final class Browser: NSView {
     }
     var sharedDevice: () throws -> MacDevice? = { try MacDevice.saved() }
     #if LUMA2
+    lazy var holds = TaskHolds(db.url)
     lazy var ratingPeer: () throws -> MacRatingDevice? = { [weak self] in try self?.sharedDevice() }
     private var sendingSelection = false
     private var selectionChanged = false

@@ -50,7 +50,7 @@ extension Browser {
               state.root == root, state.ratingsReconciled == true, state.ratingMode == .automatic,
               state.revoked != true, online, !singlePhoto, !macLoading, scanning == nil,
               (pairedSync == nil || cursor != nil), pairedRetry == nil, !pendingRatingCheck,
-              copying == nil, !transfers.busy, transfers.waiting.isEmpty else { return nil }
+              copying == nil, !transfers.busy, !transfers.waiting.contains(where: canStart) else { return nil }
         let now = transfers.clock()
         var earliest: Date?
         var next = [String: RatedDownloads.Request]()
@@ -84,6 +84,12 @@ extension Browser {
                     versions.compactMap { transfers.ratingDeadlines[$0] }.max() ?? now.addingTimeInterval(10),
                     historical: queue.history.map { versions.isSubset(of: $0.versions) } ?? false)
             next[id] = request
+            if let previous = transfers.jobs.first(where: { $0.route == .download && $0.automatic == true &&
+                $0.source == root && $0.destination == target.path && $0.items.first?.photo.evidence?.digest == id &&
+                $0.ratingVersions == versions && !$0.complete }),
+               (previous.retryCount ?? 0) >= 3 || previous.finished ||
+                holds.holds(previous.taskQueue, id: previous.groupKey(shot.id)) { continue }
+            if holds.holds(request.historical ? .historical : .download, id: "download:" + id) { continue }
             if request.ready > now {
                 earliest = min(earliest ?? request.ready, request.ready)
             } else if candidate == nil || (historical && !request.historical) {
@@ -113,6 +119,7 @@ extension Browser {
         if let retry = transfers.jobs.first(where: { $0.route == .download && $0.automatic == true && !$0.complete &&
             $0.source == root && $0.destination == target.path && $0.items.first?.photo.evidence?.digest == id }) {
             job.id = retry.id
+            if retry.ratingVersions == request.versions { job.retryCount = retry.retryCount }
         }
         return job
     }

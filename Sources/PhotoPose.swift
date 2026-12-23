@@ -101,10 +101,14 @@ extension Browser {
             let directory = db.directory
             let generation = photoPoseGeneration
             let flag = StopFlag()
+            #if LUMA2
+            flag.pausedByTask = { [holds] in holds.holds(.pose) }
+            #endif
             photoPoseTask = flag
             stopSlide()
             DispatchQueue.global(qos: .userInitiated).async { [weak self, weak parent] in
                 let work = Result {
+                    try flag.checkpoint()
                     let authorized = { (verified: Shot?) in
                         try DispatchQueue.main.sync { [weak self, weak parent] in
                             guard let self, let parent, window === parent, photoPoseTask === flag,

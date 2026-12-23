@@ -81,11 +81,33 @@ func testAutomaticReception(_ base: URL) throws {
     let status = (client.workspace?.tool as? TaskWorkspace)?.overview
     expect(status?.queues[.download]?.contains(where: { $0.photo == id && $0.state == .held }) == true,
            "任务总览保留因空间不足而暂停的接收请求")
+    let tasks = client.workspace!.tool as! TaskWorkspace
+    tasks.perform(.pause, queue: .download)
+    tasks.perform(.pause)
     client.toggleTasks()
     settings.minimumFreeGB = 1
     settings.save()
     client.applySettings()
     waitForPhotos(client)
+    sync()
+    expect(!fm.fileExists(atPath: raw.path), "全局暂停仍须允许接收请求排队")
+    client.toggleTasks()
+    (client.workspace!.tool as! TaskWorkspace).perform(.resume)
+    client.toggleTasks()
+    client = try Browser(Ratings(root.appendingPathComponent("A.sqlite")))
+    client.ratingPeer = { peer }
+    client.transfers.clock = { time }
+    client.startLibrary()
+    waitForPhotos(client)
+    sync()
+    time.addTimeInterval(11)
+    sync()
+    client.toggleTasks()
+    let reopened = client.workspace!.tool as! TaskWorkspace
+    expect(reopened.overview.queues[.download]?.contains(where: { $0.photo == id && $0.state == .held }) == true &&
+           !fm.fileExists(atPath: raw.path), "单独暂停接收应在全局恢复和重启后保留")
+    reopened.perform(.resume, queue: .download)
+    client.toggleTasks()
     sync()
     let end = Date().addingTimeInterval(4)
     while !client.transfers.jobs.contains(where: { $0.complete }) && Date() < end {
@@ -195,6 +217,23 @@ func testAutomaticReception(_ base: URL) throws {
     guard let image = client.library.first(where: { $0.stem == "A" && client.db.value($0) == 4 }), client.mac.photos.isEmpty,
           !fm.fileExists(atPath: second.appendingPathComponent("2025/2025-05-01/A.ARW").path)
     else { throw TestError("关闭的 Mac 只同步评分") }
+    client.toggleTasks()
+    let controls = client.workspace!.tool as! TaskWorkspace
+    controls.perform(.pause, queue: .ratings)
+    controls.perform(.pause)
+    change(id, 2)
+    client.resumePairedLibrary()
+    let deadline = Date().addingTimeInterval(5)
+    while client.checkingProtection && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    expect(!client.checkingProtection && client.db.value(image) == 4, "已单独暂停评分，Web 新评分不应进入图库")
+    controls.perform(.resume, queue: .ratings)
+    sync()
+    expect(client.db.value(image) == 2, "全局暂停期间独立恢复评分应补回 Web 修改")
+    controls.perform(.resume)
+    client.toggleTasks()
+    sync()
     var manual = TransferJob(route: .download, source: source.path, destination: second.path,
                              items: [BatchInput(photo: image, rating: 0)])
     try manual.execute(TransferMeter(StopFlag()) { _,_,_ in }, limit: 1024,

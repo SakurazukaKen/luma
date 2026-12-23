@@ -278,11 +278,12 @@ def sync(db, actor, payload):
     edits = payload.get("edits", [])
     if not isinstance(edits, list) or len(edits) > 100 or not all(isinstance(e, dict) for e in edits):
         raise ValueError("Expected at most 100 edits")
-    stars = "scope" in payload
-    if stars:
-        if (payload["scope"] != "stars" or not _stamp(payload.get("protection"))
-                or set(payload) - {"scope", "protection", "edits", "cursor", "library", "sentAt"}
-                or any(edit.get("field") != "rating" for edit in edits)):
+    stream = payload.get("scope")
+    if "scope" in payload:
+        if (stream not in ("stars", "marks") or not _stamp(payload.get("protection"))
+                or set(payload) - {"scope", "protection", "edits", "cursor", "library", "sentAt", "localOriginals"}
+                or ("localOriginals" in payload and stream != "stars")
+                or any((edit.get("field") == "rating") != (stream == "stars") for edit in edits)):
             return {"state": "invalid"}
         if not _current(db, actor, payload["protection"]):
             return {"changed": True}
@@ -302,7 +303,7 @@ def sync(db, actor, payload):
         cursor = uuid.UUID(str(payload.get("cursor")))
     except ValueError:
         cursor = None
-    field = " AND field='rating'" if stars else ""
+    field = {"stars": " AND field='rating'", "marks": " AND field<>'rating'"}.get(stream, "")
     row = db.execute("SELECT revision FROM public.rating_events WHERE id=%s" + field, (cursor,)).fetchone()
     receipts = [dict(id=e.get("id"), status=submit(
         db, actor, e, payload.get("sentAt"), local=e.get("field") == "rating" and e.get("photo") in originals
@@ -320,8 +321,8 @@ def sync(db, actor, payload):
     page = dict(library=scope, serverTime=now_ms(), reset=row is None, complete=len(rows) <= 100,
                 receipts=receipts, events=events,
                 cursor=events[-1]["edit"]["id"] if events else str(cursor).upper() if row else None)
-    if stars:
-        page["scope"] = "stars"
+    if stream:
+        page["scope"] = stream
     return page
 
 

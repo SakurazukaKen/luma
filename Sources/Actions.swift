@@ -245,6 +245,9 @@ extension Browser {
         }
         guard let date = current?.date, let shots = scopeDays[date] else { return }
         let flag = StopFlag()
+        #if LUMA2
+        flag.pausedByTask = { [holds] in holds.holds(.preview) }
+        #endif
         warming = flag
         warmStatus = "准备缓存 \(date) · 点击停止"
         needsDisplay = true

@@ -28,7 +28,7 @@ class SinglePose(unittest.TestCase):
             ATTACH ':memory:' AS luma_ai;
             CREATE TABLE public.nas_groups(location, revision, state);
             CREATE TABLE luma_ai.pose_inputs(location PRIMARY KEY, parents, revision, frame);
-            CREATE TABLE luma_ai.jobs(profile, frame, pose, vector, held DEFAULT false, rated DEFAULT false, expires, lease,
+            CREATE TABLE luma_ai.jobs(profile,frame,rerun DEFAULT false,archived DEFAULT false, pose, vector, held DEFAULT false, rated DEFAULT false, expires, lease,
                                       target, device, transferred DEFAULT 0, input_bytes DEFAULT 0,
                                       attempts DEFAULT 0, reason, priority, focus, PRIMARY KEY(profile,frame));
             INSERT INTO public.nas_groups VALUES ('album/a',7,'ready'), ('copy',8,'ready');
