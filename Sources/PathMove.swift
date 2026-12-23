@@ -1,0 +1,265 @@
+#if LUMA2
+import Foundation
+
+// Bind the destination to the mounted directory seen during preview. Never
+// recreate a missing mount point on the startup volume after a disconnect.
+struct PathAnchor: Codable {
+    let path: String
+    let device: dev_t
+    let inode: ino_t
+
+    init(_ folder: URL) throws {
+        var parent = folder
+        var info = stat()
+        while lstat(parent.path, &info) != 0 {
+            guard errno == ENOENT, parent.path != "/" else { throw fault("归档目录不可用") }
+            parent.deleteLastPathComponent()
+        }
+        guard parent.path != "/", parent.path != "/Volumes", info.st_mode & S_IFMT == S_IFDIR else {
+            throw fault("归档卷未连接")
+        }
+        path = parent.path
+        device = info.st_dev
+        inode = info.st_ino
+    }
+
+    func prepare(_ folder: URL) throws {
+        guard folder.path == path || folder.path.hasPrefix(path + "/"), !isRecyclePath(folder.path),
+              safeParentPath(folder.standardizedFileURL.path) == safeParentPath(folder.path) else { throw fault("整理范围发生变化") }
+        var fd = open(safeParentPath(path), O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { throw fault("请重新连接归档卷") }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_dev == device, info.st_ino == inode else { throw fault("归档卷已变化") }
+        for name in folder.path.dropFirst(path.count).split(separator: "/").map(String.init) {
+            guard mkdirat(fd, name, 0o755) == 0 || errno == EEXIST else { throw fault("无法创建归档目录") }
+            let next = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard next >= 0 else { throw fault("归档目录不可用或为链接") }
+            close(fd)
+            fd = next
+            guard fstat(fd, &info) == 0, info.st_dev == device else { throw fault("归档卷已变化") }
+        }
+    }
+}
+
+struct PathMove: Codable {
+    let input: BatchInput
+    let destination: URL
+    let anchor: PathAnchor
+    let versions: [BrowseVersion.Member]
+    var stamps: [FileStamp] { versions.map(\.stamp) }
+    private(set) var originals = [BinMember]()
+    let copying: Bool
+    var token = UUID()
+    var previous: TransferReceipt?
+    var copies = [BinMember]()
+    var retired: BinEntry?
+    var reversed: BinEntry?
+    var complete = false
+    var undone = false
+    var reversing = false
+    var issue: String?
+    var shot: Shot { input.photo }
+    var targets: [URL] { shot.files.map { destination.appendingPathComponent(input.destinationName($0), isDirectory: false) } }
+
+    init?(_ item: PathSuggestion, sameVolume: (dev_t, dev_t) -> Bool) {
+        guard item.safe, let input = item.group, let destination = item.destination,
+              let anchor = item.anchor, item.versions.count == item.files.count else { return nil }
+        copying = !sameVolume(item.versions[0].stamp.device, anchor.device)
+        self.input = input
+        self.destination = destination
+        self.anchor = anchor
+        versions = item.versions
+    }
+
+    mutating func prepare(_ flag: StopFlag) throws {
+        try requireLiveLibrary()
+        guard shot.validTransferGroup, stamps.count == shot.files.count,
+              targets.allSatisfy({ shot.validTransferMember($0.lastPathComponent, stem: input.destinationStem) }),
+              Set(targets).count == shot.files.count, !targets.contains(where: { $0.deletingLastPathComponent().path == shot.folder })
+        else { throw fault("整理清单无效") }
+        guard originals.isEmpty else { return }
+        guard stamps.allSatisfy({ $0.device == stamps[0].device }) else { throw fault("来源分属不同卷") }
+        try checkMembers(in: dir(shot.folder), stem: shot.stem, expected: shot.files, source: true)
+        let group = try zip(shot.files, versions).map { name, version -> BinMember in
+            let stamp = version.stamp
+            let url = file(shot.path(name))
+            let pinned = try PinnedFile(url, allowVideo: shot.isVideo)
+            var info = stat()
+            guard fstatat(pinned.fd, pinned.name, &info, AT_SYMLINK_NOFOLLOW) == 0, BrowseVersion.Member(info) == version else {
+                throw fault("预览后文件已变化 · " + url.path)
+            }
+            try pinned.check(stamp)
+            let digest = try streamHash(url, traffic: { _, _ in try flag.checkpoint() })
+            try pinned.check(stamp)
+            try shot.validateShared(name, digest: digest)
+            return BinMember(original: url, stamp: stamp, digest: digest)
+        }
+        if !shot.isVideo, let shared = shot.sharedDigests, Set(shared.keys) != Set(shot.files) {
+            throw fault("共享照片组成员已变化")
+        }
+        try anchor.prepare(destination)
+        try checkMembers(in: destination, stem: input.destinationStem, expected: targets.map(\.lastPathComponent), allowMissing: true)
+        for url in targets {
+            var info = stat()
+            guard lstat(url.path, &info) != 0, errno == ENOENT else { throw fault("目标已占用 · " + url.path) }
+        }
+        guard try TransferReceipt.read(targetMarker) == nil else { throw fault("目标已有传输记录") }
+        previous = try TransferReceipt.read(sourceMarker)
+        if let previous {
+            guard previous.complete, Set(previous.files) == Set(shot.files),
+                  group.allSatisfy({ previous.sha256[$0.original.lastPathComponent] == $0.digest }) else {
+                throw fault("原传输回执与文件不符")
+            }
+        }
+        originals = group
+    }
+
+    func checkUndo() throws {
+        try checkMembers(in: destination, stem: input.destinationStem, expected: targets.map(\.lastPathComponent))
+        try checkMembers(in: dir(shot.folder), stem: shot.stem, expected: shot.files, allowMissing: true)
+        for member in publishedMembers { try member.verify(at: member.original) }
+        for member in originals {
+            var info = stat()
+            guard lstat(member.original.path, &info) != 0, errno == ENOENT else { throw fault("原位置已占用") }
+            if let retired { try member.verify(at: member.location(retired.id)) }
+        }
+    }
+
+    // For an interrupted rename, accept exactly one location per member,
+    // with the original inode and bytes. Preflight the *entire* group before
+    // undoing any member, even if the changed member is the last sidecar.
+    func move(undo: Bool) throws {
+        try anchor.prepare(destination)
+        guard originals.count == stamps.count else { throw fault("缺少整理核验记录") }
+        try checkMembers(in: destination, stem: input.destinationStem, expected: targets.map(\.lastPathComponent), allowMissing: true)
+        try checkMembers(in: dir(shot.folder), stem: shot.stem, expected: shot.files, allowMissing: true)
+        var pending = [(PinnedFile, PinnedFile, FileStamp)]()
+        for (member, target) in zip(originals, targets) {
+            let from = try PinnedFile(undo ? target : member.original, allowVideo: shot.isVideo)
+            let to = try PinnedFile(undo ? member.original : target, allowVideo: shot.isVideo)
+            var info = stat()
+            if fstatat(from.fd, from.name, &info, AT_SYMLINK_NOFOLLOW) == 0 {
+                try from.verify(member.stamp, member.digest)
+                guard fstatat(to.fd, to.name, &info, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else {
+                    throw fault("目标已占用 · " + to.url.path)
+                }
+                pending.append((from, to, member.stamp))
+            } else {
+                guard errno == ENOENT else { throw fault("文件暂不可读") }
+                try to.verify(member.stamp, member.digest)
+            }
+        }
+        for (from, to, stamp) in pending { try from.move(stamp, to: to) }
+        for (member, target) in zip(originals, targets) {
+            try PinnedFile(undo ? member.original : target, allowVideo: shot.isVideo).verify(member.stamp, member.digest)
+        }
+        try checkMembers(in: undo ? dir(shot.folder) : destination, stem: undo ? shot.stem : input.destinationStem,
+                         expected: undo ? shot.files : targets.map(\.lastPathComponent))
+    }
+}
+
+struct PathBatch: Codable, Identifiable {
+    var id = UUID()
+    var date = Date()
+    var moves: [PathMove]
+    var canUndo: Bool { moves.contains { $0.complete && !$0.undone } }
+    var canResume: Bool { moves.contains { !$0.complete || $0.reversing } }
+    var summary: String {
+        let done = moves.filter(\.complete).count
+        let undone = moves.filter(\.undone).count
+        let issues = moves.filter { $0.issue != nil }.count
+        return "\(date.formatted()) · 已整理 \(done)/\(moves.count) 组 · 已撤销 \(undone) · 待核对 \(issues)"
+    }
+
+    // The immutable selection is written once. Each group has a separate
+    // atomic checkpoint so a large batch never rewrites all preceding proofs.
+    private func checkpoint(_ folder: URL, _ i: Int) -> URL {
+        folder.appendingPathComponent(id.uuidString + "/\(i).json")
+    }
+
+    static func history(in folder: URL) -> [PathBatch] {
+        let urls = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        return urls.compactMap { url -> PathBatch? in
+            guard url.pathExtension == "json", var batch = try? JSONDecoder().decode(Self.self, from: Data(contentsOf: url)),
+                  url.lastPathComponent == batch.id.uuidString + ".json" else { return nil }
+            for index in batch.moves.indices {
+                let progress = batch.checkpoint(folder, index)
+                if fm.fileExists(atPath: progress.path) {
+                    guard let move = try? JSONDecoder().decode(PathMove.self, from: Data(contentsOf: progress)),
+                          move.shot.id == batch.moves[index].shot.id, move.targets == batch.moves[index].targets,
+                          move.versions == batch.moves[index].versions else { return nil }
+                    batch.moves[index] = move
+                }
+            }
+            return batch
+        }.sorted { $0.date > $1.date }
+    }
+
+    mutating func run(in folder: URL, undo: Bool, limit: Int64, index: PathIndex, flag: StopFlag) throws {
+        try requireLiveLibrary()
+        try fm.createDirectory(at: folder.appendingPathComponent(id.uuidString), withIntermediateDirectories: true)
+        let plan = folder.appendingPathComponent(id.uuidString + ".json")
+        if fm.fileExists(atPath: plan.path) {
+            guard let latest = Self.history(in: folder).first(where: { $0.id == id }) else { throw fault("整理记录不可读") }
+            self = latest
+        } else { try JSONEncoder().encode(self).write(to: plan, options: .withoutOverwriting) }
+        var start = 0
+        while start < moves.count {
+            var end = start
+            var bytes: Int64 = 0
+            while end < moves.count {
+                let size = moves[end].stamps.reduce(Int64(0)) { $0 + $1.size }
+                if end > start, bytes + size > limit { break }
+                bytes += size
+                end += 1
+            }
+            var ready = [Int]()
+            for i in start..<end {
+                try flag.checkpoint()
+                let reverse = undo || moves[i].reversing
+                guard reverse ? (moves[i].complete && !moves[i].undone) : !moves[i].complete else { continue }
+                let record = checkpoint(folder, i)
+                do {
+                    try index.check(moves[i])
+                    let initial = reverse ? !moves[i].reversing : moves[i].originals.isEmpty
+                    if reverse {
+                        if initial { try moves[i].checkUndo() }
+                        moves[i].reversing = true
+                    } else { try moves[i].prepare(flag) }
+                    if initial { try index.identify(moves[i], flag: flag) }
+                    try moves[i].save(record)
+                    try moves[i].begin()
+                    if moves[i].copying && !reverse { try moves[i].writeCopies(record, flag: flag) }
+                    ready.append(i)
+                } catch {
+                    try? moves[i].releaseUnmoved()
+                    moves[i].issue = "待核对 · " + moves[i].shot.path(moves[i].shot.main) + " · " + error.localizedDescription
+                    try moves[i].save(record)
+                }
+            }
+            for i in ready {
+                try flag.checkpoint()
+                let record = checkpoint(folder, i)
+                do {
+                    try index.check(moves[i])
+                    let reverse = moves[i].reversing
+                    if moves[i].copying { try moves[i].readback(record, batch: id, flag: flag) }
+                    else { try moves[i].move(undo: reverse) }
+                    try index.record(moves[i])
+                    try moves[i].publish()
+                    moves[i].complete = true
+                    moves[i].undone = reverse
+                    moves[i].reversing = false
+                    moves[i].issue = nil
+                } catch {
+                    try? moves[i].releaseUnmoved()
+                    moves[i].issue = "待核对 · " + moves[i].shot.path(moves[i].shot.main) + " · " + error.localizedDescription
+                }
+                try moves[i].save(record)
+            }
+            start = end
+        }
+    }
+}
+#endif

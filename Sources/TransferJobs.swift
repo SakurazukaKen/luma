@@ -22,6 +22,9 @@ struct TransferJob: Codable {
     var requireZero = false
     var requireCatalogued: Bool? = nil
     var proofs = [String: [Proof]]()
+    // A verified path batch can relocate either end (including a stable
+    // suffix). Pin both exact primary file identities for that exception.
+    var pathProofs: [String: Proof]?
     // Previously accepted groups awaiting fresh readback. Only proofs from this
     // run can count towards completion, backup status or cleanup.
     private(set) var previousProofs: [String: [Proof]]?

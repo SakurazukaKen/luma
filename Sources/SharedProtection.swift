@@ -17,6 +17,7 @@ struct SharedRemoval: Codable {
         let records = RecycledCopies(directory: directory).records
         let restoredIDs = Set(restored.map(\.id))
         return (restored + records).flatMap { entry -> [Self] in
+            guard entry.pathBatch == nil else { return [] }
             let action = entry.purgedAt != nil ? "purge" : restoredIDs.contains(entry.id) ? "restore" : "soft"
             return recycledFrames(entry.members).compactMap { path, source in
                 guard path.hasPrefix(root + "/") else { return nil }

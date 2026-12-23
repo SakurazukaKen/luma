@@ -272,10 +272,13 @@ print("PASS protected local-only rating, shared original dependency, replay and 
 with patch("time.time", return_value=time.time() - 300):
     call("owner", "jobs.selection", active=True)
     early = dict(module="pose", frames=[local], token=stamp["token"])
-    assert call("owner", "jobs.early", **early)["state"] == "ok"
+    for module_name in ("pose", "gemma", "face"):
+        assert call("owner", "jobs.early", **dict(early, module=module_name))["state"] == "ok"
     assert call("owner", "protection.check", **stamp, early=True)["early"] == [local]
     before = call("owner", "jobs.overview")["tasks"]
     assert any(row["frame"] == local and row["queue"] == "pose" and row["state"] == "original" for row in before)
+    assert sorted(row["queue"] for row in before if row["frame"] == local and row["state"] == "original"
+                  and row.get("early")) == ["face", "gemma", "pose"]
     assert demand(sam)["state"] == "waiting"
     automatic = rate("fresh", 3)
     settle()
@@ -286,6 +289,7 @@ with patch("time.time", return_value=time.time() - 300):
     assert ingest.scan(root) and ingest.scan(root, settle=0)
     settle()
     assert claim(sam)["state"] == "waiting"
+    assert claim(face)["state"] == claim(gemma)["state"] == "waiting"
     marker.write_text(json.dumps(dict(complete=True, sha256={"early.png": local})))
     assert ingest.scan(root)
     settle()
@@ -299,13 +303,25 @@ with patch("time.time", return_value=time.time() - 300):
     analysis_admin.selection_activity(dict(active=True))
     lease = claim(sam)
     assert lease["frame"] == local and lease["manual"]
+    extra_leases = {}
+    for model in (gemma, face):
+        assert call("apple", "jobs.claim", profile=model, backend="mac", extensions=["jpg"])["state"] == "waiting"
+        ticket = claim(model)
+        assert ticket["frame"] == local and ticket["manual"]
+        extra_leases[model] = ticket["lease"]
+    running = call("owner", "jobs.overview")["tasks"]
+    assert sorted(row["queue"] for row in running if row["frame"] == local and row["state"] == "active"
+                  and row["node"] == "win") == ["face", "gemma", "pose"]
     assert call("owner", "protection.check", **stamp, early=True)["early"] == []
     call("owner", "jobs.selection", active=True)
     assert call("win", "jobs.input", profile=sam, lease=lease["lease"], offset=0)["state"] == "ok"
     assert demand(sam, face, gemma)["state"] == "waiting"
+    for name, model in (("gemma", gemma), ("face", face)):
+        assert call("owner", "jobs.early", **dict(early, module=name, cancel=True))["state"] == "ok"
+        assert call("win", "jobs.input", profile=model, lease=extra_leases[model], offset=0)["state"] == "stale"
     fresh_clear = rate("fresh", 0, automatic)
     settle()
-print("PASS early pose waits for verified readback and a suitable node, survives continued selection")
+print("PASS early pose, Gemma and face share one verified upload and only compatible nodes, survive continued selection")
 
 # Transfer two full groups but publish readback for just one. The NAS
 # inventory, not file presence or Mac download progress, releases leases.
@@ -475,6 +491,9 @@ for attempt in range(3):
 a = rate("a", 4, a0)
 settle()
 assert module("pose")["held"] == module("pose")["failed"] == 1
+failed = [row for row in call("owner", "jobs.overview")["tasks"]
+          if row["queue"] == "pose" and row["state"] == "failed"]
+assert len(failed) == 1 and failed[0].get("node") == "win" and failed[0]["reason"] == "decode"
 assert module("gemma")["completed"] == 1
 assert selected("status", "a")["tasks"][0]["target"] == win
 assert demand(sam)["state"] == "waiting"

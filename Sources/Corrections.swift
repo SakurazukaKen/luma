@@ -21,6 +21,7 @@ struct PhotoCopy: Codable, Hashable {
 struct PhotoCorrection: Codable {
     enum Action: Codable {
         case split(String)
+        case moved(from: String, file: String, to: String)
         case undo(String)
         case replaced(previous: String?, version: String)
         case reviewed(version: String, reason: String)
@@ -63,6 +64,12 @@ struct PhotoCorrections {
     mutating func apply(_ event: PhotoCorrection) {
         events.append(event)
         switch event.action {
+        case .moved(let path, let file, let target):
+            let old = PhotoCopy(path: path, digest: event.copy.digest)
+            previous[event.copy] = previous.removeValue(forKey: old)
+            detached[event.copy] = detached.removeValue(forKey: old)
+            reviews[event.copy] = reviews.removeValue(forKey: old)
+            for (edit, link) in links where link.path == file { links[edit] = (link.source, target) }
         case .split(let key):
             previous[event.copy] = key
             detached[event.copy] = key
@@ -196,3 +203,16 @@ extension Browser {
         try correct(shot, .unlink(edit: edit, source: link.source))
     }
 }
+
+#if LUMA2
+extension PhotoIdentities {
+    func moveCorrections(from original: Shot, to shot: Shot) throws {
+        guard let copy = PhotoCopy(shot) else { return }
+        let path = original.id, file = original.path(original.main)
+        let old = PhotoCopy(path: path, digest: copy.digest)
+        guard corrections.previous[old] != nil || corrections.reviews[old] != nil ||
+            corrections.links.values.contains(where: { $0.path == file }) else { return }
+        try record(PhotoCorrection(date: Date(), copy: copy, action: .moved(from: path, file: file, to: shot.path(shot.main))))
+    }
+}
+#endif

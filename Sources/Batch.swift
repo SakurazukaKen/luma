@@ -39,7 +39,7 @@ struct Proof: Codable, Equatable {
 typealias Traffic = (Int64, Int64) throws -> Void
 
 // Hash the source during the write pass. Reused targets are read only in the verify pass.
-func streamHash(_ url: URL, to target: URL? = nil, frame: JPEGFrame? = nil, created: (FileStamp) -> Void = { _ in }, traffic: Traffic = { _,_ in }) throws -> Data {
+func streamHash(_ url: URL, to target: URL? = nil, pinned: PinnedFile? = nil, frame: JPEGFrame? = nil, created: (FileStamp) -> Void = { _ in }, traffic: Traffic = { _,_ in }) throws -> Data {
     let source = try FileStamp.read(url)
     let input = try FileHandle(forReadingFrom: url)
     defer { try? input.close() }
@@ -49,7 +49,12 @@ func streamHash(_ url: URL, to target: URL? = nil, frame: JPEGFrame? = nil, crea
     if let target {
         try requireLiveLibrary()
         // Create and write through the same handle, never reopen by path for writing.
-        let fd = open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o666)
+        let flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC
+        let fd: Int32
+        if let pinned {
+            guard pinned.url == target else { throw fault("目标路径已变化") }
+            fd = openat(pinned.fd, pinned.name, flags, 0o666)
+        } else { fd = open(target.path, flags, 0o666) }
         guard fd >= 0 else {
             if errno == EEXIST { throw ImportConflict(message: "目标已存在 · " + target.path) }
             throw fault("无法创建文件 · " + String(cString: strerror(errno)) + " · " + target.path)
@@ -63,7 +68,8 @@ func streamHash(_ url: URL, to target: URL? = nil, frame: JPEGFrame? = nil, crea
             if fstat(output.fileDescriptor, &held) == 0, lstat(target.path, &current) == 0,
                current.st_mode & S_IFMT == S_IFREG, current.st_nlink == 1,
                current.st_dev == held.st_dev, current.st_ino == held.st_ino, current.st_size == count {
-                unlink(target.path)
+                if let pinned { unlinkat(pinned.fd, pinned.name, 0) }
+                else { unlink(target.path) }
             }
         }
         try? output?.close()
