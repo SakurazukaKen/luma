@@ -180,6 +180,15 @@ extension Browser {
         #if LUMA2
         if mode != .off { try prepareSharedEdits(photos, flag: flag, includePrevious: true) }
         #endif
+        if incremental && mode != .off {
+            try db.owner {
+                // A pre-upgrade automatic checkpoint can resume directly on
+                // the incremental path before a fresh inventory is needed.
+                if db.identities.ratingLibrary == nil {
+                    try db.identities.prepareSharing([], legacy: [:])
+                }
+            }
+        }
         if !incremental {
             try db.owner {
                 try db.index([], receipts: photoReceipts(transfers.jobs))

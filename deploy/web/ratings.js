@@ -69,7 +69,7 @@ export class RatingQueue {
   }
 
   current(item) {
-    const latest = this.visible.findLast(row => !row.edit.field && (row.observation
+    const latest = this.visible.findLast(row => !row.annotation && !row.edit.field && (row.observation
       ? row.observation === (item.observation ?? item.revision)
       : row.edit.photo === item.photo));
     return latest ? { stars: latest.stars, base: [latest.edit.id] } : item.rating;

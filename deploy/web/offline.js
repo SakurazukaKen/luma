@@ -216,6 +216,31 @@ async function updatePages(edit, response, before) {
   });
 }
 
+async function updateAnnotation(path, edit, before) {
+  await transaction("readwrite", (bytes, meta, sizes) => {
+    if (generation !== before) return;
+    const total = meta.get("total"), size = sizes.get(path), read = bytes.get(path);
+    read.onsuccess = () => {
+      const entry = read.result;
+      if (!entry || !size.result) return;
+      const page = decode(entry.body);
+      if (edit.person && edit.person.frame !== page.frame) return;
+      const list = edit.person ? page.people : page.profiles;
+      const index = list.findIndex(row => row.id === edit.id);
+      if (list[index]?.version !== edit.base) return;
+      const saved = { id: edit.id, version: edit.version, source: "Web" };
+      if (edit.person) saved.person = edit.person;
+      else saved.profile = { cn: edit.profile.cn };
+      if (index < 0) list.push(saved);
+      else list[index] = saved;
+      entry.body = new TextEncoder().encode(JSON.stringify(page)).buffer;
+      meta.put(total.result + entry.body.byteLength - size.result.size, "total");
+      sizes.put({ ...size.result, size: entry.body.byteLength }, path);
+      bytes.put(entry, path);
+    };
+  });
+}
+
 async function cached(path, before) {
   if (locked) return;
   const lease = await (await caches.open(access)).match("/");
@@ -283,6 +308,7 @@ async function serve(event, path) {
   const root = path === "/";
   const preview = path.startsWith("/api/photos") || path === "/api/folders" || annotations.test(path);
   const edit = path === "/api/ratings" ? request.clone() : null;
+  const manual = annotations.test(path) && request.method === "POST" ? request.clone() : null;
   let response, saving;
   try {
     const network = fetch(request);
@@ -301,6 +327,12 @@ async function serve(event, path) {
   }
   if ([401, 403].includes(response.status) || root && response.ok && !expiry(response)) {
     await lock();
+  } else if (response.ok && manual) {
+    try {
+      if ((await response.clone().json()).status === "accepted") {
+        await updateAnnotation(path, await manual.json(), before);
+      }
+    } catch { /* A full read can refresh the preview later. */ }
   } else if (response.ok && (edit || path === "/api/photo-states")) {
     try { await updatePages(edit && await edit.json(), response.clone(), before); }
     catch { /* The server receipt remains authoritative. */ }
@@ -347,7 +379,7 @@ self.addEventListener("fetch", event => {
         if ([401, 403].includes(response.status) || pathname === "/api/password" && response.status === 204) await lock();
         return response;
       }));
-    } else if (pathname === "/api/ratings" || pathname === "/api/photo-states") {
+    } else if (pathname === "/api/ratings" || pathname === "/api/photo-states" || annotations.test(pathname)) {
       event.respondWith(serve(event, pathname));
     }
     return;

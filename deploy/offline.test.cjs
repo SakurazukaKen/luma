@@ -176,10 +176,17 @@ test("offline annotation uses only the inspected frame and expires with gallery 
   };
   await app.request(path);
   await app.request(portrait);
+  app.respond = function (url) {
+    if (url === path && this.online) return Response.json({ status: "accepted" });
+    return online.call(this, url);
+  };
+  await app.request(path, { method: "POST", body: JSON.stringify({
+    id: "subject", base: "observed", version: "saved", person: { frame: "A", look: "晚装" }
+  }) });
   app.online = false;
   app.restart();
   const page = await (await app.request(path)).json();
-  assert.equal(page.people[0].person.look, "夜景");
+  assert.equal(page.people[0].person.look, "晚装");
   assert.equal(page.profiles[0].profile.cn, "艺名");
   assert.ok(!page.profiles[0].profile.notes && !page.comparison);
   assert.equal(await (await app.request(portrait)).text(), portrait);
