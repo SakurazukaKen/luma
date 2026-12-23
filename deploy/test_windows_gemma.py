@@ -75,11 +75,17 @@ class GemmaWorker(unittest.TestCase):
         self.assertEqual(run("--sam3d", "--check").returncode, 2)
         self.assertEqual(run("--device", "cpu", "--check-model", "--model", ".").returncode, 2)
 
-    def test_gemma_and_large_submit_only_their_own_normalized_little_endian_vectors(self):
+    def test_default_probe_only_reports_gemma(self):
+        result = subprocess.run([sys.executable, "-IBS", Path(worker.__file__), "--check-node"],
+                                text=True, capture_output=True, timeout=10)
+        report = json.loads(result.stdout)
+        self.assertEqual((report["profile"], report["dimensions"]), (GEMMA, 768))
+
+    def test_gemma_submits_only_normalized_little_endian_vectors(self):
         data = b"image"
         digest = base64.b64encode(hashlib.sha256(data).digest()).decode()
         large = struct.pack("<f", 1.) + bytes(4092)
-        for profile, good, wrong in ((GEMMA, VECTOR, large), (worker.PROFILE, large, VECTOR)):
+        for profile, good, wrong in ((GEMMA, VECTOR, large),):
             lease = dict(profile=profile, lease="current")
 
             def call(op, fields):

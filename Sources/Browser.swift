@@ -67,6 +67,12 @@ final class Browser: NSView {
     #if LUMA2
     var singlePhoto = LibrarySettings().singlePhoto
     var sourceSidebar = SourceSidebar()
+    var folderTree = FolderTree()
+    var folderPath = ""
+    var previousFolderPath = ""
+    var indexedFolders: Set<String>?
+    var indexingFolders: StopFlag?
+    var folderMatches: FolderMatches?
     var networkFolder = false
     var hasNAS: Bool { sharedCheckpoint != nil || networkFolder }
     let folderProgress = FolderProgress()
@@ -81,6 +87,7 @@ final class Browser: NSView {
                 sourceSidebar.record(sourceFolder)
             } else {
                 folderProgress.reset()
+                indexedFolders = nil
                 loadedSource = nil
                 networkFolder = false
                 sourceSidebar = SourceSidebar()
@@ -174,8 +181,6 @@ final class Browser: NSView {
     var searching: Bool { pendingSearch != nil }
     lazy var semantic = SemanticService(directory: db.directory)
     var semanticTask: StopFlag?
-    var modelReview: ModelComparison?
-    var comparingModels = false
     var faceErrors = [String: String]()
     var clearingAnalysis = false {
         didSet {
@@ -286,7 +291,7 @@ final class Browser: NSView {
     var toastID = 0
     var sidebar: CGFloat {
         #if LUMA2
-        if showsSourceSidebar { return side ? 214 : 0 }
+        if !singlePhoto { return side ? 214 : 0 }
         #endif
         return side && (inspectorWidth == 0 || bounds.width >= 1390 || keepBothSidebars) ? 214 : 0
     }
@@ -791,7 +796,10 @@ final class Browser: NSView {
         let change = (db.value(s) > 0 ? 1 : 0) - (old > 0 ? 1 : 0)
         if resultCounts.choices?.members.contains(db.identity(s)) == true { resultCounts.choices?.rated += change }
         #if LUMA2
-        if change != 0 { updateDateRating(db.identity(s), rated: change > 0) }
+        if change != 0 {
+            updateDateRating(db.identity(s), rated: change > 0)
+            folderTree.update(copies(of: s), id: db.identity(s), rated: change > 0)
+        }
         #endif
         let eligible = copies(of: s).filter { exclusion($0.folder) == nil }
         if !eligible.isEmpty { combined.rated += change }
@@ -822,6 +830,12 @@ final class Browser: NSView {
             return
         }
         // One shared rating may join or leave the results for different paths independently.
+        #if LUMA2
+        if folderMatches != nil {
+            rebuild(s.id, at: index)
+            return
+        }
+        #endif
         if photoSearch.usesPeople || (photoSearch.any && photoSearch.usesRating && copies(of: s).count > 1) ||
             (semanticQuery != nil && (photoSearch.usesRating || filter.usesRating)) {
             let keep = (auto || advance) && list.indices.contains(index + 1) ? list[index + 1].id : s.id
@@ -972,7 +986,7 @@ final class Browser: NSView {
             """)
         #else
         #if LUMA2
-        let datesShortcut = "返回拍摄日期"
+        let datesShortcut = "返回文件夹"
         #else
         let datesShortcut = "照片来源"
         #endif
@@ -1087,6 +1101,9 @@ final class Browser: NSView {
         #endif
         var summary = (grid ? "网格 " : "单张 ") + info + " · " + source + " · " + searchSummary + " " + batchStatus
         #if LUMA2
+        if !singlePhoto && currentSource == nil && day == nil {
+            summary += " · 文件夹 · " + (folderPath.isEmpty ? "全部" : folderPath) + (query.isEmpty ? " · 已评分 " : " · 命中 ") + folderLabel(folderPath)
+        }
         if let loaded = currentSource {
             summary += " · " + loaded.heading
             if let progress = currentDateProgress { summary += " · 已评分 " + progress.label }

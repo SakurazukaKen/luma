@@ -17,7 +17,7 @@ SSD = "/mnt/pool/db/Luma"
 ORIGINALS = "/mnt/user/library/photos"
 ARCHIVE = "/mnt/disk2/library/.luma-archive"
 CONTAINERS = dict(db="Database", server="Server", web="Web", caddy="HTTPS",
-                  encoder="Encoder", archives="Backup", restore="Restore")
+                  archives="Backup", restore="Restore")
 
 
 def read_yaml(path):
@@ -81,10 +81,10 @@ class Stack(unittest.TestCase):
         service = stack["services"].pop("gemma")
         self.assertEqual(stack, baseline)
         override = read_yaml(self.project / "docker-compose.override.yml")["services"]
-        self.assertEqual(override.pop("gemma"), labels["encoder"])
+        self.assertEqual(override.pop("gemma"), labels["web"])
         self.assertEqual(override, labels)
         self.assertEqual(service["container_name"], "Luma-Gemma")
-        self.assertEqual(service["image"], stack["services"]["encoder"]["image"])
+        self.assertEqual(service["image"], stack["services"]["web"]["image"])
         self.assertEqual(service["user"], "22627:22627")
         self.assertEqual(service["pull_policy"], "never")
         self.assertEqual(service["network_mode"], "none")
@@ -152,13 +152,13 @@ class Stack(unittest.TestCase):
 
     def test_non_root_locked_down_offline_images_and_volume_coverage(self):
         for role, service in self.compose()["services"].items():
-            python = role in ("web", "encoder")
+            python = role in ("web",)
             expected = ("python@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254"
                         if python else "luma/core:15-alpine-v1")
             self.assertEqual(service["image"], expected, role)
             self.assertEqual(service["pull_policy"], "never")
             self.assertEqual(service["restart"], "no")
-            uid = 70 if role == "db" else 22627 if role in ("web", "encoder", "caddy") else 22626
+            uid = 70 if role == "db" else 22627 if role in ("web", "caddy") else 22626
             self.assertEqual(service["user"], f"{uid}:{uid}")
             self.assertTrue(service["read_only"])
             self.assertEqual(service["cap_drop"], ["ALL"])
@@ -200,14 +200,14 @@ class Stack(unittest.TestCase):
                 self.assertEqual(volumes.pop("/run/luma-host/archive"), ARCHIVE + "/.luma-backup")
             self.assertEqual(set(v["target"] for v in service["volumes"] if not v["read_only"]), {
                 "db": {"/var/lib/postgresql/data", "/pg"}, "web": {"/cache/previews", "/run/luma", "/surface"},
-                "encoder": {"/encoder"}, "server": {"/data", "/cache", "/devices"},
+                "server": {"/data", "/cache", "/devices"},
                 "caddy": {"/data"}, "archives": {"/backup", "/data"}, "restore": {"/cache"},
             }[role])
             self.assertEqual(volumes.get("/pg"), SSD + "/pg" if role in ("db", "server", "web", "archives") else None)
             self.assertEqual(volumes.get("/originals"), ORIGINALS if role in ("web", "server") else None)
             if role == "db":
                 self.assertEqual(volumes["/var/lib/postgresql/data"], SSD + "/db")
-            if role in ("server", "web", "archives", "restore", "encoder"):
+            if role in ("server", "web", "archives", "restore"):
                 self.assertEqual(volumes["/app"], SSD + "/current")
             if role in ("server", "archives"):
                 self.assertEqual(volumes["/data"], SSD + "/data")
@@ -225,9 +225,6 @@ class Stack(unittest.TestCase):
                 self.assertEqual(volumes["/libs"], SSD + "/runtime/web")
             if role == "caddy":
                 self.assertEqual(volumes["/data"], SSD + "/ca")
-            if role == "encoder":
-                self.assertEqual(volumes, {"/model": SSD + "/models/semantic-65", "/encoder": SSD + "/encoder",
-                                           "/app": SSD + "/current", "/libs": SSD + "/runtime/encoder"})
             if role == "archives":
                 self.assertEqual(volumes["/backup"], ARCHIVE)
             if role == "restore":
@@ -315,7 +312,7 @@ class Stack(unittest.TestCase):
                 self.assertNotIn("PGHOST", env)
             if role not in ("caddy", "db"):
                 self.assertEqual(item["working_dir"], "/app/deploy")
-            if role in ("web", "encoder"):
+            if role in ("web",):
                 self.assertEqual(env["PYTHONPATH"], "/libs/packages:/libs/torch")
                 self.assertEqual(env["HOME"], "/tmp")
                 self.assertEqual(env["TORCHINDUCTOR_CACHE_DIR"], "/tmp/torch")
@@ -323,11 +320,11 @@ class Stack(unittest.TestCase):
             if role in ("web", "caddy"):
                 self.assertEqual(env["WEB_IP"], IP)
         self.assertEqual(services["web"]["command"], ["python", "-Bs", "/app/deploy/webapp.py", "serve"])
-        self.assertEqual(services["encoder"]["command"], ["python", "-Bs", "/app/deploy/query_cpu.py", "/model"])
+        self.assertNotIn("encoder", services)
         server = services["server"]
         self.assertEqual(server["environment"]["LUMA_SCAN_INTERVAL"], "300")
-        self.assertEqual(server["environment"]["LUMA_AUTO_ENQUEUE"], "off")
-        self.assertEqual(server["environment"]["LUMA_SHARE_ENCODER"], "/models/semantic-65")
+        self.assertEqual(server["environment"]["LUMA_GEMMA_AUTO_ENQUEUE"], "off")
+        self.assertNotIn("LUMA_SHARE_ENCODER", server["environment"])
         self.assertEqual(server["environment"]["LUMA_DEVICE_DIR"], "/devices")
         for role, script in (("server", "server.py"), ("archives", "archives.py"), ("restore", "restore.py")):
             self.assertEqual(services[role]["entrypoint"], ["python3", "-B"])
@@ -360,7 +357,7 @@ class Stack(unittest.TestCase):
             if "-c" in check and check[1].startswith("python"):
                 compile(check[-1], role, "exec")
             self.assertIn({"db": "psql", "server": "--check", "caddy": "root.crt", "web": "web.sock",
-                           "encoder": "query.sock", "archives": "archives.py status",
+                           "archives": "archives.py status",
                            "restore": "restore.py status"}[role], " ".join(check))
 
 

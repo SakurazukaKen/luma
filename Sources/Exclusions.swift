@@ -47,13 +47,17 @@ extension Browser {
     override func menu(for event: NSEvent) -> NSMenu? {
         let point = convert(event.locationInWindow, from: nil)
         guard let row = folderRows.first(where: { $0.0.contains(point) })?.1 else { return nil }
+        #if LUMA2
+        if row.path.isEmpty {
+            let menu = NSMenu()
+            menu.addItem(withTitle: "浏览 · 全部", action: #selector(browseAllFolders), keyEquivalent: "").target = self
+            return menu
+        }
+        let paths = [row.path]
+        #else
         let date = row.path
         var paths = Set((scopeDays[date] ?? []).map(\.folder))
         if !unified && !onMac && date != "根目录" { paths.insert(root + "/" + date) }
-        #if LUMA2
-        if showsSourceSidebar {
-            paths = row.folder ? [date.isEmpty ? root : root + "/" + date] : Set((macDays[date] ?? []).map(\.folder))
-        }
         #endif
         let menu = NSMenu()
         for path in Set(paths.map { exclusion($0) ?? $0 }).sorted() {
@@ -94,6 +98,7 @@ extension Browser {
         combine(reusingLocal: reuse)
         #if LUMA2
         updateDateProgress(reusingLocal: reuse)
+        updateFolderTree()
         #endif
         markedRemote = Set(library.lazy.filter { self.exclusion($0.folder) != nil }.map(\.date))
         let remote = library.filter { exclusion($0.folder) == nil }

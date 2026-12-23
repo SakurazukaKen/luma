@@ -215,7 +215,6 @@ private struct NASDispatchPanel: View {
 
     @ViewBuilder private var manual: some View {
         Picker("分析模块", selection: Binding(get: { session.module }, set: session.choose)) {
-            Text("Large").tag(NASDispatch.Module.semantic)
             Text("Gemma").tag(NASDispatch.Module.gemma)
             Text("SAM v4").tag(NASDispatch.Module.pose)
             Text("人脸").tag(NASDispatch.Module.face)

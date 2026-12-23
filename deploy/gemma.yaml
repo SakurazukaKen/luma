@@ -1,4 +1,4 @@
-# Optional CPU query service after compose.yaml and web.yaml, with or without semantic.yaml.
+# Optional CPU query service after compose.yaml and web.yaml.
 services:
   gemma:
     build:

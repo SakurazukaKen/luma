@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 POSE = ("Semantic/rtmpose.py", "Semantic/sam_body.py", "Semantic/sam_surface.py")
 FACE = "Benchmarks/Faces/detector.py"
 SOURCES = ("deploy/device_client.py", "deploy/windows_worker.py", "Semantic/encoder.py", "Semantic/embedding_gemma.py",
-           "Benchmarks/Search/semantic.py", "Benchmarks/Search/vectors.py", *POSE, FACE)
+           *POSE, FACE)
 BUILDER = "deploy/build_windows_worker.py"
 
 
@@ -37,6 +37,7 @@ def checkout(directory):
         shutil.copyfile(ROOT / name, target)
     (root / "deploy/.env").write_text("secret")
     (root / "deploy/identity.pem").write_text("private")
+    (root / "Benchmarks/Search").mkdir(parents=True, exist_ok=True)
     (root / "Benchmarks/Search/photo.jpg").write_bytes(b"private")
     for name in ("det_10g.onnx", "LVFace-B_Glint360K.onnx", "SCRFD-README.md", "LVFace-README.md"):
         (root / "Benchmarks/Faces" / name).write_bytes(b"private")
@@ -187,7 +188,7 @@ class WindowsKit(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = checkout(Path(tmp))
             shutil.copyfile(ROOT / "deploy/device_client.py", root / "deploy/device_client.py")
-            (root / "Benchmarks/Search/vectors.py").unlink()
+            (root / "Semantic/embedding_gemma.py").unlink()
             result = windows_probe(directory=root / "deploy")
             self.assertEqual(result.returncode, 1, result.stderr)
             report = json.loads(result.stdout)
@@ -222,8 +223,8 @@ class WindowsKit(unittest.TestCase):
         report = json.loads(result.stdout)
         self.assertTrue(report["ready"])
         self.assertEqual(report["dpapi"], "ok")
-        self.assertEqual(report["profile"], "semantic/Siglip2-787800c8-sRGB2560-v1")
-        self.assertEqual(report["dimensions"], 1024)
+        self.assertEqual(report["profile"], "semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1")
+        self.assertEqual(report["dimensions"], 768)
         self.assertEqual(report["cuda"], dict(state="ok", runtime="12.8", capability="8.9", vramMiB=16384))
         self.assertNotIn("private", result.stdout + result.stderr)
 
@@ -242,7 +243,7 @@ class WindowsKit(unittest.TestCase):
             self.assertEqual(second.read_bytes(), b"keep me")
 
     def test_missing_source_in_commit_cannot_be_replaced_from_worktree(self):
-        for missing in ("Benchmarks/Search/vectors.py", *POSE, FACE):
+        for missing in ("Semantic/embedding_gemma.py", *POSE, FACE):
             with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
                 directory = Path(tmp)
                 root = checkout(directory)
@@ -301,8 +302,8 @@ for name in ("rtmpose", "sam_body", "sam_surface", "detector"):
             self.assertEqual(check.returncode, 1, check.stderr)
             report = json.loads(check.stdout)
             self.assertFalse(report["ready"])
-            self.assertEqual(report["profile"], "semantic/Siglip2-787800c8-sRGB2560-v1")
-            self.assertEqual(report["dimensions"], 1024)
+            self.assertEqual(report["profile"], "semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1")
+            self.assertEqual(report["dimensions"], 768)
             self.assertIn("torch==2.11.0", report["missing"])
             self.assertTrue(report["actions"])
             self.assertNotIn(tmp, check.stdout + check.stderr)
@@ -350,7 +351,7 @@ for name in ("rtmpose", "sam_body", "sam_surface", "detector"):
             self.assertNotEqual(check.returncode, 0)
             pins = (directory / "kit/requirements-windows.txt").read_text().splitlines()
             self.assertIn("pywin32", pins)
-            self.assertIn("torch==2.11.0", pins)
+            self.assertIn("torch==2.11.0+cu128", pins)
             self.assertNotIn("usearch", check.stderr)
             for pin in set(pins) - {"pywin32"}:
-                self.assertIn(pin, check.stderr)
+                self.assertIn(pin.removesuffix("+cu128"), check.stderr)

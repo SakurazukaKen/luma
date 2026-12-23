@@ -9,12 +9,12 @@ import Foundation
             return try power(device, CommandLine.arguments[2])
         }
         var pauses = 0
-        let worker = WorkerLoop(device: device, profile: "semantic/Siglip2-787800c8-sRGB2560-v1",
+        let worker = WorkerLoop(device: device, profile: "semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1",
             extensions: nil, pressure: { pauses == 1 ? "battery" : "" }, sleep: { _ in pauses += 1 })
         do {
             try worker.run(.serve) {
                 precondition(pauses == 2, "Warmup must wait for power and scheduling")
-                return { _, _ in .vector(Data([0, 0, 128, 63]) + Data(count: 4092)) }
+                return { _, _ in .vector(Data([0, 0, 128, 63]) + Data(count: 3068)) }
             }
             fatalError("The server ends each scenario with an incompatible reply")
         } catch DeviceFailure.incompatible {
@@ -37,7 +37,7 @@ import Foundation
                     return .pose(["width": 1024, "height": 1024,
                                   "digest": Data(count: 32).base64EncodedString(), "bodies": []])
                 }
-                return .vector(Data([0, 0, 128, 63]) + Data(count: 4092))
+                return .vector(Data([0, 0, 128, 63]) + Data(count: 3068))
             }
         }
     }

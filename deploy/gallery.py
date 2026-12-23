@@ -171,7 +171,7 @@ def listing(offset, limit, collection="", key=None, focus=False, semantic=False,
     with (retrieval.serial if semantic else nullcontext()), database() as db:
         db.commit()
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        if semantic and not jobs.enabled(db, profile):
+        if semantic and not jobs.serving(db, profile):
             retrieval.discard()
             raise retrieval.unavailable(profile)
         if (semantic or faces is not None) and session is not None:

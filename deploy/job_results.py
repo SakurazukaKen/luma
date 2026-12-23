@@ -7,7 +7,22 @@ from query_cpu import PROFILE, REVISION, VECTOR, GEMMA_PROFILE, VECTORS
 
 # Earlier Base installations use unversioned inputs and delta tables.
 # A new checkpoint never inherits their reviewed copies or tombstones.
-SEMANTIC_REVISIONS = {PROFILE: REVISION, GEMMA_PROFILE: "eg2_f9972ac2_560"}
+# A release that replaces Gemma pins the previous (wire profile, SQL suffix)
+# here, independently of the one accepted for work. Never infer this from a
+# backup or a request. The first release has no Gemma predecessor.
+GEMMA_PREDECESSOR: tuple[str, str] | None = None
+
+
+def previous_gemma():
+    if GEMMA_PREDECESSOR:
+        profile, revision = GEMMA_PREDECESSOR
+        if (profile == GEMMA_PROFILE or not profile.startswith("semantic/EmbeddingGemma")
+                or revision == REVISION or not revision.isidentifier() or not revision.isascii()):
+            raise RuntimeError("Gemma releases require distinct profiles and index namespaces")
+    return GEMMA_PREDECESSOR
+
+
+SEMANTIC_REVISIONS = {GEMMA_PROFILE: REVISION}
 SEMANTIC_TABLES = {p: f"luma_ai.inputs_{r}" for p, r in SEMANTIC_REVISIONS.items()}
 SEMANTIC_DELTAS = {p: f"luma_ai.delta_{r}" for p, r in SEMANTIC_REVISIONS.items()}
 SEMANTIC_INPUTS = SEMANTIC_TABLES[PROFILE]
@@ -22,7 +37,7 @@ POSE_PROFILES = (POSE_PROFILE, POSE_V2, *CUDA_POSES)
 POSE_FORMATS = ("jpg", "jpeg", "png")
 WORKER_FORMATS = (*POSE_FORMATS, "tif", "tiff")
 FACE_PROFILE = "face/SCRFD-10GF-LVFace-B-Glint360K-sRGB2560-960-v2"
-PROFILES = {"semantic": PROFILE, "gemma": GEMMA_PROFILE, "pose": POSE_PROFILE, "face": FACE_PROFILE}
+PROFILES = {"gemma": GEMMA_PROFILE, "pose": POSE_PROFILE, "face": FACE_PROFILE}
 # Trusted identifiers only. Never use a client-supplied string as a column.
 RESULT = {**dict.fromkeys(SEMANTIC_TABLES, "vector"), **dict.fromkeys(POSE_PROFILES, "pose"),
           FACE_PROFILE: "faces"}
@@ -145,7 +160,7 @@ def encode(payload):
             raise ValueError
         pose = validate_pose(payload["pose"], payload["profile"])
         return json.dumps(pose, allow_nan=False, separators=(",", ":"), sort_keys=True).encode()
-    if "pose" in payload or "faces" in payload:
+    if payload.keys() != {"profile", "lease", "vector"}:
         raise ValueError
     return decode_vector(payload.get("profile"), payload["vector"])
 

@@ -28,12 +28,12 @@ class Startup(unittest.TestCase):
             for line in dockerfile.read_text().splitlines():
                 if line.startswith("COPY "):
                     sources = line.split()[1:-1]
-                    if sources[0] == "--from=search":
-                        self.assertEqual(dockerfile.name, "Dockerfile.encoder")
-                        self.assertIn("search: ../Benchmarks/Search", (root / "semantic.yaml").read_text())
+                    if sources[0] == "--from=semantic":
+                        self.assertEqual(dockerfile.name, "Dockerfile.gemma")
+                        self.assertIn("semantic: ../Semantic", (root / "gemma.yaml").read_text())
                         for source in sources[1:]:
-                            self.assertIn(source, {"semantic.py", "vectors.py"})
-                            self.assertTrue((root.parent / "Benchmarks/Search" / source).is_file())
+                            self.assertIn(source, {"embedding_gemma.py", "requirements-gemma560.txt"})
+                            self.assertTrue((root.parent / "Semantic" / source).is_file())
                         continue
                     for source in sources:
                         with self.subTest(image=dockerfile.name, source=source):

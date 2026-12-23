@@ -1,13 +1,9 @@
 """Incremental, device-bound copies of the currently approved NAS vectors."""
 import base64
-from contextlib import contextmanager
-import hashlib
-import os
-import stat
 
 from job_results import PROFILE, GEMMA_PROFILE, SEMANTIC_TABLES, SEMANTIC_DELTAS, SEMANTIC_REVISIONS, decode_vector
 import protection
-from query_cpu import FILES
+from query_cpu import consistent_metadata
 
 
 def install(db, profile=PROFILE):
@@ -36,11 +32,11 @@ def install(db, profile=PROFILE):
 def authorization(db, device, payload):
     import jobs
     profile = payload.get("profile")
-    if not isinstance(profile, str) or profile not in SEMANTIC_TABLES:
+    if profile != GEMMA_PROFILE or not consistent_metadata(payload):
         return "incompatible"
     if not protection.check(db, device, payload)["current"]:
         return "changed"
-    if not jobs.enabled(db, profile) or not db.execute("SELECT to_regclass(%s)", (SEMANTIC_DELTAS[profile],)).fetchone()[0]:
+    if not jobs.serving(db, profile) or not db.execute("SELECT to_regclass(%s)", (SEMANTIC_DELTAS[profile],)).fetchone()[0]:
         return "disabled"
     if not protection.current_inventory(db, device, payload.get("inventory")):
         return "inventory"
@@ -175,72 +171,3 @@ def publish(db, device, payload):
                    (list(additions),))
     return dict(state="ok", profile=GEMMA_PROFILE, token=payload["token"],
                 accepted=len(accepted), skipped=len(copies)-len(accepted))
-
-
-# Check the complete read-only model once, outside any client transaction.
-# In particular a first 2 MiB download must not wait on a 3.53 GB digest.
-_verified = {}
-
-
-@contextmanager
-def shared_file(root, name):
-    directory = os.open(root, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
-    try:
-        source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    finally:
-        os.close(directory)
-    try:
-        yield source
-    finally:
-        os.close(source)
-
-
-def identity(source):
-    info = os.fstat(source)
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise OSError("Expected an unlinked regular model file")
-    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
-
-
-def prepare_share():
-    global _verified
-    _verified = {}
-    root = os.getenv("LUMA_SHARE_ENCODER")
-    if not root:
-        return
-    files = {}
-    try:
-        for name, expected in FILES.items():
-            with shared_file(root, name) as source:
-                before = identity(source)
-                with os.fdopen(source, "rb", closefd=False) as stream:
-                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                if digest != expected or before != identity(source):
-                    raise OSError("Model changed or mismatched")
-                files[name] = before
-    except OSError:
-        print("Large 256 model sharing unavailable. Check all six pinned files and permissions.", flush=True)
-        return
-    _verified = files
-
-
-def model(db, device, payload):
-    import jobs
-
-    root = os.getenv("LUMA_SHARE_ENCODER")
-    name, offset = payload.get("name"), payload.get("offset")
-    if not root or payload.get("profile") != jobs.PROFILE or not jobs.enabled(db):
-        return dict(state="disabled")
-    if not isinstance(name, str) or name not in FILES or type(offset) != int or not 0 <= offset < 2**32:
-        return dict(state="invalid")
-    expected = _verified.get(name)
-    if expected and offset < expected[-1]:
-        try:
-            with shared_file(root, name) as source:
-                if identity(source) == expected:
-                    chunk = os.pread(source, 2*1024*1024, offset)
-                    if chunk and identity(source) == expected:
-                        return dict(state="ok", size=expected[-1], data=base64.b64encode(chunk).decode())
-        except OSError:
-            pass
-    return dict(state="unavailable")

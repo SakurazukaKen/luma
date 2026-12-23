@@ -54,7 +54,7 @@ class Browser(unittest.IsolatedAsyncioTestCase):
         child = await asyncio.create_subprocess_exec(sys.executable, "-c",
             "import sys; from web_scenario import serve_test_devices; serve_test_devices(*sys.argv[1:])",
             str(port), *args, pass_fds=fds,
-            env=dict(os.environ, LUMA_SCAN_INTERVAL=str(scan_interval), LUMA_AUTO_ENQUEUE=auto_enqueue),
+            env=dict(os.environ, LUMA_SCAN_INTERVAL=str(scan_interval), LUMA_GEMMA_AUTO_ENQUEUE=auto_enqueue),
             stdout=asyncio.subprocess.PIPE)
 
         async def stop():

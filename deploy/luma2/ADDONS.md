@@ -11,7 +11,7 @@ MacWorker/luma-worker verify-resources
 
 以上检查无需配对，不启动服务，不读取钥匙串。任一步失败请停用这份文件并重新取得完整套件。各组件均需手动部署，包内不含口令、配对码、图库、容器镜像、模型权重或 Python 运行环境。
 
-默认共享语义版本为 `semantic/Siglip2-787800c8-sRGB2560-v1`，使用 `google/siglip2-large-patch16-256` 修订 `787800c8990e6f058423089178e718139608408c`（Apache-2.0）。六个模型文件约 3.56 GB。每条向量为 1024 个小端 float32，共 4096 字节。旧 Base 模型和索引不能用于此版本。
+语义任务统一使用 `semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1`，对应 `google/embeddinggemma-2` 修订 `f9972ac22e696a105c482202646979e33e4b5a1e`。每条向量为 768 个小端 float32，共 3072 字节。
 
 ## Mac 计算节点
 
@@ -27,7 +27,7 @@ MacWorker/luma-worker verify-resources
 
 姿势分析使用系统 Vision。只在管理员已单独安排 v2 任务时使用 `--module pose-v2`。
 
-做语义分析时，先准备可信的 Python 3.11 离线环境，目录下需要 `.venv/bin/python` 和 `model/`。依赖版本和 Large 256 六文件摘要见 `Resources/Semantic/encoder.py` 的 `missing_packages` 与 `MODELS[LARGE_256]`。用 `./luma-worker --help` 离线查看共享版本，再执行 `./luma-worker check` 核对 NAS 调度状态。配对和检查不会启动推理。确认环境与授权后执行 `./luma-worker run --experimental "/本机Large256环境绝对路径"`。
+做语义分析时，先准备可信的 Python 3.11 离线环境，目录下需要 `.venv/bin/python` 和 `model/`。依赖版本和 Gemma 14 份文件的摘要见 `Resources/Semantic/embedding_gemma.py` 的 `PACKAGES` 与 `FILES`。用 `./luma-worker --help` 离线查看共享版本，再执行 `./luma-worker check` 核对 NAS 调度状态。配对和检查不会启动推理。确认环境与授权后执行 `./luma-worker run --experimental "/本机Gemma环境绝对路径"`。
 
 `run` 在暂无任务时退出。需要在当前终端持续等候时用 `serve` 替代 `run`，按 Ctrl+C 停止。配对使用钥匙串服务 `local.sakura.Luma2.devices` 下的 worker 账号。停用时先在 NAS 撤销设备，再执行 `./luma-worker forget`。
 
@@ -42,7 +42,7 @@ MacWorker/luma-worker verify-resources
 
 两份 ZIP 都提供另行审批的 Gemma 2 · 560（768 维）脚本与 `requirements-windows-gemma.txt`，按各自说明准备独立 CUDA 环境。姿态与人脸候选脚本也已随包附带。人脸候选使用 SCRFD-10GF 和 LVFace-B Glint360K，生成 512 维单位向量。只用 `pose-mhr25` 的 ONNX Runtime GPU 和 CUDA，模型装在同级 `face-v2\model`。请按 ZIP 内的 `README.md` 另备权重和许可文件，并核对非商业研究用途。
 
-已评分照片的自动任务使用 SAM v4、Gemma 2 · 560 和人脸候选。托盘可处理这三类任务的 JPEG、PNG 和单页 TIFF，旧 NAS 不支持时只领取兼容的任务和格式，不切换到旧版人脸模型。Large 256 沿用手动任务。
+已评分照片的自动任务使用 SAM v4、Gemma 2 · 560 和人脸候选。托盘可处理这三类任务的 JPEG、PNG 和单页 TIFF，旧 NAS 不支持时只领取兼容的任务和格式，不切换到旧版人脸模型。
 
 ## Unraid Server 与 Web
 

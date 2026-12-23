@@ -100,7 +100,7 @@ private struct SettingsView: View {
                     Text("试用版只读浏览原片。评分与标注独立保存。再次启动时回到内置示例。")
                     #elseif LUMA2
                     if draft.singlePhoto {
-                        Text("单张浏览保留原有图库。已选过文件夹时，可按 ⌘1 返回拍摄日期。")
+                        Text("单张浏览保留原有图库。已选过文件夹时，可按 ⌘1 返回文件夹。")
                             .foregroundStyle(.secondary)
                     } else {
                         TextField("文件夹显示名称（可选）", text: $draft.name)
@@ -462,6 +462,8 @@ extension Browser {
         }
         singlePhoto = settings.singlePhoto
         if changeSource {
+            folderPath = ""
+            previousFolderPath = ""
             catalogSync.cancel()
             sourceFolder = nil
             if !singlePhoto {

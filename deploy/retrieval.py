@@ -21,7 +21,7 @@ import views
 async def encode(text, profile=jobs.PROFILE):
     layout = query_cpu.VECTORS[profile]
     try:
-        async with asyncio.timeout(30 if profile == jobs.GEMMA_PROFILE else 8):
+        async with asyncio.timeout(30):
             reader, writer = await asyncio.open_unix_connection(query_cpu.socket_path(profile))
             try:
                 writer.write(struct.pack(">I", len(text)) + text)
@@ -217,6 +217,8 @@ def _cached(db, candidates, params, vector, offset, limit, snapshot, full, block
 
 def ranked(db, candidates, params, vector, offset, limit, reference=None, *, full=False, session=None,
            profile=jobs.PROFILE):
+    if profile not in query_cpu.VECTORS:
+        raise ValueError("Unsupported semantic profile")
     blocked = jobs.exclusions(db)
     # gallery.listing holds the policy lock in REPEATABLE READ and checks
     # module approval on every request. Include in-flight transactions, not
@@ -258,7 +260,7 @@ def unavailable(profile):
 def approved(profile=jobs.PROFILE):
     from server import database
     with database() as db:
-        enabled = jobs.enabled(db, profile)
+        enabled = jobs.serving(db, profile)
     if not enabled:
         with serial:
             discard()
@@ -278,8 +280,10 @@ async def search(request):
             raise ValueError
         if "faceGroups" in data and not face_groups.valid_filter(data["faceGroups"]):
             raise face_groups.Refused("invalid")
-        profile = data.get("profile", jobs.PROFILE)
-        if not isinstance(profile, str) or profile not in query_cpu.VECTORS:
+        # A bare legacy search implied the retired Large recipe. Only strict
+        # (non-semantic) filters can omit the exact wire profile.
+        profile = data.get("profile", jobs.PROFILE if data.get("strictOnly") is True else None)
+        if profile != jobs.GEMMA_PROFILE or not query_cpu.consistent_metadata(data):
             raise ValueError
         if "screenshot" in data:
             pixels = data.pop("screenshot")

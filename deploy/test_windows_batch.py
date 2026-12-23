@@ -33,7 +33,7 @@ class VectorRuntime(unittest.TestCase):
             Image.new("RGB", (3, 2), (red, 0, 0)).save(stream, "PNG")
             inputs.append(stream.getvalue())
         inputs.insert(1, b"corrupt")
-        for profile, dimensions, limit in ((worker.PROFILE, 1024, 4), (worker.GEMMA_PROFILE, 768, 4),
+        for profile, dimensions, limit in ((worker.GEMMA_PROFILE, 768, 4),
                                            (worker.GEMMA_PROFILE, 768, 2)):
             with self.subTest(profile=profile, limit=limit), tempfile.TemporaryDirectory() as directory:
                 fixture = f"""
@@ -235,7 +235,7 @@ class AutomaticNode(unittest.TestCase):
     def test_game_during_vector_download_yields_even_if_it_ends_before_the_child_replies(self):
         self.session = worker.WorkerSession(worker.PROFILE)
         group = [dict(job, profile=self.session.profile) for job in self.items]
-        good = worker.VECTOR.pack(1., *([0.] * 1023))
+        good = worker.VECTOR.pack(1., *([0.] * 767))
 
         def batch(originals):
             first = next(originals)
@@ -317,7 +317,7 @@ class AutomaticNode(unittest.TestCase):
 
     def test_invalid_groups_never_enter_encoder_or_read_a_member_and_return_distinct_matching_leases(self):
         for extra, leases in (([self.items[0]], ["0"]),
-                              ([self.items[1], dict(self.items[2], profile=worker.PROFILE)], ["0", "1"]),
+                              ([self.items[1], dict(self.items[2], profile="semantic/Siglip2-787800c8-sRGB2560-v1")], ["0", "1"]),
                               ([dict(self.items[1], batch=[])], ["0", "1"])):
             with self.subTest(leases=leases):
                 self.calls.clear()

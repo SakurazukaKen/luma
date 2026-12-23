@@ -63,17 +63,19 @@ with database() as db:
     for role in ("worker", "mac"):
         db.execute("INSERT INTO public.devices(name,role,digest) VALUES (%s,%s,%s)", (role,role,devices.digest(role)))
 assert ingest.scan(root) and ingest.scan(root, settle=0)
-assert cli("enqueue", "--experimental")["waiting"] == 2
 assert panel("status")["state"] == "disabled"
 assert cli("init-gemma", "--experimental") == dict(state="initialized")
 assert cli("init-gemma", "--experimental") == dict(state="unchanged")
 assert cli("status", "--module", "gemma")["waiting"] == 0
-assert panel("status", "semantic")["waiting"] == 2
+try:
+    panel("status", "semantic")
+    raise AssertionError("retired module is reachable")
+except ValueError:
+    pass
 assert call("worker", "jobs.check", profile=GEMMA)["state"] == "ready"
 assert call("worker", "jobs.claim", profile=GEMMA, backend="cuda")["state"] == "waiting"
-assert jobs.auto_enqueue() == "ok"
 assert panel("status")["total"] == 0
-print("PASS independent opt-in does not enroll the gallery or change Large")
+print("PASS independent opt-in does not enroll the gallery or accept the retired module")
 
 
 def b64(raw):
@@ -106,9 +108,71 @@ assert panel("status")["vectorBytes"] == 3072 and panel("status")["completed"] =
 delta = call("mac", "semantic.sync", **auth, cursor=prior["cursor"])
 assert not delta["reset"] and delta["rows"] == [dict(location="a", frame=lease["frame"], vector=b64(LAST))]
 large = call("mac", "semantic.sync", **dict(auth, profile=LARGE), cursor=delta["cursor"])
-assert large["reset"] and len(large["rows"]) == 2 and all("vector" not in r for r in large["rows"])
+assert large == dict(state="incompatible")
 assert not call("mac", "semantic.sync", **auth, cursor=delta["cursor"])["reset"]
-print("PASS a worker submission reaches only the correct mirror and keeps independent cursors")
+print("PASS the current mirror rejects a retired cursor request")
+
+async def search(**params):
+    from unittest.mock import MagicMock, AsyncMock
+    import retrieval
+    req = MagicMock(content_type="application/json")
+    req.__getitem__.return_value = "session"
+    req.clone.return_value.json = AsyncMock(return_value=params)
+    return json.loads((await retrieval.search(req)).body)
+
+
+# Archive sentinels: manual edits and unrelated analysis share the database.
+originals = {p: p.read_bytes() for p in root.glob("*.png")}
+rating = dict(id=str(uuid4()).upper(), field="rating", photo=lease["frame"], base=[], source="Mac", initial=False,
+              before=dict(choices={}), after=dict(choices={"Mac": 4}))
+assert call("mac", "ratings.sync", edits=[rating])["receipts"][0]["status"] == "accepted"
+person = dict(id=str(uuid4()).upper(), version=str(uuid4()).upper(),
+              profile=dict(cn="Example", aliases="", homepage="", notes="Manual"))
+assert call("mac", "people.sync", edits=[person])["receipts"] == ["accepted"]
+manual = call("mac", "people.sync")
+stars = call("mac", "ratings.sync")["events"]
+with database() as db:
+    db.execute("ALTER TABLE luma_ai.jobs ADD COLUMN IF NOT EXISTS faces bytea")
+    db.execute("ALTER TABLE luma_ai.jobs ADD COLUMN IF NOT EXISTS pose bytea")
+    db.execute("INSERT INTO luma_ai.jobs(profile,frame,faces,pose) VALUES (%s,%s,%s,NULL),(%s,%s,NULL,%s)",
+               (jobs.FACE_PROFILE, lease["frame"], b'{"detections":[]}', jobs.POSE_V4, lease["frame"], b'{"bodies":[]}'))
+
+# Simulate restoring a mixed pre-upgrade snapshot. Both copies used to be
+# covered by Large, only a has a current Gemma result.
+for restore in range(2):
+    with database() as db:
+        db.execute("""
+            CREATE TABLE luma_ai.inputs (LIKE luma_ai.inputs_eg2_f9972ac2_560 INCLUDING ALL);
+            CREATE TABLE luma_ai.delta (location text PRIMARY KEY, seq bigserial);
+            CREATE TABLE luma_ai.inputs_787800c8 (LIKE luma_ai.inputs_eg2_f9972ac2_560 INCLUDING ALL);
+            CREATE TABLE luma_ai.delta_787800c8 (location text PRIMARY KEY, seq bigserial);
+            INSERT INTO luma_ai.inputs_787800c8 SELECT * FROM luma_ai.inputs_eg2_f9972ac2_560;
+        """)
+        db.execute("INSERT INTO luma_ai.schedules(profile,approved_epoch) VALUES (%s,0)", (LARGE,))
+        db.execute("INSERT INTO luma_ai.jobs(profile,frame,vector) VALUES (%s,%s,%s),(%s,'pending',NULL)",
+                   (LARGE, groups["b"]["files"][0]["sha256"], FIRST + bytes(1024), LARGE))
+    for _ in range(2):
+        assert cli("init-gemma", "--experimental") == dict(state="unchanged")
+        with database() as db:
+            for name in ("inputs", "delta", "inputs_787800c8", "delta_787800c8"):
+                assert db.execute("SELECT to_regclass(%s)", ("luma_ai." + name,)).fetchone() == (None,)
+            assert db.execute("SELECT count(*) FROM luma_ai.jobs WHERE profile=%s", (LARGE,)).fetchone() == (0,)
+            assert dict(db.execute("SELECT profile,coalesce(faces,pose) FROM luma_ai.jobs WHERE profile IN (%s,%s)",
+                                   (jobs.FACE_PROFILE, jobs.POSE_V4))) == {
+                jobs.FACE_PROFILE: b'{"detections":[]}', jobs.POSE_V4: b'{"bodies":[]}'}
+        assert call("mac", "people.sync") == manual
+        assert call("mac", "ratings.sync")["events"] == stars
+        assert all(p.read_bytes() == data for p, data in originals.items())
+        assert call("worker", "jobs.claim", profile=LARGE, backend="cuda")["state"] == "incompatible"
+        assert call("worker", "jobs.submit", profile=LARGE, lease=lease["lease"],
+                    vector=b64(FIRST + bytes(1024)))["state"] == "stale"
+        assert call("worker", "jobs.claim", profile=GEMMA, backend="cuda")["state"] == "waiting"
+        assert call("mac", "semantic.sync", **auth)["rows"] == delta["rows"]
+        assert panel("status")["completed"] == 1
+        hits = asyncio.run(search(profile=GEMMA, reference=rev))
+        assert hits["coverage"] == 1 and [hit["revision"] for hit in hits["items"]] == [rev]
+        assert asyncio.run(search(profile=GEMMA, pending=True))["count"] == 1
+print("PASS repeated upgrade and restore leave only the Gemma result and no additional work")
 
 
 def publish(authorized, *rows):
@@ -127,7 +191,7 @@ for _ in range(2):
     mirror = call("mac", "semantic.sync", **auth)
     current = {r["location"]: r["vector"] for r in mirror["rows"]}
     assert current == {"a":b64(LAST), "b":b64(FIRST)}
-assert panel("status")["completed"] == 2 and panel("status", "semantic")["waiting"] == 2
+assert panel("status")["completed"] == 2
 assert call("worker", "jobs.claim", profile=GEMMA, backend="cuda")["state"] == "waiting"
 assert publish(auth, b)["accepted"] == 1
 assert call("mac", "semantic.sync", **auth, cursor=mirror["cursor"])["rows"] == []
@@ -136,19 +200,17 @@ print("PASS matching Mac results are insert-only, no implicit jobs or replay del
 
 async def check_web():
     import struct
-    from unittest.mock import MagicMock, AsyncMock
     from aiohttp import web
     import retrieval
 
-    async def search(**params):
-        req = MagicMock(content_type="application/json")
-        req.__getitem__.return_value = "session"
-        req.clone.return_value.json = AsyncMock(return_value=params)
-        return json.loads((await retrieval.search(req)).body)
-
     hits = await search(profile=GEMMA, reference=rev)
     assert hits["profile"] == GEMMA and hits["coverage"] == 2 and hits["items"][0]["revision"] == rev
-    assert (await search(pending=True))["count"] == 2
+    for retired in ({"profile": LARGE}, {}, {"profile": GEMMA.replace("-v1", "-v2")}):
+        try:
+            await search(pending=True, **retired)
+            raise AssertionError("obsolete search was accepted")
+        except web.HTTPBadRequest:
+            pass
     assert (await search(profile=GEMMA, pending=True))["count"] == 0
     try:
         await search(profile=GEMMA, query="红发")
@@ -176,11 +238,71 @@ async def check_web():
 
 asyncio.run(check_web())
 
+
+def release_handover():
+    # An isolated prior release, never offered to clients as a model.
+    # Exercise the new release with the actual bundled Gemma profile.
+    from unittest.mock import patch
+    from aiohttp import web
+    import job_results
+
+    prior = GEMMA.replace("-v1", "-v0")
+    suffix = "eg2_earlier_test"
+    with database() as db:
+        db.execute(f"""
+            CREATE TABLE luma_ai.inputs_{suffix} (LIKE luma_ai.inputs_eg2_f9972ac2_560 INCLUDING ALL);
+            INSERT INTO luma_ai.inputs_{suffix} SELECT * FROM luma_ai.inputs_eg2_f9972ac2_560;
+            CREATE TABLE luma_ai.delta_{suffix}(location text PRIMARY KEY, seq bigserial)
+        """)
+        db.execute("INSERT INTO luma_ai.schedules(profile,approved_epoch) VALUES (%s,0)", (prior,))
+        db.execute(f"""INSERT INTO luma_ai.jobs(profile,frame,vector)
+                       SELECT %s,frame,%s FROM luma_ai.inputs_{suffix}""", (prior, LAST))
+        db.execute("UPDATE luma_ai.jobs SET vector=NULL WHERE profile=%s AND frame=%s", (GEMMA, b["frame"]))
+
+    with patch.object(job_results, "GEMMA_PREDECESSOR", (prior, suffix)):
+        # Computation is available, but neither search nor mirroring can expose
+        # a partial replacement. The deployment runs its previous reader until promotion.
+        assert call("worker", "jobs.check", profile=GEMMA)["state"] == "ready"
+        assert call("mac", "semantic.sync", **auth)["state"] == "disabled"
+        try:
+            asyncio.run(search(profile=GEMMA, reference=rev))
+            raise AssertionError("partial release became searchable")
+        except web.HTTPServiceUnavailable:
+            pass
+        with database() as db:
+            assert jobs.promote_gemma(db)["state"] == "incomplete"
+            # A missing input cannot be hidden by equal vector counts.
+            db.execute("UPDATE luma_ai.jobs SET vector=%s WHERE profile=%s AND frame=%s", (FIRST, GEMMA, b["frame"]))
+            db.execute("UPDATE luma_ai.inputs_eg2_f9972ac2_560 SET revision=revision+100 WHERE location='b'")
+        with database() as db:
+            assert jobs.promote_gemma(db)["state"] == "incomplete"
+            assert db.execute("SELECT count(*) FROM luma_ai.jobs WHERE profile=%s", (prior,)).fetchone() == (2,)
+            db.execute("UPDATE luma_ai.inputs_eg2_f9972ac2_560 SET revision=revision-100 WHERE location='b'")
+        with database() as db:
+            db.execute("UPDATE luma_ai.jobs SET vector=%s WHERE profile=%s AND frame=%s",
+                       (FIRST + bytes(1024), GEMMA, b["frame"]))
+            assert jobs.promote_gemma(db)["state"] == "incomplete"
+            db.execute("UPDATE luma_ai.jobs SET vector=%s WHERE profile=%s AND frame=%s", (FIRST, GEMMA, b["frame"]))
+        with database() as db:
+            assert jobs.promote_gemma(db)["state"] == "activated"
+        with database() as db:
+            assert jobs.promote_gemma(db)["state"] == "unchanged"
+            assert db.execute("SELECT to_regclass(%s)", ("luma_ai.inputs_" + suffix,)).fetchone() == (None,)
+        assert call("mac", "semantic.sync", **auth)["state"] == "ok"
+        assert call("mac", "semantic.sync", **dict(auth, profile=prior))["state"] == "incompatible"
+        hits = asyncio.run(search(profile=GEMMA, reference=rev))
+        assert hits["coverage"] == 2 and hits["items"][0]["revision"] == rev
+        print("PASS separate Gemma releases, full coverage barrier, atomic activation and retirement")
+
+
+assert cli("promote-gemma", "--experimental") == dict(state="unchanged")
+release_handover()
+
 assert panel("clear", profile=GEMMA, revisions=[rev], policy="0")["held"] == 1
 assert publish(auth, a)["state"] == "changed"
 auth, _ = inventory()
 assert publish(auth, a)["skipped"] == 1
-assert panel("status")["completed"] == 1 and panel("status", "semantic")["waiting"] == 2
+assert panel("status")["completed"] == 1
 Image.new("RGB", (16, 16), "green").save(root / "b.png")
 assert publish(auth, b)["skipped"] == 1
 assert ingest.scan(root) and ingest.scan(root, settle=0)

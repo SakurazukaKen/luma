@@ -2,20 +2,12 @@ import Foundation
 import IOKit.ps
 
 struct SemanticSettings: Codable, Equatable {
-    // The old mirrorNAS flag was consent to Base 224 only, even when it
-    // travelled with a local Large installation through a model switch.
-    private enum CodingKeys: String, CodingKey {
-        case runtime, selected, previous, paused, allowBattery, continueAfterExit
-        case mirrorNAS = "mirrorLarge16"
-    }
-
     var runtime: URL
-    // Settings predating profile selection always used the 224 checkpoint.
-    var selected: SemanticProfile? = .shared
-    var previous: SemanticInstallation?
-    var profile: SemanticProfile { selected ?? .original }
+    // Required when decoding. Legacy settings without a profile meant Base.
+    var selected: SemanticProfile = .gemma560
+    var profile: SemanticProfile { selected }
     var installation: SemanticInstallation { SemanticInstallation(profile: profile, runtime: runtime) }
-    var syncEnabled: Bool { mirrorNAS == true && profile == .shared }
+    var syncEnabled: Bool { mirrorNAS == true }
     var paused = false
     var mirrorNAS: Bool?
     var allowBattery = false
@@ -69,6 +61,33 @@ final class SemanticService {
         self.directory = directory
         self.resources = resources
         queries.setSpecific(key: searchQueue, value: true)
+        retireLegacyWork()
+    }
+
+    private func retireLegacyWork() {
+        // Never promote a historical Python path to a trusted Gemma installation.
+        let retired = ["Siglip2-75de2d55-sRGB2560-v1", "Siglip2-3f9f96cb-sRGB2560-v1",
+                       "Siglip2-787800c8-sRGB2560-v1"]
+        func object(_ url: URL) -> [String: Any]? {
+            var info = stat()
+            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  let data = try? Data(contentsOf: url) else { return nil }
+            return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        }
+        func obsolete(_ settings: [String: Any]) -> Bool {
+            settings["runtime"] is String && (settings["selected"] == nil ||
+                retired.contains(settings["selected"] as? String ?? ""))
+        }
+        if let settings = object(config), obsolete(settings) { _ = unlink(config.path) }
+        if let job = object(inventory), let settings = job["settings"] as? [String: Any], obsolete(settings) {
+            if let id = job["id"] as? String, (try? Data(contentsOf: token)) == Data(id.utf8) {
+                _ = unlink(token.path)
+            }
+            _ = unlink(inventory.path)
+        }
+        if let profile = object(report)?["profile"] as? String, retired.contains(profile) {
+            _ = unlink(report.path)
+        }
     }
 
     // Only the serial query queue can reuse a connection. Other callers
@@ -105,7 +124,14 @@ final class SemanticService {
     func configure(_ value: SemanticSettings?) throws {
         cancel()
         if let value {
-            try JSONEncoder().encode(value).write(to: config, options: .atomic)
+            let data = try JSONEncoder().encode(value)
+            if let prior = settings?.profile, value.profile != prior {
+                try SemanticIndex(directory: directory, profile: value.profile).replace(prior) {
+                    try data.write(to: config, options: .atomic)
+                }
+            } else {
+                try data.write(to: config, options: .atomic)
+            }
         } else if fm.fileExists(atPath: config.path) {
             try fm.removeItem(at: config)
         }

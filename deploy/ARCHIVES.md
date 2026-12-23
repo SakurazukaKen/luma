@@ -127,7 +127,7 @@ docker compose exec -T restore sh /restore.sh run --review /dev/stdin < review.j
 此步骤适用于按单一文件生成的 `luma_ai.results_v1(path text, sha256 text, version text, result jsonb)`。
 `sha256` 使用扫描清单的 Base64 编码，`version` 应标明输入处理、模块和权重版本。
 只将核心中仍就绪、路径与摘要一致、版本兼容且通过两份排除记录和删除检查的数据纳入
-新的临时索引。其他表继续隔离。核对文件由操作者提供，系统无法独立判断离线设备上
+新的临时索引。通用结果表没有画面版本与向量回执，即使手动列出语义模型也不纳入临时索引。其他表继续隔离。核对文件由操作者提供，系统无法独立判断离线设备上
 是否还有未同步记录。自动调度不会重用文件。
 
 ## 发布前的同批故障演练（#91）

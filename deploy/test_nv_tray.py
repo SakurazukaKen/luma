@@ -106,7 +106,7 @@ class NotificationArea(unittest.TestCase):
         report = nv_tray.status(idle, True)
         self.assertEqual((report["task"], report["profile"], report["model"], report["dimensions"]),
                          ("auto", "", "", None))
-        self.assertTrue(report["largeAvailable"] and report["gemmaAvailable"])
+        self.assertTrue(report["gemmaAvailable"])
         self.assertNotIn("secret", str(report))
         for state in ["waiting", "game", "offline", "paused"]:
             controls = nv_tray.menu(dict(idle, state=state))
@@ -156,7 +156,7 @@ class NotificationArea(unittest.TestCase):
             self.assertIs(report["surfaceInstalled"], True)
             self.assertIs(report["surfaceAvailable"], value is True)
             self.assertNotIn("private", json.dumps(report))
-            self.assertNotIn("SAM", nv_tray.title(dict(snapshot, task="semantic")))
+            self.assertNotIn("SAM", nv_tray.title(dict(snapshot, task="gemma")))
 
     def test_only_authenticated_ready_nodes_can_start_and_busy_nodes_can_pause(self):
         import nv_tray
@@ -176,7 +176,7 @@ class NotificationArea(unittest.TestCase):
             with self.subTest(state=state, running=running):
                 snapshot = dict(state=state, ready=ready, paired=paired, running=running,
                                 message="private details", host="private address")
-                self.assertEqual(nv_tray.title(snapshot), "Luma Large 256 · " + label)
+                self.assertEqual(nv_tray.title(snapshot), "Luma RTX · " + label)
                 items = nv_tray.menu(snapshot)
                 self.assertEqual({name for name, _, allowed in items if allowed},
                                  {"open", "quit"} | enabled)
@@ -190,25 +190,25 @@ class NotificationArea(unittest.TestCase):
                         url="http://127.0.0.1:8080/#token")
         self.assertEqual(nv_tray.status(snapshot, True),
                          dict(active=True, icon=True, state="working",
-                              paired=True, ready=True, running=True, model="SigLIP 2 Large 256",
-                              dimensions=1024, profile="semantic/Siglip2-787800c8-sRGB2560-v1"))
+                              paired=True, ready=True, running=True, model="EmbeddingGemma 2 · 560",
+                              dimensions=768, profile="semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1"))
         snapshot.update(state="private text", paired="secret")
         self.assertEqual(nv_tray.status(snapshot, False),
                          dict(active=True, icon=False, state="error",
-                              paired=False, ready=True, running=True, model="SigLIP 2 Large 256",
-                              dimensions=1024, profile="semantic/Siglip2-787800c8-sRGB2560-v1"))
+                              paired=False, ready=True, running=True, model="EmbeddingGemma 2 · 560",
+                              dimensions=768, profile="semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1"))
 
     def test_semantic_status_keeps_the_large_target_and_only_advertises_boolean_availability(self):
         import nv_tray
 
-        snapshot = dict(state="idle", ready=True, paired=False, running=False, task="semantic",
+        snapshot = dict(state="idle", ready=True, paired=False, running=False, task="gemma",
                         model="private path", profile="private token")
         for available in (True, False, "private"):
             report = nv_tray.status(dict(snapshot, poseAvailable=available), True)
             self.assertEqual(report, dict(active=True, icon=True, state="idle", ready=True, paired=False,
-                                          running=False, task="semantic", poseAvailable=available is True,
-                                          model="SigLIP 2 Large 256", dimensions=1024,
-                                          profile="semantic/Siglip2-787800c8-sRGB2560-v1"))
+                                          running=False, task="gemma", poseAvailable=available is True,
+                                          model="EmbeddingGemma 2 · 560", dimensions=768,
+                                          profile="semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1"))
 
 
 class Launcher(unittest.TestCase):
@@ -232,7 +232,7 @@ class Launcher(unittest.TestCase):
             with patch.dict(sys.modules, {"pythoncom": com, "win32com.shell": Mock(),
                                           "win32con": Mock(SW_SHOWMINNOACTIVE=7)}):
                 nv_tray.install(kit, model)
-                target = kit / "Luma RTX Large 256.lnk"
+                target = kit / "Luma RTX.lnk"
                 self.assertEqual(target.read_bytes(), b"shortcut")
                 link.SetPath.assert_called_once_with(sys.executable)
                 link.SetArguments.assert_called_once_with(f'-I -B "{program}" --model "{model}"')
@@ -245,9 +245,9 @@ class Launcher(unittest.TestCase):
                 other.mkdir()
                 with patch.object(nv_tray, "KIT", other):
                     nv_tray.main(["--install"])
-                self.assertTrue((other / "Luma RTX Large 256.lnk").is_file())
-                self.assertTrue(link.SetArguments.call_args.args[0].endswith(r" --model D:\Luma2Node\model-large256"))
-                self.assertCountEqual([p.name for p in kit.iterdir()], ["deploy", "Luma.ico", "Luma RTX Large 256.lnk"])
+                self.assertTrue((other / "Luma RTX.lnk").is_file())
+                self.assertTrue(link.SetArguments.call_args.args[0].endswith(r" --model D:\Luma2Node\embeddinggemma-2-560"))
+                self.assertCountEqual([p.name for p in kit.iterdir()], ["deploy", "Luma.ico", "Luma RTX.lnk"])
 
 
 class TrayEvents(unittest.TestCase):
@@ -288,7 +288,7 @@ class TrayEvents(unittest.TestCase):
         self.assertEqual(commands, [("start", {}), ("pause", {})])
         calls = gui.Shell_NotifyIcon.call_args_list
         self.assertEqual([call.args[0] for call in calls], [0, 0, 1, 2])
-        self.assertEqual(calls[2].args[1][-1], "Luma Large 256 · 正在分析")
+        self.assertEqual(calls[2].args[1][-1], "Luma RTX · 正在分析")
         self.assertNotIn("private", repr(calls) + repr(gui.SetWindowText.call_args_list))
         gui.PostQuitMessage.assert_called_once_with(0)
 
@@ -313,14 +313,14 @@ class TrayEvents(unittest.TestCase):
             report = json.loads(output.call_args.args[0])
             self.assertEqual(report, dict(active=True, icon=True, state="waiting",
                                           paired=True, ready=True, running=True,
-                                          model="SigLIP 2 Large 256", dimensions=1024,
-                                          profile="semantic/Siglip2-787800c8-sRGB2560-v1"))
+                                          model="EmbeddingGemma 2 · 560", dimensions=768,
+                                          profile="semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1"))
             pose = dict(model="RTMPose-m + SAM 3D Body", dimensions=None,
                         profile="pose/YOLOX-tiny-RTMPose-m-SAM3DB-H-RGB2560-v4")
             pose_caption = "Luma RTX " + json.dumps(dict(
                 icon=True, state="working", paired=True, ready=True, running=True,
                 task="pose-v4", poseAvailable=True, model="private path", profile="private token",
-                dimensions=1024, url="private URL"))
+                dimensions=768, url="private URL"))
             with patch("nv_engine.POSE_TARGET", dict(pose, path="private"), create=True), \
                     patch.object(gui, "GetWindowText", return_value=pose_caption):
                 nv_tray.main(["--status"])

@@ -156,7 +156,7 @@ containers() {
         --mount "type=bind,src=$state/models,dst=/models,readonly" \
         --mount "type=bind,src=$state/lightroom,dst=/lightroom,readonly" \
         --mount "type=bind,src=$state/data,dst=/data" --mount "type=bind,src=$state/cache,dst=/cache" \
-        --env LUMA_AUTO_ENQUEUE=off --env LUMA_SCAN_INTERVAL=0 "$image" -B server.py
+        --env LUMA_GEMMA_AUTO_ENQUEUE=off --env LUMA_SCAN_INTERVAL=0 "$image" -B server.py
     create web 22627 1g "${app[@]}" --network none --env "WEB_IP=$ip" \
         --mount "type=bind,src=$state/previews,dst=/cache/previews" \
         --mount "type=bind,src=$state/run,dst=/run/luma" "$image" -B webapp.py serve

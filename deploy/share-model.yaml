@@ -1,5 +1,0 @@
-# Opt in separately, only if these files may be shared with paired Mac devices.
-services:
-  server:
-    environment:
-      LUMA_SHARE_ENCODER: /models/semantic-65

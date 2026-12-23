@@ -8,6 +8,7 @@ import uuid
 
 from ai_paths import folded, parents
 import ingest
+import job_results
 from job_input import source
 from job_results import SEMANTIC_INPUTS, SEMANTIC_DELTA, REVISION, VECTOR
 from job_results import SEMANTIC_TABLES, SEMANTIC_DELTAS, SEMANTIC_REVISIONS, VECTORS, GEMMA_PROFILE
@@ -16,6 +17,7 @@ from job_results import FACE_PROFILE, validate_guide
 from job_results import PROFILE, POSE_PROFILE, POSE_FORMATS, WORKER_FORMATS, PROFILES, RESULT, encode, validate_pose
 import mirror
 import protection
+from query_cpu import consistent_metadata
 import scheduler
 import surface_store
 from server import database
@@ -83,6 +85,53 @@ def enabled(db, profile=PROFILE):
     return approved(db, policy_profile(profile))
 
 
+def serving(db, profile):
+    """Workers can prepare the next release while the old reader stays live."""
+    authorized = approvals(db)
+    previous = job_results.previous_gemma()
+    return profile == GEMMA_PROFILE and profile in authorized and not (previous and previous[0] in authorized)
+
+
+def promote_gemma(db):
+    """Publish only a complete build under the same locks as permission changes.
+
+    The prior deployment continues querying its own revision throughout staging.
+    Revoking its schedule and exposing the new one share a single transaction.
+    """
+    previous = job_results.previous_gemma()
+    if not previous:
+        return dict(state="unchanged")
+    prior, suffix = previous
+    protection.head(db, writing=True)
+    authorized = approvals(db)
+    if GEMMA_PROFILE not in authorized:
+        return dict(state="disabled")
+    if prior not in authorized:
+        return dict(state="unchanged")
+    db.execute("LOCK TABLE public.nas_groups IN SHARE MODE")
+    # Validate every (copy, revision, frame), including work that entered
+    # the previous index after preparation started. Counts alone are unsafe.
+    # A held and cleared frame is not part of the required coverage.
+    missing = db.execute(f"""
+        WITH required AS (
+            SELECT i.location,i.revision,i.frame FROM luma_ai.inputs_{suffix} i
+            JOIN luma_ai.jobs j ON j.frame=i.frame AND j.profile=%s
+            WHERE NOT j.held OR j.vector IS NOT NULL
+            UNION ALL
+            SELECT i.location,i.revision,i.frame FROM {SEMANTIC_INPUTS} i
+            LEFT JOIN luma_ai.jobs j ON j.frame=i.frame AND j.profile=%s
+            WHERE j.held IS NOT TRUE OR j.vector IS NOT NULL
+        ), ready AS ({visible(GEMMA_PROFILE)})
+        SELECT 1 FROM required r WHERE NOT EXISTS (
+            SELECT FROM ready v WHERE (v.location,v.revision,v.frame)=(r.location,r.revision,r.frame)
+        ) LIMIT 1
+    """, (prior, GEMMA_PROFILE)).fetchone()
+    if missing:
+        return dict(state="incomplete")
+    scheduler.remove_semantic_data(db, [prior], ["_" + suffix])
+    return dict(state="activated", profile=GEMMA_PROFILE)
+
+
 def cleared_semantic_queue(db, profile):
     # Old workers and CLI scripts expect an empty queue after a full clear.
     return profile == PROFILE and snapshot_current(db) and scheduler.available(db) and bool(
@@ -97,9 +146,11 @@ def stores(db):
 
 
 def install(db, profile=PROFILE):
+    if profile == GEMMA_PROFILE:
+        job_results.previous_gemma()  # Reject a storage alias before creating or modifying either index.
     # Serialize schema upgrades with old workers still reporting capabilities.
     _, token = protection.head(db, writing=True)
-    # Pose uses the historical Large table as its empty schema template.
+    # Pose uses the versioned input table as its empty schema template.
     template = PROFILE if profile == POSE_PROFILE else profile
     inputs = INPUTS[template]
     revision = "face" if profile == FACE_PROFILE else SEMANTIC_REVISIONS[template]
@@ -365,7 +416,7 @@ def retry(db, profile=PROFILE):
 def check(db, device, payload):
     # Credential and scheduler preflight only. No model, capability or lease.
     profile = payload.get("profile")
-    if policy_profile(profile) not in PROFILES.values():
+    if policy_profile(profile) not in PROFILES.values() or (profile == GEMMA_PROFILE and not consistent_metadata(payload)):
         return dict(state="incompatible")
     if not enabled(db, profile) or not scheduler.available(db):
         return dict(state="disabled")
@@ -527,12 +578,10 @@ def claim(db, device, payload, *, offer=None):
             or ("direct" in payload and payload["direct"] != "smb-v1")
             or (("batch" in payload or "direct" in payload) and requested not in scheduler.AUTOMATIC)):
         return dict(state="incompatible")
-    # Preserve legacy incompatible reports without mixing module capabilities.
-    profile = POSE_PROFILE if isinstance(requested, str) and requested.startswith("pose/") else PROFILE
-    if isinstance(requested, str) and requested.startswith("face/") and requested != FACE_PROFILE:
+    if (not isinstance(requested, str) or requested not in RESULT
+            or (requested == GEMMA_PROFILE and not consistent_metadata(payload))):
         return dict(state="incompatible")
-    if requested in POSE_PROFILES or requested in (GEMMA_PROFILE, FACE_PROFILE):
-        profile = requested
+    profile = requested
     if not enabled(db, profile):
         return dict(state="waiting" if cleared_semantic_queue(db, profile) else "disabled")
     if (profile in POSE_PROFILES or profile == GEMMA_PROFILE) and payload.get("extensions") is None:
@@ -624,7 +673,7 @@ def issue(db, device, profile, frame, location, revision, epoch, *, direct, capt
 
 def leased(db, device, payload, replay=None, *, smb_size=None):
     profile = payload.get("profile")
-    if not enabled(db, profile):
+    if (profile == GEMMA_PROFILE and not consistent_metadata(payload)) or not enabled(db, profile):
         return None
     try:
         lease = uuid.UUID(payload["lease"])
@@ -939,11 +988,13 @@ if __name__ == "__main__":
     commands.add_parser("retry")
     for name, command in commands.choices.items():
         modules = [key for key in PROFILES if name != "enqueue" or key != "face"]
-        command.add_argument("--module", choices=modules, default="semantic")
+        command.add_argument("--module", choices=modules, default="gemma")
     setup = commands.add_parser("init-pose", help="enable manual pose tasks without enrolling any photos")
     setup.add_argument("--experimental", action="store_true", required=True)
     gemma = commands.add_parser("init-gemma", help="enable Gemma sync and manual tasks without enrolling any photos")
     gemma.add_argument("--experimental", action="store_true", required=True)
+    promote = commands.add_parser("promote-gemma", help="switch only after the replacement covers every reviewed frame")
+    promote.add_argument("--experimental", action="store_true", required=True)
     face = commands.add_parser("init-face", help="enable face tasks without enrolling any photos")
     face.add_argument("--experimental", action="store_true", required=True)
     variants = {"pose-v2": enqueue_pose_v2, "pose-v3": enqueue_rtmpose, "pose-v4": enqueue_sam3d}
@@ -952,14 +1003,18 @@ if __name__ == "__main__":
         single.add_argument("--experimental", action="store_true", required=True)
         single.add_argument("--revision", type=int, required=True)
     args = parser.parse_args()
+    if args.action == "promote-gemma":
+        with database() as db:
+            result = promote_gemma(db)
+        print(json.dumps(result))
+        raise SystemExit
     if args.action in ("init-gemma", "init-face"):
         profile, label = (FACE_PROFILE, "face") if args.action == "init-face" else (GEMMA_PROFILE, "Gemma")
         with database() as db:
             protection.head(db, writing=True)
             if not db.execute("SELECT to_regnamespace('luma_ai')").fetchone()[0]:
                 parser.error("Create schema luma_ai as documented in ARCHIVES.md first")
-            if profile == FACE_PROFILE:
-                scheduler.upgrade(db)  # Also works when run before the upgraded device service starts.
+            scheduler.upgrade(db)  # Also works before the upgraded device service starts.
             existing = approved(db, profile)
             if not existing:
                 has_jobs = db.execute("SELECT to_regclass('luma_ai.jobs')").fetchone()[0]
@@ -982,7 +1037,7 @@ if __name__ == "__main__":
         with database() as db:
             protection.head(db, writing=True)
             if not approved(db, PROFILE) or not scheduler.scoped_reports(db):
-                parser.error("A current, approved Large queue is required")
+                parser.error("A current, approved Gemma queue is required")
             existing = approved(db, POSE_PROFILE)
             if not existing:
                 if db.execute("""

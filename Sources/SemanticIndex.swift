@@ -16,15 +16,14 @@ private extension SemanticProfile {
         }
     }
 
-    var mirrorSuffix: String { self == .gemma560 ? "eg2_560" : "l16_256" }
-
-    var tables: (images: String, frames: String, byPixel: String) {
+    // A new recipe must declare a fresh storage namespace before it can build.
+    var mirrorSuffix: String {
         switch self {
-        case .original: return ("image", "frame", "by_pixel")
-        case .large: return ("image_256", "frame_256", "by_pixel_256")
-        case .large16: return ("image_l16_256", "frame_l16_256", "by_pixel_l16_256")
-        case .gemma560: return ("image_eg2_560", "frame_eg2_560", "by_pixel_eg2_560")
+        case .gemma560: return "eg2_560"
         }
+    }
+    var tables: (images: String, frames: String, byPixel: String) {
+        ("image_\(mirrorSuffix)", "frame_\(mirrorSuffix)", "by_pixel_\(mirrorSuffix)")
     }
 }
 
@@ -37,7 +36,7 @@ final class SemanticIndex {
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     // Stable filename shared with face, pose and local indexes of all revisions.
     // Network requests use SemanticProfile.sharedID, never this namespace.
-    static let namespace = SemanticProfile.original.rawValue
+    static let namespace = "Siglip2-75de2d55-sRGB2560-v1"
     let profile: SemanticProfile
     private var mirror: String { "mirror_" + profile.mirrorSuffix }
     private var mirrorCheckpoint: String { "mirror_checkpoint_" + profile.mirrorSuffix }
@@ -84,9 +83,6 @@ final class SemanticIndex {
             PRAGMA journal_mode=WAL;
             PRAGMA secure_delete=ON;
             CREATE TABLE IF NOT EXISTS applied(id INTEGER PRIMARY KEY, token TEXT NOT NULL, epoch INTEGER NOT NULL);
-            -- Never reuse a Base cursor or vectors, even if an older binary writes them again.
-            DROP TABLE IF EXISTS mirror;
-            DROP TABLE IF EXISTS mirror_checkpoint;
             CREATE TABLE IF NOT EXISTS pose_epoch(id INTEGER PRIMARY KEY, generation INTEGER NOT NULL);
             INSERT OR IGNORE INTO pose_epoch VALUES (1,0);
             CREATE TABLE IF NOT EXISTS cos_seen(source TEXT NOT NULL, token TEXT PRIMARY KEY);
@@ -97,6 +93,7 @@ final class SemanticIndex {
             CREATE TABLE IF NOT EXISTS pose_frame(source TEXT PRIMARY KEY, payload BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS origin(path TEXT PRIMARY KEY, source TEXT NOT NULL);
             """)
+        try retireSemanticIndexes()
         try FaceIndexMigration.upgrade(db!)
         for profile in SemanticProfile.allCases {
             let names = profile.tables
@@ -112,6 +109,60 @@ final class SemanticIndex {
                 CREATE INDEX IF NOT EXISTS \(names.byPixel) ON \(names.frames)(pixel);
                 """)
         }
+    }
+
+    // Only compiled Gemma versions can participate in a handover. A partially
+    // built index must leave the last complete version (including offline
+    // copies) searchable. Never promote a legacy SigLIP index.
+    func replace(_ prior: SemanticProfile, activate: () throws -> Void) throws {
+        guard profile != prior, profile.mirrorSuffix != prior.mirrorSuffix else {
+            throw fault("不同语义版本必须使用独立索引")
+        }
+        let previousMirror = "mirror_" + prior.mirrorSuffix
+        try transaction {
+            let missing = try statement("""
+                SELECT EXISTS(
+                    SELECT source,pixel FROM \(prior.tables.frames)
+                    EXCEPT SELECT source,pixel FROM \(frames) JOIN \(images) USING(pixel)
+                    WHERE length(vector)=\(profile.byteCount)
+                ) OR EXISTS(
+                    SELECT path,source FROM \(previousMirror)
+                    EXCEPT SELECT path,source FROM \(mirror) WHERE length(vector)=\(profile.byteCount)
+                )
+                """) { q in
+                    try check(sqlite3_step(q) == SQLITE_ROW)
+                    return sqlite3_column_int(q, 0) != 0
+                }
+            guard !missing, try mirrorState()?.complete != false else {
+                throw fault("新版 Gemma 尚未覆盖已有画面，继续使用当前版本")
+            }
+            try activate()
+            try execute("""
+                DELETE FROM \(prior.tables.frames);
+                DELETE FROM \(prior.tables.images);
+                DELETE FROM \(previousMirror);
+                DELETE FROM mirror_checkpoint_\(prior.mirrorSuffix);
+                """)
+        }
+    }
+
+    // Face, pose, annotations and current Gemma data live in the same file.
+    // Check every open, including an older backup restored after this upgrade.
+    private func retireSemanticIndexes() throws {
+        let retired = ["frame", "image", "mirror", "mirror_checkpoint", "frame_256", "image_256",
+                       "frame_l16_256", "image_l16_256", "mirror_l16_256", "mirror_checkpoint_l16_256"]
+        let names = retired.map { "'\($0)'" }.joined(separator: ",")
+        let needed = try statement("SELECT 1 FROM sqlite_master WHERE type='table' AND name IN (\(names))") { q in
+            let step = sqlite3_step(q)
+            try check(step == SQLITE_ROW || step == SQLITE_DONE)
+            return step == SQLITE_ROW
+        }
+        guard needed else { return }
+        try transaction {
+            for table in retired { try execute("DROP TABLE IF EXISTS \(table)") }
+        }
+        // Reclaim pages without replacing or unlinking the shared database.
+        try execute("VACUUM")
     }
 
     deinit { sqlite3_close(db) }

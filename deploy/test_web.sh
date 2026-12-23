@@ -7,7 +7,7 @@ if [ "${1:-}" = first-sync ] || [ "${1:-}" = hot-semantic ] || [ "${1:-}" = web-
         *) echo "usage: sh deploy/test_web.sh $1 [1000|10000|300000|500000]" >&2; exit 2 ;;
     esac
 fi
-unset PGHOSTADDR PGSERVICE PGOPTIONS PGPORT WEB_TEST_LIGHTROOM WEB_TEST_BROWSER LUMA_SCAN_INTERVAL LUMA_AUTO_ENQUEUE
+unset PGHOSTADDR PGSERVICE PGOPTIONS PGPORT WEB_TEST_LIGHTROOM WEB_TEST_BROWSER LUMA_SCAN_INTERVAL LUMA_GEMMA_AUTO_ENQUEUE
 unset LUMA_SURFACE_SOCKET LUMA_SURFACE_WEB_UID LUMA_SURFACE_SERVER_UID
 cd "$(dirname "$0")"
 if [ "${1:-}" = roundtrip ]; then
@@ -80,7 +80,7 @@ psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres -c 'CREATE ROLE luma LOGIN' -
 psql -X -v ON_ERROR_STOP=1 -U postgres -d luma -c 'GRANT CREATE ON SCHEMA public TO luma'
 unset WEB_TEST_MAC
 if [ "${1:-}" = web-cos ]; then
-    unset LUMA_ENCODER LUMA_SHARE_ENCODER LUMA_TEST_RUNTIME LUMA_JOB_ORIGINALS
+    unset LUMA_GEMMA_ENCODER LUMA_SHARE_ENCODER LUMA_TEST_RUNTIME LUMA_JOB_ORIGINALS
     mkdir "$root/tmp"
     export TMPDIR="$root/tmp/" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 GOMAXPROCS=1
     PYTHONPATH=. python3 ../Benchmarks/Release/web_cos.py "${2:-1000}"
@@ -91,7 +91,7 @@ if [ "${1:-}" = outage-core ] || [ "${1:-}" = outage ]; then
 fi
 if [ "${1:-}" = outage-core ]; then
     export LUMA_JOB_ORIGINALS="$WEB_ORIGINALS" LUMA_IO_PRESSURE="$root/io"
-    unset LUMA_ENCODER LUMA_SHARE_ENCODER LUMA_TEST_RUNTIME
+    unset LUMA_GEMMA_ENCODER LUMA_SHARE_ENCODER LUMA_TEST_RUNTIME
     psql -X -v ON_ERROR_STOP=1 -U postgres -d luma -c 'CREATE SCHEMA luma_ai AUTHORIZATION luma'
     sh ../Tests/build-isolated.sh "$root/offline" -j1 -whole-module-optimization -Onone -swift-version 5 $(find ../Sources -name '*.swift' ! -name main.swift) WorkerLoop.swift test_smb_target.swift test_outage.swift
     if [ "$#" = 1 ]; then
@@ -110,7 +110,7 @@ if [ "${1:-}" = comparison ] || [ "${1:-}" = surface ]; then
     esac
     mkdir "$root/tmp"
     export TMPDIR="$root/tmp/" LUMA_JOB_ORIGINALS="$WEB_ORIGINALS" LUMA_IO_PRESSURE="$root/io"
-    unset LUMA_ENCODER LUMA_SHARE_ENCODER LUMA_TEST_RUNTIME
+    unset LUMA_GEMMA_ENCODER LUMA_SHARE_ENCODER LUMA_TEST_RUNTIME
     psql -X -v ON_ERROR_STOP=1 -U postgres -d luma -c 'CREATE SCHEMA luma_ai AUTHORIZATION luma'
     if [ "$scenario" = surface ]; then
         mkdir -m 700 "$root/surface"
@@ -120,13 +120,13 @@ if [ "${1:-}" = comparison ] || [ "${1:-}" = surface ]; then
     exit
 fi
 if [ "${1:-}" = first-sync ] || [ "${1:-}" = hot-semantic ]; then
-    unset LUMA_ENCODER LUMA_SHARE_ENCODER LUMA_TEST_RUNTIME LUMA_JOB_ORIGINALS
+    unset LUMA_GEMMA_ENCODER LUMA_SHARE_ENCODER LUMA_TEST_RUNTIME LUMA_JOB_ORIGINALS
     psql -X -v ON_ERROR_STOP=1 -U postgres -d luma -c 'CREATE SCHEMA luma_ai AUTHORIZATION luma'
     mkdir "$root/tmp"
     export TMPDIR="$root/tmp/"
     if [ "$1" = hot-semantic ]; then
         export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 GOMAXPROCS=1
-        export LUMA_ENCODER="$root/query.sock"
+        export LUMA_GEMMA_ENCODER="$root/query.sock"
         PYTHONPATH=. python3 ../Benchmarks/Release/hot_semantic.py "${2:-1000}"
         exit
     fi
@@ -152,7 +152,7 @@ if [ "${1:-}" = schedule ] || [ "${1:-}" = scope ] || [ "${1:-}" = modules ] || 
     export TMPDIR="$root/tmp/"
     export LUMA_JOB_ORIGINALS="$WEB_ORIGINALS"
     export LUMA_IO_PRESSURE="$root/io" LUMA_WORKER_TTL=2
-    if [ "$1" = modules ]; then export LUMA_ENCODER="$root/query.sock"; fi
+    if [ "$1" = modules ]; then export LUMA_GEMMA_ENCODER="$root/query.sock"; fi
     if [ "$1" != inventory ]; then
         psql -X -v ON_ERROR_STOP=1 -U postgres -d luma -c "CREATE SCHEMA luma_ai AUTHORIZATION luma"
     fi
@@ -165,7 +165,7 @@ fi
 if [ "${1:-}" = semantic ] || [ "${1:-}" = outage ]; then
     : "${LUMA_TEST_RUNTIME:?provide a trusted runtime}"
     export LUMA_JOB_ORIGINALS="$WEB_ORIGINALS"
-    export LUMA_ENCODER="$root/query.sock"
+    export LUMA_GEMMA_ENCODER="$root/query.sock"
     psql -X -v ON_ERROR_STOP=1 -U postgres -d luma -c 'CREATE SCHEMA luma_ai AUTHORIZATION luma'
     if [ "$1" = outage ]; then
         sh build_worker.sh "$root/node"
