@@ -1,0 +1,28 @@
+# Immich 队列对 Luma 后台任务的启发
+
+[Immich 任务队列哪些交互适合 Luma 的后台任务](https://github.com/SakurazukaKen/luma/issues/100) · 对照 [Immich v4.0.1](https://github.com/immich-app/immich/releases/tag/v4.0.1)（[276e3c4](https://github.com/immich-app/immich/tree/276e3c4d6ad2090ae82fbd530a3cef6912ecae1a)）与 [Luma d9018df](https://github.com/SakurazukaKen/luma/tree/d9018dfc2a26c5517b66ef41c40d89ce8a31c6d5)。以下为文档和源码核对，未实机运行。
+
+**建议优先借鉴按工作类型汇总、点开看明细。** 每个操作写明影响本机、传输任务还是 NAS 领单。等待条件、计量单位和重试范围沿用各自业务规则。
+
+## Immich 已核实的行为
+
+- **分组**　上传会串联元数据、缩略图、智能搜索等多项工作，另有定时任务。管理员总览按功能列出队列，显示哪些模块已禁用。一张照片可以产生多个作业。[官方说明](https://docs.immich.app/administration/jobs-workers/) · [同版流程图](https://github.com/immich-app/immich/blob/276e3c4d6ad2090ae82fbd530a3cef6912ecae1a/docs/docs/administration/jobs-workers.md#L45-L74) · [队列清单](https://github.com/immich-app/immich/blob/276e3c4d6ad2090ae82fbd530a3cef6912ecae1a/web/src/routes/admin/queues/QueuePanel.svelte#L30-L83)
+- **计数与进度**　卡片显示处理中和等待的数量，等待数包含延迟任务，另用角标标出延迟数。仅有延迟且未暂停时仍会显示启动按钮。详情曲线分别展示处理中、等待（不含延迟）和失败的数量。客户端设置每 3 秒刷新，保留最近 30 个快照。曲线反映积压变化，不能推算整库完成率。[卡片](https://github.com/immich-app/immich/blob/276e3c4d6ad2090ae82fbd530a3cef6912ecae1a/web/src/routes/admin/queues/QueueCard.svelte#L37-L80) · [快照](https://github.com/immich-app/immich/blob/276e3c4d6ad2090ae82fbd530a3cef6912ecae1a/web/src/lib/queries/queue.query.ts#L32-L52) · [曲线](https://github.com/immich-app/immich/blob/276e3c4d6ad2090ae82fbd530a3cef6912ecae1a/web/src/routes/admin/queues/%5Bname%5D/QueueGraph.svelte#L28-L44)
+- **暂停与恢复**　按队列暂停所有工作进程领取该类新任务，仍可入队，在途任务可完成。总览的批量恢复逐一恢复已暂停队列。详情使用的更新接口拒绝暂停 BackgroundTask。[操作](https://github.com/immich-app/immich/blob/276e3c4d6ad2090ae82fbd530a3cef6912ecae1a/web/src/lib/services/queue.service.ts#L41-L90) · [服务端](https://github.com/immich-app/immich/blob/276e3c4d6ad2090ae82fbd530a3cef6912ecae1a/server/src/services/queue.service.ts#L164-L179) · [调用](https://github.com/immich-app/immich/blob/276e3c4d6ad2090ae82fbd530a3cef6912ecae1a/server/src/repositories/job.repository.ts#L168-L178) · [BullMQ 6.7.12](https://github.com/taskforcesh/bullmq/blob/v6.7.12/src/classes/queue.ts#L502-L564)
+- **失败与清除**　默认尝试一次，成功移除，失败保留。队列页未见逐项重试。卡片关闭失败角标仅清失败记录，详情页的「移除失败任务」还会先调用 `drain()` 清等待项，默认不含延迟和在途项。两个入口都不会重试。[配置](https://github.com/immich-app/immich/blob/276e3c4d6ad2090ae82fbd530a3cef6912ecae1a/server/src/repositories/config.repository.ts#L311-L321) · [卡片命令](https://github.com/immich-app/immich/blob/276e3c4d6ad2090ae82fbd530a3cef6912ecae1a/server/src/services/queue.service.ts#L130-L139) · [详情按钮](https://github.com/immich-app/immich/blob/276e3c4d6ad2090ae82fbd530a3cef6912ecae1a/web/src/lib/services/queue.service.ts#L92-L114) · [详情处理](https://github.com/immich-app/immich/blob/276e3c4d6ad2090ae82fbd530a3cef6912ecae1a/server/src/services/queue.service.ts#L185-L191) · [drain](https://github.com/taskforcesh/bullmq/blob/v6.7.12/src/classes/queue.ts#L758-L778)
+- **手动调度**　卡片空闲时按模块提供操作，服务端拒绝启动已有活动作业的队列。智能搜索的「缺失」筛选缺向量的合格照片，「全部」重跑合格范围。人脸检测另有刷新和重置，用户确认重置后才删除机器检测的人脸并重新排队。另设「创建任务」从维护清单选一项。上述入口均未指定计算节点。[启动](https://github.com/immich-app/immich/blob/276e3c4d6ad2090ae82fbd530a3cef6912ecae1a/server/src/services/queue.service.ts#L206-L256) · [筛选](https://github.com/immich-app/immich/blob/276e3c4d6ad2090ae82fbd530a3cef6912ecae1a/server/src/repositories/asset-job.repository.ts#L212-L219) · [按钮与确认](https://github.com/immich-app/immich/blob/276e3c4d6ad2090ae82fbd530a3cef6912ecae1a/web/src/routes/admin/queues/QueuePanel.svelte#L56-L99) · [重置](https://github.com/immich-app/immich/blob/276e3c4d6ad2090ae82fbd530a3cef6912ecae1a/server/src/services/person.service.ts#L436-L459) · [维护清单](https://github.com/immich-app/immich/blob/276e3c4d6ad2090ae82fbd530a3cef6912ecae1a/web/src/lib/modals/JobCreateModal.svelte#L13-L55)
+
+## Luma 现状与建议
+
+| 已有能力 | 可借鉴或保留的交互（建议） |
+| --- | --- |
+| [Mac 任务](https://github.com/SakurazukaKen/luma/blob/d9018dfc2a26c5517b66ef41c40d89ce8a31c6d5/Sources/TaskInspector.swift#L12-L101)汇总扫描、筛选、预读、同步及传输，另有 NAS 派单入口。 | 标清本机任务数，按类别展开已有操作。避免把 NAS 的照片数加进本机任务数。 |
+| [Mac 和 Web 自动任务](https://github.com/SakurazukaKen/luma/blob/d9018dfc2a26c5517b66ef41c40d89ce8a31c6d5/deploy/JOBS.md#L69-L76)按照片身份计数，按画面版本复用结果。未检出也计完成。暂停全部影响自动和手动领单，继续保留各模块限制。 | 分开展示等待、处理中、失败、搁置及产出。保留[节点与原因](https://github.com/SakurazukaKen/luma/blob/d9018dfc2a26c5517b66ef41c40d89ce8a31c6d5/Sources/SharedDispatchProgress.swift#L36-L98)，继续全部时说明哪些模块仍受限。 |
+| [Web 手动派单](https://github.com/SakurazukaKen/luma/blob/d9018dfc2a26c5517b66ef41c40d89ce8a31c6d5/deploy/JOBS.md#L698-L711)可按范围优先、暂停、重试、重建或清理。失败可只重排指定画面版本。 | 单列「仅重试此画面」。重建和清理分别说明结果移除、租约失效及其他目录同画面副本所受影响。 |
+| [传输管理器](https://github.com/SakurazukaKen/luma/blob/d9018dfc2a26c5517b66ef41c40d89ce8a31c6d5/README.md#L139-L146)可暂停、继续、停止和恢复。按照片组分批写入与回读，重试重新核验。 | 保留阶段、速度和整组核验进度。写完仍待校验，冲突不覆盖，清卡独立确认。[ADR 0002](../adr/0002-batched-readback.md) · [0003](../adr/0003-manual-card-cleanup.md) · [0005](../adr/0005-smb-exclusive-create.md) |
+
+## 仍需讨论
+
+1. **自动等待**　[Mac 空闲计算节点](https://github.com/SakurazukaKen/luma/blob/d9018dfc2a26c5517b66ef41c40d89ce8a31c6d5/Sources/MacWorkerActivity.swift#L72-L107)选片后重新等 15 秒，手动暂停和电池供电另判。[自动评分同步](https://github.com/SakurazukaKen/luma/blob/d9018dfc2a26c5517b66ef41c40d89ce8a31c6d5/README.md#L123-L129)有约 2 秒防抖。哪些任务应显示等待原因或倒计时？手动提前执行适用于哪些范围，哪些暂停条件仍然生效？见[怎样判断选片已经停下并允许手动提前开始](https://github.com/SakurazukaKen/luma/issues/96)。
+2. **跨节点**　[节点在线快照与租约](https://github.com/SakurazukaKen/luma/blob/d9018dfc2a26c5517b66ef41c40d89ce8a31c6d5/deploy/JOBS.md#L687-L692)独立，模块偏好节点不可用时可由兼容节点接手。总览如何区分偏好节点、实际领单节点和暂时失联但仍持有租约的节点？
+3. **离线**　[Mac 与 Web](https://github.com/SakurazukaKen/luma/blob/d9018dfc2a26c5517b66ef41c40d89ce8a31c6d5/docs/architecture.md#L8-L9)各有离线能力。NAS 不可达时展示带时间的上次状态还是仅显示未知？哪些调度操作可以排队，哪些需要等重连后才能发出？尚未核实 Immich 有对应的离线控制或选片防抖机制。
