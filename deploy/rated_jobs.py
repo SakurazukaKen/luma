@@ -58,7 +58,10 @@ def control(db, payload):
                                           pressure=n["pressure"], active=0, compatible=bool(n["compatible"]))
                                      for n in workers]))
     count = counts(db, enabled, modules)
-    return dict(state="ok", paused=paused, policy=f"{epoch}.{generation}", rated=count, modules=modules)
+    report = dict(state="ok", paused=paused, policy=f"{epoch}.{generation}", rated=count, modules=modules)
+    if remaining := scheduler.selection_wait(db):
+        report["selectionWait"] = remaining
+    return report
 
 
 def frame_format(photo, files):

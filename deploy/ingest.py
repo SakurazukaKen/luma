@@ -29,6 +29,9 @@ def install(db):
     db.execute("""
         CREATE TABLE IF NOT EXISTS public.nas_volume(
             singleton boolean PRIMARY KEY CHECK(singleton), device bigint, inode numeric, online boolean);
+        CREATE TABLE IF NOT EXISTS public.selection_wait(
+            singleton boolean PRIMARY KEY CHECK(singleton), deadline double precision NOT NULL);
+        INSERT INTO public.selection_wait VALUES(true,0) ON CONFLICT DO NOTHING;
         CREATE TABLE IF NOT EXISTS public.nas_scan(
             singleton boolean PRIMARY KEY CHECK(singleton),
             state text NOT NULL DEFAULT 'disabled', seconds integer NOT NULL DEFAULT 0,

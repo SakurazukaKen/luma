@@ -61,6 +61,7 @@ final class BatchSession: ObservableObject, WorkspaceTool {
                 return row.edits.allSatisfy { $0.photo == id }
             }) else { throw fault("照片身份已变化，请重新预览") }
             browser.history.append(contentsOf: try browser.db.applyBatch(changes))
+            browser.selectingPhotos()
             browser.closeWorkspace()
             browser.recount()
             browser.rebuild(browser.current?.id, at: browser.index)

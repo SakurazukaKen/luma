@@ -1,4 +1,5 @@
 """Resource policy for explicit, authenticated analysis batches."""
+import math
 import os
 import time
 
@@ -11,6 +12,29 @@ WORKER_TTL = int(os.getenv("LUMA_WORKER_TTL", "45"))
 IO_LIMIT = 20
 AUTOMATIC = (POSE_V4, *SEMANTIC_REVISIONS, FACE_PROFILE)
 STOP = ("battery", "editing", "game", "manual", "unavailable")
+
+
+def selection_wait(db, *, claim=False):
+    # One paired library per NAS database. Lock through lease commit, but
+    # never block activity on a worker probe or a task-page refresh.
+    lock = " FOR SHARE" if claim else ""
+    deadline, = db.execute("SELECT deadline FROM public.selection_wait" + lock).fetchone()
+    return max(0, math.ceil(deadline - time.time()))
+
+
+def selection(db, device, payload):
+    if device and "library" in payload:
+        import ratings
+        if payload["library"] != ratings.library(db):
+            return dict(state="wrong-library")
+        payload = {key: value for key, value in payload.items() if key != "library"}
+    if not payload:
+        return dict(state="ok", remaining=selection_wait(db))
+    if payload.keys() != {"active"} or payload["active"] is not True:
+        return dict(state="invalid")
+    # Only the NAS sets deadlines, including after a client clock change.
+    db.execute("UPDATE public.selection_wait SET deadline=greatest(deadline,%s)", (time.time() + 120,))
+    return dict(state="ok", remaining=selection_wait(db))
 
 
 def valid_extensions(profile, extensions):

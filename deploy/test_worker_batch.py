@@ -106,6 +106,9 @@ class SmbSubmission(unittest.TestCase):
 
     def test_batch_node_finishes_current_work_and_observes_manual_pause_even_on_replay(self):
         self.db.executescript("""
+            ATTACH ':memory:' AS public;
+            CREATE TABLE public.selection_wait(deadline);
+            INSERT INTO public.selection_wait VALUES(0);
             CREATE TABLE luma_ai.schedules(profile,mode);
             CREATE TABLE luma_ai.rated_queue(paused);
             INSERT INTO luma_ai.rated_queue VALUES(true);
@@ -152,11 +155,13 @@ class ClaimReply(unittest.TestCase):
         from unittest.mock import Mock, patch
         import scheduler
 
-        self.rows = [("a", "one/a", 10, True), ("b", "two/b", 20, True), ("c", "three/c", 30, True)]
+        self.rows = [("a", "one/a", 10, True, False), ("b", "two/b", 20, True, False), ("c", "three/c", 30, True, False)]
         self.members = {loc: dict(path=loc+".jpg", size=64, sha256=frame) for frame, loc, *_ in self.rows}
         self.db = Mock()
 
         def execute(sql, args=()):
+            if "selection_wait" in sql:
+                return Mock(fetchone=lambda: (0,))
             if "SKIP LOCKED" in sql:
                 return Mock(fetchall=lambda: self.rows, fetchone=lambda: self.rows[0][:3])
             if "RETURNING attempts" in sql:
@@ -203,7 +208,7 @@ class ClaimReply(unittest.TestCase):
         self.assertNotIn("direct", tail)
 
     def test_explicit_work_never_preclaims_its_neighbors(self):
-        self.rows[0] = ("a", "one/a", 10, False)
+        self.rows[0] = ("a", "one/a", 10, False, True)
         lead = self.claim(batch=4)
         self.assertEqual((lead["frame"], lead["batch"]), ("a", []))
         self.assertNotIn("direct", lead)

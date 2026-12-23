@@ -27,7 +27,7 @@ import comparison
 import dispatch_jobs
 import face_groups
 import gallery
-from analysis_admin import analysis
+from analysis_admin import analysis, selection_activity
 import ingest
 import ratings
 import scheduler
@@ -375,6 +375,14 @@ async def devices(request):
     return web.json_response(result, status=400 if "error" in result else 200, headers={"Cache-Control": "no-store"})
 
 
+async def selection(request):
+    fields = await fields_of(request)
+    if not isinstance(fields, dict):
+        raise web.HTTPBadRequest()
+    result = await asyncio.to_thread(selection_activity, fields)
+    return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+
 async def groups(request):
     # A split can contain 1,000 UUIDs. Keep the ordinary route limits intact.
     data = await fields_of(request.clone(client_max_size=64 * 1024))
@@ -493,6 +501,7 @@ def serve():
                     web.post("/api/devices", devices),
                     web.post("/api/pose-surface", pose_surface),
                     web.post("/api/analysis", analysis),
+                    web.post("/api/selection", selection),
                     web.post("/api/face-groups", groups),
                     web.get("/offline.js", worker),
                     web.get("/static/{name:" + "|".join(map(re.escape, STATIC)) + "}", asset),

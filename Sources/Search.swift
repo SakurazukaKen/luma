@@ -409,6 +409,7 @@ extension Browser {
 
     func applySearch(_ search: PhotoSearch, semantic: SemanticQuery? = nil, grouped: Bool = false,
                      preservingPeople: Bool = false) {
+        selectingPhotos()
         #if LUMA2
         if !preservingPeople { peopleFilter = nil }
         #endif

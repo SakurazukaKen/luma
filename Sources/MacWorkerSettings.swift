@@ -42,7 +42,7 @@ struct MacWorkerSettings: View {
             }
             Text(state.loading ? "正在处理…" : state.message).font(.callout).textSelection(.enabled)
             Spacer(minLength: 0)
-            Text("接收 NAS 已授权的 JPG、PNG 原片及元数据。SAM、Gemma 和人脸任务也支持单页 TIFF。结果传回 NAS，不保存原片，人脸仅生成候选。选片或用电池时暂停，空闲 15 秒后继续。仅使用本机已安装的模型。")
+            Text("接收 NAS 已授权的 JPG、PNG 原片及元数据。SAM、Gemma 和人脸任务也支持单页 TIFF。结果传回 NAS，不保存原片，人脸仅生成候选。用电池时暂停。选片时让出自动任务，同一图库停止选片满 2 分钟后恢复自动派单。仅使用本机已安装的模型。")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Text("节点配对只保存在本机当前用户的独立目录中，与图库和命令行节点分开。不要与命令行节点同时运行。")
                 .font(.caption).foregroundStyle(.secondary)
