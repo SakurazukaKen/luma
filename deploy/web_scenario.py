@@ -656,6 +656,25 @@ class Gallery(Browser):
     async def scan(self):
         self.assertTrue(await asyncio.to_thread(ingest.scan, self.root, settle=0))
 
+    async def test_shared_selection(self):
+        port, _ = await self.start_devices()
+        owner = DeviceClient.pair(self.ip, port, await self.invite(), "Mac")
+        worker = DeviceClient.pair(self.ip, port, await self.invite("worker"), "Worker")
+
+        async def selection(**fields):
+            return await self.client.post("/api/selection", json=fields, headers={"Origin": self.origin})
+
+        self.assertEqual((await selection(active=True)).status, 401)
+        await self.login()
+        self.assertEqual((await (await selection(active=True, deadline=0)).json())["state"], "invalid")
+        self.assertEqual(owner.call("jobs.selection", {})["remaining"], 0)
+        self.assertGreater((await (await selection(active=True)).json())["remaining"], 115)
+        self.assertGreater(owner.call("jobs.selection", {})["remaining"], 115)
+        with self.assertRaisesRegex(DeviceError, "forbidden"):
+            worker.call("jobs.selection", {"active": True})
+        self.assertGreater(owner.call("jobs.selection", {"active": True})["remaining"], 115)
+        self.assertGreater((await (await selection()).json())["remaining"], 115)
+
     async def test_grid(self):
         Image.new("RGB", (32, 32)).save(self.folder / "星河.JPG")
         (self.folder / "星河.xmp").write_text("test")

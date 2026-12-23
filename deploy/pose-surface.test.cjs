@@ -1642,6 +1642,8 @@ function service(reply, photo=projection(), windows) {
   const requests = [];
   async function fetch(url,options) {
     const body = options.body && JSON.parse(options.body);
+    if (url === "/api/selection" && body.active === true && Object.keys(body).length === 1)
+      return Response.json({state:"ok", remaining:120});
     requests.push({url,options,body});
     if (url === "/api/pose-surface") return reply(body,options);
     if (url === "/api/poses" && !body) return Response.json({poses:[]});

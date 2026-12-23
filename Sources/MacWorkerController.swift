@@ -219,9 +219,9 @@ final class MacWorkerController: ObservableObject {
                     engine = nil
                     publish("正在加载 " + model.title)
                     do {
-                        engine = try MacWorkerModels.start(model, resources: resources, pressure: { !pressure().isEmpty })
+                        engine = try MacWorkerModels.start(model, resources: resources, pressure: { !session.interruption(pressure()).isEmpty })
                     } catch {
-                        if pressure().isEmpty { unavailable.insert(model.profile) }
+                        if session.interruption(pressure()).isEmpty { unavailable.insert(model.profile) }
                         throw error
                     }
                 }

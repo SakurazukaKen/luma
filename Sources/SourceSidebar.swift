@@ -151,7 +151,7 @@ extension Browser {
     func openInitialDate(resume: String? = nil) {
         guard showsSourceSidebar, let listing = sourceFolder else { return }
         if let resume, sourceSidebar.contains(resume) {
-            selectSourceFolder(resume)
+            selectSourceFolder(resume, restoring: true)
             return
         }
         if let last = prefs.string(forKey: lastKey), last.hasPrefix(root + "/") {
@@ -192,8 +192,9 @@ extension Browser {
         toast(message)
     }
 
-    func selectSourceFolder(_ path: String, preserving: Bool = false, resume: String? = nil, automatic: Bool = false) {
+    func selectSourceFolder(_ path: String, preserving: Bool = false, resume: String? = nil, automatic: Bool = false, restoring: Bool = false) {
         guard showsSourceSidebar, resume != nil || sourceSidebar.contains(path), copying == nil, sharedSync == nil else { return }
+        if !automatic && !restoring && !preserving && resume == nil { selectingPhotos() }
         scanning?.stop()
         cancelWarm()
         let flag = StopFlag(), base = root, cached = db.identities.cached

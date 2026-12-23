@@ -6108,3 +6108,34 @@ for (const kind of ["absent","duplicate"]) test("a missing or invalid SAM menu (
   assert.deepEqual(pixels,[]);
   assert.ok(requests.every(r=>!r.url.startsWith("/api/pose-")));
 });
+
+test("selection wait follows gallery actions, never task reads or a hovering pointer", async t => {
+  const pulses = [];
+  const {get,key,window} = await openGallery(t, undefined, undefined, undefined, () => {
+    const send = global.fetch;
+    global.fetch = async (url, options) => {
+      if (url === "/api/analysis") return Response.json({...ratedStatus(), selectionWait: 96});
+      if (url !== "/api/selection") return send(url, options);
+      const body = JSON.parse(options.body);
+      pulses.push(body);
+      return Response.json({state: "ok", remaining: 120});
+    };
+  });
+  get("#analysis").click();
+  await tick();
+  get("#frames").dispatchEvent(new window.MouseEvent("mousemove"));
+  assert.deepEqual(pulses, []);
+  assert.match(get("#analysis-rated-note").textContent, /等待选片结束.*96 秒/);
+  get("#analysis-close").click();
+  for (const gesture of [
+    () => get("#frames button").click(), () => key("ArrowRight"), () => key("z"),
+    () => get("#stage").dispatchEvent(new window.WheelEvent("wheel", {deltaX: 32})),
+    () => get("#compare").click(), () => get("#compare").click(),
+    () => key("3"), () => key("0"), () => key("z", {metaKey:true}),
+    () => get("#all-folders").click(), () => get("#search").click()
+  ]) {
+    gesture();
+    for (let i=0; i<50 && !pulses.length; ++i) await new Promise(resolve=>setTimeout(resolve,20));
+    assert.deepEqual(pulses.splice(0), [{active:true}], String(gesture));
+  }
+});

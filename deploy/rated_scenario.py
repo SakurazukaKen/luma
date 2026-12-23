@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import struct
 import sys
+import time
 import uuid
 from unittest.mock import patch
 import zlib
@@ -161,6 +162,25 @@ def demand(*profiles):
 gemma, sam, face = jobs.GEMMA_PROFILE, jobs.POSE_V4, jobs.FACE_PROFILE
 unit = struct.pack("<f", 1.) + bytes(jobs.VECTORS[gemma].size - 4)
 
+# Time is controlled at the NAS. Clients send neither timestamps nor a
+# library selector. Reading either panel and syncing data must not extend it.
+with patch("time.time", return_value=time.time() - 300) as clock:
+    assert demand(face)["state"] == "ready"
+    assert call("owner", "jobs.selection", active=True)["remaining"] == 120
+    assert claim(face)["state"] == demand(face)["state"] == "waiting"
+    clock.return_value += 95
+    assert analysis_admin.selection_activity({})["remaining"] == 25
+    assert analysis_admin.selection_activity(dict(active=True))["remaining"] == 120
+    clock.return_value += 119.99
+    assert call("owner", "jobs.selection")["remaining"] == 1
+    assert inventory() == groups
+    assert panel()["rated"] == 2 and panel()["selectionWait"] == 1
+    assert claim(gemma, "apple")["state"] == claim(sam)["state"] == "waiting"
+    clock.return_value += 0.01
+    assert call("owner", "jobs.selection")["remaining"] == 0
+    assert demand(face)["state"] == "ready"
+print("PASS alternating Mac and Web activity holds all automatic models for exactly 120 seconds")
+
 # One Mac may decline each copy independently. The duplicate of a is still
 # eligible after its sibling is returned, and another worker never inherits it.
 mac = dict(capability(face), backend="mac")
@@ -286,7 +306,11 @@ settle()
 assert module("pose")["held"] == 1
 assert claim(sam, "apple")["state"] == "waiting"
 for attempt in range(3):
-    target = claim(sam)
+    with patch("time.time", return_value=time.time() - 150):
+        call("owner", "jobs.selection", active=True)
+        assert claim(face)["state"] == "waiting"
+        target = claim(sam)
+        assert target["manual"] is True
     assert target["state"] == "leased" and target["frame"] == ratings.identity(groups["a"]["files"])
     outcome = call("win", "jobs.fail", profile=sam, lease=target["lease"], reason="decode")
     assert outcome["state"] == ("failed" if attempt == 2 else "retry")
@@ -317,7 +341,10 @@ task = claim(sam)
 assert task["state"] == "leased"
 ticket = dict(profile=sam, lease=task["lease"])
 assert call("win", "jobs.input", **ticket, offset=0)["state"] == "ok"
-assert call("win", "jobs.submit", **ticket, pose=dict(pixels, bodies=[]))["state"] == "accepted"
+with patch("time.time", return_value=time.time() - 145):
+    analysis_admin.selection_activity(dict(active=True))
+    submitted = call("win", "jobs.submit", **ticket, batch=True, pose=dict(pixels, bodies=[]))
+    assert submitted["state"] == "accepted" and not submitted.get("paused")
 print("PASS explicit selected SAM retry after rating removal")
 
 # The old, manually requested Vision base survives a scoped clear, but
@@ -386,6 +413,10 @@ with Image.open(root / first["direct"]["path"]) as image:
 result = dict(profile=face, lease=first["lease"], batch=True, faces=faces)
 assert call("win", "jobs.submit", **result)["state"] == "stale"
 assert call("win", "jobs.submit", **result, direct=dict(receipt, size=1))["state"] == "stale"
+with patch("time.time", return_value=time.time() - 125):
+    analysis_admin.selection_activity(dict(active=True))
+    assert call("win", "jobs.submit", **result, direct=receipt) == dict(state="accepted", paused=True)
+    assert module("face")["completed"] == 1
 pause = panel(paused=True, policy=panel()["policy"])
 for _ in range(2):
     assert call("win", "jobs.submit", **result, direct=receipt) == dict(state="accepted", paused=True)

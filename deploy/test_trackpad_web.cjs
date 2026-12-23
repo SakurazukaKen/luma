@@ -30,6 +30,10 @@ async function gallery(t, engine, { live, portrait, folders, count = 48 } = {}) 
     const file = name => route.fulfill({ path: __dirname + "/web/" + name });
     if (pathname === "/") return file("index.html");
     if (pathname === "/luma.png" || /^\/static\/[\w-]+\.(js|css)$/.test(pathname)) return file(pathname.split("/").pop());
+    if (pathname === "/api/selection") {
+      assert.deepEqual(route.request().postDataJSON(), { active: true });
+      return route.fulfill({ json: {state:"ok", remaining:120} });
+    }
     if (pathname === "/api/folders") return route.fulfill({
       json: folders || { inventory: version.inventory, count: items.length, folders: { "261221": items.length } }
     });

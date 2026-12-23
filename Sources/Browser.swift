@@ -117,6 +117,8 @@ final class Browser: NSView {
     var sharedDevice: () throws -> MacDevice? = { try MacDevice.saved() }
     #if LUMA2
     lazy var ratingPeer: () throws -> MacRatingDevice? = { [weak self] in try self?.sharedDevice() }
+    private var sendingSelection = false
+    private var selectionChanged = false
     var pairedRetry: DispatchWorkItem?
     var pairedFailures = 0
     var pairedBackupChecked = false
@@ -624,7 +626,40 @@ final class Browser: NSView {
             }
         }
     }
+    // Send the first gesture immediately and coalesce continuous scrolling
+    // into bounded updates, including the last gesture. Never wait for TLS
+    // or read the pairing from the AppKit event loop.
+    func selectingPhotos() {
+        #if LUMA2
+        MacWorkerController.shared.activity.editing()
+        guard !singlePhoto, !root.isEmpty, sharedCheckpoint?.revoked != true else { return }
+        if sendingSelection { selectionChanged = true; return }
+        let path = root, peer = ratingPeer, checkpoint = sharedCheckpoint
+        let grant = macRatingGrant
+        let network = networkFolder || LibrarySettings().share.map {
+            let mount = "/Volumes/" + String($0.path.split(separator: "/").first ?? "")
+            return path == mount || path.hasPrefix(mount + "/")
+        } == true
+        sendingSelection = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            defer {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    guard let self else { return }
+                    sendingSelection = false
+                    let changed = selectionChanged
+                    selectionChanged = false
+                    if changed && root == path { selectingPhotos() }
+                }
+            }
+            guard let owner = try? peer(),
+                  checkpoint == nil || (checkpoint?.root == path && checkpoint?.ratingService == owner.serviceID),
+                  checkpoint != nil || network || grant?.pairing == owner.pairingID else { return }
+            _ = try? owner.call("jobs.selection", ["active": true])
+        }
+        #endif
+    }
     func setDay(_ d: String?) {
+        if day != d { selectingPhotos() }
         #if LUMA2
         if showsSourceSidebar { stopSourceNavigation() }
         #endif
@@ -653,6 +688,7 @@ final class Browser: NSView {
         rebuild(current?.id)
     }
     func select(_ idx: Int, reset: Bool = false, removed: Shot? = nil, gesture: Bool = false) {
+        if !reset && removed == nil && list.indices.contains(idx) && idx != index { selectingPhotos() }
         let old = removed ?? current
         let next = min(max(0, idx), max(0, list.count - 1))
         if next != index || removed != nil { direction = next >= index ? 1 : -1 }
@@ -705,6 +741,7 @@ final class Browser: NSView {
         gridY = min(gridMax, max(0, gridY))
     }
     func switchMode(_ value: Bool) {
+        if value != grid && current != nil { selectingPhotos() }
         stopSlide()
         grid = value
         needsLayout = true
@@ -714,6 +751,7 @@ final class Browser: NSView {
         needsDisplay = true
     }
     func toggleZoom() {
+        if current != nil { selectingPhotos() }
         stopSlide()
         grid = false
         needsLayout = true
@@ -760,6 +798,7 @@ final class Browser: NSView {
     }
     func rate(_ v: Int, advance: Bool = false) {
         guard let s = current else { return }
+        selectingPhotos()
         let old = db.value(s)
         if old != v || db.conflict(s) != nil || (v == 0 && db.rating(s).choices.isEmpty) {
             guard let edit = save(s, { try db.set(s, v) }) else { return }
@@ -806,6 +845,7 @@ final class Browser: NSView {
             toast("没有可撤销的评分或整理记录")
             return
         }
+        selectingPhotos()
         if let batch = entry.batch { undoBatch(batch); return }
         let s = entry.shot, edit = entry.edit, expected = entry.expected
         guard let undo = save(s, { try db.undo(edit, expecting: expected) }) else { return }
@@ -1131,6 +1171,7 @@ final class Browser: NSView {
     override func mouseDragged(with event: NSEvent) {
         if !grid && !zoom { peopleEditor?.dragBox(to: convert(event.locationInWindow, from: nil)) }
         if zoom {
+            selectingPhotos()
             let p = convert(event.locationInWindow, from: nil)
             offset = NSPoint(x: p.x - pan.x, y: p.y - pan.y)
             needsDisplay = true
@@ -1145,6 +1186,9 @@ final class Browser: NSView {
             infoScroll = min(infoLimit, max(0, infoScroll - dy))
             needsDisplay = true
             return
+        }
+        if (dx != 0 || dy != 0) && (media.contains(p) || rail.contains(p)) && current != nil {
+            selectingPhotos()
         }
         if event.hasPreciseScrollingDeltas && !grid && !zoom && (stroke != nil || media.contains(p)) {
             swipeDelta(dx, dy, phase: event.phase, momentum: event.momentumPhase, time: event.timestamp)

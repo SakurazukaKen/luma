@@ -501,6 +501,23 @@ try check("只请求相对路径，未配置共享目录走既有授权输入，
     precondition(excluded == "restricted" && !server.operations.contains("jobs.input"))
 }
 
+try check("翻图不中断已明确指定的一张，电池和手动暂停仍立即让出") {
+    for reason in ["editing", "battery", "manual"] {
+        let server = DeviceFixture(sam)
+        server.claim = ["manual": true, "batch": []]
+        let node = MacWorkerSession(call: server.call)
+        let result = try node.poll([sam], pressure: { server.pressure }) { _ in
+            { _, _ in
+                server.pressure = reason
+                let pose: [String: Any] = ["digest": server.digest, "width": 1, "height": 1, "bodies": []]
+                return ["pose": pose]
+            }
+        }
+        precondition(result.state == (reason == "editing" ? "accepted" : reason))
+        precondition(server.operations.last == (reason == "editing" ? "jobs.submit" : "jobs.fail"))
+    }
+}
+
 try check("预热、领取、分块、推理时开始选片，停止读取和提交，已有租约交还") {
     for stop in ["jobs.demand", "warmup", "jobs.claim", "jobs.input", "encode"] {
         let server = DeviceFixture(large)

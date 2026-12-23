@@ -29,6 +29,8 @@ async function gallery(t, respond = () => list, search = body => ({ ...photos([i
       return Response.json(photos([item(81), item(82)]));
     }
     const body = JSON.parse(options.body);
+    if (url === "/api/selection" && body.active === true && Object.keys(body).length === 1)
+      return Response.json({state:"ok", remaining:120});
     (url === "/api/face-groups" ? groups : searches).push(body);
     const reply = await (url === "/api/face-groups" ? respond : search)(body);
     return reply instanceof Response ? reply : Response.json(reply);
