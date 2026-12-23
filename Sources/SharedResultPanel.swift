@@ -128,6 +128,13 @@ extension Browser {
     // Keep network waits and SQLite readers off the main queue.
     func exchangeResults(_ library: SharedLibrary, device: LibraryDevice, snapshot: SharedSnapshot,
                          selection: SharedResultSelection, flag: StopFlag, following: Bool, verifyLegacy: Bool) throws {
+        let pauses = db.owner { holds }
+        let selection = SharedResultSelection(gemma: selection.gemma && !pauses.holds(.semanticSync),
+                                              meshes: selection.meshes && !pauses.holds(.verify))
+        guard !selection.isEmpty else {
+            if !following { throw fault("队列已暂停") }
+            return
+        }
         let state = snapshot.state
         guard let policy = try library.protection(), policy.service == device.serviceID,
               state.ratingService == device.serviceID, policy.root == state.root, !policy.pending,
@@ -141,6 +148,9 @@ extension Browser {
                                      policy: policy, local: local, corrections: corrections, exclusions: exclusions,
                                      inventory: library.inventory)
         func verify() throws {
+            if selection.gemma && pauses.holds(.semanticSync) || selection.meshes && pauses.holds(.verify) {
+                throw CancellationError()
+            }
             guard DispatchQueue.main.sync(execute: {
                 self.root == state.root && self.macGeneration == generation && self.localAIExcluded == exclusions &&
                 self.db.identities.corrections.events.count == corrections.events.count &&

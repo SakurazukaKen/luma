@@ -200,7 +200,7 @@ final class PathPreview: ObservableObject {
         guard let browser, !running else { return }
         guard !browser.transfers.busy, browser.copying == nil else { notice = "请等待当前传输结束"; return }
         let folder = browser.db.directory.appendingPathComponent("PathBatches")
-        let request = StopFlag()
+        let request = browser.holds.flag(.paths)
         flag = request
         executing = true
         running = true
@@ -250,7 +250,7 @@ final class PathPreview: ObservableObject {
     func start(_ scope: PathScope, options: VideoArchive = VideoArchive()) {
         guard let browser, !running else { return }
         let roots = PathRoots(browser)
-        let request = StopFlag()
+        let request = browser.holds.flag(.paths)
         invalidate()
         flag = request
         running = true

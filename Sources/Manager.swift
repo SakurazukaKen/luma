@@ -120,6 +120,14 @@ struct ManagerView: View {
                             }
                             if !job.complete && job.ratingWithdrawn != true {
                                 Button("重试 / 恢复") {
+                                    #if LUMA2
+                                    if (job.retryCount ?? 0) >= 3 {
+                                        do {
+                                            try model.browser.retryFailed(model.browser.localTasks().filter { $0.transferID == job.id })
+                                        } catch { model.browser.alert("重试失败", error.localizedDescription) }
+                                        return
+                                    }
+                                    #endif
                                     model.retries[job.id] = nil
                                     if job.automatic == true && (job.route == .download || job.resumePending == true) {
                                         #if LUMA2
@@ -196,7 +204,7 @@ extension Browser {
             return
         }
         for job in manager.jobs.reversed() where job.resumePending == true && job.automatic != true && !job.finished && !job.cleared {
-            guard manager.active != job.id, !manager.waiting.contains(where: { $0.id == job.id }),
+            guard manager.active != job.id, (job.retryCount ?? 0) < 3, !manager.waiting.contains(where: { $0.id == job.id }),
                   !job.items.contains(where: { mac.previousOnly.contains($0.photo.id) }) else { continue }
             switch job.route {
             case .backup: guard !root.isEmpty, job.destination == root, job.source == target.path else { continue }
@@ -209,7 +217,7 @@ extension Browser {
     }
     #endif
 
-    func enqueue(_ request: TransferJob) {
+    func enqueue(_ request: TransferJob, present: Bool = true) {
         var task = request
         task.resumePending = true
         guard !task.items.contains(where: { mac.previousOnly.contains($0.photo.id) }) else {
@@ -225,7 +233,7 @@ extension Browser {
         }
         if task.automatic != true {
             m.retries[task.id] = nil
-            m.show()
+            if present { m.show() }
         }
         m.waiting.append(task)
         m.jobs.removeAll { $0.id == task.id }
@@ -237,15 +245,19 @@ extension Browser {
         let m = transfers
         guard copying == nil, !m.busy, !m.waiting.isEmpty else { return }
         #if LUMA2
-        if let task = m.waiting.first, task.route != .card, sharedCheckpoint != nil,
+        guard let index = m.waiting.firstIndex(where: canStart) else { return }
+        let task = m.waiting[index]
+        if task.route != .card, sharedCheckpoint != nil,
            task.source == root || task.destination == root {
             guard online, sharedCheckpoint?.revoked != true, sharedSync == nil, pairedSync == nil, pairedRetry == nil else {
                 m.status = online ? "等待共享保护记录" : "等待原片连接"
                 return
             }
         }
-        #endif
+        m.waiting.remove(at: index)
+        #else
         let task = m.waiting.removeFirst()
+        #endif
         let flag = StopFlag()
         copying = flag
         if task.automatic != true { cancelWarm() }
@@ -269,6 +281,13 @@ extension Browser {
             }
         }
         #if LUMA2
+        let scope = task.taskQueue
+        let holds = self.holds
+        meter.deferred = Set(task.items.compactMap { item in
+            let id = item.photo.id
+            return task.requestedGroups?.contains(id) != false && holds.holds(scope, id: task.groupKey(id)) ? id : nil
+        })
+        meter.parked = { holds.holds(scope, id: task.groupKey($0)) }
         m.activePhoto = ""
         m.verifiedPhotos.removeAll()
         m.groupErrors.removeAll()
@@ -344,6 +363,20 @@ extension Browser {
                 })
             } catch { problem = error.localizedDescription }
             #if LUMA2
+            if meter.suspended {
+                run.resumePending = true
+                run.requestedGroups = Set(task.items.map { $0.photo.id }.filter {
+                    task.requestedGroups?.contains($0) != false && run.proofs[$0] == nil && run.failures[$0] == nil
+                })
+                if run.requestedGroups?.isEmpty == true {
+                    run.finished = true
+                    run.resumePending = false
+                    run.requestedGroups = nil
+                }
+            } else if !flag.value && run.resumePending == true && !problem.isEmpty {
+                run.retryCount = (task.retryCount ?? 0) + 1
+                run.lastProblem = problem
+            } else if run.finished { run.retryCount = nil }
             if task.automatic == true, flag.value,
                let item = task.items.first, DispatchQueue.main.sync(execute: { self.db.knownStars(item.photo) == 0 && !self.isEarlyUpload(item.photo) }) {
                 run.ratingWithdrawn = true
@@ -379,16 +412,14 @@ extension Browser {
                     + (result.failures.values.first ?? "") + message
                 m.refresh()
                 #if LUMA2
-                if result.resumePending == true, result.automatic != true || result.route == .backup {
-                    let count = m.retries[result.id, default: 0]
-                    if count < 3 {
-                        m.retries[result.id] = count + 1
-                        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(2 << count)) { [weak self] in
-                            if result.automatic == true && result.route == .backup { self?.pollPairedLibrary() }
-                            else { self?.resumeTransfers() }
-                        }
+                m.retries[result.id] = result.retryCount
+                if result.resumePending == true, (result.retryCount ?? 0) < 3 {
+                    let delay = result.lastProblem == nil ? 0 : 1 << (result.retryCount ?? 0)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay)) { [weak self] in
+                        if result.automatic == true { self?.pollPairedLibrary() }
+                        else { self?.resumeTransfers() }
                     }
-                } else { m.retries[result.id] = nil }
+                }
                 if result.route != .backup, !result.proofs.isEmpty, result.destination == target.path {
                     prefs.set(result.destination, forKey: "target")
                 }

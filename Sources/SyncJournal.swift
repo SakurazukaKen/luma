@@ -61,7 +61,7 @@ final class SyncJournal {
     }
 
     func pendingRatings(where accepts: (String) -> Bool, flag: StopFlag,
-                        starsOnly: Bool = false, localOriginals: Set<String> = []) throws -> [(RatingChange, Bool)] {
+                        stream: RatingStream = .all, localOriginals: Set<String> = []) throws -> [(RatingChange, Bool)] {
         var batch = [(RatingChange, Bool)]()
         let decoder = JSONDecoder()
         // Check just this edit's parents, including any already deferred in this
@@ -85,7 +85,7 @@ final class SyncJournal {
                 WHERE p.seq>? AND c.id=p.id AND r.accepted IS NULL AND coalesce(r.local,1)=1 ORDER BY p.seq
                 """, flag: flag) { q in
                 let key = String(cString: sqlite3_column_text(q, 1))
-                if starsOnly && key.contains("\u{1f}") { return true }
+                if !stream.accepts(star: !key.contains("\u{1f}")) { return true }
                 guard accepts(RatingChange.photoID(key)) || localOriginals.contains(key) else { return true }
                 let data = Data(bytes: sqlite3_column_blob(q, 2), count: Int(sqlite3_column_bytes(q, 2)))
                 let edit = try decoder.decode(RatingChange.self, from: data)

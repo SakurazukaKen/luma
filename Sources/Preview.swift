@@ -800,6 +800,7 @@ extension Pipeline {
         DispatchQueue.global(qos: .utility).async {
             // Pause only between files, never at a UI or database lock.
             func ready() -> Bool {
+                guard (try? stop.checkpoint()) != nil else { return false }
                 #if LUMA2
                 while !stop.value && priority.wait(timeout: .now() + 0.1) == .timedOut {}
                 #endif
@@ -855,7 +856,7 @@ extension Browser {
         thumbnailGeneration = macGeneration
         let photos = mac.managedPhotos
         guard !photos.isEmpty else { return }
-        let flag = StopFlag()
+        let flag = holds.flag(.thumbnail)
         localThumbnails = flag
         pipe.cacheThumbnails(photos, folder: folderPath, flag: flag) { [weak self] in
             if self?.localThumbnails === flag { self?.localThumbnails = nil }
@@ -870,7 +871,7 @@ extension Pipeline {
             defer { DispatchQueue.main.async(execute: done) }
             for preferred in [true, false] {
                 for shot in photos {
-                    guard !flag.value else { return }
+                    guard (try? flag.checkpoint()) != nil else { return }
                     let inside = folder.isEmpty || shot.folder == folder || shot.folder.hasPrefix(folder + "/")
                     guard inside == preferred, shot.unidentified != true else { continue }
                     let request = Request(shot: shot, quality: .tile)

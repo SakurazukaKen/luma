@@ -737,6 +737,17 @@ func photoReceipts(_ jobs: [TransferJob]) -> [String: BinMember] {
     return receipts
 }
 
+// The paired journal normally travels as one consistent stream. Independent
+// holds need their own cursors so a skipped edit is not acknowledged.
+enum RatingStream: String {
+    case all, stars, marks
+
+    var progress: String { self == .stars ? "rating_stars_progress" : "rating_progress" }
+    var row: Int { self == .marks ? 2 : 1 }
+
+    func accepts(star: Bool) -> Bool { self == .all || (self == .stars) == star }
+}
+
 extension PhotoIdentities {
     func catalogBindings(_ catalog: URL) throws -> [Int64: CatalogBinding] {
         guard ready else { return [:] }
@@ -960,10 +971,9 @@ extension PhotoIdentities {
         }
     }
 
-    func ratingCursor(starsOnly: Bool = false) throws -> UUID? {
+    func ratingCursor(stream: RatingStream = .all) throws -> UUID? {
         var cursor: UUID?
-        let table = starsOnly ? "rating_stars_progress" : "rating_progress"
-        try rows("SELECT cursor FROM \(table) WHERE cursor IS NOT NULL") {
+        try rows("SELECT cursor FROM \(stream.progress) WHERE id=\(stream.row) AND cursor IS NOT NULL") {
             cursor = UUID(uuidString: String(cString: sqlite3_column_text($0, 0)))
         }
         return cursor
@@ -974,17 +984,19 @@ extension PhotoIdentities {
         return try SyncJournal(url).pendingRatings(where: photos.contains, flag: StopFlag())
     }
 
-    func receiveRatings(_ page: RatingPage, after cursor: UUID?, starsOnly: Bool = false) throws {
+    func receiveRatings(_ page: RatingPage, after cursor: UUID?, stream: RatingStream = .all) throws {
         try execute("BEGIN IMMEDIATE")
         var latest = [String: [RatingChange]]()
         do {
-            guard try ratingCursor(starsOnly: starsOnly) == cursor else { throw fault("评分进度已变化，请重新同步") }
+            guard try ratingCursor(stream: stream) == cursor else { throw fault("评分进度已变化，请重新同步") }
             if page.reset {
                 // Missing history must block descendants until the snapshot
                 // confirms their exact parents. Keep rejected undos distinct
                 // (-2) from accepted history (-1): they must never be replayed
                 // or projected as active edits, even on a service switch.
-                let scope = starsOnly ? " AND id IN (SELECT id FROM rating_change WHERE instr(digest,char(31))=0)" : ""
+                let scope = stream == .all ? "" :
+                    " AND id IN (SELECT id FROM rating_change WHERE instr(digest,char(31))" +
+                    (stream == .stars ? "=0)" : ">0)")
                 try execute("""
                     UPDATE rating_receipt SET accepted=CASE
                         WHEN accepted=0 THEN -2
@@ -1030,8 +1042,10 @@ extension PhotoIdentities {
                 if !event.accepted { try restoreHeads(edit.key) }
                 latest[edit.key] = try changes(edit.key, active: true)
             }
-            let table = starsOnly ? "rating_stars_progress" : "rating_progress"
-            try statement("UPDATE \(table) SET cursor=?") { q in
+            try statement("""
+                INSERT INTO \(stream.progress)(id,cursor) VALUES(\(stream.row),?)
+                ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor
+                """) { q in
                 sqlite3_bind_text(q, 1, page.cursor?.uuidString, -1, transient)
                 try check(sqlite3_step(q) == SQLITE_DONE)
             }

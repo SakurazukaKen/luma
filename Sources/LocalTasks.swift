@@ -64,7 +64,17 @@ extension Browser {
             }
         }
         tasks += transferTasks()
-        return tasks
+        return tasks.compactMap { task in
+            if task.state == .completed && holds.hidden(task.id) { return nil }
+            if task.id.hasPrefix("local:") && (task.queue == .metadata || task.queue == .rebuild ||
+                (task.queue == .scan && indexingFolders == nil) ||
+                (task.photo != nil && (task.queue == .thumbnail || task.queue == .preview))) { return task }
+            guard task.state != .completed, !task.state.issue, holds.holds(task.queue, id: task.id) else { return task }
+            var paused = task
+            paused.state = .held
+            paused.detail = "手动暂停 · " + task.detail
+            return paused
+        }
     }
 
     private func transferTasks() -> [GalleryTask] {
@@ -72,10 +82,9 @@ extension Browser {
         let queued = Set(manager.waiting.map(\.id))
         var result = [GalleryTask]()
         for job in manager.jobs where job.ratingWithdrawn != true && !job.cleared {
-            let queue: TaskQueue = job.route == .backup ? .upload : job.route == .card ? .card :
-                job.historical == true ? .historical : .download
+            let queue = job.taskQueue
             let running = manager.active == job.id
-            let retry = job.resumePending == true && manager.retries[job.id, default: 0] < 3
+            let retry = job.resumePending == true && (job.retryCount ?? 0) < 3
             var active = running && !manager.paused
             for path in job.reviewFiles ?? [] {
                 result.append(GalleryTask(id: job.id.uuidString + ":review:" + path, queue: queue, state: .review,
@@ -83,9 +92,11 @@ extension Browser {
             }
             for item in job.items {
                 let shot = item.photo
-                let evidence = running ? manager.verifiedPhotos[shot.id] :
-                    queued.contains(job.id) ? nil : job.transferProof(for: shot)?.digest.base64EncodedString()
-                let issue = running ? manager.groupErrors[shot.id] : queued.contains(job.id) ? nil : job.failures[shot.id]
+                let selected = job.requestedGroups?.contains(shot.id) != false
+                let executing = selected && (running || queued.contains(job.id))
+                let evidence = executing ? (running ? manager.verifiedPhotos[shot.id] : nil)
+                    : job.transferProof(for: shot)?.digest.base64EncodedString()
+                let issue = executing ? (running ? manager.groupErrors[shot.id] : nil) : job.failures[shot.id]
                 let state: GalleryTask.State
                 if evidence != nil { state = .completed }
                 else if let issue { state = issue.contains("核对") ? .review : .failed }
@@ -93,19 +104,19 @@ extension Browser {
                 else if active && (manager.activePhoto.isEmpty || manager.activePhoto == shot.id) {
                     state = .active
                     active = false
-                } else if running || queued.contains(job.id) || retry {
+                } else if selected && (running || queued.contains(job.id) || retry) {
                     state = !online && job.route != .card ? .network : .waiting
                 } else { state = .failed }
                 if shot.isVideo {
                     result.append(GalleryTask(id: job.id.uuidString + ":" + shot.id, queue: queue, state: state,
-                                              node: "Mac", detail: issue ?? shot.main))
+                                              node: "Mac", detail: issue ?? job.lastProblem ?? shot.main, transferID: job.id))
                     continue
                 }
                 let identity = db.identities.corrections.identity(shot)
                 let photo = identity == shot.id || identity == shot.browseID ? evidence ?? identity : identity
                 result.append(GalleryTask(id: job.id.uuidString + ":" + shot.id, queue: queue, state: state,
                                           photo: photo, frame: shot.frameVersion, node: "Mac",
-                                          detail: issue ?? (state == .failed ? "未核验 · 请重试" : shot.main),
+                                          detail: issue ?? job.lastProblem ?? (state == .failed ? "未核验 · 请重试" : shot.main),
                                           transferID: job.id, destination: job.destination, filename: shot.main))
             }
         }

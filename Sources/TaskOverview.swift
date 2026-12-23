@@ -7,7 +7,7 @@ enum TaskCategory: String, CaseIterable {
 
 enum TaskQueue: String, CaseIterable, Decodable {
     case card, upload, download, historical
-    case ratings, people, semanticSync
+    case ratings, manual, people, semanticSync
     case scan, metadata, thumbnail, preview
     case pose, gemma, face, cluster
     case verify, rebuild, paths
@@ -18,7 +18,8 @@ enum TaskQueue: String, CaseIterable, Decodable {
         case .upload: return (.files, "同步至 NAS", "arrow.up.circle")
         case .download: return (.files, "同步至 Mac", "arrow.down.circle")
         case .historical: return (.files, "历史补齐", "clock.arrow.circlepath")
-        case .ratings: return (.sync, "评分与人工标注", "star")
+        case .ratings: return (.sync, "评分同步", "star")
+        case .manual: return (.sync, "人工修改同步", "pencil")
         case .people: return (.sync, "人脸数据", "person.2")
         case .semanticSync: return (.sync, "语义索引同步", "arrow.triangle.2.circlepath")
         case .scan: return (.library, "文件扫描", "folder")
@@ -70,6 +71,7 @@ struct GalleryTask: Identifiable, Equatable {
     var transferID: UUID?
     var destination: String?
     var filename: String?
+    var independentPause = false
 }
 
 struct TaskOverview {
@@ -96,17 +98,25 @@ struct NASOverview: Decodable {
         let state: GalleryTask.State
         let node, device, reason: String?
         let transferred, inputBytes: Int?
-        let early: Bool?
+        let early, paused: Bool?
     }
     let policy: String
     let tasks: [Row]
     let after: String?
     let selectionWait: Int
+    let paused: [String]?
 
-    static func read(_ device: MacRatingDevice, flag: StopFlag) throws -> [GalleryTask] {
+    struct Snapshot {
+        var tasks: [GalleryTask]
+        var policy: String
+        var paused: Set<String>
+        var pairing: String
+    }
+
+    static func read(_ device: MacRatingDevice, flag: StopFlag) throws -> Snapshot {
         var cursor: String?, policy: String?
         var result = [GalleryTask]()
-        var keys = Set<String>()
+        var keys = Set<String>(), holds = Set<String>()
         repeat {
             try flag.checkpoint()
             let response = try device.call("jobs.overview", cursor.map { ["after": $0] } ?? [:])
@@ -114,6 +124,7 @@ struct NASOverview: Decodable {
             let page = try JSONDecoder().decode(Self.self, from: JSONSerialization.data(withJSONObject: response))
             guard policy == nil || page.policy == policy else { throw SharedResultFailure.changed }
             policy = page.policy
+            holds = Set(page.paused ?? [])
             let until = Date().addingTimeInterval(Double(page.selectionWait))
             for row in page.tasks {
                 let parts = row.frame.components(separatedBy: ".")
@@ -124,7 +135,7 @@ struct NASOverview: Decodable {
                 }
                 let reasons = ["timeout": "节点超时", "decode": "无法解码原片", "encode": "编码失败",
                                "size": "原片超出大小限制", "digest": "摘要不符", "mesh": "网格未补齐",
-                               "disk": "磁盘繁忙", "manual": "手动暂停", "hours": "未到运行时段", "sample": "试跑配额用完"]
+                               "read": "读取失败", "cleared": "成果已删除，可补齐", "interrupted": "节点中断", "disk": "磁盘繁忙", "manual": "手动暂停", "hours": "未到运行时段", "sample": "试跑配额用完"]
                 var detail = row.reason.map { reasons[$0] ?? $0 } ?? ""
                 if row.state == .selection { detail = "选片等待 \(page.selectionWait) 秒" }
                 if let bytes = row.inputBytes, bytes > 0, let sent = row.transferred {
@@ -133,14 +144,15 @@ struct NASOverview: Decodable {
                 }
                 result.append(GalleryTask(id: key, queue: row.queue, state: row.state, photo: parts[0],
                                           frame: row.frame, node: row.node ?? row.device, detail: detail,
-                                          early: row.early == true, selectionUntil: row.state == .selection ? until : nil))
+                                          early: row.early == true, selectionUntil: row.state == .selection ? until : nil,
+                                          independentPause: row.paused == true))
             }
             guard page.after == nil || (!page.tasks.isEmpty && page.after != cursor) else {
                 throw SharedResultFailure.incompatible
             }
             cursor = page.after
         } while cursor != nil
-        return result
+        return Snapshot(tasks: result, policy: policy ?? "", paused: holds, pairing: device.pairingID)
     }
 }
 #endif

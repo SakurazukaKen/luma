@@ -34,7 +34,12 @@ func checkPathPreview(in root: URL, image: CGImage) throws {
         guard !preview.running, preview.notice.isEmpty else { throw fault("整理预览失败 · " + preview.notice) }
     }
     expect(!preview.running && preview.items.isEmpty, "打开后台任务不应自动扫描历史路径")
+    page.perform(.pause, queue: .paths)
     preview.start(.nas)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+    page.update(force: true)
+    expect(preview.items.isEmpty && page.overview.queues[.paths]?.first?.state == .held, "暂停后扫描应排队等待")
+    page.perform(.resume, queue: .paths)
     try wait()
     guard preview.items.count == 1, let group = preview.items.first, group.category == .layout,
           group.files.map(\.lastPathComponent) == ["A.ARW", "A.JPG", "A.xmp"],

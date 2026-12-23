@@ -28,7 +28,7 @@ final class OfflineThumbnails {
         guard state.root == client.root, cursor != state.cursor else { return }
         cancel()
         cursor = state.cursor
-        let flag = StopFlag()
+        let flag = client.holds.flag(.thumbnail)
         active = flag
         progress = "核对离线缩略图"
         let database = client.db.url, pairing = client.ratingPeer

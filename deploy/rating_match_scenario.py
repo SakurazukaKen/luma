@@ -57,8 +57,8 @@ assert call("ratings.match", **request) == {"state": "changed"}
 assert call("protection.ack", **stamp)["accepted"]
 inventory = call("library.sync", policy=stamp["epoch"])
 assert inventory["complete"]
-assert call("protection.check", **stamp, checkInventory=inventory["cursor"]) == dict(current=True, inventoryCurrent=True)
-assert call("protection.check", **stamp, checkInventory="missing") == dict(current=True, inventoryCurrent=False)
+assert call("protection.check", **stamp, checkInventory=inventory["cursor"]) == dict(current=True, thumbnails=1, inventoryCurrent=True)
+assert call("protection.check", **stamp, checkInventory="missing") == dict(current=True, thumbnails=1, inventoryCurrent=False)
 assert devices.dispatch(dict(token="worker", op="ratings.match", payload=request)) == {"error": "forbidden"}
 assert call("ratings.match", **request) == dict(state="ok", known=[b, a])
 assert call("ratings.match", **dict(request, photos=[a, a])) == dict(state="invalid")
@@ -80,6 +80,12 @@ pull = call("ratings.sync", **star, edits=[])
 assert pull["scope"] == "stars" and pull["protected"] and pull["cursor"] == clear["id"]
 assert [row["edit"] for row in pull["events"]] == [clear]
 assert call("ratings.sync", **star, edits=[edit(b, 1, "favorite")])["state"] == "invalid"
+marks = dict(scope="marks", protection=stamp)
+marked = call("ratings.sync", **marks, edits=[])
+assert marked.get("scope") == "marks" and [row["edit"] for row in marked["events"]] == [favorite], marked
+assert call("ratings.sync", **marks, edits=[edit(b, 1)])["state"] == "invalid"
+assert call("ratings.sync", **marks, cursor=marked["cursor"], edits=[])["events"] == []
+print("PASS protected collection edits use a separate stream while ratings are paused")
 late, first = edit(a, 4, source="旧版回执"), edit(b, 5, source="旧版回执")
 page = call("ratings.sync", **star, cursor=pull["cursor"], edits=[late, first])
 assert [row["status"] for row in page["receipts"]] == ["stale", "accepted"]

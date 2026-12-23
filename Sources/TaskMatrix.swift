@@ -144,6 +144,7 @@ struct TaskMatrixView: View {
             } else if page.canRunEarly(task) {
                 Button("提前执行") { page.runEarly(task) }
             }
+            TaskActions(page: page, queue: task.queue, item: task)
             Button { page.inspect(task) } label: { Image(systemName: "xmark") }.help("收起详情")
         }.padding(12).background(Color(nsColor: panelColor))
     }
@@ -187,7 +188,7 @@ struct TaskMatrixView: View {
                 }
                 Button("刷新") { page.refresh() }
             }
-            Text(page.connection).foregroundStyle(.secondary)
+            Text([page.connection, page.message].filter { !$0.isEmpty }.joined(separator: " · ")).foregroundStyle(.secondary)
             if matrix.rows.isEmpty {
                 ContentUnavailableView("暂无任务", systemImage: "tray")
             } else {
