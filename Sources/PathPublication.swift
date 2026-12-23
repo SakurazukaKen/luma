@@ -176,7 +176,7 @@ extension PathMove {
         }
     }
 
-    mutating func readback(_ record: URL, batch: UUID, flag: StopFlag) throws {
+    mutating func readback(_ record: URL, batch: UUID, flag: StopFlag, recheck: () throws -> Void) throws {
         guard copies.count == originals.count else { throw fault("缺少整组回读证据") }
         if reversed == nil {
             try checkMembers(in: destination, stem: input.destinationStem, expected: targets.map(\.lastPathComponent))
@@ -185,6 +185,7 @@ extension PathMove {
                 try member.verify(at: member.original)
             }
         }
+        try recheck()
         if reversing {
             guard let retired else { throw fault("缺少原卷回收记录") }
             if fm.fileExists(atPath: retired.manifest(BinEntry.directory).path) { try retired.restore() }

@@ -171,6 +171,7 @@ final class PathPreview: ObservableObject {
     }
 
     private var flag: StopFlag?
+    private var catalog: PathCatalog?
 
     @Published private(set) var history: [PathBatch]
     private let sameVolume: (dev_t, dev_t) -> Bool
@@ -193,7 +194,7 @@ final class PathPreview: ObservableObject {
     func execute() {
         let moves = items.filter { selected.contains($0.id) }.compactMap { PathMove($0, sameVolume: sameVolume) }
         guard !moves.isEmpty else { return }
-        run(PathBatch(moves: moves))
+        run(PathBatch(catalog: catalog, moves: moves))
     }
 
     private func run(_ batch: PathBatch, undo: Bool = false) {
@@ -250,16 +251,19 @@ final class PathPreview: ObservableObject {
     func start(_ scope: PathScope, options: VideoArchive = VideoArchive()) {
         guard let browser, !running else { return }
         let roots = PathRoots(browser)
+        let selectedCatalog = Lightroom.selectedCatalog()
         let request = StopFlag()
         invalidate()
         flag = request
         running = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
+            let catalog = PathCatalog(selectedCatalog)
             let result = Result { try roots.read(scope, options: options, request: request) }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.flag === request else { return }
                 self.flag = nil
                 self.running = false
+                self.catalog = catalog
                 do { self.items = try result.get() }
                 catch { self.notice = error.localizedDescription }
             }
