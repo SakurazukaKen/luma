@@ -94,6 +94,14 @@ final class MacWorkerSession {
         return retained.remaining > 0 && .now() < retained.deadline
     }
 
+    // The model watchdog runs off the session queue. A manual lease can
+    // finish during browsing, but never overrides battery or user pause.
+    private let leaseLock = NSLock()
+    private var manual = false
+    func interruption(_ pressure: String) -> String {
+        pressure == "editing" && leaseLock.withLock({ manual }) ? "" : pressure
+    }
+
     private let call: Call
     private struct Pending {
         let operation, profile, lease: String
@@ -152,7 +160,8 @@ final class MacWorkerSession {
               warmup: (MacWorkerCapability) throws -> Encode) throws -> Outcome {
         var keep = false
         defer { if !keep { retained = nil } }
-        let result = try request(capabilities, pressure: pressure, accepted: accepted, warmup: warmup)
+        let result = try request(capabilities, pressure: { [self] in interruption(pressure()) },
+                                 accepted: accepted, warmup: warmup)
         keep = selecting && pressure().isEmpty && ["waiting", "accepted"].contains(result.state)
         return result
     }
@@ -245,6 +254,8 @@ final class MacWorkerSession {
               }) else {
             throw DeviceFailure.incompatible
         }
+        leaseLock.withLock { manual = jobs.count == 1 && first["manual"] as? Bool == true }
+        defer { leaseLock.withLock { manual = false } }
         var encoder: Encode?
         func prepare() throws -> Encode {
             if let encoder { return encoder }

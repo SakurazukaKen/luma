@@ -75,6 +75,11 @@ struct NASDispatchProgress: View {
                 Text(queue.paused ? "正在继续…" : "正在暂停…")
             } else if queue.paused {
                 Text("已暂停领取，当前这张仍可完成。").foregroundStyle(.orange)
+            } else if let wait = queue.selectionWait, wait > 0, let updated = session.updated {
+                TimelineView(.periodic(from: updated, by: 1)) { tick in
+                    let seconds = max(0, wait - Int(tick.date.timeIntervalSince(updated)))
+                    Text("等待选片结束 · 还需 \(seconds) 秒").monospacedDigit().foregroundStyle(.secondary)
+                }
             } else {
                 Text("空闲节点自动领取。暂停后可完成当前这张。").foregroundStyle(.secondary)
             }

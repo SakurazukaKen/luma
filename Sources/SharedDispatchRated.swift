@@ -40,6 +40,7 @@ struct NASRatedQueue: Decodable {
     }
 
     let rated: Int
+    let selectionWait: Int?
     let paused: Bool
     let policy: String
     private(set) var modules: [Progress]
@@ -177,7 +178,8 @@ final class NASRatedSession: ObservableObject {
                 case .success(let (queue, stale)):
                     self.report = queue
                     self.updated = Date()
-                    self.schedule(after: queue.modules.contains { $0.active > 0 } ? 5 : 15)
+                    let delay: Double = queue.modules.contains { $0.active > 0 } ? 5 : 15
+                    self.schedule(after: queue.selectionWait.map { min(5, max(1, Double($0))) } ?? delay)
                     self.message = stale ? "队列状态已变化，本次未修改。已刷新进度。" : ""
                 case .failure(let error):
                     self.report = nil

@@ -34,6 +34,34 @@ let comparison;
 const compare = byId("compare");
 const panes = byId("comparison");
 
+// Never derive activity from renderPage(), which also handles live updates.
+// Send the leading and trailing gestures of each burst without queuing
+// pointers, paths, queries or offline events for later replay.
+const sendActivity = fetch.bind(globalThis);
+let activityTimer, moreActivity = false;
+function selecting() {
+  if (activityTimer) { moreActivity = true; return; }
+  moreActivity = false;
+  sendActivity("/api/selection", {
+    method: "POST", headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({active:true}), keepalive: true,
+    signal: AbortSignal.timeout(5000)
+  }).catch(() => {});
+  activityTimer = win.setTimeout(() => {
+    activityTimer = undefined;
+    if (moreActivity) selecting();
+  }, 350);
+}
+
+for (const target of [frames, stage, panes]) {
+  target.addEventListener("wheel", e => { if (e.deltaX || e.deltaY) selecting(); }, {passive:true});
+  target.addEventListener("gesturechange", selecting, {passive:true});
+  target.addEventListener("pointermove", e => {
+    if (e.buttons || e.pressure) selecting();
+  }, {passive:true});
+}
+panes.addEventListener("click", selecting);
+
 function trialWorker(serviceWorker) {
   const script = serviceWorker?.controller?.scriptURL;
   return script && new URL(script).searchParams.get("site") !== "2";
@@ -211,6 +239,7 @@ let parsing = 0;
 const whole = byId("whole-description");
 whole.onchange = () => { ++parsing; note.textContent = ""; };
 byId("search").onclick = async () => {
+  selecting();
   const attempt = ++parsing, source = description.value;
   try {
     let characters;
@@ -274,6 +303,7 @@ byId("similar").onclick = () => {
     if (description.value.trim()) throw Error("请先拆分条件并清空剩余描述");
     const conditions = filters.read();
     faces.accept();
+    selecting();
     describe({ reference, conditions });
     note.textContent = "按当前照片的画面内容排序";
   } catch (error) { note.textContent = error.message; }
@@ -289,6 +319,7 @@ paste.addEventListener("paste", async event => {
     const pixels = await screenshot(event.clipboardData);
     if (attempt !== parsing || before !== pending || paste.disabled) return;
     faces.accept();
+    selecting();
     describe({ screenshot: pixels, conditions });
     note.textContent = "临时截图 · 清除搜索后释放";
   } catch (error) { if (attempt === parsing) note.textContent = error.message; }
@@ -301,7 +332,7 @@ byId("reset-search").onclick = () => { faces.clear(); describe(); };
 
 const faces = faceGroups(byId, request, {
   scoped: () => !!(semantic || day || activeView || collection || unrated || byId("conditions").children.length),
-  reapply: () => describe(semantic, true),
+  reapply: () => { selecting(); describe(semantic, true); },
   allPhotos() {
     ++parsing;
     page = [];
@@ -330,7 +361,10 @@ const faces = faceGroups(byId, request, {
   }
 });
 onLeave.set("semantic", faces.cancelDraft);
-const folders = folderPicker(byId, request, day => loadPage(0, 0, { day }));
+const folders = folderPicker(byId, request, day => {
+  selecting();
+  loadPage(0, 0, { day });
+});
 
 function selectedDay(anchor) {
   if (anchor?.scope) return anchor.scope.day ?? anchor.scope.activeView?.day ?? "";
@@ -392,7 +426,11 @@ function frame(item) {
   const load = () => {
     img.hidden = false;
     label.textContent = title;
-    button.onclick = () => selected.size && !single ? toggleSelection(item) : select(items.indexOf(item), true);
+    button.onclick = () => {
+      selecting();
+      if (selected.size && !single) toggleSelection(item);
+      else select(items.indexOf(item), true);
+    };
     img.src = path(item, "thumb");
   };
   img.onload = () => {
@@ -1021,6 +1059,7 @@ async function rate(stars, item, selection) {
 async function undo() {
   const last = history.at(-1);
   if (!last) return;
+  selecting();
   const group = [last];
   if (last.batch) {
     for (let i = history.length - 2; i >= 0 && history[i].batch === last.batch; i--) group.push(history[i]);
@@ -1076,7 +1115,10 @@ buttons.forEach((button, stars) => button.onclick = () => {
   const item = items[index];
   const selection = { activeView, collection, day, offset, index, open: single };
   if (item?.pending) selection.observation = item.revision;
-  if (item) schedule(() => rate(stars, item, selection));
+  if (item) {
+    selecting();
+    schedule(() => rate(stars, item, selection));
+  }
 });
 byId("undo").onclick = () => schedule(undo);
 byId("advance").onclick = () => {
@@ -1151,6 +1193,7 @@ byId("batch").onclick = async () => {
   showPane("batch-dialog");
   batchTargets = new Map(picked.map(item => [item.photo, item.revision]));
   previewBatch(picked, ratings, changes => {
+    selecting();
     const entries = batchRows(changes, { activeView, collection, day, offset, index, open: single });
     schedule(async () => {
       await queueChanges(entries.map(entry => entry.row));
@@ -1268,6 +1311,7 @@ function move(delta, transition) {
   const next = index + delta;
   if (selected.size && (next < 0 || next >= items.length)) return;
   if (next < 0 && !offset || next >= items.length && offset + pageSize >= count) return;
+  selecting();
   if (next < 0) return loadPage(offset - pageSize, pageSize - 1, { transition });
   if (next >= items.length) return loadPage(offset + pageSize, 0, { transition });
   if (transition) transition(() => select(next, single));
@@ -1281,6 +1325,7 @@ function lockReference(item) {
 }
 
 compare.onclick = () => {
+  selecting();
   if (comparison) {
     comparison.close();
     comparison = undefined;
@@ -1293,18 +1338,26 @@ compare.onclick = () => {
     renderPage(index, true);
   }
 };
-byId("prev").onclick = () => single ? move(-1) : loadPage(offset - pageSize);
-byId("next").onclick = () => single ? move(1) : loadPage(offset + pageSize);
+function turnPage(step) {
+  if (single) return move(step);
+  selecting();
+  return loadPage(offset + pageSize * step);
+}
+byId("prev").onclick = () => turnPage(-1);
+byId("next").onclick = () => turnPage(1);
 byId("grid").onclick = () => {
+  selecting();
   if (single && (selected.size || comparison)) renderPage(0, false, items[index].revision);
   else if (single) select(index, false);
 };
 byId("single").onclick = () => {
+  selecting();
   if (comparison) compare.click();
   else if (selected.size) renderPage(0, true, items[index]?.revision);
   else select(index, true);
 };
 byId("zoom").onclick = () => {
+  selecting();
   gestures.reset();
   if (magnified) {
     magnified = false;
@@ -1363,6 +1416,7 @@ const viewerActions = {
   },
   toggleResolution: () => byId("zoom").click(),
   zoom(active) {
+    selecting();
     if (active === magnified) return;
     magnified = active;
     byId("zoom").textContent = active ? "适应" : "原大";
@@ -1613,6 +1667,11 @@ const resetAccount = accountSettings(byId, () => edits, () => {
 }, expireSession);
 onLeave.set("settings-panel", resetAccount);
 let leaving = false;
+win.addEventListener("pagehide", () => {
+  win.clearTimeout(activityTimer);
+  activityTimer = undefined;
+  if (moreActivity) selecting();
+});
 win.addEventListener("beforeunload", event => {
   if (!leaving && !document.body.hidden && people.dirty()) {
     event.preventDefault();

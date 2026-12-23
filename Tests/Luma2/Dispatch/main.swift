@@ -18,8 +18,15 @@ final class DispatchDevice: MacRatingDevice {
     var beforeResponse: (() -> Void)?
     var paused = false
     var requests = [(String, [String: Any])]()
+    var activity = false
 
     func call(_ operation: String, _ fields: [String: Any]) throws -> [String: Any] {
+        if operation == "jobs.selection" {
+            guard !Thread.isMainThread, fields.count == 1, fields["active"] as? Bool == true
+            else { throw fault("Selection must not transmit photos, paths or device time") }
+            DispatchQueue.main.async { self.activity = true }
+            return ["state": "ok", "remaining": 120]
+        }
         requests.append((operation, fields))
         switch operation {
         case "protection.sync":
@@ -268,6 +275,38 @@ func checkInspector(_ directory: URL) throws {
     print("PASS · AI-only index in task sidebar, no photo inspection, shared browsing, upload or automatic assignment")
 }
 
+func checkBrowsing(_ directory: URL) throws {
+    let db = try Ratings(directory.appendingPathComponent("ratings.sqlite"))
+    let browser = Browser(db)
+    let device = DispatchDevice()
+    browser.root = device.root
+    browser.ratingPeer = { device }
+    let library = try SharedLibrary(db.url)
+    browser.sharedCheckpoint = try library.receive(device, root: browser.root)
+    browser.library = try library.snapshot(root: browser.root)!.photos
+    try db.index(browser.library, receipts: [:])
+    browser.recount()
+    browser.rebuild()
+    browser.toggleTasks()
+    browser.toggleTasks()
+    browser.select(0, reset: true)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+    guard !device.activity else { throw fault("Background selection or tasks delayed analysis") }
+    func observe(_ gesture: () -> Void, line: Int = #line) throws {
+        device.activity = false
+        gesture()
+        do { try waitUntil { device.activity } }
+        catch { throw fault("Missing paired activity at line \(line)") }
+    }
+    try observe { browser.select(1) }
+    try observe { browser.toggleZoom() }
+    try observe { browser.rate(4) }
+    try observe { browser.rate(0) }
+    try observe { browser.undo() }
+    try observe { browser.applySearch(PhotoSearch()) }
+    print("PASS · paired browser navigation, zoom, edits, undo and submitted search refresh selection")
+}
+
 func checkSingle(_ directory: URL) throws {
     let db = try Ratings(directory.appendingPathComponent("ratings.sqlite"))
     let browser = Browser(db)
@@ -387,6 +426,7 @@ func checkPanel(_ directory: URL) throws {
 }
 
 do {
+    try checkBrowsing(fm.temporaryDirectory.appendingPathComponent(UUID().uuidString))
     try checkRated()
     try checkDefaultQueue(fm.temporaryDirectory.appendingPathComponent(UUID().uuidString))
     try checkPanel(fm.temporaryDirectory.appendingPathComponent(UUID().uuidString))

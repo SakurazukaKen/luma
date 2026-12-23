@@ -242,6 +242,11 @@ def storage():
     return dict(report, **sizes)
 
 
+def selection_activity(payload):
+    with database() as db:
+        return scheduler.selection(db, None, payload)
+
+
 def panel(data):
     if not isinstance(data, dict) or "action" not in data:
         raise ValueError

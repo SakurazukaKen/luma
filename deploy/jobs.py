@@ -483,8 +483,20 @@ def surface_offer(profile, payload, reserved, offer):
     return False
 
 
+def manual_request(profile):
+    """SQL for the shared job row j. Priority alone never grants an exception."""
+    if profile == PROFILE:  # Legacy unattended scan also creates non-rated rows.
+        return "(NOT j.rated AND (j.focus OR j.target IS NOT NULL))"
+    return "(NOT j.rated)"
+
+
 def candidates(db, profile, device, extensions, reserved, *, probe, skip, limit=1, surface=False, repair=False):
     """One ordered pass, one eligible copy per frame. Only a claim locks rows."""
+    # Check both demand and the final claim. A worker may have loaded its
+    # model while another client resumed browsing.
+    manual_only = scheduler.selection_wait(db, claim=not probe) > 0
+    if manual_only and repair:
+        return []
     # An orphaned upgrade cannot authorize work on its own.
     completed = "AND base.pose IS NOT NULL" if profile == POSE_V2 else ""
     prerequisite = f"""AND EXISTS (
@@ -493,6 +505,9 @@ def candidates(db, profile, device, extensions, reserved, *, probe, skip, limit=
     )""" if profile in POSE_PROFILES[1:] else ""
     if profile == POSE_PROFILE:
         prerequisite = f"AND j.reason IS DISTINCT FROM '{WINDOWS_ONLY}'"
+    manual = "false" if repair else manual_request(profile)
+    if manual_only:
+        prerequisite += " AND " + manual
     has_surfaces = profile == POSE_V4 and surface_store.installed(db)
     copy_check = ""
     if has_surfaces:
@@ -506,7 +521,7 @@ def candidates(db, profile, device, extensions, reserved, *, probe, skip, limit=
     import rated_jobs
     copy_check += f" AND (NOT j.rated OR {rated_jobs.positive('g.photo')})"
     fields = ("j.focus,j.priority,j.added,j.rated" if probe else
-              "j.frame,chosen.location,chosen.revision,(j.rated AND NOT j.focus AND j.target IS NULL)")
+              f"j.frame,chosen.location,chosen.revision,(j.rated AND NOT j.focus AND j.target IS NULL),({manual})")
     lock = "" if probe else " FOR UPDATE OF j SKIP LOCKED"
     pending = f"j.{RESULT[profile]} IS NULL AND j.attempts<{MAX_ATTEMPTS}"
     cameras = ""
@@ -587,13 +602,15 @@ def claim(db, device, payload, *, offer=None):
     capture = surface and surface_store.installed(db)
     direct = payload.get("direct") == "smb-v1"
     leases = []
-    for frame, location, revision, automatic in rows:
+    for frame, location, revision, automatic, manual in rows:
         # Never prefetch a focused or explicitly assigned frame. A broken
         # copy still consumes its own attempt, not a sample or a peer lease.
         if leases and not automatic:
             break
         reply = issue(db, device, profile, frame, location, revision, epoch, direct=direct, capture=capture)
         if reply["state"] == "leased":
+            if manual:
+                reply["manual"] = True
             reply["delay"] = 0 if leases else decision["delay"]
             leases.append(reply)
         if not automatic or len(leases) == limit:
@@ -824,13 +841,17 @@ def submit(db, device, payload):
             import rated_jobs
             if rated_jobs.is_rated(db, row[2]):
                 surface_store.enroll_missing(db, [row[2]])
-    # Report only a manual pause. A sample exhausted by this batch is not
-    # permission to throw away already issued work. No new schedule lock.
-    if batch and db.execute("""
-        SELECT 1 FROM luma_ai.schedules s CROSS JOIN luma_ai.rated_queue q
-        WHERE s.profile=%s AND (s.mode='paused' OR q.paused)
-    """, (policy_profile(profile),)).fetchone():
-        reply["paused"] = True
+    # A batch may prefetch rated frames. Acknowledge the frame in flight,
+    # then ask the worker to return the tail at its existing pause boundary.
+    # Exhausting a sample alone must never discard issued work.
+    if batch:
+        if db.execute("""
+            SELECT 1 FROM luma_ai.schedules s CROSS JOIN luma_ai.rated_queue q
+            WHERE s.profile=%s AND (s.mode='paused' OR q.paused)
+        """, (policy_profile(profile),)).fetchone() or (scheduler.selection_wait(db) and db.execute(f"""
+            SELECT 1 FROM luma_ai.jobs j WHERE j.lease=%s AND NOT {manual_request(profile)}
+        """, (payload["lease"],)).fetchone()):
+            reply["paused"] = True
     return reply
 
 

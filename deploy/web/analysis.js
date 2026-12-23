@@ -167,11 +167,12 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
   let profile, range, assigned, policy, enrollment, pending, dispatch;
   const win = document.defaultView;
   let timer, probe, interval;
-  let overview, rated, changing, ratedTimer;
+  let overview, rated, changing, ratedTimer, countdown;
   const visible = () => !document.hidden && !dialog.hidden && !get("rated").hidden;
   const toggle = get("pause");
   toggle.onclick = () => { if (rated) refreshRated(!rated.paused); };
   function ratedError(text) {
+    win.clearInterval(countdown);
     rated = undefined;
     toggle.disabled = get("summary").hidden = true;
     get("refresh").disabled = false;
@@ -186,7 +187,17 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
       get("modules").replaceChildren(...rows.map(row=>ratedRow(row,data.paused)));
     }
     if (rated?.rated !== data.rated) get("count").textContent = data.rated.toLocaleString("zh-CN");
-    if (rated?.paused !== data.paused) {
+    win.clearInterval(countdown);
+    const waiting = !data.paused && data.selectionWait > 0;
+    if (waiting) {
+      const until = Date.now() + data.selectionWait * 1000;
+      const show = () => {
+        const seconds = Math.max(0, Math.ceil((until-Date.now())/1000));
+        get("rated-note").textContent = "等待选片结束 · 还需 "+seconds+" 秒";
+      };
+      show();
+      countdown = win.setInterval(show, 1000);
+    } else if (rated?.paused !== data.paused || rated?.selectionWait !== data.selectionWait) {
       get("rated-note").textContent = data.paused ?
         "已暂停领取。当前这张仍可完成，继续后不重跑已完成项。" :
         "空闲节点自动领取。暂停后可完成当前这张，继续时不重跑已完成项。";
@@ -200,7 +211,8 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
     badge.title = "自动任务 · 上次刷新 "+new Date().toLocaleTimeString();
     rated = data;
     get("summary").hidden = false;
-    ratedTimer = win.setTimeout(()=>refreshRated(undefined,true),active ? 5000 : 15000);
+    const delay = waiting ? Math.min(5, data.selectionWait) : active ? 5 : 15;
+    ratedTimer = win.setTimeout(()=>refreshRated(undefined,true), delay*1000);
   }
   async function refreshRated(paused, polling=false) {
     if (changing || !visible()) return;
@@ -239,6 +251,7 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
     }
   }
   function stopRated() {
+    win.clearInterval(countdown);
     win.clearTimeout(ratedTimer);
     overview?.abort();
     rated = changing = overview = undefined;

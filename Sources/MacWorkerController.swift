@@ -218,9 +218,9 @@ final class MacWorkerController: ObservableObject {
                     engine = nil
                     publish("正在加载 " + model.title)
                     do {
-                        engine = try MacWorkerModels.start(model, resources: resources, pressure: { !pressure().isEmpty })
+                        engine = try MacWorkerModels.start(model, resources: resources, pressure: { !session.interruption(pressure()).isEmpty })
                     } catch {
-                        if pressure().isEmpty { unavailable.insert(model.profile) }
+                        if session.interruption(pressure()).isEmpty { unavailable.insert(model.profile) }
                         throw error
                     }
                 }
@@ -240,7 +240,7 @@ final class MacWorkerController: ObservableObject {
             case "waiting":
                 next = .now() + (session.selecting ? 2 : 6)
                 publish(session.selecting ? "等待选择网格人物" : "空闲待命")
-            case "editing": publish("选片中，空闲 15 秒后继续")
+            case "editing": publish("本机忙碌，暂缓接单")
             case "battery": publish("电池供电，接通电源后继续")
             case "manual": break
             case "paused": publish("NAS 暂停调度")

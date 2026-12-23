@@ -78,12 +78,14 @@ private struct DetailPane: View {
                 let change = CGSize(width: event.translation.width - drag.width,
                                     height: event.translation.height - drag.height)
                 drag = event.translation
+                browser.selectingPhotos()
                 pair.pan(change, in: pixels, locked: locked)
             }.onEnded { _ in drag = .zero })
             .onTapGesture { location in
                 let x = (location.x - size.width / 2) / pixels.width + (fit ? 0.5 : point.x)
                 let y = (location.y - size.height / 2) / pixels.height + (fit ? 0.5 : point.y)
                 guard (0...1).contains(x), (0...1).contains(y) else { return }
+                browser.selectingPhotos()
                 pane.wrappedValue.select(nil)
                 pane.wrappedValue.center = CGPoint(x: x, y: y)
             }
@@ -147,6 +149,7 @@ final class DetailSession: ObservableObject, WorkspaceTool {
 
     func step(_ delta: Int) {
         guard browser?.workspace?.tool === self, let next = next(delta) else { return }
+        browser?.selectingPhotos()
         pair.changeCandidate()
         index = next
     }
@@ -217,6 +220,7 @@ private struct DetailPanel: View {
                 Button("查看当前图", action: session.open).keyboardShortcut(.defaultAction)
             }.padding(.horizontal, 8)
         }.padding(12)
+            .onChange(of: session.pair.zoom) { _, _ in browser.selectingPhotos() }
     }
 }
 
@@ -224,6 +228,7 @@ extension Browser {
     func compareDetails() {
         guard current != nil, list.count > 1 else { toast("请选择至少有两张照片的范围"); return }
         guard !searching, !transfers.busy, !clearingAnalysis else { toast("请等待当前任务完成"); return }
+        selectingPhotos()
         let session = DetailSession(self)
         openWorkspace("锁图对比", tool: session, DetailPanel(browser: self, session: session))
     }
