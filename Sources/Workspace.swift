@@ -1,0 +1,104 @@
+import SwiftUI
+
+protocol WorkspaceTool: AnyObject {
+    func handle(_ event: NSEvent) -> Bool
+    func stop()
+}
+
+extension WorkspaceTool {
+    func handle(_ event: NSEvent) -> Bool { false }
+    func stop() {}
+}
+
+// Tools requiring two or more columns share the existing content view.
+// Leave the filmstrip, zoom, search and inspector mounted for the return.
+struct Workspace {
+    let title: String
+    let content: NSView
+    let editsPeople: Bool
+    let tool: WorkspaceTool?
+}
+
+extension Browser {
+    var workspaceFrame: R {
+        R(x: 0, y: 54, width: bounds.width, height: max(0, bounds.height - 54))
+    }
+
+    func openWorkspace<Content: View>(_ title: String, editsPeople: Bool = false, tool: WorkspaceTool? = nil, _ content: Content) {
+        #if LUMA2
+        closeNASDispatch()
+        #endif
+        stopSlide()
+        cancelPhotoPose()
+        window?.makeFirstResponder(self)
+        workspace?.tool?.stop()
+        workspace?.content.removeFromSuperview()
+        searchField.isHidden = true
+        inspectorView?.isHidden = true
+        let host = NSHostingView(rootView: content
+            .tint(Color(nsColor: accent))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(nsColor: panelColor)))
+        host.sizingOptions = []
+        host.frame = workspaceFrame
+        workspace = Workspace(title: title, content: host, editsPeople: editsPeople, tool: tool)
+        addSubview(host)
+        needsDisplay = true
+    }
+
+    func closeWorkspace(forSelection: Bool = false) {
+        guard let page = workspace else { return }
+        window?.makeFirstResponder(self)
+        workspace = nil
+        page.tool?.stop()
+        page.content.removeFromSuperview()
+        searchField.isHidden = false
+        inspectorView?.isHidden = inspectorMode == .tasks
+        needsLayout = true
+        needsDisplay = true
+        if !forSelection && page.editsPeople {
+            if inspectorMode == .people { refreshPeople(selected: peopleEditor?.prior?.id) }
+            peopleChanged()
+        }
+    }
+
+    func drawWorkspaceHeader(_ page: Workspace) {
+        box(R(x: 0, y: 0, width: bounds.width, height: 54), bar)
+        button(R(x: 85, y: 11, width: 108, height: 32), "chevron.left", "返回选片") { [unowned self] in
+            closeWorkspace()
+        }
+        label(page.title, R(x: 204, y: 0, width: bounds.width - 408, height: 54), 15, ink, .semibold, .center)
+        label("Esc  返回", R(x: bounds.width - 150, y: 0, width: 126, height: 54), 12, dim, .medium, .right)
+        box(R(x: 0, y: 53, width: bounds.width, height: 1), line)
+    }
+}
+
+// Use the browsing cache when possible. Serialize misses so fast scrolling
+// cannot start a separate original read for every visible row.
+private actor WorkspaceTileReader {
+    static let shared = WorkspaceTileReader()
+
+    func thumbnail(_ shot: Shot) -> CGImage? {
+        guard !Task.isCancelled else { return nil }
+        return render(Request(shot: shot, quality: .tile))
+    }
+}
+
+struct WorkspaceThumbnail: View {
+    let pipeline: Pipeline
+    let shot: Shot
+    @State private var image: NSImage?
+
+    var body: some View {
+        ZStack {
+            Color(nsColor: bg)
+            if let image { Image(nsImage: image).resizable().scaledToFit() }
+            else { Image(systemName: "photo").foregroundStyle(.secondary) }
+        }.clipShape(RoundedRectangle(cornerRadius: 5)).task(id: shot.cacheID) {
+            image = pipeline.get(shot, .tile) ?? pipeline.get(shot, .view)
+            if image == nil, let tile = await WorkspaceTileReader.shared.thumbnail(shot), !Task.isCancelled {
+                image = NSImage(cgImage: tile, size: .zero)
+            }
+        }
+    }
+}

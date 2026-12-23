@@ -17,7 +17,18 @@ trap 'rm -rf "$stage"' EXIT
 bundle="$stage/Luma.app"
 mkdir -p "$bundle/Contents/"{MacOS,Resources}
 cp Info.plist "$bundle/Contents/"
-cp Luma.icns "$bundle/Contents/Resources/"
+cp Luma.icns deploy/web/conditions.js "$bundle/Contents/Resources/"
+mkdir "$bundle/Contents/Resources/Pose"
+cp deploy/web/{pose.html,pose.css,pose-female.js,pose-model.js,pose.js,pose-export.js} "$bundle/Contents/Resources/Pose/"
+if [[ ${LUMA_POSE_MESH+x} ]]; then
+    chmod 600 "$bundle/Contents/Resources/Pose/pose-female.js"
+    python3 -I -S -B deploy/pack_pose.py "$LUMA_POSE_MESH" > "$bundle/Contents/Resources/Pose/pose-female.js"
+fi
+mkdir -p "$bundle/Contents/Resources/"{Semantic,Benchmarks/Search}
+mkdir -p "$bundle/Contents/Resources/Benchmarks/Faces"
+cp Benchmarks/Faces/detector.py "$bundle/Contents/Resources/Benchmarks/Faces/"
+cp Semantic/{encoder,embedding_gemma,faces}.py "$bundle/Contents/Resources/Semantic/"
+cp Benchmarks/Search/{semantic,vectors}.py "$bundle/Contents/Resources/Benchmarks/Search/"
 swiftc -swift-version 5 -target arm64-apple-macosx14.0 -O -whole-module-optimization Sources/*.swift -o "$bundle/Contents/MacOS/Luma"
 codesign --force --sign - "$bundle"
 codesign --verify --strict "$bundle"

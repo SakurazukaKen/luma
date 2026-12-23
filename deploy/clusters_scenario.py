@@ -1,0 +1,389 @@
+"""On an empty Unix-only test PG with schema luma_ai. Synthetic pixels and face observations only."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import uuid
+import zlib
+
+import analysis_admin
+import devices
+import face_groups
+import gallery
+import ingest
+import jobs
+import people
+import protection
+import ratings
+from server import database
+
+
+if len(sys.argv) != 2:
+    raise SystemExit("Usage: clusters_scenario.py /tmp/test")
+tmp = Path(sys.argv[1]).resolve(strict=True)
+host = os.environ.get("PGHOST", "")
+if (not host.startswith("/") or "," in host or os.getenv("PGHOSTADDR") or os.getenv("PGSERVICE")
+        or not tmp.is_relative_to(Path("/tmp").resolve()) or tmp == Path("/tmp").resolve()):
+    raise RuntimeError("Use a private Unix socket and a fresh scratch directory")
+root = tmp / "originals"
+os.environ.update(LUMA_JOB_ORIGINALS=str(root), LUMA_IO_PRESSURE=str(tmp / "io"))
+os.environ.pop("LUMA_SURFACE_SOCKET", None)
+FACE = "face/SCRFD-10GF-LVFace-B-Glint360K-sRGB2560-960-v2"
+
+
+def digest(data):
+    return base64.b64encode(hashlib.sha256(data).digest()).decode()
+
+
+def rgb(n):
+    return bytes((n, 17, 32))
+
+
+def pixel(n):
+    def chunk(name, data):
+        return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"\0" + rgb(n))) + chunk(b"IEND", b""))
+
+
+def call(who, op, **payload):
+    response = devices.dispatch(dict(token=who, op=op, payload=payload))
+    assert "result" in response, response
+    return response["result"]
+
+
+def inventory():
+    policy = call("owner", "protection.sync")
+    assert call("owner", "protection.ack", token=policy["token"], epoch=policy["epoch"])["accepted"]
+    page = call("owner", "library.sync", policy=policy["epoch"])
+    assert page["complete"]
+    return (dict(token=policy["token"], inventory=page["cursor"]),
+            {item["location"]: str(item["revision"]) for item in page["groups"]})
+
+
+def mac(action="list", **payload):
+    return call("owner", "faces.groups", **dict(auth, action=action, **payload))
+
+
+def web(action="list", **payload):
+    with database() as db:
+        return face_groups.request(db, dict(action=action, **payload))
+
+
+def maintain(**options):
+    with database() as db:
+        return face_groups.consolidate(db, **options)
+
+
+def panel(action, *names, **options):
+    if names:
+        options["revisions"] = [rev[name] for name in names]
+    return analysis_admin.panel(dict(module="face", profile=FACE, action=action, **options))
+
+
+def face(axis, x):
+    return dict(box=[x, .1, x+.2, .6], eyes=[], confidence=.97, vector=[float(i == axis) for i in range(512)])
+
+
+def submit(name, *detections):
+    assert panel("dispatch", name, policy=panel("status")["policy"], target=None)["state"] == "ok"
+    lease = call("worker", "jobs.claim", profile=FACE, backend="mac", extensions=["jpg", "jpeg", "png"])
+    assert lease["state"] == "leased" and lease["frame"] == digest(pixel(images[name])), lease
+    ticket = dict(profile=FACE, lease=lease["lease"])
+    assert call("worker", "jobs.input", **ticket, offset=0)["digest"] == lease["frame"]
+    result = dict(width=1, height=1, digest=digest(rgb(images[name])), detections=list(detections))
+    for _ in range(2):
+        assert call("worker", "jobs.submit", **ticket, faces=result) == dict(state="accepted")
+
+
+with database() as db:
+    if (db.execute("SELECT inet_server_addr() IS NULL, current_setting('listen_addresses')").fetchone() != (True, "")
+            or db.execute("SELECT FROM pg_tables WHERE schemaname IN ('public','luma_ai') LIMIT 1").fetchone()):
+        raise RuntimeError("Expected an empty, private test database")
+    ingest.install(db)
+    ratings.install(db)
+    people.install(db)
+    db.execute("""
+        CREATE TABLE public.devices(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), name text, role text,
+            revoked timestamptz, digest text, last_seen timestamptz, worker_seen timestamptz, joined_epoch bigint DEFAULT 0)
+    """)
+    for who in ("owner", "worker"):
+        db.execute("INSERT INTO public.devices(name,role,digest) VALUES (%s,%s,%s)",
+                   (who, "mac" if who == "owner" else "worker", devices.digest(who)))
+root.mkdir()
+(root / "scope").mkdir()
+images = {"a": 1, "b": 2, "c": 3, "scope/pair": 4, "copy": 4, "z": 5, "last": 6, "empty": 7,
+          "former": 8, "reference": 10, "rivals": 11}
+for name, n in images.items():
+    (root / (name + ".png")).write_bytes(pixel(n))
+assert ingest.scan(root) and ingest.scan(root, settle=0)
+auth, rev = inventory()
+assert web() == mac() == dict(state="disabled")
+assert maintain() == dict(state="disabled")
+assert devices.dispatch(dict(token="worker", op="faces.groups", payload={})) == {"error": "forbidden"}
+with database() as db:
+    jobs.install(db, FACE)
+assert mac(token="old") == dict(state="changed")
+assert mac(inventory="old") == dict(state="inventory")
+assert web()["total"] == 0
+
+a, b = face(0, .1), face(1, .6)
+submit("a", a)
+first = mac()
+assert first["total"] == 1
+group = first["groups"][0]
+assert group["name"] == "" and group["count"] == 1 and group["cover"]["frame"] == digest(pixel(1))
+assert group["cover"]["revision"] == rev["a"] and group["cover"]["box"] == a["box"]
+A = group["id"]
+submit("b", a)
+submit("c", b)
+submit("scope/pair", b, a)
+submit("empty")
+assert mac(version=first["version"]) == first
+# Metadata edits keep both the existing page boundary and its matching frames.
+renamed = mac("rename", version=first["version"], group=A, name="初选")
+assert mac(version=renamed["version"], offset=1)["groups"] == []
+covered = mac("cover", version=renamed["version"], group=A, member=group["cover"]["id"])
+assert web("search", version=covered["version"], groups=[A])["total"] == 1
+page = web(limit=1)
+version = page["version"]
+assert page["total"] == 2 and page["groups"][0]["id"] == A and page["groups"][0]["count"] == 3
+assert page["groups"][0]["cover"].keys() == {"id", "revision", "box"}
+other = web(limit=1, offset=1, version=version)["groups"][0]
+B = other["id"]
+assert other["count"] == 2 and B != A
+assert web(version=version, offset=2)["groups"] == []
+assert web("search", version=version, groups=[A, B])["total"] == 1
+assert web("search", version=version, groups=[A, B], mode="any")["total"] == 4
+assert web("similar", version=version, group=A) == dict(state="ok", version=version, total=0, groups=[])
+assert web("merge", version=version, groups=[A, B]) == dict(state="invalid")
+assert mac("members", version=version, group=A, offset=2)["members"][0]["revision"] == rev["scope/pair"]
+print("PASS consent, incremental processing and replay, two-person intersection, stable pages and singleton")
+
+members = web("members", version=version, group=A)["members"]
+assert [m["revision"] for m in members] == [rev["a"], rev["b"], rev["scope/pair"]]
+head = members[1]["id"]
+foreign = other["cover"]["id"]
+for action, attrs in (("cover", dict(member=foreign)), ("split", dict(members=[head, foreign])),
+                      ("split", dict(members=[m["id"] for m in members]))):
+    assert web(action, version=version, group=A, **attrs) == dict(state="invalid")
+assert web()["version"] == version
+changed = mac("cover", version=version, group=A, member=head)
+assert changed["state"] == "ok" and changed["group"] == A
+assert mac("rename", version=version, group=A, name="Late") == dict(state="stale")
+updated = web("rename", version=changed["version"], group=A, name="  跨年  ")
+named = mac(q="跨", version=updated["version"])
+assert named["total"] == 1 and named["groups"][0]["name"] == "跨年"
+assert named["groups"][0]["cover"]["id"] == head
+detached = mac("split", version=updated["version"], group=A, members=[head])
+C = detached["group"]
+assert C != A and web("members", version=detached["version"], group=C)["group"]["cover"]["id"] == head
+assert web("members", version=detached["version"], group=A)["group"]["cover"]["id"] != head
+# A freshly split group has no cached seed. Its closest group still comes
+# first and unrelated groups stay available for explicit manual review.
+dv = detached["version"]
+near = web("similar", version=dv, group=C, limit=1)
+assert near.keys() == {"state", "version", "total", "groups"} and near["total"] == 2
+assert near["groups"] == web(q="跨")["groups"]
+assert web("similar", version=dv, group=C, limit=1, offset=1)["groups"] == [other]
+assert web("similar", version=dv, group=C, offset=2)["groups"] == []
+assert mac("similar", version=dv, group=C, q="跨")["groups"] == mac(q="跨")["groups"]
+assert [g["id"] for g in web("similar", version=dv, group=A)["groups"]] == [C]
+assert web("similar", version=version, group=C) == dict(state="stale")
+assert mac("similar", version=dv, group=str(uuid.uuid4())) == dict(state="stale")
+reviewed = maintain()
+assert reviewed["eligible"] == 1 and reviewed["merges"] == 0
+submit("z", a)
+assert web("members", version=detached["version"], group=C)["total"] == 1
+# Two equal representatives must not recruit one another or a new ambiguous arrival.
+assert mac()["total"] == 4
+v = mac()["version"]
+merged = web("merge", groups=[A, C], version=v)
+assert merged["group"] == A and merged["version"] != v
+assert mac("members", group=C, version=merged["version"]) == dict(state="stale")
+assert mac("members", group=A, version=merged["version"])["total"] == 3
+assert web(q="跨年")["total"] == 1
+print("PASS cross-client review, stale/foreign/all-or-nothing rejection, split persistence, manual merge")
+
+
+def selection(mode="all"):
+    return dict(version=mac()["version"], groups=[A, B], mode=mode)
+
+
+def filtered(expected, *args, **kwargs):
+    try:
+        gallery.listing(*args, **kwargs)
+    except face_groups.Refused as error:
+        assert error.state == expected, error.state
+    else:
+        raise AssertionError("A stale filter escaped to the gallery")
+
+
+filtered("stale", 0, 10, faces=dict(version=version, groups=[A]))
+both = selection()
+either = selection("any")
+hits = gallery.listing(0, 1, faces=both)
+assert hits["faceGroups"] == both and hits["count"] == 1 and hits["items"][0]["revision"] == rev["scope/pair"]
+assert [f["path"] for f in hits["items"][0]["files"]] == ["scope/pair.png"]
+assert gallery.listing(1, 1, faces=both)["items"] == []
+pages = [gallery.listing(n, 1, faces=either) for n in range(4)]
+assert {p["items"][0]["revision"] for p in pages} == {rev[n] for n in ("a", "b", "c", "scope/pair")}
+assert {p["count"] for p in pages} == {4}
+assert gallery.listing(0, 2, faces=either, day="scope")["count"] == 1
+assert gallery.listing(0, 2, faces=both, conditions=dict(
+    include=[dict(filename={"_0": "copy"})], exclude=[], any=False))["count"] == 0
+photo = digest(pixel(4))
+edits = [dict(id=str(uuid.uuid4()).upper(), field=field, photo=photo, base=[], source="Mac",
+              initial=False, before=dict(choices={}), after=dict(choices={"Mac": value}))
+         for field, value in (("rating", 5), ("favorite", 1))]
+for edit in edits:
+    assert call("owner", "ratings.sync", edits=[edit])["receipts"][0]["status"] == "accepted"
+assert gallery.listing(0, 2, faces=either, conditions=dict(
+    include=[dict(stars={"_0": 4})], exclude=[], any=False))["count"] == 1
+assert gallery.listing(0, 2, faces=either, collection="favorite")["count"] == 1
+assert gallery.listing(0, 2, faces=both, unrated=True)["count"] == 0
+print("PASS full-gallery strict intersection before pagination, scope, stars and favorites")
+
+gemma = jobs.GEMMA_PROFILE
+with database() as db:
+    jobs.install(db, gemma)
+for name, score in (("a", 1.), ("scope/pair", -1.)):
+    opts = dict(module="gemma", profile=gemma)
+    status = analysis_admin.panel(dict(opts, action="status"))
+    assert analysis_admin.panel(dict(opts, action="dispatch", revisions=[rev[name]], target=None,
+                                     policy=status["policy"]))["state"] == "ok"
+    lease = call("worker", "jobs.claim", profile=gemma, backend="mac", extensions=["jpg", "jpeg", "png"])
+    vector = struct.pack("<f", score) + bytes(jobs.VECTORS[gemma].size - 4)
+    assert call("worker", "jobs.submit", profile=gemma, lease=lease["lease"],
+                vector=base64.b64encode(vector).decode()) == dict(state="accepted")
+ranked = gallery.listing(0, 1, semantic=True, reference=int(rev["a"]), profile=gemma, faces=both)
+assert ranked["items"][0]["revision"] == rev["scope/pair"] and ranked["count"] == 1
+assert ranked["eligible"] == ranked["coverage"] == 1
+assert gallery.listing(0, 5, semantic=True, profile=gemma, faces=either)["count"] == 2
+print("PASS same-frame restriction precedes reference ranking, pending and coverage")
+
+v = mac()["version"]
+pair_a = next(m["id"] for m in mac("members", group=A, version=v)["members"] if m["revision"] == rev["scope/pair"])
+assert mac("cover", group=A, member=pair_a, version=v)["state"] == "ok"
+prior = web(q="跨年")
+assert panel("rebuild", "scope/pair")["waiting"] == 1
+assert web(version=prior["version"]) == dict(state="stale")
+assert web(q="跨年")["groups"][0]["cover"]["id"] != pair_a
+submit("scope/pair", a, b)  # reverse detector order
+restored = web(q="跨年")["groups"][0]
+assert restored["id"] == A and restored["cover"]["id"] == pair_a
+assert panel("configure", mode="paused", start=0, end=0)["schedule"]["paused"]
+assert web("search", **selection())["total"] == 1
+assert not panel("configure", mode="balanced", start=0, end=0)["schedule"]["paused"]
+assert panel("dispatch", "copy", policy=panel("status")["policy"], target=None)["state"] == "ok"
+assert web("search", **selection())["total"] == 1
+with database() as db:
+    protection.exclude(db, "scope", False)
+assert mac() == dict(state="changed")
+assert web("search", **both) == dict(state="stale")
+auth, rev = inventory()
+assert mac("search", **selection())["matches"][0]["revision"] == rev["copy"]
+assert web(q="跨年")["groups"][0]["cover"]["revision"] == rev["copy"]
+assert panel("clear", "copy")["held"] == 1
+auth, rev = inventory()
+assert web("search", **selection())["total"] == 0
+assert web(q="跨年")["groups"][0]["cover"]["id"] != pair_a
+assert web()["total"] == 3
+with database() as db:
+    db.execute("UPDATE public.nas_volume SET online=false")
+assert web() == dict(state="offline")
+assert maintain() == dict(state="offline")
+with database() as db:
+    db.execute("UPDATE public.nas_volume SET online=true")
+(root / "a.png").write_bytes(pixel(9) + b"changed")
+assert web() == dict(state="stale")
+call("owner", "protection.clear", id=str(uuid.uuid4()))
+assert web() == dict(state="disabled")
+with database() as db:
+    jobs.install(db, FACE)
+assert web()["total"] == 0
+print("PASS pause, exact rebuild, duplicate, revoked cover, scoped and full erasure, offline and replaced sources")
+
+# Two unusual looks are initially too far apart. A third is equally close
+# to both and becomes a separate, larger anchor when it recurs.
+auth, rev = inventory()
+for name, sign in (("b", -1), ("c", 1)):
+    look = face(0, .1)
+    look["vector"][:2] = [.85, sign * (1 - .85**2)**.5]
+    submit(name, look)
+submit("former", a)
+submit("z", a)
+# Remove the anchor's original cover. Its displayed substitute must beat
+# both older source members, even if a new member arrives after listing.
+assert panel("clear", "former")["held"] == 1
+auth, rev = inventory()
+listed = web()
+fallback = next(g for g in listed["groups"] if g["cover"]["revision"] == rev["z"])
+submit("last", a)
+before = web()
+anchor, left, right = before["groups"]
+assert anchor["count"] == 2 and anchor["id"] == fallback["id"] and anchor["cover"] == fallback["cover"]
+with database() as db:
+    merged = face_groups.request(db, dict(action="merge", version=listed["version"],
+                                         groups=[anchor["id"], left["id"], right["id"]]))
+    assert merged["state"] == "ok" and merged["group"] == anchor["id"]
+    kept = face_groups.request(db, dict(action="members", version=merged["version"], group=anchor["id"]))
+    assert kept["total"] == 4 and kept["group"]["cover"] == fallback["cover"]
+    db.rollback()
+print("PASS manual merge pins the displayed substitute cover before absorbing older members")
+old_members = {m["id"] for g in before["groups"]
+               for m in web("members", version=before["version"], group=g["id"])["members"]}
+preview = maintain()
+assert preview["dry_run"] and preview["members"] == len(old_members) == 4 and preview["largest"] == 4
+assert preview["groups"] == preview["eligible"] == 3 and preview["merges"] == preview["moved"] == 2
+assert preview["remaining_singletons"] == 0 and preview["remaining"] == 1
+assert web() == before
+apply = dict(dry_run=False, version=preview["version"], plan=preview["plan"])
+assert maintain(**dict(apply, plan="wrong")) == dict(state="stale")
+with database() as db:
+    # A legacy result awaiting indexing must not move under the old ticket.
+    db.execute("INSERT INTO luma_ai.face_pending VALUES(%s)", (digest(pixel(images["b"])),))
+    assert face_groups.consolidate(db, **apply) == dict(state="stale")
+    assert face_groups.consolidate(db)["eligible"] == 2
+    candidates = face_groups.request(db, dict(action="similar", version=before["version"], group=anchor["id"]))
+    assert candidates["groups"] == [right]
+    db.rollback()
+submit("empty", face(7, .1))
+assert maintain(**apply) == dict(state="stale")  # Ordinary appends also invalidate a maintenance ticket.
+preview = maintain()
+apply.update(version=preview["version"], plan=preview["plan"])
+done = maintain(**apply)
+assert done["state"] == "ok" and not done["dry_run"] and done["version"] != preview["version"]
+assert maintain(**apply) == dict(state="stale")
+assert web(version=preview["version"]) == dict(state="stale")
+kept = mac("members", version=done["version"], group=anchor["id"])
+assert kept["group"]["cover"]["id"] == anchor["cover"]["id"]
+assert {m["id"] for m in kept["members"]} == old_members
+again = maintain()
+assert again["groups"] == again["eligible"] == 2 and again["members"] == 5 and again["merges"] == 0
+assert maintain(dry_run=False, version=again["version"], plan=again["plan"])["version"] == done["version"]
+print("PASS dry run, pending and stale tickets, stable automatic anchor, covers, members and idempotent replay")
+
+# The stronger rival is pinned by a rename, then restored by exact box
+# after the detector reverses order. It must still veto the weaker match.
+submit("reference", face(20, .1))
+strong, weak = face(20, .1), face(20, .6)
+strong["vector"][20:22] = [.80, .60]
+weak["vector"][20:22] = [.76, -(1 - .76**2)**.5]
+submit("rivals", strong, weak)
+listed = web()
+reference = next(g for g in listed["groups"] if g["cover"]["revision"] == rev["reference"])
+rivals = [g for g in listed["groups"] if g["cover"]["revision"] == rev["rivals"]]
+assert reference["count"] == 1 and len(rivals) == 2
+fixed = next(g for g in rivals if g["cover"]["box"] == strong["box"])
+assert web("rename", version=listed["version"], group=fixed["id"], name="固定")["state"] == "ok"
+assert panel("rebuild", "rivals")["waiting"] == 1
+submit("rivals", weak, strong)
+restored = web()
+assert next(g for g in restored["groups"] if g["id"] == reference["id"]) == reference
+assert next(g for g in restored["groups"] if g["id"] == fixed["id"]) == dict(fixed, name="固定")
+assert len([g for g in restored["groups"] if g["cover"]["revision"] == rev["rivals"]]) == 2
+print("PASS an exactly restored rival still participates in reverse matching")

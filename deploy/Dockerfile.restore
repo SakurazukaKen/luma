@@ -1,0 +1,12 @@
+FROM python:3.12-slim-trixie
+RUN apt-get update && apt-get install -y --no-install-recommends postgresql-common libnss-wrapper \
+    && echo 'create_main_cluster = false' >> /etc/postgresql-common/createcluster.conf \
+    && apt-get install -y --no-install-recommends postgresql-17 \
+    && ln -s /usr/lib/*/libnss_wrapper.so /libnss_wrapper.so \
+    && rm -rf /var/lib/apt/lists/*
+ENV PATH="/usr/lib/postgresql/17/bin:${PATH}"
+RUN pip install --no-cache-dir 'psycopg[binary]==3.2.10'
+COPY server.py ai_paths.py archives.py ratings.py people.py poses.py restore.py restore.sh /
+USER 99:100
+ENTRYPOINT ["sh", "/restore.sh"]
+CMD ["serve"]

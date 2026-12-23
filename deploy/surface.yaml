@@ -1,0 +1,24 @@
+# Optional overlay after compose.yaml and web.yaml. Use distinct UIDs.
+# Pre-create WEB_STATE/surface owned by WEB_UID:LUMA_GID with mode 02710.
+services:
+  server:
+    ulimits: {core: 0}
+    environment:
+      LUMA_SURFACE_SOCKET: /surface/worker.sock
+      LUMA_SURFACE_WEB_UID: ${WEB_UID:?set dedicated WEB_UID}
+    volumes:
+      - type: bind
+        source: ${WEB_STATE:?set WEB_STATE}/surface
+        target: /surface
+        read_only: true
+        bind: {create_host_path: false}
+  web:
+    ulimits: {core: 0}
+    environment:
+      LUMA_SURFACE_SOCKET: /surface/worker.sock
+      LUMA_SURFACE_SERVER_UID: ${LUMA_UID:-99}
+    volumes:
+      - type: bind
+        source: ${WEB_STATE:?set WEB_STATE}/surface
+        target: /surface
+        bind: {create_host_path: false}

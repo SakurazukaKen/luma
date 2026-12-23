@@ -1,0 +1,11 @@
+FROM python:3.11-slim
+COPY --from=semantic requirements-gemma560.txt /Semantic/
+RUN pip install --no-cache-dir --no-deps --index-url https://download.pytorch.org/whl/cpu \
+        'torch==2.11.0+cpu' 'torchvision==0.26.0+cpu' && \
+    pip install --no-cache-dir -r /Semantic/requirements-gemma560.txt && pip check
+COPY --from=semantic embedding_gemma.py /Semantic/
+COPY query_cpu.py /app/
+USER 1101:1101
+ENV USER=luma HOME=/tmp TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor_luma
+RUN --network=none python -I -B -c "import sys, torch, torchvision; sys.path.insert(0, '/Semantic'); from embedding_gemma import Encoder; from transformers import AutoProcessor, AutoModel; assert torch.version.cuda is None"
+ENTRYPOINT ["python", "-I", "-B", "/app/query_cpu.py", "/model", "--gemma"]

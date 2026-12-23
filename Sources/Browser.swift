@@ -1,25 +1,36 @@
 import AppKit
 
-enum Filter: Int, CaseIterable {
-    case all, unrated, rated, three, four, five, pairs, done, catalogued, lrZero, unmanaged
+// Persisted IDs are shared with deploy/views.py and the Web picker.
+// Never recycle an ID or derive one from the current display order.
+enum Filter: Int, CaseIterable, Codable {
+    case all = 0, unrated = 1, rated = 2, three = 3, four = 4, five = 5, pairs = 6
+    case done = 7, catalogued = 8, lrZero = 9, unmanaged = 10
+    case pendingBackup = 11, backedUp = 12, archived = 13, backupConflict = 14, unchecked = 15
+    case ratingConflict = 16
     var title: String {
         [
             "全部照片", "未评分", "已评分", "3 星及以上", "4 星及以上", "5 星", "RAW + JPG", "已拷到 Mac", "已导入 LrC", "LrC 0 星",
-            "未导入 LrC",
+            "未导入 LrC", "待备份", "已备份", "已归档", "备份冲突", "尚未核验", "评分冲突",
         ][rawValue]
     }
+    var usesBackupState: Bool { [.pendingBackup, .backedUp, .archived, .backupConflict, .unchecked].contains(self) }
     var requiresCatalog: Bool { [.catalogued, .unmanaged, .lrZero].contains(self) }
     var usesRating: Bool {
         [.unrated, .rated, .three, .four, .five, .lrZero].contains(self)
     }
     func accepts(_ s: Shot, _ db: Ratings) -> Bool {
-        let v = db.value(s)
+        accepts(s, RatingSnapshot(db))
+    }
+    func accepts(_ s: Shot, _ db: RatingSnapshot) -> Bool {
+        let v = usesRating ? db.knownStars(s) : nil
         switch self {
+        case .pendingBackup, .backedUp, .archived, .backupConflict, .unchecked: return (db.backupState[s.id] ?? .unchecked) == self
         case .all: return true
+        case .ratingConflict: return db.rating(s).conflict != nil
         case .unrated: return v == 0
-        case .rated: return v > 0
-        case .three: return v >= 3
-        case .four: return v >= 4
+        case .rated: return (v ?? 0) > 0
+        case .three: return (v ?? 0) >= 3
+        case .four: return (v ?? 0) >= 4
         case .five: return v == 5
         case .pairs: return s.paired
         case .done: return db.onDisk(s)
@@ -29,31 +40,213 @@ enum Filter: Int, CaseIterable {
         }
     }
 }
+enum LocationFilter: Int, CaseIterable {
+    case all, onMac, localOnly, sourceOnly
+    var title: String {
+        switch self {
+        case .all: return "全部位置"
+        case .onMac: return "已拷到 Mac"
+        case .localOnly: return "仅在本地"
+        case .sourceOnly: return "仅在来源"
+        }
+    }
+}
+
 final class Browser: NSView {
-    var root = prefs.string(forKey: "root") ?? ""
+    lazy var catalogSync = CatalogSync(store: prefs, folder: Lightroom.folder)
+    lazy var transfers = Manager(self)
+    #if LUMA_PREVIEW
+    var root = LibrarySettings().source
+    var target = defaultTarget
+    var replacePreview: ((Browser) -> Void)?
+    var usesSharedIndex = false
+    #else
+    var root = LibrarySettings().source
     var target = importRoot(prefs.string(forKey: "target"))
+    #endif
+    #if LUMA2
+    var singlePhoto = LibrarySettings().singlePhoto
+    var sourceSidebar = SourceSidebar()
+    var networkFolder = false
+    var hasNAS: Bool { sharedCheckpoint != nil || networkFolder }
+    let folderProgress = FolderProgress()
+    let visibleThumbnails = VisibleThumbnails()
+    var sourceFolder: SourceFolder? {
+        didSet {
+            if let sourceFolder {
+                if sourceFolder.relative.isEmpty {
+                    folderProgress.reset()
+                    sourceSidebar.includeLocal(Set(combined.local.progress.keys))
+                }
+                sourceSidebar.record(sourceFolder)
+            } else {
+                folderProgress.reset()
+                loadedSource = nil
+                networkFolder = false
+                sourceSidebar = SourceSidebar()
+                observedSourceIdentities = []
+            }
+        }
+    }
+    var loadedSource: SourceSelection?
+    var observedSourceIdentities = Set<String>()
+    var previousSourceFolder: (root: String, relative: String, sidebar: SourceSidebar)?
+    #else
+    let singlePhoto = false
+    #endif
     let db: Ratings
     let pipe = Pipeline()
     var excluded = Set(LibrarySettings().exclusions)
+    var localAIExcluded = Set(LibrarySettings().aiExclusions) {
+        didSet {
+            guidedPreview?.recheckPresentation()
+            #if LUMA2
+            if oldValue != localAIExcluded { peopleAccessChanged() }
+            #endif
+        }
+    }
+    var sharedSync: StopFlag? {
+        didSet {
+            guidedPreview?.recheckPresentation()
+            #if LUMA2
+            if let sharedSync { peopleAccessChanged(except: sharedSync) }
+            #endif
+        }
+    }
+    var sharedDevice: () throws -> MacDevice? = { try MacDevice.saved() }
+    #if LUMA2
+    lazy var ratingPeer: () throws -> MacRatingDevice? = { [weak self] in try self?.sharedDevice() }
+    var ratingBackupChecked = false
+    var resultSync: StopFlag? { didSet { needsDisplay = true } }
+    var resultProgress = "" { didSet { needsDisplay = true } }
+    var resultSummary = ""
+    var dispatchSession: NASDispatchSession?
+    var dispatchView: NSView?
+    var peopleFilter: PeopleFilter?
+    var peopleCache: PeopleCache?
+    #endif
+    var sharedRatingMessage = "" { didSet { needsDisplay = true } }
+    var ratingExchange: StopFlag? { didSet { needsDisplay = true } }
+    var ratingWakeup: DispatchWorkItem?
+    var checkingProtection = false
+    var sharedCheckpoint: LibraryCheckpoint? {
+        didSet {
+            if oldValue?.cursor != sharedCheckpoint?.cursor || oldValue?.ratingMode != sharedCheckpoint?.ratingMode {
+                ratingExchange?.stop()
+                ratingWakeup?.cancel()
+                sharedRatingMessage = ""
+            }
+            sharedExcluded = sharedCheckpoint.map { $0.folders($0.excluded) } ?? []
+            sharedAIExcluded = sharedCheckpoint.map { $0.folders($0.aiExcluded) } ?? []
+            #if LUMA2
+            if oldValue?.cursor != sharedCheckpoint?.cursor ||
+                oldValue?.ratingService != sharedCheckpoint?.ratingService ||
+                oldValue?.aiExcluded != sharedCheckpoint?.aiExcluded {
+                peopleAccessChanged()
+            }
+            #endif
+        }
+    }
+    var sharedExcluded = Set<String>(), sharedAIExcluded = Set<String>()
     var eligibleCount = 0, macEligibleCount = 0
-    var library = [Shot](), list = [Shot]()
+    var backupTask: StopFlag?
+    var backupRows: [String: Int]?
+    var library = [Shot]() { didSet { backupTask?.stop() } }
+    private(set) var resultGeneration = UUID()
+    var list = [Shot]() { didSet { resultGeneration = UUID() } }
     var byDate = [String: [Shot]](), dates = [String]()
-    var filter = Filter.all, day: String?, query = ""
+    var filter = Filter.all, day: String?
+    var locationFilter = LocationFilter.all
+    var resultCounts = SearchCounts()
+    var searchEvidence = [String: [String]]()
+    var offlineCount: Int { resultCounts.offline }
+    var migratableCount: Int { singlePhoto ? 0 : resultCounts.migratable }
+    var pendingSearch: StopFlag?
+    var searching: Bool { pendingSearch != nil }
+    lazy var semantic = SemanticService(directory: db.directory)
+    var semanticTask: StopFlag?
+    var modelReview: ModelComparison?
+    var comparingModels = false
+    var faceErrors = [String: String]()
+    var clearingAnalysis = false {
+        didSet {
+            #if LUMA2
+            if clearingAnalysis { peopleAccessChanged() }
+            #endif
+        }
+    }
+    var analysisGeneration = UUID()
+    var analysisExpiry: Timer?
+    var scannedSource: String?
+    var semanticQuery: SemanticQuery?
+    var query: String {
+        get {
+            var title = photoSearch.isEmpty ? [] : [photoSearch.title]
+            #if LUMA2
+            if let peopleFilter { title.insert(peopleFilter.title, at: 0) }
+            #endif
+            if let semanticQuery { title.append(semanticQuery.title) }
+            return title.joined(separator: " · ")
+        }
+        set {
+            #if LUMA2
+            peopleFilter = nil
+            #endif
+            semanticQuery = nil
+            if newValue.isEmpty { searchOrder = nil }
+            photoSearch = PhotoSearch(include: newValue.isEmpty ? [] : [.text(newValue)])
+        }
+    }
+    var photoSearch = PhotoSearch()
+    var searchOrder: SavedView.Order?
     var countRated = 0, countCopied = 0
     var lrZeroCount = 0
-    var mac = LocalIndex(), macDays = [String: [Shot]](), macDates = [String]()
+    var mac = LocalIndex() { didSet { backupTask?.stop(); backupRows = nil } }
+    var macDays = [String: [Shot]](), macDates = [String]()
     var macLoading = false, macGeneration = UUID(), macRated = 0, onMac = false
-    var history = [(Shot, Int)]()
+    var unified = false, combined = UnifiedLibrary()
+    var history = [UndoEntry]()
     var index = 0, direction = 1
     var current: Shot? { list.indices.contains(index) ? list[index] : nil }
-    var infoOpen = prefs.bool(forKey: "photoInfo")
-    var showInfo: Bool { infoOpen && !grid }
+    var inspectorMode: InspectorMode? = prefs.bool(forKey: "photoInfo") ? .info : nil {
+        didSet {
+            #if LUMA2
+            if inspectorMode != .tasks { closeNASDispatch() }
+            #endif
+        }
+    }
+    var inspectorView: NSView?
+    var beforeTasks: InspectorMode?
+    var workspace: Workspace?
+    var requestedPerson: (photo: String, id: UUID?, box: [Double])?
+    var searchSession: SearchSession?
+    var organizer: Organizer?
+    var albums: AlbumSession?
+    let peopleDrafts = PeopleDrafts()
+    var peopleEditor: PeopleEditor?
+    lazy var searchField = StudioSearchField(self)
+    var keepBothSidebars = false
     var infoScroll: CGFloat = 0, infoLimit: CGFloat = 0
     var moreInfo = false
-    var markedDates: Set<String> { onMac ? markedLocal : markedRemote }
+    var photoPoseTask: StopFlag? { didSet { needsDisplay = true } }
+    #if LUMA2
+    var clearingPoseCache = false
+    #endif
+    weak var guidedPreview: PosePhotoBridge?
+    var photoPoseGeneration = UUID() { didSet { guidedPreview?.recheckPresentation() } }
+    var inspection: PhotographyInspection?
+    var editOriginal: Shot?
+    var markedDates: Set<String> { unified ? markedLocal.union(markedRemote) : onMac ? markedLocal : markedRemote }
     var markedLocal = Set<String>(), markedRemote = Set<String>()
-    var folderRows = [(R, String)]()
-    var grid = false, zoom = false, auto = prefs.bool(forKey: "auto")
+    var folderRows = [(R, DateRow)]()
+    var grid = false {
+        didSet {
+            #if LUMA2
+            dispatchSession?.update()
+            #endif
+        }
+    }
+    var zoom = false, auto = prefs.bool(forKey: "auto")
     var side = true { didSet { stopSlide() } }
     var strip = true { didSet { stopSlide() } }
     var stroke: Stroke?
@@ -65,12 +258,26 @@ final class Browser: NSView {
     var hits = [(NSRect, () -> Void)](), hover = NSPoint(x: -10, y: -10)
     var media = NSRect.zero, rail = NSRect.zero
     var notice = "", status = "正在打开图库", job = "", batchStatus = ""
-    var scanning: StopFlag?, copying: StopFlag?, warming: StopFlag?
+    var scanning: StopFlag? {
+        didSet {
+            #if LUMA2
+            if scanning !== oldValue { visibleThumbnails.cancel() }
+            if scanning != nil { folderProgress.cancel() }
+            if oldValue?.value == true { discardPendingSourceNames() }
+            #endif
+        }
+    }
+    var copying: StopFlag?, warming: StopFlag?
     var warmStatus = ""
     var online = false, firstOpen = true
     var toastID = 0
-    var sidebar: CGFloat { side ? 214 : 0 }
-    var width: CGFloat { bounds.width - sidebar }
+    var sidebar: CGFloat {
+        #if LUMA2
+        if showsSourceSidebar { return side ? 214 : 0 }
+        #endif
+        return side && (inspectorWidth == 0 || bounds.width >= 1390 || keepBothSidebars) ? 214 : 0
+    }
+    var width: CGFloat { bounds.width - sidebar - inspectorWidth }
     var columns: Int { max(2, Int((width - 24) / 192)) }
     var cell: CGFloat { (width - 24) / CGFloat(columns) }
     var gridStep: CGFloat { floor(cell * 0.69) + 32 }
@@ -81,11 +288,25 @@ final class Browser: NSView {
     init(_ db: Ratings) {
         self.db = db
         super.init(frame: NSRect(x: 0, y: 0, width: 1330, height: 840))
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshCandidateSearch),
+            name: .cosHistoryInvalidated, object: nil)
         wantsLayer = true
+        addSubview(searchField)
         if let depth = prefs.object(forKey: "depth") as? Int, [0, 4, 8, 16].contains(depth) {
             pipe.preload = depth
         }
         pipe.changed = { [weak self] in self?.needsDisplay = true }
+        db.identities.localRatingsCommitted = { [weak self] edits in self?.sharedRatingsEdited(edits) }
+    }
+    @objc private func refreshCandidateSearch() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.refreshCandidateSearch() }
+            return
+        }
+        guard semanticQuery == .personCandidates else { return }
+        semanticQuery = nil
+        rebuild(current?.id, at: index)
+        toast("分析条件已变化，已移除本机 AI 候选")
     }
     required init?(coder: NSCoder) { fatalError() }
     func toast(_ text: String) {
@@ -93,7 +314,7 @@ final class Browser: NSView {
         toastID += 1
         let n = toastID
         needsDisplay = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + (text.count > 20 ? 6 : 2.5)) { [weak self] in
             guard let self, self.toastID == n else { return }
             self.notice = ""
             self.needsDisplay = true
@@ -105,22 +326,187 @@ final class Browser: NSView {
         a.informativeText = text
         a.runModal()
     }
-    func load(_ refresh: Bool = false) {
-        guard !root.isEmpty else { settings(); return }
-        cancelWarm()
+    func sharedSourceConnected() {
+        online = true
+        scheduleSemanticAnalysis()
+        status = "来源已连接"
+        // Mounting changes availability, not the current search or its anchor.
+        if !onMac && !searching { updateAvailability() }
+        needsDisplay = true
+    }
+    func load(_ refresh: Bool = false, report: Bool = false, checkShared: Bool = true,
+              folder: String? = nil, picker: Bool = false, refreshFolderPreviews: Bool = false,
+              afterMount: Bool = false) {
+        guard !root.isEmpty else { if !welcomesSelection { settings() }; return }
+        if !afterMount {
+            ratingExchange?.stop()
+            cancelWarm()
+        }
         scanning?.stop()
         let flag = StopFlag()
         let path = root
+        let cached = db.identities.cached
+        let jobs = transfers.jobs
+        #if LUMA2
+        let browse = !singlePhoto
+        let relative = picker ? folder ?? "" : ""
+        #endif
+        #if LUMA_PREVIEW
+        let readShared = usesSharedIndex && path == LibrarySettings.demo
+        #else
+        let readShared = !singlePhoto
+        let selectedFile = singlePhoto
+        #endif
         scanning = flag
         job = refresh ? "正在重新扫描" : "正在加载索引"
         needsDisplay = true
         DispatchQueue.global(qos: .userInitiated).async { [self] in
-            let url = indexURL(path)
-            let cache = refresh ? nil : try? JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: url))
+            let url = db.directory.appendingPathComponent(indexURL(path).lastPathComponent)
             do {
+                if readShared, let snapshot = try SharedLibrary(db.url).snapshot(root: path) {
+                    let visible = RecycledCopies(directory: db.directory).visible(snapshot.photos)
+                    let groups = Dictionary(grouping: visible, by: \.date)
+                    let receipts = photoReceipts(jobs)
+                    DispatchQueue.main.async { [self] in
+                        guard scanning === flag else { return }
+                        scanning = nil
+                        job = ""
+                        do { try db.index([], receipts: receipts) } catch { alert("无法打开身份索引", error.localizedDescription); return }
+                        online = false
+                        scannedSource = snapshot.state.complete ? path : nil
+                        sharedCheckpoint = snapshot.state
+                        #if LUMA2
+                        if firstOpen && !onMac { unified = true }
+                        sourceFolder = nil
+                        #endif
+                        library = visible
+                        byDate = groups
+                        dates = groups.keys.sorted(by: >)
+                        refreshBackupStates()
+                        recount()
+                        scheduleSemanticAnalysis()
+                        let restoring = firstOpen
+                        let last = restoring ? prefs.string(forKey: lastKey) : current?.id
+                        if firstOpen && !onMac { day = prefs.string(forKey: dayKey) }
+                        firstOpen = false
+                        if !onMac {
+                            if let day, scopeDays[day] == nil { self.day = nil }
+                            rebuild(last, at: index, preserveView: !restoring)
+                        } else { rebuild(current?.id, at: index, preserveView: true) }
+                        status = "原片离线"
+                        if checkShared { pollProtection() }
+                        needsDisplay = true
+                        if report { sharedDialog(completed: true) }
+                    }
+                    // Never block cold browsing on an unresponsive SMB mount.
+                    if access(path, R_OK) == 0 {
+                        DispatchQueue.main.async { [self] in
+                            guard sharedCheckpoint?.cursor == snapshot.state.cursor, root == path,
+                                  scanning == nil, !flag.value else { return }
+                            sharedSourceConnected()
+                        }
+                    }
+                    return
+                }
+                #if LUMA2
+                if browse {
+                    let listing = try SourceFolder(root: path, relative: relative, flag: flag, cached: cached)
+                    // Resolve storage once with the directory listing, never while drawing or opening menus.
+                    let network = relative.isEmpty && BrowseDirectory.smbVolume(path)
+                    DispatchQueue.main.async { [self] in
+                        guard scanning === flag, !flag.value else { return }
+                        scanning = nil
+                        job = ""
+                        // Maintenance also rescans folders. Only an explicit
+                        // refresh should invalidate this source's path previews.
+                        if refreshFolderPreviews { pipe.reset(path) }
+                        sourceFolder = listing
+                        if relative.isEmpty { networkFolder = network }
+                        if checkShared, relative.isEmpty, macRatingGrant?.mode == .automatic { pollProtection() }
+                        if firstOpen && !onMac && (!afterMount || current == nil) { unified = false }
+                        firstOpen = false
+                        online = true
+                        scannedSource = nil
+                        status = loadedSource?.title ?? "已连接 · 按文件夹浏览"
+                        if picker && !onMac && workspace == nil { showSourceFolders() }
+                        else if showsSourceSidebar && loadedSource == nil {
+                            openInitialDate(resume: folder)
+                        } else if refresh, let source = currentSource {
+                            let previous = source.folder.relative
+                            if previous.isEmpty && !listing.photos.isEmpty {
+                                do { try openSourcePage(source.page, in: listing, fresh: true, preserving: true) }
+                                catch { toast(error.localizedDescription) }
+                            } else if sourceSidebar.contains(previous) {
+                                selectSourceFolder(previous, preserving: true)
+                            } else { sourceUnavailable("当前文件夹已移出，请选择其他日期") }
+                        }
+                        needsDisplay = true
+                    }
+                    return
+                }
+                #endif
+                #if LUMA_PREVIEW || LUMA2
+                // Choosing a file grants access only to that rendition. Do not
+                // scan its neighbours, pair siblings or cache a directory index.
+                #if LUMA_PREVIEW
+                let selectedFile = path != LibrarySettings.demo &&
+                    (try? file(path).resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+                #endif
+                if selectedFile {
+                    let url = file(path)
+                    var info = stat()
+                    guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                          url.resolvingSymlinksInPath().path == path else { throw fault("所选照片不可用") }
+                    let selection = assemble([["", url.lastPathComponent]], root: url.deletingLastPathComponent().path)
+                    #if LUMA2
+                    let photos = selection.map { $0.browsed(cached[$0.id]) }
+                    guard photos.first?.browseVersion != nil else { throw fault("所选照片不可读") }
+                    #else
+                    let photos = selection.map { $0.identified(nil) }
+                    guard photos.first?.evidence != nil else { throw fault("所选照片不可读") }
+                    #endif
+                    DispatchQueue.main.async { [self] in
+                        guard scanning === flag, !flag.value else { return }
+                        scanning = nil
+                        job = ""
+                        if refresh { pipe.reset(path) }
+                        do { try db.index(photos, receipts: [:]) }
+                        catch { toast(error.localizedDescription); return }
+                        library = photos
+                        byDate = Dictionary(grouping: photos, by: \.date)
+                        dates = byDate.keys.sorted()
+                        online = true
+                        #if LUMA2
+                        status = prefs.string(forKey: "root")?.isEmpty == false ? "单张只读 · ⌘1 返回图库" : "单张照片 · 只读"
+                        #else
+                        status = "单张照片 · 只读"
+                        #endif
+                        firstOpen = false
+                        day = nil
+                        filter = .all
+                        query = ""
+                        recount()
+                        rebuild()
+                    }
+                    return
+                }
+                #endif
+                let cache = refresh ? nil : try? JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: url))
+                let connected = access(path, R_OK) == 0
                 let rows: Snapshot
                 if let cache {
-                    rows = cache
+                    // A new transfer may be adding members to a cached group.
+                    // Keep offline browsing independent of the mounted volume.
+                    rows = try !connected ? cache : cache.compactMap { row in
+                        try flag.checkpoint()
+                        guard let rel = row.first else { return nil }
+                        let folder = rel.isEmpty ? path : path + "/" + rel
+                        guard let current = try? fm.contentsOfDirectory(atPath: folder) else { return nil }
+                        let present = Set(current)
+                        let names = row.dropFirst().filter(present.contains)
+                        let markers = Set(current.filter { $0.hasPrefix(".luma-transfer-") })
+                        return [rel] + TransferReceipt.visible(names, in: folder, markers: markers)
+                    }
                 } else {
                     rows = try scan(
                         path,
@@ -135,17 +521,34 @@ final class Browser: NSView {
                     if flag.value { return }
                     try JSONEncoder().encode(rows).write(to: url, options: .atomic)
                 }
-                let photos = assemble(rows, root: path)
+                let receipts = photoReceipts(jobs)
+                let scanned = try assemble(rows, root: path).map { s in
+                    try flag.checkpoint()
+                    return autoreleasepool {
+                        var evidence = refresh ? nil : cached[s.id]
+                        if !connected, evidence == nil, let copy = receipts[s.id], copy.original.lastPathComponent == s.photoName {
+                            evidence = PhotoEvidence(digest: copy.digest.base64EncodedString(), stamp: copy.stamp,
+                                                     changeSeconds: -1, changeNanos: -1)
+                        }
+                        return s.identified(evidence, offline: !connected, checkGroup: true)
+                    }
+                }
+                let photos = RecycledCopies(directory: db.directory).visible(scanned)
                 let days = Dictionary(grouping: photos, by: \.date)
                 DispatchQueue.main.async { [self] in
                     guard scanning === flag else { return }
                     if refresh { pipe.reset(path) }
                     scanning = nil
                     job = ""
+                    do { try db.index(photos, receipts: receipts) } catch { alert("身份索引未保存", error.localizedDescription); return }
+                    online = connected
+                    scannedSource = cache == nil && connected ? path : nil
                     library = photos
                     byDate = days
                     dates = days.keys.sorted(by: >)
+                    refreshBackupStates()
                     recount()
+                    scheduleSemanticAnalysis()
 
                     let last = firstOpen ? prefs.string(forKey: lastKey) : current?.id
                     if firstOpen {
@@ -153,16 +556,9 @@ final class Browser: NSView {
                         firstOpen = false
                     }
                     if !onMac {
-                        if let d = day, days[d] == nil { day = nil }
+                        if let d = day, scopeDays[d] == nil { day = nil }
                         rebuild(last)
-                    }
-                    status = "本机索引"
-                    needsDisplay = true
-                }
-                let connected = access(path, R_OK) == 0
-                DispatchQueue.main.async { [self] in
-                    guard root == path else { return }
-                    online = connected
+                    } else if filter.usesBackupState || photoSearch.collection != nil { rebuild(current?.id) }
                     status = connected ? (path.hasPrefix("/Volumes/") ? "已连接" : "本机图库") : "离线 · 使用缓存"
                     needsDisplay = true
                 }
@@ -172,32 +568,34 @@ final class Browser: NSView {
                     scanning = nil
                     job = ""
                     online = false
+                    if singlePhoto {
+                        library = []
+                        byDate = [:]
+                        dates = []
+                        recount()
+                        rebuild()
+                        status = "所选照片不可读"
+                        toast("请检查原片，或用 ⌘O 重新选择照片")
+                        return
+                    }
+                    #if LUMA2
+                    // Let a local index arriving on either side of this
+                    // failure supply the dates until the source is mounted.
+                    if firstOpen && sourceFolder == nil && !onMac { unified = true }
+                    if checkShared, macRatingGrant?.mode == .automatic { pollProtection() }
+                    #endif
+                    if !onMac { rebuild(current?.id, at: index) }
                     status = library.isEmpty ? "离线或不可读" : "离线 · 使用缓存"
-                    if !onMac { toast("请连接 NAS 或更换照片目录，也可按 ⌘2 浏览本机") }
+                    if !onMac && !awaitsConnection { toast("请连接 NAS 或更换照片目录，也可筛选 Mac 副本") }
                     needsDisplay = true
                 }
             }
         }
     }
-    func rebuild(_ keep: String? = nil, at fallback: Int = 0) {
-        let source = day.flatMap { scopeDays[$0] } ?? scopePhotos
-        if onMac && mac.catalog == nil && filter.requiresCatalog {
-            list = []
-        } else {
-            list = filter == .all ? source : source.filter { filter.accepts($0, db) }
-        }
-        if filter.usesRating {
-            list.removeAll { exclusion($0.folder) != nil }
-        }
-        if !query.isEmpty { list = list.filter { $0.id.localizedCaseInsensitiveContains(query) } }
-        let idx = keep.flatMap { id in list.firstIndex { $0.id == id } } ?? fallback
-        index = 0
-        gridY = 0
-        stripX = 0
-        direction = 1
-        select(idx, reset: true)
-    }
     func setDay(_ d: String?) {
+        #if LUMA2
+        if showsSourceSidebar { stopSourceNavigation() }
+        #endif
         day = d
         prefs.set(d, forKey: dayKey)
         query = ""
@@ -206,10 +604,20 @@ final class Browser: NSView {
     }
     func setFilter(_ f: Filter) {
         if f == .done {
-            switchLibrary(true)
+            setLocationFilter(.onMac)
             return
         }
         filter = f
+        rebuild(current?.id)
+    }
+    func setLocationFilter(_ value: LocationFilter) {
+        guard !singlePhoto else { return }
+        if !combinesCopies && !root.isEmpty {
+            onMac = false
+            unified = true
+            pipe.source = root
+        }
+        locationFilter = value
         rebuild(current?.id)
     }
     func select(_ idx: Int, reset: Bool = false, removed: Shot? = nil, gesture: Bool = false) {
@@ -223,13 +631,36 @@ final class Browser: NSView {
                 from: old, to: list.indices.contains(next) ? list[next] : nil, step: direction, gesture: gesture)
         }
         index = next
+        #if LUMA2
+        if old?.id != current?.id { checkSelectedSourceName() }
+        #endif
+        if reset || old?.cacheID != current?.cacheID { cancelPhotoPose() }
+        updateInspector()
+        if let inspection, !inspection.current(in: self) { self.inspection = nil }
         if reset {
             zoom = false
             offset = .zero
         }
-        if let s = current { prefs.set(s.id, forKey: lastKey) }
+        if let s = current {
+            var position = s.id
+            #if LUMA2
+            // Restore by source path even if a verified Mac copy won the
+            // first frame. The stored path is checked again when reopening.
+            if let path = currentSource?.folder.relative,
+               db.identities.corrections.previousCopies.inSourceFolder(s, path) {
+                position = root + "/" + path + "/" + s.stem.lowercased()
+            }
+            #endif
+            prefs.set(position, forKey: lastKey)
+        }
         reveal()
         needsDisplay = true
+    }
+    func cancelPhotoPose() {
+        guidedPreview?.recheckPresentation()
+        guard let photoPoseTask else { return }
+        photoPoseTask.stop()
+        self.photoPoseTask = nil
     }
     func reveal() {
         stripX = min(stripMax, max(0, CGFloat(index) * 112 + 68 - width * 0.5))
@@ -241,6 +672,7 @@ final class Browser: NSView {
     func switchMode(_ value: Bool) {
         stopSlide()
         grid = value
+        needsLayout = true
         zoom = false
         offset = .zero
         reveal()
@@ -249,55 +681,113 @@ final class Browser: NSView {
     func toggleZoom() {
         stopSlide()
         grid = false
+        needsLayout = true
         zoom.toggle()
         offset = .zero
         reveal()
         needsDisplay = true
     }
-    func save(_ s: Shot, _ v: Int) -> Bool {
+    func save(_ s: Shot, _ write: () throws -> RatingChange) -> RatingChange? {
+        let revision = db.identities.ratingRevision
         let old = db.value(s)
-        do { try db.set(s.id, v) } catch {
-            alert("评分未保存", error.localizedDescription)
-            return false
+        let resolving = db.conflict(s) != nil
+        let edit: RatingChange
+        do { edit = try write() } catch {
+            recount()
+            rebuild(s.id, at: index)
+            toast("修改未保存 · " + error.localizedDescription)
+            return nil
         }
-        if exclusion(s.folder) != nil { return true }
-        let change = (v > 0 ? 1 : 0) - (old > 0 ? 1 : 0)
-        if onMac {
-            macRated += change
-            if db.catalogStars[s.id] == 0 { lrZeroCount -= change }
-        } else {
-            countRated += change
+        if resolving || db.conflict(s) != nil {
+            recount()
+            if resultCounts.choices != nil { rebuild(s.id, at: index) }
+            return edit
         }
-        return true
+        if combined.ratingRevision == revision { combined.ratingRevision = db.identities.ratingRevision }
+        let change = (db.value(s) > 0 ? 1 : 0) - (old > 0 ? 1 : 0)
+        if resultCounts.choices?.members.contains(db.identity(s)) == true { resultCounts.choices?.rated += change }
+        #if LUMA2
+        if change != 0 { updateDateRating(db.identity(s), rated: change > 0) }
+        #endif
+        let eligible = copies(of: s).filter { exclusion($0.folder) == nil }
+        if !eligible.isEmpty { combined.rated += change }
+        if eligible.contains(where: { db.present.contains($0.id) }) { combined.local.rated += change }
+        for copy in eligible {
+            if db.present.contains(copy.id) || (onMac && copy.id == s.id) {
+                macRated += change
+                if combined.overlap.contains(copy.id) { countRated += change }
+                if db.catalogStars[copy.id] == 0 { lrZeroCount -= change }
+            } else {
+                countRated += change
+            }
+        }
+        return edit
     }
     func rate(_ v: Int, advance: Bool = false) {
         guard let s = current else { return }
         let old = db.value(s)
-        if old != v {
-            guard save(s, v) else { return }
-            history.append((s, old))
+        if old != v || db.conflict(s) != nil || (v == 0 && db.rating(s).choices.isEmpty) {
+            guard let edit = save(s, { try db.set(s, v) }) else { return }
+            history.append(UndoEntry(s, edit))
         }
-        if !filter.accepts(s, db) {
-            list.remove(at: index)
-            select(index, removed: s)
+        // Ratings alone cannot change a person, path or other non-rating match.
+        if !photoSearch.usesRating && !filter.usesRating && filter != .ratingConflict {
+            if auto || advance { select(index + 1) }
+            needsDisplay = true
+            return
+        }
+        // One shared rating may join or leave the results for different paths independently.
+        if photoSearch.usesPeople || (photoSearch.any && photoSearch.usesRating && copies(of: s).count > 1) ||
+            (semanticQuery != nil && (photoSearch.usesRating || filter.usesRating)) {
+            let keep = (auto || advance) && list.indices.contains(index + 1) ? list[index + 1].id : s.id
+            rebuild(keep, at: index)
+            return
+        }
+        if !filter.accepts(s, db) || !photoSearch.matches(s, ratings: RatingSnapshot(db), sharedRoot: root) {
+            var counts = resultCounts
+            let scope = SearchScope(self)
+            var next = index
+            if !unified && copies(of: s).count > 1 {
+                let key = db.identity(s)
+                next -= list.prefix(index).filter { db.identity($0) == key }.count
+                list.removeAll {
+                    guard db.identity($0) == key else { return false }
+                    counts.remove($0, from: scope)
+                    return true
+                }
+            } else {
+                counts.remove(s, from: scope)
+                list.remove(at: index)
+            }
+            resultCounts = counts
+            select(next, removed: s)
         } else if auto || advance {
             select(index + 1)
         }
         needsDisplay = true
     }
     func undo() {
-        guard let (s, old) = history.last else {
-            toast("没有可撤销的评分")
+        guard let entry = history.last else {
+            toast("没有可撤销的评分或整理记录")
             return
         }
-        guard save(s, old) else { return }
+        if let batch = entry.batch { undoBatch(batch); return }
+        let s = entry.shot, edit = entry.edit, expected = entry.expected
+        guard let undo = save(s, { try db.undo(edit, expecting: expected) }) else { return }
         history.removeLast()
+        if let index = history.lastIndex(where: { $0.edit.key == edit.key }),
+           edit.base == [history[index].expected] {
+            history[index].expected = undo.id
+        }
         if let d = day, d != s.date {
             day = s.date
             prefs.set(day, forKey: dayKey)
         }
         if !filter.accepts(s, db) || (filter.usesRating && exclusion(s.folder) != nil) { filter = .all }
-        if !query.isEmpty && !s.id.localizedCaseInsensitiveContains(query) { query = "" }
+        if (!photoSearch.usesPeople && !photoSearch.matches(s, ratings: RatingSnapshot(db), sharedRoot: root)) || (photoSearch.usesRating && exclusion(s.folder) != nil) {
+            query = ""
+        }
+        if let field = photoSearch.collection, !db.collections(s).contains(field) { photoSearch.collection = nil }
         rebuild(s.id)
         toast("已撤销  " + s.stem)
     }
@@ -305,21 +795,6 @@ final class Browser: NSView {
         auto.toggle()
         prefs.set(auto, forKey: "auto")
         needsDisplay = true
-    }
-    func search() {
-        let a = NSAlert()
-        a.messageText = "搜索当前范围"
-        let t = NSSearchField(frame: NSRect(x: 0, y: 0, width: 310, height: 26))
-        t.stringValue = query
-        t.placeholderString = "文件名或文件夹"
-        a.accessoryView = t
-        a.window.initialFirstResponder = t
-        a.addButton(withTitle: "搜索")
-        a.addButton(withTitle: "取消")
-        if a.runModal() == .alertFirstButtonReturn {
-            query = t.stringValue
-            rebuild()
-        }
     }
     func folderPanel(_ title: String) -> URL? {
         let p = NSOpenPanel()
@@ -334,31 +809,130 @@ final class Browser: NSView {
             toast("拷贝完成后可切换图库")
             return
         }
+        #if LUMA2
+        let picker = NSOpenPanel()
+        picker.title = "打开照片或文件夹"
+        picker.message = "选择照片只读取该文件。选择文件夹会浏览其中的照片及子文件夹。"
+        picker.canChooseFiles = true
+        picker.canChooseDirectories = true
+        picker.allowsMultipleSelection = false
+        guard picker.runModal() == .OK, let url = picker.url else { return }
+        do { try openSource(url) }
+        catch { toast(error.localizedDescription) }
+        #else
+        #if LUMA_PREVIEW
+        guard sharedSync == nil else { toast("请等待共享图库同步完成"); return }
+        let picker = NSOpenPanel()
+        picker.title = "只读打开照片或文件夹"
+        picker.canChooseFiles = true
+        picker.canChooseDirectories = true
+        picker.allowsMultipleSelection = false
+        guard picker.runModal() == .OK, let u = picker.url?.resolvingSymlinksInPath() else { return }
+        guard u.hasDirectoryPath || rawTypes.contains(ext(u.path)) || otherTypes.contains(ext(u.path)) else {
+            toast("请选择照片文件或照片目录")
+            return
+        }
+        guard u.path != "/", u.path != home.path else { toast("请选择具体的照片目录"); return }
+        #else
         guard let u = folderPanel("选择已挂载的 NAS 或本机照片文件夹") else { return }
+        #endif
         var draft = LibrarySettings()
         if draft.source != u.path { draft.name = "" }
         draft.source = u.path
         draft.save()
         applySettings()
+        #endif
     }
+    #if LUMA2
+    func openSource(_ selection: URL) throws {
+        guard copying == nil, sharedSync == nil, !transfers.busy else { throw fault("请等待传输或同步完成") }
+        let url = selection.standardizedFileURL.resolvingSymlinksInPath()
+        var info = stat()
+        guard url.isFileURL, url.path != "/", url.path != home.path, !isRecyclePath(url.path),
+              lstat(url.path, &info) == 0 else { throw fault("请选择可读取的照片或具体文件夹") }
+        let photo = info.st_mode & S_IFMT == S_IFREG
+        guard info.st_mode & S_IFMT == S_IFDIR ||
+                (photo && (rawTypes.contains(ext(url.path)) || otherTypes.contains(ext(url.path)))) else {
+            throw fault("请选择支持的照片文件或文件夹")
+        }
+        var draft = LibrarySettings()
+        if !photo, prefs.string(forKey: "root") != url.path { draft.name = "" }
+        draft.source = url.path
+        draft.singlePhoto = photo
+        closeWorkspace(forSelection: true)
+        draft.save()
+        applySettings(opening: true)
+    }
+    #endif
     func connect() {
         guard let url = LibrarySettings().share else { settings(tab: 2); return }
         NSWorkspace.shared.open(url)
         toast("挂载后点击刷新，或选择新的照片文件夹")
     }
     func help() {
+        #if LUMA_PREVIEW
+        alert("Luma Preview · 快捷键", """
+            ↑ ↓ 或 ← →　切换照片
+            1–5　评分　　0　清除　　⇧ 数字　评分并前进
+            ⌘ Z　撤销评分或整理　　A　评分后前进
+            G / E　网格 / 单张　　空格　切换模式
+            Z　原大查看　　I　照片信息　　M　人物标注
+            Tab / F　侧栏 / 胶片带　　⌘ F　搜索与筛选
+            ⌘ O　只读打开照片或目录　　⇧⌘ P　照片转白模
+            ⌘ R　刷新
+            ⌘ 1　返回内置示例　　⌘ K　配对测试服务
+
+            个人目录的评分和标注仅保存在试用版的本机图库。
+            """)
+        #else
+        #if LUMA2
+        let datesShortcut = "返回拍摄日期"
+        #else
+        let datesShortcut = "照片来源"
+        #endif
         alert(
-            "Luma   ·   快捷键",
-            "↑ ↓   或   ← →       上一张 / 下一张\n双指滑动                 单张模式切图\n1 – 5                        评分\n·  或  0                    清除评分（1 左侧键）\n⇧ 数字                    评分并前进\nA                               切换评分后前进\n⌘ Z                          撤销上次评分并返回\nG  /  E                      网格 / 单张\n空格                         切换网格与单张\nZ                               原大查看，拖动平移\nI                               照片信息栏\nTab  /  F                  隐藏侧栏 / 胶片带\n⌘ F                          搜索文件名或路径\n⌘ P                          预读设置和缓存当天预览\n⌘ 1 / 2                    照片来源 / 已拷到 Mac\n⌘ 3                          LrC 0 星\n⌘ R                          刷新当前来源\n⌘ ⇧ E                      拷到 Mac 或同步到 NAS\n\n评分保存在本机。按 ? 随时打开此窗口。"
+            applicationName + "   ·   快捷键",
+            "↑ ↓   或   ← →       上一张 / 下一张\n双指滑动                 单张模式切图\n1 – 5                        评分\n·  或  0                    清除评分（1 左侧键）\n⇧ 数字                    评分并前进\nA                               切换评分后前进\n⌘ Z                          撤销上次评分或整理并返回\nG  /  E                      网格 / 单张\n空格                         切换网格与单张\nZ                               原大查看，拖动平移\nI                               照片信息栏\nM                             人物标注\nTab  /  F                  隐藏侧栏 / 胶片带\n⌘ F                          搜索与组合筛选\n⌘ P                          预读设置和缓存当天预览\n⌘ 1                          \(datesShortcut)\n⌘ 2                          切换 Mac 副本筛选\n⌘ 3                          LrC 0 星\n⌘ R                          刷新当前来源\n⌘ ⇧ E                      拷到 Mac 或同步到 NAS\n\n评分保存在本机。按 ? 随时打开此窗口。"
         )
+        #endif
+    }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        #if !LUMA_PREVIEW
+        if workspace == nil, event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command {
+            #if LUMA2
+            if event.charactersIgnoringModifiers == "1" {
+                if !event.isARepeat { returnToDates() }
+                return true
+            }
+            #endif
+            if !singlePhoto && event.charactersIgnoringModifiers == "2" {
+                if !event.isARepeat { setLocationFilter(locationFilter == .onMac ? .all : .onMac) }
+                return true
+            }
+        }
+        #endif
+        return super.performKeyEquivalent(with: event)
     }
     override func keyDown(with e: NSEvent) {
         let k = e.keyCode
+        if let workspace {
+            if workspace.tool?.handle(e) == true { return }
+            if k == 53 { closeWorkspace() }
+            else { super.keyDown(with: e) }
+            return
+        }
         let shift = e.modifierFlags.contains(.shift)
         if e.modifierFlags.contains(.command) {
             super.keyDown(with: e)
             return
         }
+        #if LUMA2
+        if k == 53 && readingSourceFolder { refresh(); return }
+        if e.modifierFlags.contains(.option), (k == 123 || k == 124 || k == 0), let page = currentSource?.page {
+            if !e.isARepeat { browseLoadedSource(k == 0 ? nil : page + (k == 123 ? -1 : 1)) }
+            return
+        }
+        #endif
         // The key to the left of 1 can produce a middle dot or a grave accent, depending on the input source.
         if !e.modifierFlags.contains(.control)
             && (k == 50 || k == 10 || e.characters == "·" || e.charactersIgnoringModifiers == "·")
@@ -380,13 +954,13 @@ final class Browser: NSView {
         case 119: select(list.count - 1)
         case 116: select(index - columns * 3)
         case 121: select(index + columns * 3)
-        case 48:
-            side.toggle()
-            reveal()
+        case 48: toggleSidebar()
         case 49: switchMode(!grid)
         case 36: switchMode(false)
         case 53:
-            if zoom {
+            if inspectorWidth > 0 {
+                closeInspector()
+            } else if zoom {
                 toggleZoom()
             } else if grid {
                 switchMode(false)
@@ -397,6 +971,7 @@ final class Browser: NSView {
         default:
             switch e.charactersIgnoringModifiers?.lowercased() {
             case "i": toggleInfo()
+            case "m": togglePeople()
             case "g": switchMode(true)
             case "e": switchMode(false)
             case "z": toggleZoom()
@@ -410,20 +985,63 @@ final class Browser: NSView {
     }
     override func accessibilityRole() -> NSAccessibility.Role? { .group }
     override func accessibilityLabel() -> String? {
+        if welcomesSelection { return "按 ⌘O 打开照片或文件夹，评分与标注保存在本机" }
+        if awaitsConnection { return sourceTitle + " 未连接，按 ⌘K 连接 NAS，或按 ⌘O 打开照片或文件夹" }
         let info =
             current.map {
                 "\($0.stem) · \($0.format) · \(db.value($0)) 星 · 第 \(index+1) 张，共 \(list.count) 张"
             } ?? "没有照片"
+        #if LUMA2
+        let source = libraryTitle + " · " + librarySubtitle
+        #else
         let source =
             onMac
             ? mac.catalog == nil ? "本机 · LrC 导入状态未知" : "本机 · \(filter.title) · LrC \(mac.catalogIDs.count) 组 · LrC 0 星 \(lrZeroCount) 组"
             : "照片来源 · " + status
-        return (grid ? "网格 " : "单张 ") + info + " · " + source + " " + batchStatus
+        #endif
+        var summary = (grid ? "网格 " : "单张 ") + info + " · " + source + " · " + searchSummary + " " + batchStatus
+        #if LUMA2
+        if let loaded = currentSource {
+            summary += " · " + loaded.heading
+            if let progress = currentDateProgress { summary += " · 已评分 " + progress.label }
+            summary += " · " + loaded.rangeDescription
+            if !loaded.folder.relative.isEmpty { summary += " · " + loaded.folder.relative }
+            summary += " · " + SourceSelection.scope
+        }
+        if let day, let progress = currentDateProgress {
+            summary += " · " + (SourceDate(day)?.heading ?? day) + " · 已评分 " + progress.label
+        }
+        if readingSourceFolder { summary += " · " + job + " · Esc 停止" }
+        #endif
+        return summary
     }
     override func isAccessibilityElement() -> Bool { true }
+    override func layout() {
+        super.layout()
+        workspace?.content.frame = workspaceFrame
+        inspectorView?.frame = inspectorBody
+        #if LUMA2
+        dispatchView?.frame = inspectorBody
+        #endif
+        searchField.frame = searchFrame
+    }
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil, window != nil {
+            #if LUMA2
+            folderProgress.cancel()
+            visibleThumbnails.cancel()
+            #endif
+            cancelPhotoPose()
+            closeWorkspace(forSelection: true)
+            openInspector(nil)
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
     override func setFrameSize(_ newSize: NSSize) {
         stopSlide()
+        peopleEditor?.endBox(cancel: true)
         super.setFrameSize(newSize)
+        needsLayout = true
         reveal()
         needsDisplay = true
     }
@@ -434,6 +1052,8 @@ final class Browser: NSView {
             NSTrackingArea(
                 rect: .zero, options: [.inVisibleRect, .activeInKeyWindow, .mouseMoved, .mouseEnteredAndExited],
                 owner: self, userInfo: nil))
+        removeAllToolTips()
+        addToolTip(photoPoseButton, owner: self, userData: nil)
     }
     override func mouseMoved(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
@@ -467,11 +1087,14 @@ final class Browser: NSView {
             return
         }
         if media.contains(p) && !grid {
+            if !zoom && inspectorMode == .people && event.clickCount == 1 { peopleEditor?.beginBox(at: p, in: media.insetBy(dx: 14, dy: 12)) }
             if event.clickCount == 2 { toggleZoom() }
             pan = NSPoint(x: p.x - offset.x, y: p.y - offset.y)
         }
     }
+    override func mouseUp(with event: NSEvent) { peopleEditor?.endBox() }
     override func mouseDragged(with event: NSEvent) {
+        if !grid && !zoom { peopleEditor?.dragBox(to: convert(event.locationInWindow, from: nil)) }
         if zoom {
             let p = convert(event.locationInWindow, from: nil)
             offset = NSPoint(x: p.x - pan.x, y: p.y - pan.y)
@@ -479,10 +1102,11 @@ final class Browser: NSView {
         }
     }
     override func scrollWheel(with event: NSEvent) {
+        guard workspace == nil else { return }
         let p = convert(event.locationInWindow, from: nil)
         let dy = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1 : 24)
         let dx = event.scrollingDeltaX * (event.hasPreciseScrollingDeltas ? 1 : 24)
-        if showInfo && inspector.contains(p) {
+        if showInfo && inspectorBody.contains(p) {
             infoScroll = min(infoLimit, max(0, infoScroll - dy))
             needsDisplay = true
             return

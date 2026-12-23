@@ -1,0 +1,11 @@
+FROM python:3.11-slim
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 'torch==2.11.0+cpu' && \
+    pip install --no-cache-dir 'transformers==4.57.6' 'tokenizers==0.22.2' 'safetensors==0.8.0' \
+        'numpy==2.3.5' 'pillow==13.0.0' 'sentencepiece==0.2.3' && pip check
+COPY --from=search semantic.py vectors.py /Benchmarks/Search/
+COPY query_cpu.py /app/
+USER 1101:1101
+ENV TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor
+# Exercise the packaged CPU runtime without model weights or a passwd entry.
+RUN --network=none python -I -B -c "import sys; sys.path.insert(0, '/Benchmarks/Search'); from vectors import Encoder"
+ENTRYPOINT ["python", "-I", "-B", "/app/query_cpu.py", "/model"]

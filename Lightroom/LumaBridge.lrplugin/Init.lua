@@ -1,6 +1,7 @@
 local App = import "LrApplication"
 local Tasks = import "LrTasks"
 local Paths = import "LrPathUtils"
+local Date = import "LrDate"
 local Files = import "LrFileUtils"
 local folder = Paths.getStandardFilePath("home") .. "/Library/Application Support/Luma/Bridge/"
 _G.LumaStop = false
@@ -85,6 +86,54 @@ local function runJob(cat, file)
     Files.delete(file)
 end
 
+-- One short-lived request. Unacknowledged edits stay in Luma's journal.
+local function syncRatings(cat,file)
+    -- Luma can withdraw a request between directory enumeration and this read.
+    local ok,body=Tasks.pcall(function() return Files.readFile(file) end)
+    if not Files.exists(file) then return end
+    assert(ok and body, "无法读取评分请求")
+    local target,expires,rows=body:match("^([^\n]+)\n(%d+)\n(.+)$")
+    if not target or target~=cat:getPath() then return end
+    local function valid()
+        return not _G.LumaStop and Date.currentTime()<tonumber(expires) and
+            Files.exists(file) and App.activeCatalog():getPath()==target
+    end
+    local replies={}
+    for row in rows:gmatch("[^\n]+") do
+        if not valid() then return end
+        local id,expected,wanted,path=row:match("^(%d+)\t([0-5])\t([0-5%-])\t(/[^\t\r]+)$")
+        assert(path,"无效评分请求")
+        local function master()
+            local photo=assert(cat:findPhotoByPath(path))
+            assert(photo.localIdentifier==tonumber(id) and photo:getRawMetadata("isVirtualCopy")==false)
+            return photo
+        end
+        local function rating(photo) return photo:getRawMetadata("rating") or 0 end
+        local ok,value=Tasks.pcall(function()
+            local before=rating(master())
+            local desired=tonumber(wanted)
+            if desired and desired~=before and before==tonumber(expected) then
+                local written=false
+                local status=cat:withWriteAccessDo("Luma · 更新主照片评分",function()
+                    local photo=master()
+                    if valid() and rating(photo)==before then
+                        photo:setRawMetadata("rating",desired>0 and desired or nil)
+                        written=true
+                    end
+                end,{timeout=3})
+                assert(status~="aborted")
+                local after=rating(master())
+                assert(not written or after==desired)
+                return after
+            end
+            return before
+        end)
+        replies[#replies+1]=id.."\t"..(ok and tostring(value) or "-")
+        Tasks.yield()
+    end
+    if valid() then write(file..".reply",table.concat(replies,"\n").."\n") end
+end
+
 Tasks.startAsyncTask(function()
     Files.createAllDirectories(folder)
     local seen=""
@@ -99,7 +148,9 @@ Tasks.startAsyncTask(function()
                 if Files.exists(folder.."ping") then Files.delete(folder.."ping") end
             end
             for item in Files.files(folder) do
-                if item:match("%.job$") then
+                if item:match("%.ratings$") and not Files.exists(item..".reply") then
+                    syncRatings(cat,item)
+                elseif item:match("%.job$") then
                     if Files.exists(item..".result") then Files.delete(item) else runJob(cat,item) end
                 end
             end

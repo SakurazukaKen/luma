@@ -1,0 +1,333 @@
+"""Manual annotations. One revision chain per model or occurrence on a fixed frame."""
+import json
+import re
+import unicodedata
+import uuid
+
+import ratings
+
+from psycopg.types.json import Jsonb
+
+
+def install(db):
+    db.execute("""
+        SELECT pg_advisory_xact_lock(260069);
+        CREATE TABLE IF NOT EXISTS public.people_events(
+            seq bigserial PRIMARY KEY, version uuid UNIQUE NOT NULL,
+            entity uuid NOT NULL, frame text, model uuid, edit jsonb NOT NULL, active boolean NOT NULL);
+        CREATE UNIQUE INDEX IF NOT EXISTS people_heads ON public.people_events(entity) WHERE active;
+        CREATE INDEX IF NOT EXISTS people_frame ON public.people_events(frame) WHERE active;
+        CREATE INDEX IF NOT EXISTS people_model ON public.people_events(model) WHERE active;
+        CREATE TABLE IF NOT EXISTS public.cos_library(
+            seq bigserial PRIMARY KEY, id text UNIQUE NOT NULL, entry jsonb NOT NULL);
+        REVOKE ALL ON public.people_events, public.cos_library FROM PUBLIC
+    """)
+
+
+def paired_jpeg(files):
+    if not any(f["path"].rpartition(".")[2].lower() in ratings.RAW for f in files):
+        return None
+    return next((f for f in sorted(files, key=lambda f: f["path"])
+                 if f["path"].rpartition(".")[2].lower() in {"jpg", "jpeg"}), None)
+
+
+def frame(photo, files):
+    jpg = paired_jpeg(files)
+    return photo + "." + jpg.get("frame", jpg["sha256"]) if jpg else photo
+
+
+def identifier(value):
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)).upper() == value
+    except ValueError:
+        return False
+
+
+# Mac-authored, append-only catalog. No external paths, provenance, image
+# bytes or authorization flags belong in either device or browser responses.
+KINDS = {"系列": (), "作品": ("系列",), "角色": ("作品",), "服装": ("角色", "作品")}
+FIELDS = {"work": "作品", "character": "角色", "costume": "服装"}
+
+
+def cos_text(text):
+    return (isinstance(text, str) and len(text) <= 256 and text.isprintable()
+            and not re.search(r"(?:^|\s|[~:：])\/|(?:^|\s)\.{1,2}\/|\\", text))
+
+
+def cos_id(key):
+    return (cos_text(key) and 0 < len(key) <= 128 and key == key.strip()
+            and "," not in key and "，" not in key and unicodedata.is_normalized("NFC", key))
+
+
+def valid_entry(entry):
+    if not isinstance(entry, dict) or set(entry) - {
+            "id", "type", "name", "links", "style", "aliases", "traits", "alternatives"}:
+        return False
+    kind = entry.get("type")
+    if not (isinstance(kind, str) and kind in KINDS and cos_id(entry.get("id"))
+            and cos_text(entry.get("name")) and entry["name"].strip()):
+        return False
+    if kind == "服装":
+        if entry.get("style") not in ("官方", "活动", "联动", "同人", "私设", "未知"):
+            return False
+    elif "style" in entry:
+        return False
+    for key in ("links", "aliases", "traits", "alternatives"):
+        values = entry.get(key, [])
+        valid_text = cos_id if key == "links" else cos_text
+        if not isinstance(values, list) or not all(valid_text(v) for v in values):
+            return False
+    return len(json.dumps(entry)) <= 32768
+
+
+def cos_sync(db, device, payload):
+    db.execute("SELECT pg_advisory_xact_lock(260069)")
+    if "entries" not in payload:
+        cursor = payload.get("cursor", 0)
+        if type(cursor) is not int or not 0 <= cursor < 2**63:
+            return dict(error="invalid")
+        rows = db.execute("""
+            SELECT seq,entry FROM public.cos_library WHERE seq>%s ORDER BY seq LIMIT 65
+        """, (cursor,)).fetchall()
+        return dict(entries=[entry for _, entry in rows[:64]], cursor=rows[63][0] if len(rows) > 64 else None)
+    entries = payload["entries"]
+    if not isinstance(entries, list) or len(entries) > 64 or not all(map(valid_entry, entries)):
+        return dict(error="invalid")
+    keys = {entry["id"] for entry in entries}
+    keys.update(link for entry in entries for link in entry.get("links", []))
+    known = dict(db.execute("SELECT id,entry FROM public.cos_library WHERE id=ANY(%s)", (list(keys),)))
+    additions = {}
+    for entry in entries:
+        key = entry["id"]
+        if key in known:
+            if entry != known[key]:
+                return dict(error="conflict")
+        else:
+            additions[key] = known[key] = entry
+    for entry in entries:
+        if any(known.get(key, {}).get("type") not in KINDS[entry["type"]] for key in entry.get("links", [])):
+            return dict(error="invalid")
+    for key, entry in additions.items():
+        db.execute("INSERT INTO public.cos_library(id,entry) VALUES (%s,%s)", (key, Jsonb(entry)))
+    return dict(accepted=True)
+
+
+def valid_selection(db, choice):
+    if not isinstance(choice, dict) or choice.keys() != FIELDS.keys():
+        return False
+    if not all(key == "" or cos_id(key) for key in choice.values()):
+        return False
+    entries = dict(db.execute("""
+        SELECT id,entry FROM public.cos_library WHERE id=ANY(%s)
+    """, (list(choice.values()),)))
+    for field, key in choice.items():
+        if key and entries.get(key, {}).get("type") != FIELDS[field]:
+            return False
+
+    def links(field, kind):
+        ids = entries.get(choice[field], {}).get("links", [])
+        return {key for key, in db.execute("""
+            SELECT id FROM public.cos_library WHERE id=ANY(%s) AND entry->>'type'=%s
+        """, (ids, kind))} if ids else set()
+
+    characters = links("costume", "角色")
+    works = links("costume", "作品") or links("character", "作品")
+    return ((not choice["character"] or not characters or choice["character"] in characters)
+            and (not choice["work"] or not works or choice["work"] in works))
+
+
+def valid_pose_tag(tag):
+    return cos_text(tag) and 1 <= len(tag) <= 40 and tag == tag.strip() and not re.search(r"[,，、]", tag)
+
+
+def valid_pose(pose, subject):
+    # Missing tags withdraws a prior decision. [] explicitly rejects all tags.
+    if not isinstance(pose, dict) or pose.get("subject") != subject or set(pose) - {"subject", "tags"}:
+        return False
+    tags = pose.get("tags", [])
+    return (isinstance(tags, list) and len(tags) <= 16
+            and all(map(valid_pose_tag, tags))
+            and len({unicodedata.normalize("NFC", tag) for tag in tags}) == len(tags))
+
+
+COLOR_FIELDS = ("hair", "clothing", "iris")
+
+
+def color_key(name):
+    name = unicodedata.normalize("NFKC", name.strip()).lower()
+    return name.removesuffix("色")
+
+
+def valid_colors(colors, subject):
+    if not isinstance(colors, dict) or colors.get("subject") != subject:
+        return False
+    # A subject-only record withdraws all observations. An empty list means
+    # this part was not visible or its color is unknown.
+    if set(colors) == {"subject"}:
+        return True
+    if set(colors) != {"subject", *COLOR_FIELDS}:
+        return False
+    for field in COLOR_FIELDS:
+        names = colors[field]
+        if not isinstance(names, list) or len(names) > 8:
+            return False
+        keys = set()
+        for name in names:
+            if (not isinstance(name, str) or not 1 <= len(name) <= 16 or name != name.strip()
+                    or not unicodedata.is_normalized("NFKC", name)
+                    or not all(c.isalpha() or c == " " for c in name)):
+                return False
+            key = color_key(name)
+            if key in keys or key in ("", "未知", "不明", "不详", "无", "unknown"):
+                return False
+            keys.add(key)
+    return True
+
+
+def valid(edit):
+    def label(s, limit):
+        return isinstance(s, str) and len(s) <= limit and "\0" not in s and s.isprintable()
+
+    if (not isinstance(edit, dict) or not identifier(edit.get("id")) or not identifier(edit.get("version"))
+            or ("base" in edit and not identifier(edit["base"]))):
+        return False
+    keys = set(edit) - {"id", "version", "base"}
+    if keys == {"profile"}:
+        p = edit["profile"]
+        return (isinstance(p, dict) and set(p) == {"cn", "aliases", "homepage", "notes"}
+                and label(p["cn"], 80) and p["cn"].strip()
+                and all(label(p[k], 400) for k in ("aliases", "homepage", "notes")))
+    if keys != {"person"}:
+        return False
+    p = edit["person"]
+    if not isinstance(p, dict) or set(p) - {"cos", "proposal", "pose", "colors"} != {"frame", "box", "model", "role", "session", "look", "representative"}:
+        return False
+    if "pose" in p and not valid_pose(p["pose"], edit["id"]):
+        return False
+    if "colors" in p and not valid_colors(p["colors"], edit["id"]):
+        return False
+    box = p["box"]
+    return (label(p["frame"], 89) and p["role"] in ("primary", "secondary", "background", "ignored")
+            and type(p["representative"]) is bool
+            and (identifier(p["model"]) or (p["model"] == "" and not p["representative"]))
+            and label(p["look"], 160) and label(p["session"], 160)
+            and isinstance(box, list) and len(box) == 4
+            and all(type(v) in (int, float) and 0 <= v <= 1 for v in box)
+            and box[0] < box[2] and box[1] < box[3])
+
+
+def submit(db, source, edit, current=None):
+    if not valid(edit):
+        return "invalid"
+    target = edit.get("person", {}).get("frame")
+    model = edit.get("person", {}).get("model") or None
+    if target is not None:
+        if current is None:
+            rows = db.execute("""
+                SELECT photo,files FROM public.nas_groups, public.nas_volume
+                WHERE online AND state='ready' AND photo=%s FOR SHARE
+            """, (target.partition(".")[0],))
+            if not any(frame(*row) == target for row in rows):
+                return "unavailable"
+        elif target != current:
+            return "stale"
+    if "cos" in edit.get("person", {}) and not valid_selection(db, edit["person"]["cos"]):
+        return "invalid"
+    person = edit.get("person", {})
+    if "proposal" in person:
+        proposal = person["proposal"]
+        if not isinstance(proposal, dict) or set(proposal) != {"model", "cos"}:
+            return "invalid"
+        suggested = proposal["model"]
+        if suggested != "" and (model or not identifier(suggested) or not db.execute("""
+            SELECT 1 FROM public.people_events WHERE active AND frame IS NULL AND entity=%s
+        """, (suggested,)).fetchone()):
+            return "invalid"
+        cos = person.get("cos", {})
+        if not valid_selection(db, proposal["cos"]) or any(
+                cos.get(k) and proposal["cos"][k] for k in FIELDS):
+            return "invalid"
+        if not valid_selection(db, {k: cos.get(k) or proposal["cos"][k] for k in FIELDS}):
+            return "invalid"
+    if model and not db.execute("""
+        SELECT 1 FROM public.people_events WHERE active AND frame IS NULL AND entity=%s
+    """, (model,)).fetchone():
+        return "invalid"
+    edit = dict(edit, source=source)
+    prior = db.execute("SELECT edit FROM public.people_events WHERE version=%s", (edit["version"],)).fetchone()
+    if prior:
+        return "accepted" if prior[0] == edit else "invalid"
+    head = db.execute("SELECT version,frame,edit FROM public.people_events WHERE active AND entity=%s",
+                      (edit["id"],)).fetchone()
+    if head:
+        if edit.get("base") != str(head[0]).upper() or target != head[1]:
+            return "stale"
+        previous = head[2].get("person", {})
+        if any(key in previous and key not in person for key in ("cos", "proposal", "pose", "colors")):
+            return "stale"  # old clients must not silently erase a manual selection
+        for field in ("pose", "colors"):
+            if field not in person:
+                continue
+            # A moved box invalidates the old decision. An unchanged one may be
+            # parked while the person is ignored, but cannot be edited there.
+            if previous["box"] != person["box"]:
+                if set(person[field]) != {"subject"}:
+                    return "stale"
+            elif previous.get(field) != person[field] and any(
+                    p["role"] not in ("primary", "secondary") for p in (previous, person)):
+                return "stale"
+        db.execute("UPDATE public.people_events SET active=false WHERE version=%s", (head[0],))
+    elif "base" in edit or "pose" in person or "colors" in person:
+        return "stale"
+    db.execute("""
+        INSERT INTO public.people_events(version,entity,frame,model,edit,active) VALUES (%s,%s,%s,%s,%s,true)
+    """, (edit["version"], edit["id"], target, model, Jsonb(edit)))
+    return "accepted"
+
+
+def page(db, revision, model, edit):
+    db.execute("SELECT pg_advisory_xact_lock(260069)")
+    row = db.execute("""
+        SELECT photo,files FROM public.nas_groups, public.nas_volume
+        WHERE online AND state='ready' AND revision=%s FOR SHARE
+    """, (revision,)).fetchone()
+    if not row:
+        return None
+    current = frame(*row)
+    if edit is not None:
+        return dict(status=submit(db, "Web", edit, current))
+    profiles, people, records = [], [], []
+    for data, in db.execute("""
+        SELECT edit FROM public.people_events WHERE active AND (frame IS NULL OR frame=%s) ORDER BY entity
+    """, (current,)):
+        (profiles if "profile" in data else people).append(data)
+    if model:
+        if not identifier(model):
+            return dict(status="invalid")
+        seen = set()
+        for target, data, photo, files, rev in db.execute("""
+            SELECT e.frame,e.edit,g.photo,g.files,g.revision FROM public.people_events e
+            JOIN public.nas_groups g ON g.photo=split_part(e.frame,'.',1) AND g.state='ready'
+            WHERE e.active AND e.model=%s ORDER BY e.seq DESC
+        """, (model,)):
+            if frame(photo, files) == target and data["id"] not in seen:
+                seen.add(data["id"])
+                records.append(dict(revision=str(rev), edit=data))
+    catalog = [row[0] for row in db.execute("SELECT entry FROM public.cos_library ORDER BY id")]
+    return dict(frame=current, profiles=profiles, people=people, records=records, cos=catalog)
+
+
+def sync(db, device, payload):
+    # Serialize publication and cursor reads so no lower sequence can commit later.
+    db.execute("SELECT pg_advisory_xact_lock(260069)")
+    cursor = payload.get("cursor")
+    edits = payload.get("edits", [])
+    if not isinstance(edits, list) or len(edits) > 64 or (cursor is not None and not identifier(cursor)):
+        return dict(error="invalid")
+    after = db.execute("SELECT seq FROM public.people_events WHERE version=%s", (cursor,)).fetchone()
+    reset = cursor is not None and not after
+    receipts = [] if reset else [submit(db, "Mac", edit) for edit in edits]
+    events = [edit for edit, in db.execute("""
+        SELECT edit FROM public.people_events WHERE seq>%s ORDER BY seq LIMIT 129
+    """, (after[0] if after else 0,))]
+    return dict(events=events[:128], complete=len(events) <= 128, reset=reset, receipts=receipts)

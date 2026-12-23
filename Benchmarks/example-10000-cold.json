@@ -1,0 +1,98 @@
+{
+  "backend": null,
+  "client": "mac",
+  "concurrentP95Seconds": null,
+  "device": "Apple M5 Max",
+  "metric": "rating",
+  "model": {
+    "license": null,
+    "name": null,
+    "version": null
+  },
+  "os": "macOS-26.6.2-arm64-arm-64bit",
+  "peakRSSBytes": null,
+  "peakVRAMBytes": null,
+  "preprocessing": "synthetic-v1 64x64 JPEG, Luma view",
+  "results": {
+    "blind": {
+      "correct": [
+        4998,
+        4998
+      ],
+      "coverage": [
+        4998,
+        4998
+      ],
+      "failures": {},
+      "sessions": 833,
+      "unknown": [
+        0,
+        4998
+      ]
+    },
+    "tune": {
+      "correct": [
+        5002,
+        5002
+      ],
+      "coverage": [
+        5002,
+        5002
+      ],
+      "failures": {},
+      "sessions": 834,
+      "unknown": [
+        0,
+        5002
+      ]
+    }
+  },
+  "stages": {
+    "cold": {
+      "peakRSSBytes": 32129024,
+      "peakVRAMBytes": null,
+      "seconds": 1.1253769170000005
+    },
+    "decode": {
+      "peakRSSBytes": null,
+      "peakVRAMBytes": null,
+      "seconds": null
+    },
+    "generate": {
+      "peakRSSBytes": 12926976,
+      "peakVRAMBytes": null,
+      "seconds": 9.248579667
+    },
+    "import": {
+      "peakRSSBytes": 128286720,
+      "peakVRAMBytes": null,
+      "seconds": 3.8147161670000003
+    },
+    "inference": {
+      "peakRSSBytes": null,
+      "peakVRAMBytes": null,
+      "seconds": null
+    },
+    "network": {
+      "peakRSSBytes": null,
+      "peakVRAMBytes": null,
+      "seconds": null
+    },
+    "offline": {
+      "peakRSSBytes": 32129024,
+      "peakVRAMBytes": null,
+      "seconds": 1.193424792
+    },
+    "rate": {
+      "peakRSSBytes": 23855104,
+      "peakVRAMBytes": null,
+      "seconds": 0.20741395800000006
+    },
+    "write": {
+      "peakRSSBytes": null,
+      "peakVRAMBytes": null,
+      "seconds": null
+    }
+  },
+  "unexpected": {}
+}

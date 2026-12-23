@@ -1,0 +1,206 @@
+/* Both the search tray and the directory sit above the existing contact sheet.
+   Leaving either one preserves the gallery's scroll and current observation. */
+#face-panel {
+  --inset: max(30px, calc((100% - 1144px) / 2));
+  --avatar: 122px;
+  --gap: 24px;
+  position: fixed; z-index: 10;
+  inset: var(--faces-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  display: flex; flex-direction: column; min-width: 0; background: var(--page);
+}
+#face-panel.quick {
+  --inset: 22px; --avatar: 80px; --gap: 16px;
+  bottom: auto; margin-inline: auto; width: min(calc(100% - 20px), 700px);
+  max-height: calc(100dvh - var(--faces-top) - 12px - env(safe-area-inset-bottom));
+  border-radius: 0 0 15px 15px; border: 1px solid var(--line); border-top: none;
+  background: var(--surface); box-shadow: 0 18px 40px #0003;
+}
+.face-header, .face-actions, #face-mode, #face-question, #face-keep, .face-chips,
+#face-find, .face-edit, .quick-row { display: flex; align-items: center; gap: 8px }
+.face-header {
+  padding: 26px var(--inset) 18px; gap: 12px; flex: none;
+}
+#face-title {
+  font-size: 23px; font-weight: 620; line-height: 1.3; letter-spacing: -.03em;
+  text-overflow: ellipsis; white-space: nowrap; overflow: hidden;
+}
+#face-count, #face-close, #face-browse, #face-back { flex: none }
+#face-count { color: var(--muted) }
+#face-find { position: relative; flex: 1; min-width: 0; max-width: 340px; margin-left: 14px }
+#face-find svg { position: absolute; left: 11px; color: var(--muted); width: 15px }
+#face-query { width: 100%; padding-inline-start: 34px; border-radius: 9px; min-height: max(36px,var(--hit)) }
+#face-close { margin-left: auto; font-size: 22px; width: var(--hit); color: var(--muted) }
+#face-merge-start { flex: none; margin-left: auto; padding-inline: 13px; min-height: max(36px, var(--hit)) }
+#face-merge-start:not([hidden]) + #face-close { margin-left: 0 }
+#face-keep {
+  flex: none; margin: 0 var(--inset) 6px; padding-bottom: 12px;
+  border-bottom: 1px solid var(--line); font-size: 14px; font-weight: 550;
+}
+#face-keep .face-crop { flex: none; width: 44px }
+#face-keep span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+#face-keep small { flex: none; font-weight: 400 }
+#face-keep small:last-child { margin-left: auto; color: var(--accent) }
+#face-browse, #face-back, #quick-more, #face-more { color: var(--accent) }
+#face-browse { margin-left: auto; font-size: 13px; gap: 6px }
+#face-browse span { font-size: 19px; line-height: 1 }
+.quick .face-header { padding-block: 13px 4px; gap: 8px }
+.quick #face-title { font-size: 15px }
+.quick #face-close { margin-left: 0 }
+#face-scroll { flex: 1 1 auto; overflow: auto; min-height: 0; overscroll-behavior: contain; scrollbar-width: thin }
+#face-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, var(--avatar));
+  gap: var(--gap); justify-content: start; padding: 12px var(--inset) 22px;
+}
+#face-grid:empty { display: none }
+.quick #face-grid {
+  display: flex; overflow-x: auto; padding-bottom: 12px; overscroll-behavior-x: contain; scrollbar-width: thin;
+}
+.face-tile { display: flex; flex-direction: column; align-items: center; position: relative; min-width: 0; flex: 0 0 var(--avatar) }
+.face-tile small { font-size: 11px; line-height: 16px }
+#face-grid :is(.face-choice, .face-member) {
+  width: 100%; padding: 0; aspect-ratio: 1; border-radius: 50%; position: relative; background: none;
+}
+.face-crop {
+  display: grid; place-items: center; position: relative; overflow: hidden; border-radius: 50%;
+  width: 100%; aspect-ratio: 1; background: var(--field); font-size: 11px; color: var(--muted);
+}
+.face-crop img { position: absolute; width: 100%; height: 100%; opacity: 0; pointer-events: none }
+#face-grid .face-member, .face-member .face-crop { border-radius: 12px }
+#face-grid :is(.face-choice,.face-member)[aria-pressed=true] {
+  outline: 3px solid var(--accent); outline-offset: 2px;
+}
+#face-grid :is(.face-choice,.face-member)[aria-pressed=true]::after {
+  content: "✓"; position: absolute; right: 2px; bottom: 2px; border-radius: 50%; background: var(--accent);
+  color: var(--canvas); font-size: 14px; font-weight: bold; width: 22px; line-height: 22px; border: 2px solid var(--page);
+}
+#face-grid :is(.face-choice,.face-member):focus-visible .face-crop { box-shadow: inset 0 0 0 3px var(--ink) }
+#face-grid .face-member::after { right: 6px; bottom: 6px }
+.face-cover { position: absolute; left: 6px; bottom: 6px; border-radius: 5px; color: white; background: #111b; padding: 3px 7px; font-size: 12px }
+.face-name, .face-chip span:last-child {
+  display: block; max-width: 100%; text-overflow: ellipsis; overflow: hidden; white-space: nowrap;
+}
+.face-name { margin-top: 9px; line-height: 24px; font-size: 14px; min-height: 25px; font-weight: 500 }
+.face-name.unnamed, .quick .face-name { color: var(--muted); font-size: 12px; font-weight: 400 }
+.quick .face-name { line-height: 18px; min-height: 18px; margin-top: 8px }
+.face-manage {
+  font-size: 11px; letter-spacing: 1px; padding: 0; width: var(--hit); min-height: var(--hit);
+  position: absolute; top: -6px; right: -8px; border-radius: 50%; background: var(--surface); color: var(--control);
+}
+#face-menu {
+  position: fixed; z-index: 1; border-radius: 10px; border: 1px solid var(--line);
+  padding: 5px; background: var(--surface); box-shadow: 0 6px 30px #0004;
+}
+#face-menu button { justify-content: flex-start; width: 100%; padding-inline: 12px }
+.face-edit { margin-top: 6px; width: 100%; gap: 3px }
+.face-edit input { flex: 1; width: 0; padding-inline: 5px }
+.face-edit button { flex: none; width: 30px; padding: 0 }
+@media (min-width: 761px) and (hover: hover) and (pointer: fine) {
+  .face-tile:not(:hover, :focus-within) .face-manage[aria-expanded=false] { opacity: 0 }
+  #face-grid :is(.face-choice,.face-member):hover[aria-pressed=false] { outline: 2px solid var(--muted); outline-offset: 2px }
+}
+#face-status, #face-note { color: var(--muted); font-size: 13px; text-align: center; padding: 20px 0 }
+#face-status:empty, #face-note:empty, #face-chosen:empty { display: none }
+#face-note { padding: 2px 0 7px; color: var(--accent) }
+#face-more { margin: 0 auto 20px }
+#face-tools {
+  flex: none; background: var(--surface); border-top: 1px solid var(--line); padding: 11px var(--inset);
+}
+.face-actions { flex-wrap: wrap; justify-content: flex-end }
+.face-actions > span { color: var(--muted); margin-right: auto; font-size: 13px }
+.face-actions > button { white-space: nowrap }
+#face-question { flex: 1 1 50%; color: var(--ink); overflow-wrap: anywhere }
+#face-question .face-crop { width: 32px; flex: none }
+#face-mode { background: var(--field); border-radius: 8px; padding: 2px; gap: 2px; flex: none }
+#face-mode button { min-height: max(28px, calc(var(--hit) - 4px)) }
+#face-apply { min-height: max(35px, var(--hit)); padding-inline: 17px }
+.face-chips { overflow-x: auto; flex: none; gap: 6px; scrollbar-width: thin }
+.face-chips button { flex: none }
+.face-chips .face-chip { padding: 3px 9px 3px 4px; background: var(--field); border-radius: 20px; font-size: 12px }
+.face-chip span:last-child { max-width: 108px }
+.face-chip .face-crop { width: 26px; flex: none }
+.face-chip::after { content: "×"; color: var(--muted); font-size: 15px }
+#face-chosen { margin-bottom: 8px }
+#face-applied { padding: 4px var(--edge); border-bottom: 1px solid var(--line) }
+#face-applied > button:first-child { color: var(--accent) }
+#library[hidden] ~ #face-applied { display: none }
+#quick-conditions { border-top: 1px solid var(--line); margin: 4px var(--inset) 0; padding: 14px 0 }
+.quick-row { min-width: 0; gap: 10px }
+.quick-row + .quick-row { margin-top: 10px }
+.quick-row :is(select,input) { flex: 1; min-width: 0; width: 0 }
+.quick-row :is(label,span) { color: var(--muted); flex: none; font-size: 12px }
+#quick-more { flex: none }
+@media (max-width: 1040px) {
+  #faces svg { display: none }
+}
+@media (max-width: 920px) {
+  #face-panel { --inset: 18px; --gap: 20px }
+  #library #collection { max-width: 98px }
+}
+@media (max-width: 760px) {
+  #face-panel { --inset: 14px; --gap: 14px }
+  #face-panel:not(.quick) #face-grid { grid-template-columns: repeat(auto-fill, minmax(min(98px, 27%), 1fr)) }
+  .face-header { gap: 7px; padding-block: 12px 7px }
+  #face-title { font-size: 18px }
+  #face-find { margin-left: 2px }
+  #face-count { font-size: 11px }
+  #face-keep { font-size: 13px; padding-bottom: 8px; margin-bottom: 0; gap: 6px }
+  #face-keep .face-crop { width: 36px }
+  #face-merge-start { padding-inline: 8px }
+  #face-tools { padding-block: 8px }
+  .face-actions { gap: 4px }
+  .face-actions :is(button, #face-apply) { padding-inline: 7px }
+  .face-actions > span { font-size: 12px }
+  .face-actions #face-tip:has(+ #face-mode:not([hidden])) { display: none }
+}
+@media (max-width: 510px) {
+  .face-header { flex-wrap: wrap }
+  #face-find { order: 1; flex: 1 0 100%; max-width: none; margin-left: 0 }
+  .members #face-title { order: 1; flex: 1 0 60%; min-width: 0 }
+  .members #face-count { order: 2 }
+  #face-question { flex-basis: 100% }
+}
+@media (max-width: 610px) {
+  #face-panel.quick { --inset: 14px; --avatar: 72px; --gap: 14px; width: 100% }
+  #quick-conditions { padding-block: 12px }
+  .quick-row { flex-wrap: wrap; gap: 6px }
+  .quick-row label { flex-basis: 100% }
+  .quick-row:first-child { display: grid; grid-template-columns: minmax(0,1fr) auto minmax(0,1fr) }
+  .quick-row:first-child input { width: 100%; padding: 4px }
+  #quick-start { grid-area: 2 / 1 }
+  #quick-end { grid-area: 2 / 3 }
+  .quick-row:first-child span { grid-area: 2 / 2 }
+  #quick-rating { grid-area: 1 / 3; width: 100% }
+  #quick-more { padding-inline: 2px }
+}
+@media (max-width: 430px) {
+  #library h1 { display: none }
+  #library :is(#unrated,#views,#faces,#analysis) { padding-inline: 4px }
+  #face-mode button { padding-inline: 5px }
+}
+@media (max-width: 760px), (hover: none), (pointer: coarse) {
+  #face-panel:not(.quick) .face-tile:has(.face-manage) {
+    display: grid; grid-template-columns: minmax(0, 1fr) 36px; align-content: start; row-gap: 0;
+  }
+  .face-tile .face-choice { grid-column: 1 / -1 }
+  .face-tile .face-name { margin-top: 6px; padding: 0 1px; text-align: start }
+  .face-tile span.face-name { text-align: center }
+  .face-tile small { grid-column: 1; padding-inline-start: 1px }
+  .face-tile .face-manage {
+    position: static; grid-area: 2 / 2 / 4 / 3; width: 36px; min-height: 42px; margin-top: 4px;
+    border-radius: 8px; background: transparent; letter-spacing: 2px;
+  }
+  .face-tile:has(.face-edit) .face-manage { display: none }
+  .face-tile .face-edit { grid-column: 1 / -1 }
+}
+@media (max-height: 520px) {
+  #face-panel:not(.quick) { overflow-y: auto }
+  #face-panel:not(.quick) #face-scroll { min-height: 80px }
+  #face-panel .face-header { padding-block: 3px }
+  #face-keep { margin-bottom: 0; padding-bottom: 3px }
+  #face-keep .face-crop { width: 28px }
+  #face-tools { padding-block: 4px }
+  #face-chosen { margin-bottom: 2px }
+}
+#face-draft { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-bottom: 10px }
+#face-draft .face-chips { width: 100% }
+#face-global { color: var(--accent) }

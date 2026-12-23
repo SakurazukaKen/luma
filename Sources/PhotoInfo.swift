@@ -7,11 +7,76 @@ enum PhotoField: String, Codable {
 }
 typealias PhotoInfo = [PhotoField: String]
 
-private func properties(_ url: URL, opened: CGImageSource?) -> PhotoInfo? {
+private func imageTags(_ url: URL, opened: CGImageSource? = nil) -> [CFString: Any]? {
     let options = [kCGImageSourceShouldCache: false] as CFDictionary
     guard let source = opened ?? CGImageSourceCreateWithURL(url as CFURL, options),
         let tags = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any]
     else { return nil }
+    return tags
+}
+
+// Camera-local dates and numeric values stay independent of display formatting.
+// Share immutable capture data across the scope, date, result and identity indexes.
+final class Capture: Codable, Equatable {
+    let day: String?
+    let captured: String?
+    let camera: String?
+    let lens: String?
+    let focalLength: Double?
+    let equivalent: Double?
+    let companion: FileStamp?
+
+    init(day: String? = nil, camera: String? = nil, lens: String? = nil, focalLength: Double? = nil,
+         equivalent: Double? = nil, companion: FileStamp? = nil, captured: String? = nil) {
+        self.captured = captured
+        self.day = day
+        self.camera = camera
+        self.lens = lens
+        self.focalLength = focalLength
+        self.equivalent = equivalent
+        self.companion = companion
+    }
+
+    static func == (lhs: Capture, rhs: Capture) -> Bool {
+        lhs === rhs || (lhs.day == rhs.day && lhs.captured == rhs.captured && lhs.camera == rhs.camera && lhs.lens == rhs.lens
+            && lhs.focalLength == rhs.focalLength && lhs.equivalent == rhs.equivalent && lhs.companion == rhs.companion)
+    }
+
+    func discrepancy(with other: Capture) -> String? {
+        var fields = [String]()
+        if let camera, let model = other.camera, camera.caseInsensitiveCompare(model) != .orderedSame { fields.append("机型") }
+        if let captured, let time = other.captured, captured != time { fields.append("拍摄时间") }
+        if let focalLength, let length = other.focalLength, abs(focalLength - length) > 1 { fields.append("焦距") }
+        return fields.isEmpty ? nil : "RAW 与 JPG 的" + fields.joined(separator: "、") + "不一致"
+    }
+
+    func supplement(_ extra: Capture, stamp: FileStamp) -> Capture {
+        Capture(day: day ?? extra.day, camera: camera ?? extra.camera, lens: lens ?? extra.lens,
+                focalLength: focalLength ?? extra.focalLength, equivalent: equivalent ?? extra.equivalent,
+                companion: stamp, captured: captured ?? extra.captured)
+    }
+
+    static func read(_ url: URL) -> Capture? {
+        guard let tags = imageTags(url) else { return nil }
+        let exif = tags[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+        let tiff = tags[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        func positive(_ key: CFString) -> Double? {
+            guard let n = exif[key] as? NSNumber, n.doubleValue.isFinite, n.doubleValue > 0 else { return nil }
+            return n.doubleValue
+        }
+        func text(_ value: Any?) -> String? {
+            guard let s = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+            return s
+        }
+        return Capture(day: text(exif[kCGImagePropertyExifDateTimeOriginal]).flatMap { canonicalDate(String($0.prefix(10))) },
+                       camera: text(tiff?[kCGImagePropertyTIFFModel]), lens: text(exif[kCGImagePropertyExifLensModel]),
+                       focalLength: positive(kCGImagePropertyExifFocalLength), equivalent: positive(kCGImagePropertyExifFocalLenIn35mmFilm),
+                       captured: text(exif[kCGImagePropertyExifDateTimeOriginal]))
+    }
+}
+
+private func properties(_ url: URL, opened: CGImageSource?) -> PhotoInfo? {
+    guard let tags = imageTags(url, opened: opened) else { return nil }
     let exif = tags[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
     let tiff = tags[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
     var fields = PhotoInfo()
@@ -56,7 +121,7 @@ struct InfoRequest {
     let shot: Shot
     let stamp: String
     var url: URL {
-        cacheBase.appendingPathComponent(hashName(stamp + shot.id + "/" + shot.main) + ".json", isDirectory: false)
+        cacheBase.appendingPathComponent(hashName(stamp + shot.cacheID + "/" + shot.main) + ".json", isDirectory: false)
     }
     func cached() -> PhotoInfo? {
         guard let data = try? Data(contentsOf: url) else { return nil }
@@ -64,8 +129,9 @@ struct InfoRequest {
     }
     func read(using sources: NSCache<NSString, CGImageSource>? = nil) -> PhotoInfo? {
         func readFile(_ name: String) -> PhotoInfo? {
+            guard (try? shot.validateShared(name)) != nil else { return nil }
             let path = shot.path(name)
-            return properties(file(path), opened: sources?.object(forKey: (stamp + path) as NSString))
+            return properties(file(path), opened: sources?.object(forKey: (stamp + shot.cacheID + path) as NSString))
         }
         var fields = readFile(shot.main)
         if shot.paired, let jpg = shot.jpg {
@@ -91,11 +157,21 @@ final class InfoLoader {
     private(set) var session = StopFlag()
     private(set) var fields: PhotoInfo?
     private(set) var unavailable = false
+    #if LUMA2
+    private var waiting = [String: () -> Void]()
+
+    func previewFinished(_ shot: Shot) {
+        waiting.removeValue(forKey: shot.cacheID)?()
+    }
+    #endif
 
     func update(_ shots: [Shot], stamp: String, changed: (() -> Void)?) {
-        let ids = shots.map { stamp + $0.id }
+        let ids = shots.map { stamp + $0.cacheID }
         guard ids != requestIDs else { return }
         requestIDs = ids
+        #if LUMA2
+        waiting.removeAll()
+        #endif
         pending.stop()
         pending = StopFlag()
         fields = nil
@@ -118,24 +194,38 @@ final class InfoLoader {
                 changed?()
             }
         }
-        foreground.async { [self] in
+        let current = DispatchWorkItem {
             guard !flag.value else { return }
-            if let cached = request.cached() { publish(cached) }
-            else {
-                foreground.asyncAfter(deadline: .now() + 0.15) {
-                    guard !flag.value else { return }
-                    publish(request.cached() ?? request.read(using: sources))
-                }
+            publish(request.cached() ?? request.read(using: sources))
+        }
+        // Cached fields are local and available even when a share is offline.
+        foreground.async {
+            if !flag.value, let cached = request.cached() {
+                current.cancel()
+                publish(cached)
             }
         }
-        background.asyncAfter(deadline: .now() + 0.18) {
-            for shot in shots.dropFirst() {
-                if flag.value { return }
-                autoreleasepool {
-                    let next = InfoRequest(shot: shot, stamp: stamp)
-                    if next.cached() == nil { _ = next.read(using: sources) }
-                }
+        let preload: (Shot) -> Void = { shot in
+            guard !flag.value else { return }
+            autoreleasepool {
+                let next = InfoRequest(shot: shot, stamp: stamp)
+                if next.cached() == nil { _ = next.read(using: sources) }
             }
+        }
+        #if LUMA2
+        // Fixed delays expire before the first frame on a cold share.
+        // Wait for each decode to supply its already-open JPEG instead.
+        if first.browseVersion != nil {
+            waiting[first.cacheID] = { [foreground] in foreground.async(execute: current) }
+            for shot in shots.dropFirst() {
+                waiting[shot.cacheID] = { [background] in background.async { preload(shot) } }
+            }
+            return
+        }
+        #endif
+        foreground.asyncAfter(deadline: .now() + 0.15, execute: current)
+        background.asyncAfter(deadline: .now() + 0.18) {
+            for shot in shots.dropFirst() { preload(shot) }
         }
     }
 }

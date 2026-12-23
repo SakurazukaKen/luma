@@ -1,0 +1,67 @@
+{
+  "device": "Apple M5 Max",
+  "model": {
+    "license": null,
+    "name": null,
+    "version": null
+  },
+  "os": "macOS-26.6.2-arm64-arm-64bit",
+  "peakVRAMBytes": null,
+  "preprocessing": "synthetic-v1 64x64 JPEG, Luma view",
+  "results": {
+    "cold": {
+      "correct": [
+        1000,
+        1000
+      ],
+      "coverage": [
+        1000,
+        1000
+      ],
+      "failures": {},
+      "sessions": 167,
+      "unknown": [
+        0,
+        1000
+      ]
+    },
+    "offline": {
+      "correct": [
+        1000,
+        1000
+      ],
+      "coverage": [
+        1000,
+        1000
+      ],
+      "failures": {},
+      "sessions": 167,
+      "unknown": [
+        0,
+        1000
+      ]
+    }
+  },
+  "stages": {
+    "cold": {
+      "peakRSSBytes": 16891904,
+      "seconds": 0.1296186669999999
+    },
+    "generate": {
+      "peakRSSBytes": 12664832,
+      "seconds": 0.9293290420000002
+    },
+    "import": {
+      "peakRSSBytes": 27443200,
+      "seconds": 0.37758383399999973
+    },
+    "offline": {
+      "peakRSSBytes": 16826368,
+      "seconds": 0.13669274999999992
+    },
+    "rate": {
+      "peakRSSBytes": 11747328,
+      "seconds": 0.027711834000000213
+    }
+  }
+}

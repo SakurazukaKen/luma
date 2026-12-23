@@ -1,0 +1,71 @@
+#if LUMA2
+import Foundation
+
+// One immutable slice of the full library. No dependency on filmstrip selection,
+// folder, result page, rating or a transient UI search.
+struct PeopleLibrary {
+    let url: URL
+    let root: String
+    let checkpoint: LibraryCheckpoint?
+    let photos: [Shot]
+    let corrections: PhotoCorrections
+    let access: AnalysisAccess
+    let exclusions: Set<String>
+}
+
+struct PeopleFace: Identifiable {
+    let id, frame: String
+    let box: [Double]
+    let shot: Shot? // An authorized, verified copy for a thumbnail. May be absent locally.
+}
+
+struct PeopleGroup: Identifiable {
+    let id, name: String
+    let count: Int
+    let cover: PeopleFace
+    var number: Int? // Display position only, never used as an identity.
+}
+
+struct PeopleDirectoryPage<Row> {
+    let version: String
+    let total: Int
+    let rows: [Row]
+}
+
+enum PeopleChange {
+    case rename(group: String, name: String)
+    case cover(group: String, member: String)
+    case split(group: String, members: [String])
+    case merge(groups: [String]) // target first
+}
+
+enum PeopleMode: String { case all, any }
+
+struct PeopleMatches {
+    // Identifiers of the original PeopleLibrary.photos copies that passed the
+    // frame check. These are applied before gallery deduplication and ranking.
+    let cacheIDs: Set<String>
+    let total: Int       // unique frames before mapping to the gallery
+    let represented: Int // unique matched frames with at least one allowed copy
+}
+
+enum PeopleDirectoryError: LocalizedError {
+    case changed, conflict
+    var errorDescription: String? {
+        switch self {
+        case .changed: return "人物分组或授权已变化，请刷新后重新选择。"
+        case .conflict: return "所选组有同框人脸或人工记录冲突，请调整选择。"
+        }
+    }
+}
+
+// Each instance is used on one background queue, including construction.
+// Write conflicts must never be replayed. Search resolves *all* pages.
+protocol PeopleDirectory: AnyObject {
+    func list(q: String, offset: Int, limit: Int, version: String?, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup>
+    func similar(group: String, q: String, offset: Int, limit: Int, version: String, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup>
+    func members(group: String, offset: Int, limit: Int, version: String, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleFace>
+    func search(groups: [String], mode: PeopleMode, version: String, flag: StopFlag) throws -> PeopleMatches
+    func change(_ edit: PeopleChange, version: String, flag: StopFlag) throws -> (version: String, group: String)
+}
+#endif

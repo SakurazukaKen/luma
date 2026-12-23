@@ -1,0 +1,203 @@
+import Foundation
+
+// In-memory peer speaks the protected, stars-only device protocol. All file
+// accesses are confined to the old-receipt fixture created by the test.
+private final class StarPeer: MacRatingDevice {
+    let serviceID = "test-rating-service"
+    let pairingID = "test-mac"
+    let page = ProtectionPage(epoch: 2, token: "approved", folders: [], history: [:], cleared: 0, deletions: [])
+    var known = Set<String>()
+    var history = [[String: Any]]()
+    var sent = [[String: Any]]()
+    var disconnect = false
+    var failBeforeCommit = false
+
+    func put(_ digest: String, stars: Int) {
+        history.append(["id": UUID().uuidString, "photo": digest, "field": "rating", "initial": false,
+                        "base": [String](), "source": "Web", "before": ["choices": [String:Int]()],
+                        "after": ["choices": ["Web": stars]]])
+    }
+
+    func call(_ operation: String, _ payload: [String: Any]) throws -> [String: Any] {
+        if operation == "protection.sync" {
+            guard payload["records"] == nil else { throw TestError("评分同步发送了回收记录") }
+            return try JSONSerialization.jsonObject(with: JSONEncoder().encode(page)) as! [String:Any]
+        }
+        if operation == "protection.ack" { return ["accepted": true] }
+        if operation == "protection.check" { return ["current": true] }
+        if operation == "library.sync" {
+            return ["online": true, "count": 0, "groups": [], "invalidate": [], "complete": payload["cursor"] != nil,
+                    "reset": payload["cursor"] == nil, "cursor": UUID().uuidString, "excluded": [], "aiExcluded": []]
+        }
+        guard let stamp = payload["protection"] as? [String: Any], stamp["token"] as? String == page.token,
+              stamp["epoch"] as? Int == page.epoch else { throw TestError("缺少保护记录") }
+        if operation == "ratings.match" {
+            guard let photos = payload["photos"] as? [String], !photos.isEmpty, photos.count <= 256,
+                  Set(photos).count == photos.count, payload.count == 2,
+                  photos.allSatisfy({ Data(base64Encoded: $0)?.count == 32 }) else { throw TestError("核对请求越界") }
+            return ["state": "ok", "known": photos.filter(known.contains)]
+        }
+        guard operation == "ratings.sync", payload["scope"] as? String == "stars",
+              let edits = payload["edits"] as? [[String: Any]], edits.count <= 100 else { throw TestError("越权同步") }
+        let after = (payload["cursor"] as? String).flatMap { cursor in
+            history.firstIndex { $0["id"] as? String == cursor }
+        }
+        if failBeforeCommit && !edits.isEmpty { failBeforeCommit = false; throw DeviceFailure.connection }
+        for edit in edits {
+            guard edit["field"] as? String == "rating", edit["localFiles"] == nil, edit["observed"] == nil,
+                  let digest = edit["photo"] as? String, known.contains(digest) else { throw TestError("发送了未核对的评分或其他字段") }
+            sent.append(edit)
+            if !history.contains(where: { $0["id"] as? String == edit["id"] as? String }) { history.append(edit) }
+        }
+        if disconnect && !edits.isEmpty { disconnect = false; throw DeviceFailure.connection }
+        let rows = history.dropFirst((after ?? -1) + 1)
+        let events: [[String: Any]] = rows.prefix(100).map { ["edit": $0, "actor": "fixture", "accepted": true] }
+        var response: [String: Any] = ["events": events, "scope": "stars", "protected": true,
+            "receipts": edits.map { ["id": $0["id"]!, "status": "accepted"] }, "complete": rows.count <= 100, "reset": after == nil]
+        response["cursor"] = rows.prefix(100).last?["id"] ?? payload["cursor"]
+        return response
+    }
+}
+
+func testMacStars(_ directory: URL, digest: String, remote: Shot, local: Shot) throws {
+    func open(_ name: String) throws -> Browser {
+        let browser = Browser(try Ratings(directory.appendingPathComponent(name + ".sqlite")))
+        browser.startLibrary()
+        waitForPhotos(browser)
+        return browser
+    }
+    let browser = try open("独立评分")
+    let peer = StarPeer()
+    let selection = browser.current?.id
+    _ = try browser.exchangeStars(peer, protection: peer.page, flag: StopFlag())
+    expect(peer.sent.isEmpty && browser.db.value(local) == 4, "NAS 未核对的旧星仅保留本机显示")
+    peer.known = [digest]
+    _ = try browser.exchangeStars(peer, protection: peer.page, flag: StopFlag())
+    _ = try browser.exchangeStars(peer, protection: peer.page, flag: StopFlag())
+    let first = peer.sent.first ?? [:]
+    let values = first["after"] as? [String:[String:Int]]
+    expect(peer.sent.count == 1 && first["initial"] as? Bool == true && first["photo"] as? String == digest &&
+           values?["choices"] == ["旧版回执":4] && browser.current?.id == selection && browser.sharedCheckpoint == nil &&
+           browser.db.identities.cached.isEmpty && browser.db.value(remote) == 4,
+           "无需打开或重读旧照片，在原日期视图按 NAS 主片摘要发送一次无路径初始正星")
+    expect(try browser.db.identities.ratingCursor() == nil, "单独评分不推进全量评分与整理的游标")
+    print("PASS · 仅同步评分使用独立游标，旧回执按 NAS 已知主片匹配后只发送一次")
+
+    for value in [0, 2, 4] {
+        let view = try open("NAS当前\(value)")
+        let nas = StarPeer()
+        nas.known = [digest]
+        nas.put(digest, stars: value)
+        _ = try view.exchangeStars(nas, protection: nas.page, flag: StopFlag())
+        expect(nas.sent.isEmpty && view.db.value(local) == value, "NAS 已有清分、改分或同分不得被旧回执覆盖")
+    }
+    let modified = try open("新版优先")
+    let peer2 = StarPeer()
+    peer2.known = [digest]
+    let cleared = try modified.db.set(local, 0)
+    peer2.disconnect = true
+    do {
+        _ = try modified.exchangeStars(peer2, protection: peer2.page, flag: StopFlag())
+        expect(false, "断线时未尝试发送新版清分")
+    } catch DeviceFailure.connection {}
+    let resumed = try open("新版优先")
+    _ = try resumed.exchangeStars(peer2, protection: peer2.page, flag: StopFlag())
+    expect(peer2.sent.count == 1 && peer2.sent.first?["id"] as? String == cleared.id.uuidString &&
+           resumed.db.value(remote) == 0 && resumed.db.identities.pendingLocal.isEmpty,
+           "仅核验本人改分的旧本机副本，回执丢失时先拉取已确认操作，重启后不再发送")
+    let changed = try browser.db.set(remote, 5)
+    _ = try browser.exchangeStars(peer, protection: peer.page, flag: StopFlag())
+    let outgoing = peer.sent.last
+    expect(peer.sent.count == 2 && outgoing?["id"] as? String == changed.id.uuidString &&
+           outgoing?["base"] as? [String] == [first["id"] as! String] && browser.db.value(remote) == 5,
+           "在已同步的回执上再次评分，保留实际见到的共同版本")
+    let verified = try remote.identifiedForAction()
+    try browser.db.index([verified], receipts: [:])
+    try browser.db.mark(verified, "favorite", true)
+    _ = try browser.exchangeStars(peer, protection: peer.page, flag: StopFlag())
+    expect(try browser.db.identities.pendingRatings([digest]).map { $0.0.field } == ["favorite"],
+           "仅评分核对不能吞掉收藏待提交或全量游标")
+    print("PASS · 新版改星、主动清分、回执丢失、重连、共同版本和收藏隔离")
+
+    let automatic = try open("自动评分")
+    let service = StarPeer()
+    service.known = [digest]
+    automatic.ratingPeer = { service }
+    automatic.pollProtection()
+    expect(automatic.ratingExchange == nil && automatic.macRatingMode == .automatic,
+           "首次推荐自动，未确认评分范围前不因已配对而交换")
+    automatic.configureMacRatings(.manual, pairing: service.pairingID)
+    automatic.pollProtection()
+    expect(automatic.ratingExchange == nil, "手动不因轮询而发送")
+    automatic.configureMacRatings(.automatic, pairing: service.pairingID)
+    let before = automatic.current?.id
+    let revised = try automatic.db.set(remote, 3)
+    expect(automatic.sharedRatingStatus.contains("待提交") && automatic.db.value(local) == 3,
+           "本机即时选片打星会提示待提交")
+    let deadline = Date().addingTimeInterval(8)
+    while !automatic.sharedRatingMessage.contains("已核对") && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    expect(automatic.ratingExchange == nil && automatic.sharedRatingMessage.contains("已核对") &&
+           service.sent.count == 1 && service.sent.first?["id"] as? String == revised.id.uuidString &&
+           automatic.current?.id == before && automatic.sharedCheckpoint == nil, "自动模式由未核验的浏览评分唤起并保持当前选片")
+    automatic.configureMacRatings(.off, pairing: service.pairingID)
+    let disabled = try open("自动评分")
+    disabled.ratingPeer = { service }
+    disabled.pollProtection()
+    expect(disabled.macRatingMode == .off && disabled.ratingExchange == nil, "关闭设置在重启后仍生效")
+    print("PASS · 评分自动模式按本机确认范围唤起，手动、关闭和重启保持用户选择")
+    for mode in SharedRatingMode.allCases {
+        let fresh = try open("全量\(mode.title)")
+        let source = dir(fresh.root).standardizedFileURL.path
+        let first = try SharedLibrary(fresh.db.url).receive(service, root: source, firstRatingMode: mode)
+        let next = try SharedLibrary(fresh.db.url).receive(service, root: source)
+        expect(!first.complete && first.ratingMode == mode && next.complete && next.ratingMode == mode,
+               "首次明确选择的同步模式必须经得起中断续传")
+    }
+    print("PASS · 共享图库首页记录首次模式，续传保留手动与关闭")
+}
+
+func testZeroReceipt(_ directory: URL, local: Shot, digest: String) throws {
+    let db = directory.appendingPathComponent("旧零重连.sqlite")
+    func load() throws -> Browser {
+        let view = Browser(try Ratings(db))
+        view.startLibrary()
+        waitForPhotos(view)
+        return view
+    }
+    let peer = StarPeer(), view = try load()
+    peer.known = [digest]
+    _ = try view.exchangeStars(peer, protection: peer.page, flag: StopFlag())
+    expect(peer.sent.isEmpty, "旧零不能生成清分")
+    let score = try view.db.set(local, 3)
+    peer.failBeforeCommit = true
+    do {
+        _ = try view.exchangeStars(peer, protection: peer.page, flag: StopFlag())
+        expect(false, "缺少失败前的真实评分提交尝试")
+    } catch DeviceFailure.connection {}
+    let resumed = try load()
+    _ = try resumed.exchangeStars(peer, protection: peer.page, flag: StopFlag())
+    expect(peer.sent.count == 1 && peer.sent.first?["id"] as? String == score.id.uuidString &&
+           peer.sent.first?["initial"] as? Bool == false,
+           "旧零记录上的新版正星在提升后断线，重启仍能按原编号补发")
+    print("PASS · 旧版零不构成清分，后续本人评分仍可跨启动续传")
+}
+
+func testRatingPages(_ source: Browser) throws {
+    let view = Browser(try Ratings(source.db.directory.appendingPathComponent("多页回执.sqlite")))
+    let previous = source.db.identities.corrections.previousCopies
+    view.db.identities.installPreviousCopies(previous)
+    let peer = StarPeer()
+    peer.known = Set(previous.agreedStars.keys)
+    guard peer.known.count > 100, let selected = peer.known.first else { throw TestError("需要多页回执") }
+    for i in 0..<100 { peer.put(Data(repeating: UInt8(i), count: 32).base64EncodedString(), stars: 1) }
+    peer.put(selected, stars: 0)
+    peer.put(selected, stars: 5)
+    _ = try view.exchangeStars(peer, protection: peer.page, flag: StopFlag())
+    let photos = peer.sent.compactMap { $0["photo"] as? String }
+    expect(Set(photos) == peer.known.subtracting([selected]) && photos.count == peer.known.count - 1 &&
+           RatingSnapshot(view.db).rating(identity: selected).conflict != nil && view.db.identities.cached.isEmpty,
+           "拉完所有历史页才分批补旧星，保留末页已有清分与正星冲突")
+    print("PASS · 跨百条回放和提交，末页已有冲突不会被旧回执覆盖")
+}

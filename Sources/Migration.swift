@@ -1,17 +1,18 @@
 import AppKit
 
 enum MigrationScope: Equatable {
-    case current, stars(Int), catalogZero, unmanagedZero, unrated, all
+    case current, ratedBackup, stars(Int), catalogZero, unmanagedZero, unrated, all
 
     var requiresZero: Bool { [.catalogZero, .unmanagedZero, .unrated].contains(self) }
 
     func includes(_ s: Shot, _ db: Ratings) -> Bool {
         switch self {
         case .current: return false
-        case .stars(let minimum): return (db.stars[s.id] ?? 0) >= minimum
+        case .ratedBackup: return max(db.value(s), db.catalogStars[s.id] ?? 0) > 0
+        case .stars(let minimum): return db.value(s) >= minimum
         case .catalogZero: return Filter.lrZero.accepts(s, db)
-        case .unmanagedZero: return db.value(s) == 0 && db.catalogStars[s.id] == nil
-        case .unrated: return db.value(s) == 0
+        case .unmanagedZero: return db.knownStars(s) == 0 && db.catalogStars[s.id] == nil
+        case .unrated: return db.knownStars(s) == 0
         case .all: return true
         }
     }
@@ -24,14 +25,28 @@ struct Candidates {
 }
 
 extension Browser {
-    func candidates(_ scope: MigrationScope, skipCopied: Bool = false) -> Candidates {
-        if onMac && mac.catalog == nil && scope.requiresZero { return Candidates() }
-        if scope == .current { return Candidates(photos: current.map { [$0] } ?? []) }
+    var backingUpSelection: Bool {
+        onMac || (combinesCopies && current.map { db.present.contains($0.id) } == true)
+    }
+
+    func candidates(_ scope: MigrationScope, skipCopied: Bool = false, backup: Bool = false) -> Candidates {
+        if singlePhoto { return Candidates() }
+        if (onMac || backup) && mac.catalog == nil && scope.requiresZero { return Candidates() }
+        func matchingSide(_ shot: Shot) -> Bool {
+            #if LUMA2
+            guard shot.unidentified != true else { return false }
+            #endif
+            return !mac.previousOnly.contains(shot.id) && (!combinesCopies || db.present.contains(shot.id) == backup)
+        }
+        if scope == .current {
+            guard let current, matchingSide(current) else { return Candidates() }
+            return Candidates(photos: [current])
+        }
         var result = Candidates()
         var seen = Set<String>()
-        for s in list where scope.includes(s, db) && seen.insert(s.id).inserted {
-            if exclusion(s.folder) != nil { result.skipped += 1; continue }
-            if skipCopied && db.onDisk(s) && (db.copies[s.id] == nil || db.copies[s.id] == db.stars[s.id]) {
+        for s in list where matchingSide(s) && scope.includes(s, db) && seen.insert(s.id).inserted {
+            if !backup && exclusion(s.folder) != nil { result.skipped += 1; continue }
+            if skipCopied && db.onDisk(s) && (db.copies[s.id] == nil || db.copies[s.id] == db.value(s)) {
                 continue
             }
             result.photos.append(s)
@@ -78,7 +93,7 @@ final class ExportOptions: NSView {
         guard let scope = popup.selectedItem?.representedObject as? MigrationScope else { return }
         skip.isEnabled = scope != .current
         let result = browser.candidates(scope, skipCopied: skip.state == .on)
-        queue = result.photos.map { ($0, browser.db.stars[$0.id] ?? 0) }
+        queue = result.photos.map { ($0, browser.db.value($0)) }
         counting.stop()
         counting = StopFlag()
         let flag = counting

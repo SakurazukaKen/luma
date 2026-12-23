@@ -1,0 +1,243 @@
+#if LUMA2
+import Foundation
+
+// The paired device boundary mirrors face_groups.py. Use a real isolated
+// shared index and synthetic digests, without any pairing or mounted volume.
+private final class PeopleDevice: LibraryDevice {
+    typealias JSON = [String: Any]
+    let serviceID = "people-test"
+    let root = "/Volumes/people-fixture"
+    let first = "10000000-0000-4000-8000-000000000001"
+    let second = "10000000-0000-4000-8000-000000000002"
+    var copyFrame: String?
+    var queries = [JSON]()
+    var operations = [String]()
+    var response: (JSON) throws -> JSON = { _ in throw fault("意外的人物请求") }
+
+    func frame(_ index: Int) -> String {
+        if index == 1, let copyFrame { return copyFrame }
+        return Data(repeating: UInt8(index), count: 32).base64EncodedString()
+    }
+
+    func member(_ index: Int) -> JSON {
+        ["id": String(format: "20000000-0000-4000-8000-%012d", index),
+         "revision": String(index), "box": [0.2, 0.1, 0.4, 0.6], "frame": frame(index)]
+    }
+
+    func group(_ index: Int) -> JSON {
+        ["id": index == 1 ? first : second, "name": index == 1 ? "同场" : "", "count": 1, "cover": member(index)]
+    }
+
+    func call(_ operation: String, _ fields: JSON) throws -> JSON {
+        operations.append(operation)
+        switch operation {
+        case "protection.sync":
+            return ["epoch": 2, "token": "policy", "folders": ["excluded"], "history": [:], "cleared": 0, "deletions": []]
+        case "protection.ack": return ["accepted": true]
+        case "library.sync":
+            let groups: [JSON] = (1...81).map { i in
+                ["revision": i, "location": "album/\(i)", "files": [["path": "album/\(i).jpg", "sha256": frame(i)]]]
+            }
+            return ["online": true, "reset": true, "count": groups.count, "groups": groups, "invalidate": [],
+                    "complete": true, "cursor": "snapshot", "excluded": [], "aiExcluded": ["excluded"]]
+        case "faces.groups":
+            guard fields["token"] as? String == "policy", fields["inventory"] as? String == "snapshot"
+            else { throw fault("缺少 NAS 当前授权和清单") }
+            queries.append(fields)
+            return try response(fields)
+        default: throw fault("不应请求其它 NAS 数据")
+        }
+    }
+}
+
+func runNASPeopleTests() throws {
+    guard let media = ProcessInfo.processInfo.environment["LUMA_PEOPLE_MEDIA"] else { throw fault("缺少隔离临时目录") }
+    let folder = dir(media).appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: folder) }
+    let url = folder.appendingPathComponent("ratings.sqlite")
+    _ = try Ratings(url)
+    let device = PeopleDevice(), flag = StopFlag()
+    func copy(_ name: String) throws -> Shot {
+        let directory = folder.appendingPathComponent(name)
+        try fm.createDirectory(at: directory, withIntermediateDirectories: false)
+        let file = directory.appendingPathComponent("a.jpg")
+        try Data("synthetic".utf8).write(to: file)
+        var shot = assemble([[name, "a.jpg"]], root: folder.path)[0]
+        shot.evidence = try PhotoEvidence.read(file, cached: nil)
+        return shot
+    }
+    let local = try copy("local")
+    device.copyFrame = local.frameVersion
+    let shared = try SharedLibrary(url)
+    let state = try shared.receive(device, root: device.root)
+    let remote = try shared.snapshot(root: device.root)!.photos
+    let access = try shared.protection()!.access(local: [])
+    let input = PeopleLibrary(url: url, root: device.root, checkpoint: state, photos: [remote[0]],
+                              corrections: .init(), access: access, exclusions: [])
+    let nas = try NASPeople(library: input, device: device, flag: flag)
+    device.response = { [unowned device] fields in
+        guard Set(fields.keys) == ["action", "token", "inventory", "q", "limit", "offset"],
+              fields["action"] as? String == "list", fields["q"] as? String == "同场",
+              fields["offset"] as? Int == 0, fields["limit"] as? Int == 1
+        else { throw fault("列表参数错误") }
+        return ["state": "ok", "version": "v1", "total": 1, "groups": [device.group(1)]]
+    }
+    let page = try nas.list(q: "同场", offset: 0, limit: 1, version: nil, flag: flag)
+    guard page.version == "v1", page.total == 1, let group = page.rows.first,
+          group.name == "同场", group.id == device.first, group.count == 1,
+          group.cover.box == [0.2, 0.1, 0.4, 0.6], group.cover.frame == device.frame(1),
+          group.cover.shot?.cacheID == remote[0].cacheID, nas.previewAccess.token == "policy",
+          device.operations == ["protection.sync", "protection.ack", "library.sync", "faces.groups"]
+    else { throw fault("共享清单应直接绑定已核验封面") }
+    print("PASS · NAS 人物列表绑定现有授权和已核验封面")
+
+    let standalone = PeopleLibrary(url: url, root: device.root, checkpoint: nil, photos: [],
+                                   corrections: .init(), access: access, exclusions: [])
+    guard (try? NASPeople(library: standalone, device: device, flag: flag, refresh: false)) == nil,
+          device.operations.count == 4 else { throw fault("打开既有人物筛选不应主动同步") }
+    let directory = try NASPeople(library: standalone, device: device, flag: flag)
+    device.response = { [unowned device] fields in
+        guard fields["action"] as? String == "members", fields["version"] as? String == "v1",
+              fields["group"] as? String == device.second else { throw fault("未按分组版本读取成员") }
+        return ["state": "ok", "version": "v1", "total": 1, "group": device.group(2), "members": [device.member(2)]]
+    }
+    let members = try directory.members(group: device.second, offset: 0, limit: 48, version: "v1", flag: flag)
+    _ = try NASPeople(library: standalone, device: device, flag: flag, refresh: false)
+    guard members.total == 1, members.rows.count == 1, members.rows[0].shot?.sharedRevision == 2,
+          members.rows[0].frame == device.frame(2), directory.previewAccess.exclusion(device.root + "/excluded") != nil,
+          device.operations.suffix(4) == ["protection.sync", "protection.ack", "library.sync", "faces.groups"],
+          try shared.checkpoint()?.cursor == state.cursor else { throw fault("轻清单不得覆盖共享浏览或假定原片已挂载") }
+    var blockedAccess = access
+    blockedAccess.browseOnly.insert(device.root + "/album/2")
+    let blocked = PeopleLibrary(url: url, root: device.root, checkpoint: nil, photos: [],
+                                corrections: .init(), access: blockedAccess, exclusions: [])
+    let restricted = try NASPeople(library: blocked, device: device, flag: flag, refresh: false)
+    let hidden = try restricted.members(group: device.second, offset: 0, limit: 48, version: "v1", flag: flag)
+    guard hidden.rows.first?.shot == nil else { throw fault("清单不能绕过本地授权") }
+    device.response = { [unowned device] _ in
+        ["state": "ok", "version": "v1", "total": 1, "matches": [device.member(2)]]
+    }
+    let missing = try directory.search(groups: [device.second], mode: .any, version: "v1", flag: flag)
+    guard missing.total == 1, missing.represented == 0, missing.cacheIDs.isEmpty
+    else { throw fault("清单封面不等同于当前图库的原片") }
+    print("PASS · 独立 NAS 轻清单可按授权预览，缺失原片不计入图库")
+
+    device.response = { [unowned device] fields in
+        let expected: [String: Any] = ["action": "similar", "group": device.second, "q": "同场",
+             "offset": 0, "limit": 1, "version": "v1", "token": "policy", "inventory": "snapshot"]
+        guard NSDictionary(dictionary: fields).isEqual(to: expected) else { throw fault("相似组请求字段错误") }
+        return ["state": "ok", "version": "v1", "total": 1, "groups": [device.group(1)]]
+    }
+    let ranked = try nas.similar(group: device.second, q: "同场", offset: 0, limit: 1, version: "v1", flag: flag)
+    guard ranked.total == 1, ranked.rows.first?.id == device.first,
+          ranked.rows.first?.cover.shot?.cacheID == remote[0].cacheID else { throw fault("相似组封面应来自当前授权清单") }
+    for (version, row) in [("v1", 2), ("v2", 1)] {
+        device.response = { [unowned device] _ in
+            ["state": "ok", "version": version, "total": 1, "groups": [device.group(row)]]
+        }
+        guard (try? nas.similar(group: device.second, q: "", offset: 0, limit: 1, version: "v1", flag: flag)) == nil
+        else { throw fault("不能将保留组或过期结果作为合并候选") }
+    }
+    print("PASS · NAS 相似组授权、分页参数、封面与目标排除")
+
+    let excluded = try copy("excluded"), previous = try copy("previous"), detached = try copy("detached")
+    let replaced = try copy("replaced")
+    try Data("replacement".utf8).write(to: file(replaced.path("a.jpg")), options: .atomic)
+    var corrected = PhotoCorrections()
+    corrected.apply(PhotoCorrection(date: Date(), copy: PhotoCopy(detached)!, action: .split("separate")))
+    var stale = remote[0]
+    stale.sharedRevision = 82
+    var unverified = local
+    unverified.evidence = nil
+    var limited = try shared.protection()!.access(local: [excluded.folder])
+    limited.browseOnly.insert(previous.id)
+    let searchLibrary = PeopleLibrary(url: url, root: device.root, checkpoint: state,
+                                      photos: [stale, remote[0], local, excluded, previous, detached, replaced, unverified, remote.last!],
+                                      corrections: corrected, access: limited, exclusions: [])
+    let search = try NASPeople(library: searchLibrary, device: device, flag: flag)
+    device.response = { [unowned device] fields in
+        guard fields["action"] as? String == "search", fields["version"] as? String == "v1",
+              fields["groups"] as? [String] == [device.first, device.second], fields["mode"] as? String == "all",
+              fields["limit"] as? Int == 80, let offset = fields["offset"] as? Int, [0, 80].contains(offset)
+        else { throw fault("同框搜索的组、分页或版本错误") }
+        return ["state": "ok", "version": "v1", "total": 81, "matches": ((offset + 1)...min(offset + 80, 81)).map(device.member)]
+    }
+    let matches = try search.search(groups: [device.first, device.second], mode: .all, version: "v1", flag: flag)
+    guard matches.total == 81, matches.represented == 2,
+          matches.cacheIDs == [local.cacheID, remote[0].cacheID, remote.last!.cacheID],
+          device.queries.suffix(2).compactMap({ $0["offset"] as? Int }) == [0, 80]
+    else { throw fault("同框命中按画面去重，并限定当前已核验、未排除、未拆分的副本") }
+    device.response = { fields in
+        guard fields["mode"] as? String == "any" else { throw fault("未保留任一匹配条件") }
+        return ["state": "ok", "version": "v1", "total": 0, "matches": []]
+    }
+    let empty = try search.search(groups: [device.first], mode: .any, version: "v1", flag: flag)
+    guard empty.total == 0, empty.represented == 0, empty.cacheIDs.isEmpty else { throw fault("空结果不能展示全部照片") }
+    print("PASS · 跨页同框、任一、真实副本与空结果")
+
+    let id = device.member(1)["id"] as! String
+    let edits: [(PeopleChange, String, [String: Any], String)] = [
+        (.rename(group: device.first, name: "  同场  "), "rename", ["group": device.first, "name": "同场"], device.first),
+        (.cover(group: device.first, member: id), "cover", ["group": device.first, "member": id], device.first),
+        (.split(group: device.first, members: [id]), "split", ["group": device.first, "members": [id]], device.second),
+        (.merge(groups: [device.first, device.second]), "merge", ["groups": [device.first, device.second]], device.first)
+    ]
+    var version = "v1"
+    for (index, item) in edits.enumerated() {
+        let (edit, action, attributes, target) = item
+        var expected = attributes
+        expected["action"] = action
+        expected["version"] = version
+        expected["token"] = "policy"
+        expected["inventory"] = "snapshot"
+        let next = "v\(index + 2)"
+        device.response = { fields in
+            guard NSDictionary(dictionary: fields).isEqual(to: expected) else { throw fault("编辑字段错误") }
+            return ["state": "ok", "group": target, "version": next]
+        }
+        let updated = try nas.change(edit, version: version, flag: flag)
+        guard updated.group == target, updated.version == next else { throw fault("编辑后未切到最新版本和目标组") }
+        version = updated.version
+    }
+    func changed<T>(_ action: () throws -> T) throws {
+        do { _ = try action(); throw fault("过期请求被当成有效结果") }
+        catch PeopleDirectoryError.changed {}
+    }
+    for state in ["stale", "changed", "inventory"] {
+        let before = device.queries.count
+        device.response = { _ in ["state": state] }
+        try changed { try nas.change(.cover(group: device.first, member: id), version: version, flag: flag) }
+        guard device.queries.count == before + 1 else { throw fault("不可重放过期写入") }
+    }
+    let stopped = StopFlag()
+    stopped.stop()
+    let before = device.queries.count
+    guard (try? nas.change(edits[0].0, version: version, flag: stopped)) == nil, device.queries.count == before
+    else { throw fault("用户取消后不应发出请求") }
+    print("PASS · 改名、封面、拆分、合并和冲突不重放")
+
+    device.response = { [unowned device] _ in
+        ["state": "ok", "version": "v1", "total": 2, "groups": [device.group(1), device.group(1)]]
+    }
+    guard (try? nas.list(q: "", offset: 0, limit: 48, version: "v1", flag: flag)) == nil
+    else { throw fault("重复分组会破坏分页和选中状态") }
+    device.response = { [unowned device] fields in
+        let first = fields["offset"] as? Int == 0
+        return ["state": "ok", "version": first ? "v1" : "v2", "total": 81,
+                "matches": first ? (1...80).map(device.member) : [device.member(81)]]
+    }
+    try changed { try nas.search(groups: [device.first], mode: .all, version: "v1", flag: flag) }
+    device.response = { [unowned device] _ in
+        var policy = try shared.protection()!
+        policy.pending = true
+        try JSONEncoder().encode(policy).write(to: shared.policyURL, options: .atomic)
+        return ["state": "ok", "version": "v1", "total": 1, "groups": [device.group(1)]]
+    }
+    try changed { try nas.list(q: "", offset: 0, limit: 48, version: "v1", flag: flag) }
+    let afterRevocation = device.queries.count
+    try changed { try nas.change(edits[0].0, version: "v1", flag: flag) }
+    guard device.queries.count == afterRevocation else { throw fault("授权变更后不可发出编辑请求") }
+    print("PASS · 分页版本漂移与请求途中授权变化整批失效")
+}
+#endif

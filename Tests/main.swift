@@ -1,7 +1,35 @@
 import AppKit
 import SQLite3
 
+if CommandLine.arguments.dropFirst().first == "--semantic-worker" { SemanticService.runWorker() }
 let base = dir(CommandLine.arguments[1])
+if CommandLine.arguments.count == 3, CommandLine.arguments[2] == "--semantic-profiles" {
+    do { try checkSemanticRank(base) }
+    catch { print(error.localizedDescription); exit(1) }
+    exit(0)
+}
+if CommandLine.arguments.count == 5, CommandLine.arguments[2] == "--semantic-gemma560" {
+    do { try checkOfflineGemma560(base, runtime: dir(CommandLine.arguments[3]), resources: dir(CommandLine.arguments[4])) }
+    catch { print(error.localizedDescription); exit(1) }
+    exit(0)
+}
+if CommandLine.arguments.count == 6, CommandLine.arguments[2] == "--semantic-large16" {
+    try checkOfflineLarge16(base, runtime: dir(CommandLine.arguments[3]), resources: dir(CommandLine.arguments[4]),
+                           upgrade: dir(CommandLine.arguments[5]))
+    exit(0)
+}
+if CommandLine.arguments.count == 6, CommandLine.arguments[2] == "--semantic-models" {
+    try checkModelVersions(base, runtime: dir(CommandLine.arguments[3]), resources: dir(CommandLine.arguments[4]), upgrade: dir(CommandLine.arguments[5]))
+    exit(0)
+}
+if CommandLine.arguments.count == 5, CommandLine.arguments[2] == "--semantic" {
+    try checkSemantic(base, runtime: dir(CommandLine.arguments[3]), resources: dir(CommandLine.arguments[4]))
+    exit(0)
+}
+if CommandLine.arguments.count == 5, CommandLine.arguments[2] == "--faces" {
+    try checkFaceRuntime(runtime: dir(CommandLine.arguments[3]), resources: dir(CommandLine.arguments[4]))
+    exit(0)
+}
 let root = base.appendingPathComponent("fixture")
 if CommandLine.arguments.contains("--offline") {
     _ = NSApplication.shared
@@ -12,6 +40,9 @@ if CommandLine.arguments.contains("--offline") {
     waitFor { pipeline.photoInfo?[.captured] == "2025:04:13 00:05:06" }
     exit(0)
 }
+try checkLegacyBackup(base)
+try checkFirstConnectionBackup(base)
+try checkLegacyScan(base)
 let day = root.appendingPathComponent("260101")
 try fm.createDirectory(at: day, withIntermediateDirectories: true)
 let _ = NSApplication.shared
@@ -19,11 +50,40 @@ let bitmap = NSBitmapImageRep(
     bitmapDataPlanes: nil, pixelsWide: 200, pixelsHigh: 100, bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false,
     isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
 let jpg = bitmap.representation(using: .jpeg, properties: [:])!
-for n in ["A.ARW", "a.JPG", "B.JPG", "C.JPG", "A.acr"] { try jpg.write(to: day.appendingPathComponent(n)) }
+try checkLocalLifecycle(base.appendingPathComponent("lifecycle"), jpg: jpg)
+try checkSearch(base.appendingPathComponent("search"), image: bitmap.cgImage!)
+try checkSharedSearch(base.appendingPathComponent("sharedSearch"))
+try checkSemanticRank(base.appendingPathComponent("semanticRank"))
+try checkPreferences(base.appendingPathComponent("preferences"), image: bitmap.cgImage!)
+try checkComparison(base.appendingPathComponent("comparison"))
+try checkPhotoIdentity(base.appendingPathComponent("identity"), jpg: jpg)
+try checkPeople(base.appendingPathComponent("people"), jpg: jpg)
+try checkPoseSearch(base.appendingPathComponent("poseSearch"), jpg: jpg)
+try checkSubjectColors(base.appendingPathComponent("colors"), jpg: jpg)
+try checkColorSearch(base.appendingPathComponent("colorSearch"))
+try checkFaces(base.appendingPathComponent("faces"), jpg: jpg)
+try checkSessions(base.appendingPathComponent("sessions"))
+try checkSceneMarks(base.appendingPathComponent("scene"), jpg: jpg)
+checkPoseMatching()
+try checkCameraGeometry()
+checkCroppedSubjects()
+try checkLightAndColor()
+try checkPhotography(base.appendingPathComponent("photography"), jpg: jpg)
+try checkPhotographySearch(base.appendingPathComponent("photographySearch"), jpg: jpg)
+try checkPoseVision()
+try checkSubjectPoses(base.appendingPathComponent("subjectPoses"), jpg: jpg)
+try checkCorrections(base.appendingPathComponent("corrections"), jpg: jpg)
+try checkOfflineRatings(base.appendingPathComponent("offlineRatings"), jpg: jpg)
+try checkCatalogReview(base.appendingPathComponent("catalog"), jpg: jpg)
+try checkCos(base, jpg)
+try checkAnalysis(base.appendingPathComponent("analysis"), image: bitmap.cgImage!)
+for n in ["A.ARW", "a.JPG", "A.acr"] { try jpg.write(to: day.appendingPathComponent(n)) }
+try (jpg + Data([1])).write(to: day.appendingPathComponent("B.JPG"))
+try (jpg + Data([2])).write(to: day.appendingPathComponent("C.JPG"))
 let xml =
     "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"\(rdfNS)\"><rdf:Description xmlns:xmp=\"\(xmpNS)\" xmp:Rating=\"1\" xmp:Label=\"Red\"/></rdf:RDF></x:xmpmeta>"
 try Data(xml.utf8).write(to: day.appendingPathComponent("A.xmp"))
-let shots = assemble(try scan(root.path, progress: { _ in }, cancelled: { false }), root: root.path)
+let shots = assemble(try scan(root.path, progress: { _ in }, cancelled: { false }), root: root.path).map { $0.identified(nil) }
 precondition(shots.count == 3 && shots[0].paired && shots[0].files.count == 4)
 let batch = try prepareDestination(base.appendingPathComponent("mac"), root: root.path)
 for shot in shots { try transfer(shot, 5, root: root.path, destination: batch) }
@@ -33,8 +93,7 @@ let original = try String(contentsOf: day.appendingPathComponent("A.xmp"), encod
 precondition(original == xml)
 let copied = try Data(contentsOf: batch.appendingPathComponent("2026/2026-01-01/A.ARW"))
 precondition(copied == jpg)
-let suite = "LumaTests." + UUID().uuidString
-let store = UserDefaults(suiteName: suite)!
+let store = TestPreferences()
 var config = LibrarySettings(store)
 config.exclusions = [day.path]
 precondition(config.source.isEmpty && config.folders.isEmpty && config.share == nil)
@@ -57,7 +116,6 @@ store.set("keep", forKey: "epoch")
 LibrarySettings.reset(store)
 precondition(LibrarySettings(store).source.isEmpty && LibrarySettings(store).destination == defaultTarget.path)
 precondition(store.string(forKey: "epoch") == "keep" && LibrarySettings(store).share == nil)
-store.removePersistentDomain(forName: suite)
 precondition(importRoot(batch.path).path == batch.path)
 precondition(canonicalDate("260913") == "2026-09-13")
 precondition(canonicalDate("2026-02-29") == nil)
@@ -96,24 +154,24 @@ let sql = """
     CREATE TABLE AgLibraryRootFolder(id_local,absolutePath);
     CREATE TABLE AgLibraryFolder(id_local,rootFolder,pathFromRoot);
     CREATE TABLE AgLibraryFile(id_local,folder,idx_filename);
-    CREATE TABLE Adobe_images(rootFile,captureTime,rating);
+    CREATE TABLE Adobe_images(rootFile,captureTime,rating,id_local,masterImage);
     INSERT INTO AgLibraryRootFolder VALUES (1,'\(root.path)/');
     INSERT INTO AgLibraryFolder VALUES(1,1,'260101/');
     INSERT INTO AgLibraryFile VALUES(1,1,'A.ARW'),(2,1,'a.JPG'),(3,1,'B.JPG');
-    INSERT INTO Adobe_images VALUES(1,'2025-12-31T16:03:00',5),(2,'2025-12-31T16:03:00',0),(3,'2026-01-01T00:00:00',NULL);
+    INSERT INTO Adobe_images VALUES(1,'2025-12-31T16:03:00',2,11,NULL),
+        (1,'2025-12-31T16:03:00',5,12,11),(2,'2025-12-31T16:03:00',4,13,NULL),
+        (3,'2026-01-01T00:00:00',NULL,14,NULL),(3,'2026-01-01T00:00:00',3,15,14);
     """
 precondition(sqlite3_exec(fixtureDB, sql, nil, nil, nil) == SQLITE_OK)
 sqlite3_close(fixtureDB)
-let macIndex = LocalIndex.read(catalog: mockCatalog, roots: [root, root, day])
-precondition(macIndex.warnings.isEmpty && macIndex.catalogRows == 3 && macIndex.photos.count == 4)
-precondition(macIndex.ratings[shots[0].id] == 5 && macIndex.ratings[shots[1].id] == 0)
 let localDB = try Ratings(base.appendingPathComponent("local.sqlite"))
-localDB.catalogStars = macIndex.ratings
 let localBrowser = Browser(localDB)
 localBrowser.onMac = true
-localBrowser.mac = macIndex
-localBrowser.macDays = Dictionary(grouping: macIndex.photos, by: \.date)
-localBrowser.rebuild()
+localBrowser.loadMac(catalog: mockCatalog, roots: [root, root, day])
+waitFor { !localBrowser.macLoading }
+let macIndex = localBrowser.mac
+precondition(macIndex.warnings.isEmpty && macIndex.catalogRows == 3 && macIndex.photos.count == 4)
+precondition(macIndex.ratings[shots[0].id] == 2 && macIndex.ratings[shots[1].id] == 0)
 precondition(localBrowser.list.count == 4)
 localBrowser.setFilter(.lrZero)
 precondition(localBrowser.list.count == 1 && localBrowser.current?.stem == "B")
@@ -133,7 +191,8 @@ let item = BackupItem(photo: shots[0], value: 5, catalogDate: "251231", bytes: 0
 let receipt = try backupGroup(item, base: fakeShare)
 precondition(receipt.day == "251231" && !receipt.existing)
 let files = try fm.contentsOfDirectory(atPath: fakeShare.path + "/251231")
-precondition(Set(files) == Set(shots[0].files))
+precondition(Set(files.filter { !$0.hasPrefix(".luma-transfer-") }) == Set(shots[0].files))
+precondition(files.count == shots[0].files.count + 1)
 let again = try backupGroup(item, base: fakeShare)
 precondition(again.existing)
 try Data("do not replace".utf8).write(to: fakeShare.appendingPathComponent("251231/a.JPG"))
@@ -156,9 +215,13 @@ print(
 )
 
 let db = base.appendingPathComponent("db")
-try Ratings(db).set(shots[0].id, 4)
+do {
+    let initial = try Ratings(db)
+    try initial.index(shots, receipts: [:])
+    try initial.set(shots[0], 4)
+}
 let r = try Ratings(db)
-precondition(r.stars[shots[0].id] == 4)
+precondition(r.value(shots[0]) == 4)
 let b = Browser(r)
 b.library = shots
 b.byDate = ["260101": shots]
@@ -173,16 +236,16 @@ func key(_ k: UInt16, _ shift: Bool = false, _ chars: String = "") {
     b.keyDown(with: e)
 }
 key(50)
-precondition(r.stars[shots[0].id] == 0)
+precondition(r.value(shots[0]) == 0)
 b.undo()
 key(42, false, "·")
-precondition(r.stars[shots[0].id] == 0)
+precondition(r.value(shots[0]) == 0)
 b.undo()
 key(29)
-precondition(r.stars[shots[0].id] == 0)
+precondition(r.value(shots[0]) == 0)
 b.undo()
 key(50, true)
-precondition(b.index == 1 && r.stars[shots[0].id] == 0)
+precondition(b.index == 1 && r.value(shots[0]) == 0)
 b.undo()
 key(125)
 precondition(b.index == 1)
@@ -193,7 +256,7 @@ b.setFilter(.unrated)
 key(23, true)
 precondition(b.index == 0 && b.current?.id == shots[2].id)
 b.undo()
-precondition(b.current?.id == shots[1].id && r.stars[shots[1].id] == 0)
+precondition(b.current?.id == shots[1].id && r.value(shots[1]) == 0)
 b.setFilter(.four)
 precondition(b.list.count == 1)
 b.setFilter(.all)
@@ -460,7 +523,7 @@ precondition(closed?.path == mockCatalog.path)
 precondition(Lightroom.resolveCatalog(hint: nil, preferred: mockCatalog.path, running: false) == mockCatalog)
 precondition(Lightroom.resolveCatalog(hint: mockCatalog.path, preferred: nil, running: true) == nil)
 let closedRecords = try LocalIndex.catalogInfo(closed!)
-precondition(closedRecords[shots[0].id]?.rating == 5 && closedRecords[shots[1].id]?.rating == 0)
+precondition(closedRecords[shots[0].id]?.main(shots[0])?.rating == 2 && closedRecords[shots[1].id]?.main(shots[1])?.rating == 0)
 print("PASS · closed Lightroom catalog and unavailable import status")
 
 let titleWindow = NSWindow(contentRect: R(x: 50, y: 50, width: 800, height: 480),
@@ -487,3 +550,23 @@ titleBrowser.hit(R(x: 220, y: 13, width: 34, height: 32)) { clickedButton = true
 doubleClickTitle(230)
 precondition(clickedButton && titleWindow.frame == originalFrame)
 print("PASS · title bar zoom, restore and toolbar button priority")
+try transferTests(base)
+localBrowser.list = shots
+localBrowser.excluded = [day.path]
+precondition(localBrowser.candidates(.all, backup: true).photos.count == shots.count)
+precondition(localBrowser.candidates(.all).photos.isEmpty)
+let transferManager = localBrowser.transfers
+transferManager.jobs = [TransferJob(route: .backup, source: day.path, destination: fakeShare.path,
+    items: shots.map { BatchInput(photo: $0, rating: 0) })]
+transferManager.selected = transferManager.jobs[0].id
+transferManager.status = "第 1/3 批 · 回读校验    已写入或复用 450/950 张    已校验 251/950 张"
+transferManager.details = "读取 153.3 MB/s    写入 0 MB/s    已写 31.8 GB    来源 71.3 GB\nDSC03325.ARW"
+transferManager.fraction = 0.35
+transferManager.active = transferManager.selected
+transferManager.show()
+let managerView = transferManager.window!.contentView!
+managerView.layoutSubtreeIfNeeded()
+precondition(managerView.bounds.width >= 700 && managerView.bounds.height >= 500)
+transferManager.window?.close()
+print("PASS · transfer manager layout and excluded-folder backup scope")
+try transferMemoryTest(base)

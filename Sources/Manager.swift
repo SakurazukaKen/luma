@@ -1,0 +1,345 @@
+import SwiftUI
+
+final class Manager: ObservableObject {
+    unowned let browser: Browser
+    var window: NSWindow?
+    @Published var status = "就绪"
+    @Published var details = ""
+    @Published var fraction = 0.0
+    @Published var active: UUID?
+    @Published var paused = false
+    @Published var waiting = [TransferJob]()
+    @Published var jobs = [TransferJob]()
+    @Published var trash = [BinEntry]()
+    @Published var selected: UUID?
+    @Published var busy = false
+    var current: TransferJob? { jobs.first { $0.id == selected } }
+    init(_ browser: Browser) { self.browser = browser }
+    func label(_ job: TransferJob) -> String {
+        if job.id == active { return paused ? "已暂停" : "执行中" }
+        if waiting.contains(where: { $0.id == job.id }) { return "等待中" }
+        if job.cleared { return "已清卡" }
+        return job.complete ? "已校验" : "待重试"
+    }
+    func show() {
+        if window == nil {
+            let w = NSWindow(contentRect: R(x: 0, y: 0, width: 720, height: 530),
+                             styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+            w.title = "传输管理器与回收站"
+            w.isReleasedWhenClosed = false
+            w.contentView = NSHostingView(rootView: ManagerView(model: self))
+            w.center()
+            window = w
+        }
+        window?.makeKeyAndOrderFront(nil)
+    }
+    func refresh() {
+        jobs = TransferJob.history()
+        trash = BinEntry.history()
+        if selected == nil { selected = jobs.first?.id }
+        browser.refreshBackupStates()
+    }
+}
+
+struct ManagerView: View {
+    @ObservedObject var model: Manager
+    #if LUMA_TESTING
+    @State var batch = 32
+    #else
+    @AppStorage("batchGB", store: prefs) var batch = 32
+    #endif
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("传输管理").font(.title2.bold())
+                Spacer()
+                Picker("每批", selection: $batch) {
+                    ForEach([8,16,32,64,128], id: \.self) { Text("\($0) GB") }
+                }.frame(width: 125)
+                Button("导入存储卡…") { model.browser.findCards(manual: true) }
+                Button("同步到 NAS…") { model.browser.openBackup() }
+            }
+            GroupBox {
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack {
+                        Text(model.paused ? "已暂停" : model.status).bold().lineLimit(2)
+                        Spacer()
+                        if model.active != nil {
+                            Button(model.paused ? "继续" : "暂停") {
+                                model.browser.copying?.togglePause()
+                                model.paused.toggle()
+                            }
+                            Button("停止") { model.browser.copying?.stop() }
+                        }
+                    }
+                    ProgressView(value: model.fraction)
+                    Text(model.details).font(.callout.monospacedDigit()).foregroundStyle(.secondary).lineLimit(3)
+                    if !model.waiting.isEmpty { Text("等待执行   " + model.waiting.map { $0.route.rawValue }.joined(separator: "、")) }
+                }.padding(8)
+            }
+            TabView {
+                VStack(alignment: .leading) {
+                    List(model.jobs, id: \.id, selection: $model.selected) { job in
+                        HStack {
+                            if job.id == model.active { Text(job.route.rawValue + "   ·   " + job.date.formatted()) }
+                            else { Text(job.summary) }
+                            Spacer()
+                            Text(model.label(job)).foregroundStyle(.secondary)
+                        }
+                    }
+                    if let job = model.current {
+                        Text(job.destination).lineLimit(1).truncationMode(.middle)
+                        HStack {
+                            Button("查看明细") {
+                                do { NSWorkspace.shared.open(try job.log()) }
+                                catch { model.browser.alert("无法打开记录", error.localizedDescription) }
+                            }
+                            if !job.complete { Button("重试 / 恢复") { model.browser.enqueue(job) } }
+                            if job.route == .card && job.complete && !job.cleared {
+                                Button("手动清卡…") { model.browser.clearCard(job) }
+                            }
+                            if job.route == .backup && !job.proofs.isEmpty {
+                                Button("回收未评分的 Mac 副本…") {
+                                    model.browser.archive(model.browser.transferReview().releases.filter { $0.job == job.id })
+                                }
+                                Button("已评分照片交给 LrC…") { model.browser.handoff(job) }
+                            }
+                        }.disabled(model.busy || model.active != nil)
+                    }
+                }.padding(10).tabItem { Text("任务与历史") }
+                TransferReviewView(model: model).tabItem { Text("待处理照片") }
+                VStack(alignment: .leading) {
+                    List(model.trash, id: \.id) { entry in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(entry.title).lineLimit(1)
+                                Text(entry.date.formatted() + "  ·  " + (entry.expired ? "可清理" : "保留中")).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("位置") {
+                                model.browser.alert(entry.title, entry.members.map { $0.original.path }.joined(separator: "\n"))
+                            }
+                            Button("恢复") { model.browser.restore(entry) }
+                        }
+                    }
+                    HStack {
+                        Button("删除当前照片…") { model.browser.deleteCurrent() }
+                        Text("只清理软删除超过一个月的文件").foregroundStyle(.secondary)
+                        Spacer()
+                        Button("手动清理…") { model.browser.purge() }
+                    }
+                }.padding(10).disabled(model.busy || model.active != nil).tabItem { Text("回收站 (\(model.trash.count))") }
+            }
+        }.padding(18).frame(minWidth: 700, minHeight: 500)
+    }
+}
+
+extension Browser {
+    func openBackup() {
+        if !onMac {
+            switchLibrary(true)
+            func ready() {
+                if macLoading { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { ready() } }
+                else { backupDialog() }
+            }
+            ready()
+        } else { backupDialog() }
+    }
+
+    func enqueue(_ task: TransferJob) {
+        guard !task.items.contains(where: { mac.previousOnly.contains($0.photo.id) }) else {
+            toast(LocalIndex.readOnlyNotice); return
+        }
+        let m = transfers
+        if m.busy { toast("请等待清理或恢复完成"); return }
+        guard m.active != task.id && !m.waiting.contains(where: { $0.id == task.id }) else { return }
+        do { try task.save() } catch { alert("无法保存任务", error.localizedDescription); return }
+        m.show()
+        m.waiting.append(task)
+        m.jobs.removeAll { $0.id == task.id }
+        m.jobs.insert(task, at: 0)
+        nextTask()
+    }
+
+    func nextTask() {
+        let m = transfers
+        guard copying == nil, !m.busy, !m.waiting.isEmpty else { return }
+        let task = m.waiting.removeFirst()
+        let flag = StopFlag()
+        copying = flag
+        cancelWarm()
+        m.active = task.id
+        m.selected = task.id
+        m.status = task.route.rawValue
+        needsDisplay = true
+        m.paused = false
+        m.fraction = 0
+        m.details = "准备传输…"
+        let gb = prefs.integer(forKey: "batchGB")
+        let limit = Int64([8,16,32,64,128].contains(gb) ? gb : 32) * 1_000_000_000
+        let meter = TransferMeter(flag) { title, detail, value in
+            DispatchQueue.main.async {
+                m.status = task.route.rawValue + "   " + title
+                m.details = detail
+                m.fraction = value
+                self.batchStatus = title
+                self.needsDisplay = true
+            }
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            var run = task
+            var problem = ""
+            var ratings = [String: CatalogGroup]()
+            var checked = Date.distantPast
+            do {
+                let access = try DispatchQueue.main.sync { try self.currentAnalysisAccess() }
+                try run.execute(meter, limit: limit, access: access, confirmAI: { source, destination in
+                    DispatchQueue.main.sync {
+                        let panel = NSAlert()
+                        panel.messageText = "目标副本可能进入 AI 分析范围"
+                        panel.informativeText = "来源已排除 AI：\n\(source)\n\n目标允许分析：\n\(destination)\n\n请核对目录。本次选择适用于这两个目录间的所有照片组。"
+                        panel.addButton(withTitle: "跳过这些照片")
+                        panel.addButton(withTitle: "继续传输")
+                        return panel.runModal() == .alertSecondButtonReturn
+                    }
+                }, validate: { item in
+                    if task.requireZero {
+                        if Date().timeIntervalSince(checked) > 20 {
+                            guard let url = task.catalog, Lightroom.selectedCatalog() == url else { throw fault("请检查 LrC 目录") }
+                            ratings = try LocalIndex.catalogInfo(url)
+                            checked = Date()
+                        }
+                        guard ratings[item.photo.id]?.hasStars != true,
+                            task.requireCatalogued.map({ $0 == (ratings[item.photo.id]?.main(item.photo) != nil) }) ?? true,
+                            DispatchQueue.main.sync(execute: { self.db.unrated(item.photo) })
+                        else { throw ImportConflict(message: "星级已变化") }
+                    }
+                }, accepted: { item, folder in
+                    let s = item.photo
+                    let dst = folder.path + "/" + s.stem.lowercased()
+                    try DispatchQueue.main.sync {
+                        switch task.route {
+                        case .backup:
+                            try self.db.link(dst, s.id)
+                        case .download:
+                            try self.db.link(s.id, dst)
+                            try self.db.set(s.id, item.rating, export: true)
+                        case .card: break
+                        }
+                    }
+                })
+            } catch { problem = error.localizedDescription }
+            do {
+                try run.save()
+                _ = try run.log()
+                if task.route == .backup {
+                    let receipts = run.items.compactMap { item -> BackupReceipt? in
+                        guard let folder = run.proofs[item.photo.id]?.first?.destination.deletingLastPathComponent() else { return nil }
+                        return BackupReceipt(item: BackupItem(photo: item.photo, value: item.rating, catalogDate: item.catalogDate,
+                            bytes: item.bytes), day: folder.lastPathComponent, existing: run.reused.contains(item.photo.id))
+                    }
+                    try extendIndex(task.destination, receipts: receipts)
+                }
+            } catch { problem += " " + error.localizedDescription }
+            do {
+                if let catalog = run.catalog, let (job, count) = try run.queueDownloads() {
+                    problem += Lightroom.awaitReport(job, expected: count, catalog: catalog)
+                }
+            } catch { problem += " 未提交到 LrC · " + error.localizedDescription }
+            let result = run, message = problem
+            DispatchQueue.main.async { [self] in
+                copying = nil
+                batchStatus = ""
+                m.active = nil
+                m.paused = false
+                m.status = (result.complete ? "完成   " : "未全部完成   ") + result.summary
+                m.details = "复用 \(result.reused.count) 张，冲突或跳过 \(result.failures.count) 张。"
+                    + (result.failures.values.first ?? "") + message
+                m.refresh()
+                #if LUMA2
+                if result.route != .backup, !result.proofs.isEmpty, result.destination == target.path {
+                    prefs.set(result.destination, forKey: "target")
+                }
+                #endif
+                if result.route == .backup {
+                    if root == result.destination { load() }
+                    loadMac()
+                } else if result.route == .card && !onMac { switchLibrary(true) }
+                else { loadMac() }
+                needsDisplay = true
+                nextTask()
+            }
+        }
+    }
+}
+
+private struct TransferReviewView: View {
+    @ObservedObject var model: Manager
+    @State private var review = TransferReview()
+    @State private var tab = 0
+    @State private var selected = Set<String>()
+    @State private var message = "请刷新候选"
+
+    private func refresh() {
+        let browser = model.browser
+        selected.removeAll()
+        guard !browser.macLoading, browser.scanning == nil else {
+            review = TransferReview()
+            message = "图库正在更新，请稍后刷新"
+            return
+        }
+        review = browser.transferReview()
+        message = browser.mac.catalog == nil ? "未读取 LrC 目录，待导入项需核对" : "仅供核对，改分不会自动处理文件"
+    }
+
+    private func row(_ shot: Shot) -> some View {
+        Text(shot.path(shot.main)).lineLimit(1).truncationMode(.middle).help(shot.path(shot.main))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            Picker("候选", selection: $tab) {
+                Text("待下载 \(review.downloads.count)").tag(0)
+                Text("待导入 LrC \(review.imports.count)").tag(1)
+                Text("评分变化 \(review.changes.count)").tag(2)
+                Text("释放空间 \(review.releases.count)").tag(3)
+            }.pickerStyle(.segmented)
+            switch tab {
+            case 0:
+                Text("NAS 已评分，本机未找到相同照片。请在来源图库使用「拷到 Mac」。")
+                List(review.downloads, id: \.id) { row($0) }
+            case 1:
+                Text("本机已评分，未匹配 LrC 主照片。可从备份任务交给 LrC。")
+                List(review.imports, id: \.id) { row($0) }
+            case 2:
+                Text("上次核验传输时的星级 → 当前 Luma 评分")
+                List(review.changes, id: \.shot.id) { change in
+                    HStack {
+                        row(change.shot)
+                        Spacer()
+                        Text("\(change.previous) 星 → " + (change.stars.map { "\($0) 星" } ?? "冲突"))
+                    }
+                }
+            default:
+                Text("未评分且有备份记录。共享图库须在线对账，确认后复核 NAS，回收仅涉及 Mac。")
+                List(review.releases, id: \.shot.id, selection: $selected) { choice in
+                    row(choice.shot).tag(choice.shot.id)
+                }
+            }
+            HStack {
+                Button("刷新候选") { refresh() }
+                Text(message).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if tab == 3 {
+                    Button("回收所选 \(selected.count) 组…") {
+                        model.browser.archive(review.releases.filter { selected.contains($0.shot.id) })
+                    }.disabled(selected.isEmpty)
+                }
+            }
+        }.padding(10).disabled(model.busy || model.active != nil)
+            .onAppear { refresh() }
+            .onChange(of: model.busy) { _, busy in
+                if busy { selected.removeAll(); review = TransferReview(); message = "任务结束后请刷新候选" }
+            }
+    }
+}

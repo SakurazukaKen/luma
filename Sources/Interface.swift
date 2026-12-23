@@ -32,7 +32,7 @@ func border(_ r: R, _ color: NSColor, _ radius: CGFloat, _ thickness: CGFloat = 
 }
 func label(
     _ s: String, _ r: R, _ size: CGFloat = 13, _ c: NSColor = ink, _ weight: NSFont.Weight = .regular,
-    _ align: NSTextAlignment = .left, mono: Bool = false
+    _ align: NSTextAlignment = .left, mono: Bool = false, lineBreak: NSLineBreakMode = .byTruncatingTail
 ) {
     guard r.width > 0 else { return }
     let f =
@@ -41,7 +41,7 @@ func label(
         : NSFont.systemFont(ofSize: size, weight: weight)
     let p = NSMutableParagraphStyle()
     p.alignment = align
-    p.lineBreakMode = .byTruncatingTail
+    p.lineBreakMode = lineBreak
     let attr: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: c, .paragraphStyle: p]
     let h = ceil((s as NSString).size(withAttributes: attr).height)
     (s as NSString).draw(
@@ -78,6 +78,17 @@ func displayDate(_ d: String) -> String {
     return d
 }
 func year(_ d: String) -> String { d.count >= 6 && Int(d.prefix(6)) != nil ? "20" + d.prefix(2) : "其他" }
+struct DateRow {
+    let path: String
+    let title: String
+    let count: Int?
+    var depth = 0
+    #if LUMA2
+    var folder = false
+    var datePath: String?
+    #endif
+}
+
 func number(_ n: Int) -> String { n.formatted(.number.locale(Locale(identifier: "en_US"))) }
 func pictureFrame(
     _ im: NSImage, _ area: R, _ fill: Bool = false, _ scale: CGFloat? = nil, _ offset: NSPoint = .zero
@@ -101,7 +112,21 @@ func picture(_ im: NSImage, _ area: R, _ fill: Bool = false, _ scale: CGFloat? =
         hints: [.interpolation: NSImageInterpolation.medium])
 }
 
-extension Browser {
+extension Browser: NSViewToolTipOwner {
+    var photoPoseButton: NSRect { R(x: bounds.width - 140, y: 13, width: 124, height: 32) }
+
+    func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
+              userData data: UnsafeMutableRawPointer?) -> String {
+        guard workspace == nil, photoPoseButton.contains(point) else { return "" }
+        #if LUMA2
+        if convertingPose { return "停止" }
+        return "照片转白模 ⇧⌘P · 用本机 SAM 原生网格展示姿势，多人时请选择人物"
+        #else
+        if convertingPose { return "停止识别" }
+        return "照片转白模 ⇧⌘P · 在「图库 → 白模识别方式」选择三维姿态，可用 SAM 原生网格"
+        #endif
+    }
+
     func hit(_ r: R, _ action: @escaping () -> Void) { hits.append((r, action)) }
     func button(
         _ r: R, _ symbol: String, _ title: String = "", _ selected: Bool = false, _ action: @escaping () -> Void
@@ -120,12 +145,19 @@ extension Browser {
         folderRows.removeAll(keepingCapacity: true)
         hits.removeAll(keepingCapacity: true)
         box(bounds, bg)
+        if let workspace {
+            #if LUMA2
+            visibleThumbnails.cancel()
+            #endif
+            drawWorkspaceHeader(workspace)
+            return
+        }
         let w = bounds.width
         let h = bounds.height
         let x = sidebar
         let railHeight: CGFloat = strip && !grid ? 104 : 0
         let bottom = h - 32 - railHeight - 56
-        media = R(x: x, y: 58, width: width - (showInfo && current != nil ? Self.inspectorWidth : 0), height: bottom - 58)
+        media = R(x: x, y: 58, width: width, height: bottom - 58)
         rail = R(x: x, y: bottom + 56, width: width, height: railHeight)
         var visible = [Int]()
         if !list.isEmpty {
@@ -141,48 +173,170 @@ extension Browser {
                 if high > low { visible = Array(low..<high) }
             }
         }
+        if let inspection, !inspection.current(in: self) { self.inspection = nil }
+        #if LUMA2
+        // A row label can still be in the clip after its image has scrolled out.
+        let shown = visible.filter { thumbnailFrame($0).intersects(grid ? media : rail) }
+        let tiles = visibleThumbnails.update(self, visible: shown)
+        pipe.update(list, index, direction, shown, zoom, grid, info: showInfo, tiles: tiles)
+        #else
         pipe.update(list, index, direction, visible, zoom, grid, info: showInfo)
+        #endif
         if let s = current {
             if grid { drawGrid(visible) } else { drawPhoto(s) }
             if !grid && strip { drawFilm(visible) }
             drawControls(s, bottom)
-            if showInfo { drawInspector(s) }
+        } else if welcomesSelection || awaitsConnection {
+            drawWelcome()
         } else {
             let y = media.midY
             icon("photo.on.rectangle.angled", R(x: x, y: y - 58, width: width, height: 42), 32, dim)
             label(
-                (onMac ? macLoading : scanning != nil)
-                    ? "正在读取照片目录" : onMac && mac.catalog == nil && filter.requiresCatalog ? "LrC 导入状态未知" : scopePhotos.isEmpty ? "没有可用的照片" : "当前范围没有符合条件的照片",
+                searching ? "正在筛选…" : (onMac ? macLoading : scanning != nil)
+                    ? "正在读取照片目录" : mac.catalog == nil && filter.requiresCatalog ? "LrC 导入状态未知" : scopePhotos.isEmpty ? "没有可用的照片" : "当前范围没有符合条件的照片",
                 R(x: x, y: y, width: width, height: 30), 17, ink, .medium, .center)
+            #if LUMA2
+            let fallback = onMac ? (mac.warnings.first ?? "本机照片") : (job.isEmpty ? librarySubtitle : job)
+            let detail = peopleFilter.flatMap { $0.detail.isEmpty ? nil : $0.detail } ?? fallback
+            let clear = "清除筛选"
+            #else
+            let detail = onMac ? (mac.warnings.first ?? "本机照片") : (job.isEmpty ? status : job)
+            let clear = "显示全部照片"
+            #endif
             label(
-                onMac ? (mac.warnings.first ?? "已拷到 Mac") : (job.isEmpty ? status : job),
+                detail,
                 R(x: x + 40, y: y + 31, width: width - 80, height: 24), 12, sub,
                 .regular, .center)
             if onMac ? !macLoading : scanning == nil {
                 button(
                     R(x: x + width / 2 - 65, y: y + 76, width: 130, height: 32), "arrow.counterclockwise",
-                    scopePhotos.isEmpty ? (onMac ? "刷新本机" : "选择文件夹") : "显示全部照片", true
+                    scopePhotos.isEmpty ? (onMac ? "刷新本机" : "选择文件夹") : clear, true
                 ) { [unowned self] in
-                    if scopePhotos.isEmpty { if onMac { loadMac() } else { source() } } else { setDay(nil) }
+                    #if LUMA2
+                    if scopePhotos.isEmpty && !onMac && sourceFolder != nil { showSourceFolders(); return }
+                    #endif
+                    if scopePhotos.isEmpty { if onMac { loadMac() } else { source() } }
+                    else {
+                        locationFilter = .all
+                        #if LUMA2
+                        setDay(day)
+                        #else
+                        setDay(nil)
+                        #endif
+                    }
                 }
             }
         }
         box(R(x: 0, y: 0, width: w, height: 58), bar)
-        if side { drawSidebar() }
+        drawInspectorHeader()
+        if let current, showInfo { drawInspector(current) }
+        if sidebar > 0 { drawSidebar() }
         drawTop()
         drawFooter()
         if !notice.isEmpty {
-            let toast = R(x: x + width / 2 - 156, y: media.maxY - 56, width: 312, height: 36)
+            let style = NSMutableParagraphStyle()
+            style.alignment = .center
+            style.lineBreakMode = .byCharWrapping
+            let message = NSAttributedString(string: notice, attributes: [
+                .font: NSFont.systemFont(ofSize: 13, weight: .medium), .foregroundColor: ink, .paragraphStyle: style
+            ])
+            let size = message.boundingRect(with: NSSize(width: min(530, width - 76), height: media.height - 60),
+                                            options: .usesLineFragmentOrigin)
+            let toast = R(x: round(media.midX - size.width / 2) - 15, y: round(media.maxY - size.height) - 36,
+                          width: ceil(size.width) + 30, height: ceil(size.height) + 20)
             box(toast, over.withAlphaComponent(0.97), 10)
-            label(notice, toast, 13, ink, .medium, .center)
+            message.draw(in: toast.insetBy(dx: 14, dy: 9))
         }
     }
+    var compactTools: Bool { bounds.width - sidebar < 920 }
+    var libraryTitle: String {
+        #if LUMA2
+        if singlePhoto { return sourceTitle }
+        return "照片图库"
+        #else
+        return unified ? "去重全库" : onMac ? "本机" : sourceTitle
+        #endif
+    }
+    #if LUMA2
+    var librarySubtitle: String {
+        if singlePhoto || welcomesSelection || awaitsConnection { return status }
+        if root.isEmpty { return "本地" }
+        if !online {
+            if scanning != nil { return "正在读取图库" }
+            return (hasNAS ? "NAS" : "文件夹") + "离线"
+        }
+        if hasNAS { return "本地与 NAS" }
+        return mac.photos.isEmpty ? "所选文件夹" : "本地与所选文件夹"
+    }
+    #endif
+    var transferWidth: CGFloat {
+        #if LUMA_PREVIEW
+        return 0
+        #else
+        return compactTools ? 40 : 116
+        #endif
+    }
+    var taskButton: R {
+        R(x: bounds.width - 146 - transferWidth - 73, y: 13, width: 72, height: 32)
+    }
+    var compactFilter: Bool {
+        let left = sidebar > 0 ? sidebar + 12 : 84
+        return compactTools || bounds.width - left - transferWidth < 880
+    }
+    var filterButton: R {
+        let size: CGFloat = compactFilter ? 36 : 116
+        return R(x: bounds.width - 325 - transferWidth - size, y: 13, width: size, height: 32)
+    }
+    var searchFrame: R {
+        let start = (sidebar > 0 ? sidebar + 12 : 84) + 204
+        let end = filterButton.minX - 44
+        let available = end - start
+        #if LUMA2
+        let size = available >= 270 ? min(460, max(136, available - 220)) : available
+        #else
+        let size = available > 352 ? min(460, max(176, available - 220)) : available
+        #endif
+        return R(x: end - size, y: 15, width: max(100, size), height: 28)
+    }
+    func drawWelcome() {
+        let offline = awaitsConnection
+        let middle = floor(bounds.midY)
+        func row(_ y: CGFloat, _ h: CGFloat) -> R {
+            R(x: media.minX + 12, y: middle + y, width: media.width - 24, height: h)
+        }
+        icon(offline ? "externaldrive.badge.wifi" : "photo.on.rectangle.angled", row(-132, 66), 46, accent, .regular)
+        label(offline ? sourceTitle + " 未连接" : "从一张照片开始", row(-47, 36), 25, ink, .semibold, .center)
+        label(offline ? root : "也可以选择文件夹，按拍摄日期浏览和选片。", row(-4, 24), 14, sub, .regular, .center)
+        let open = R(x: media.midX - 116, y: middle + 43, width: 232, height: 42)
+        box(open, open.contains(hover) ? NSColor(rgb: 0xa8f4df) : accent, 10)
+        icon(offline ? "network" : "folder", R(x: open.minX + 13, y: open.minY, width: 27, height: 42), 15, bg)
+        label(offline ? "连接 NAS" : "打开照片或文件夹", open.insetBy(dx: 42, dy: 0), 14, bg, .semibold, .center)
+        label(offline ? "⌘K" : "⌘O", R(x: open.maxX - 49, y: open.minY, width: 34, height: 42), 13, bg, .medium, .right)
+        hit(open) { [unowned self] in if offline { connect() } else { source() } }
+        if offline {
+            label("挂载后按 ⌘R 刷新", row(97, 24), 12, dim, .regular, .center)
+            button(R(x: media.midX - 99, y: middle + 135, width: 198, height: 32),
+                   "folder", "打开照片或其他文件夹    ⌘O") { [unowned self] in source() }
+        } else {
+            label("评分与标注保存在本机。打开照片不会移动原片或导入 Lightroom。", row(102, 24), 12, dim, .regular, .center)
+        }
+    }
+    private var titleSpace: CGFloat {
+        max(0, searchFrame.minX - (sidebar > 0 ? sidebar + 12 : 84) - 222)
+    }
+
+    #if LUMA2
+    private var compactDate: String? {
+        if let day { return SourceDate(day)?.date ?? day }
+        guard let source = currentSource else { return nil }
+        return SourceDate((source.datePath as NSString).lastPathComponent)?.date ?? source.heading
+    }
+    #endif
     func drawTop() {
         let w = bounds.width
-        let left = side ? sidebar + 12 : 84
+        let left = sidebar > 0 ? sidebar + 12 : 84
         button(R(x: left, y: 13, width: 34, height: 32), "sidebar.left") { [unowned self] in
-            side.toggle()
-            reveal()
+            toggleSidebar()
         }
         box(R(x: left + 45, y: 12, width: 77, height: 34), bg, 9)
         for i in 0...1 {
@@ -192,70 +346,124 @@ extension Browser {
             icon(i == 0 ? "square.grid.2x2" : "rectangle", r, 13, on ? ink : dim, .semibold)
             hit(r) { [unowned self] in switchMode(i == 0) }
         }
-        let title = day.map { year($0) + " 年 " + displayDate($0) } ?? (onMac ? "本机照片" : "照片来源")
-        if !grid {
-            button(R(x: w - 345, y: 13, width: 34, height: 32), "info.circle", "", infoOpen) {
-                [unowned self] in toggleInfo()
-            }
+        button(R(x: left + 128, y: 13, width: 66, height: 32), "square.stack", "套图") { [unowned self] in
+            showPhotoSets()
         }
-        let space = w - left - 495
-        label(
-            query.isEmpty ? title : "“" + query + "”", R(x: left + 142, y: 5, width: space, height: 26), 14, ink,
-            .semibold)
-        label(
-            number(list.count) + (onMac ? " 组 · Mac" : " 组"), R(x: left + 142, y: 29, width: space, height: 18),
-            11, dim, .medium)
-        button(
-            R(x: w - 305, y: 13, width: 34, height: 32), query.isEmpty ? "magnifyingglass" : "xmark.circle.fill",
-            "", !query.isEmpty
-        ) { [unowned self] in
-            if query.isEmpty {
-                search()
-            } else {
-                query = ""
-                rebuild(current?.id)
-            }
+        #if LUMA2
+        var title = day.map { SourceDate($0)?.heading ?? $0 } ?? currentSource?.heading ?? libraryTitle
+        #else
+        let title = day.map { year($0) + " 年 " + displayDate($0) } ?? (unified ? "全部照片" : onMac ? "本机照片" : "照片来源")
+        #endif
+        let tools = w - 146 - transferWidth
+        let review = current.map { copies(of: $0).contains { reviewReason($0) != nil } } ?? false
+        button(R(x: tools - 173, y: 13, width: 34, height: 32),
+               review ? "exclamationmark.triangle.fill" : "info.circle", "", showInfo) { [unowned self] in
+            if grid { switchMode(false) }
+            toggleInfo()
         }
+        button(R(x: tools - 137, y: 13, width: 62, height: 32),
+               "person.crop.rectangle", "标注", inspectorMode == .people) { [unowned self] in togglePeople() }
+        let count = taskCount
+        button(taskButton, "list.bullet",
+               count == 0 ? "任务" : "任务 \(count)", inspectorMode == .tasks || count > 0) { [unowned self] in toggleTasks() }
+        let space = titleSpace
+        var titleWidth = space
+        #if LUMA2
+        if let progress = currentDateProgress, space > 0 {
+            let width = ceil((progress.label as NSString).size(withAttributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            ]).width) + 2
+            titleWidth = max(0, space - width - 6)
+            if titleWidth < 150, let date = compactDate {
+                title = titleWidth < 90 ? String(date.suffix(5)) : date
+            }
+            label(progress.label, R(x: left + 208 + space - min(space, width), y: 5,
+                                    width: min(space, width), height: 26), 12, accent, .medium, .right, mono: true)
+        }
+        #endif
+        label(title, R(x: left + 208, y: 5, width: titleWidth, height: 26), 14, ink, .semibold)
+        label(toolbarSummary, R(x: left + 208, y: 29, width: space, height: 18), 11, dim, .medium)
         button(
-            R(x: w - 265, y: 13, width: 123, height: 32), "line.3.horizontal.decrease.circle",
-            filter == .all ? "全部星级" : filter.title, filter != .all
+            R(x: filterButton.minX - 38, y: 13, width: 34, height: 32), "slider.horizontal.3", "", inspectorMode == .search || !query.isEmpty
+        ) { [unowned self] in if inspectorMode == .search { closeInspector() } else { search() } }
+        button(
+            filterButton, "line.3.horizontal.decrease.circle",
+            compactFilter ? "" : filter == .all ? (locationFilter == .all ? "筛选" : locationTitle(locationFilter)) : filter.title,
+            filter != .all || locationFilter != .all
         ) { [unowned self] in filterMenu() }
-        icon("chevron.down", R(x: w - 162, y: 13, width: 17, height: 32), 9, dim)
-        let send = R(x: w - 134, y: 13, width: 116, height: 32)
-        box(send, send.contains(hover) ? NSColor(rgb: 0xa8f4df) : accent, 8)
+        if !compactFilter { icon("chevron.down", R(x: filterButton.maxX - 16, y: 13, width: 17, height: 32), 9, dim) }
+        let pose = photoPoseButton
+        box(pose, pose.contains(hover) ? NSColor(rgb: 0xa8f4df) : accent, 8)
+        icon(convertingPose ? "stop.circle" : "figure.stand", R(x: pose.minX + 4, y: 13, width: 29, height: 32), 14, bg, .semibold)
+        #if LUMA2
+        let poseProgress = "打开中 · 停止"
+        #else
+        let poseProgress = "识别中 · 停止"
+        #endif
+        label(convertingPose ? poseProgress : "照片转白模", R(x: pose.minX + 34, y: 13, width: 88, height: 32), 13, bg, .semibold)
+        hit(pose) { [unowned self] in
+            if convertingPose { cancelPhotoPose() } else { showPhotoPose() }
+        }
+        #if !LUMA_PREVIEW
+        let send = R(x: tools, y: 13, width: transferWidth - 1, height: 32)
+        if send.contains(hover) { box(send, over, 8) }
         icon(
-            copying == nil ? (onMac ? "square.and.arrow.up" : "square.and.arrow.down") : "stop.fill",
-            R(x: w - 130, y: 13, width: 29, height: 32),
-            13, bg, .semibold)
+            copying == nil ? (singlePhoto ? "folder" : backingUpSelection ? "square.and.arrow.up" : "square.and.arrow.down") : "list.bullet",
+            R(x: send.minX + 4, y: 13, width: 29, height: 32),
+            13, sub, .semibold)
         label(
-            copying == nil ? (onMac ? "同步到 NAS…" : "拷到 Mac…") : "停止传输", R(x: w - 99, y: 13, width: 81, height: 32),
-            13, bg, .semibold)
+            compactTools ? "" : copying == nil ? (singlePhoto ? "打开…" : backingUpSelection ? "同步到 NAS…" : "拷到 Mac…") : "传输管理", R(x: send.minX + 35, y: 13, width: 80, height: 32),
+            12, ink, .medium)
         hit(send) { [unowned self] in
-            if let c = copying {
-                c.stop()
-                toast("当前组完成后停止")
+            if copying != nil {
+                transfers.show()
+            } else if singlePhoto {
+                source()
             } else {
                 exportDialog()
             }
         }
+        #endif
         box(R(x: 0, y: 57, width: w, height: 1), line)
     }
     func drawSidebar() {
         let w = sidebar
         let h = bounds.height
         box(R(x: 0, y: 0, width: w, height: h), panelColor)
-        icon("camera.aperture", R(x: 82, y: 0, width: 32, height: 58), 19, accent)
-        label("Luma", R(x: 117, y: 0, width: 85, height: 58), 19, ink, .bold)
+        var brandHeight: CGFloat = 58
+        #if LUMA2
+        // At the minimum window width, the search field occupies the whole
+        // toolbar title area. Keep the current day visible above the outline.
+        if titleSpace == 0, let date = compactDate, let progress = currentDateProgress {
+            brandHeight = 36
+            let value = progress.label.replacingOccurrences(of: " / ", with: "/")
+            let shortDate = date.count == 10 ? String(date.suffix(5)) : date
+            label(shortDate + " · " + value, R(x: 76, y: 30, width: w - 83, height: 20), 11,
+                  accent, .medium, .center, mono: true)
+        }
+        #endif
+        icon("camera.aperture", R(x: 82, y: 0, width: 32, height: brandHeight), 19, accent)
+        #if LUMA_PREVIEW
+        label("Luma 试用", R(x: 115, y: 0, width: 92, height: 58), 16, gold, .bold)
+        #else
+        label(applicationName, R(x: 117, y: 0, width: 85, height: brandHeight), 19, ink, .bold)
+        #endif
         box(R(x: 0, y: 57, width: w, height: 1), line)
-        label("照片来源", R(x: 20, y: 65, width: 110, height: 25), 11, dim, .semibold)
-        let sources = [
-            ("照片来源", "externaldrive.connected.to.line.below", library.count),
-            ("已拷到 Mac", "desktopcomputer", countCopied),
-        ]
+        #if LUMA2
+        let heading = "筛选与相册"
+        #else
+        let heading = "图库与筛选"
+        #endif
+        label(heading, R(x: 20, y: 65, width: 110, height: 25), 11, dim, .semibold)
+        var rowY: CGFloat = 93
+        func nextRow() -> R {
+            defer { rowY += 33 }
+            return R(x: 10, y: rowY, width: w - 20, height: 31)
+        }
         func row(
-            _ index: Int, _ text: String, _ symbol: String, _ count: Int?, _ on: Bool, action: @escaping () -> Void
+            _ text: String, _ symbol: String, _ count: Int?, _ on: Bool, action: @escaping () -> Void
         ) {
-            let r = R(x: 10, y: 93 + CGFloat(index) * 33, width: w - 20, height: 31)
+            let r = nextRow()
             if on || r.contains(hover) { box(r, on ? active : over, 7) }
             icon(symbol, R(x: 16, y: r.minY, width: 30, height: 31), 13, on ? accent : sub)
             label(text, R(x: 49, y: r.minY, width: 100, height: 31), 13, on ? accent : ink, .medium)
@@ -264,34 +472,112 @@ extension Browser {
                 .right, mono: true)
             hit(r, action)
         }
-        for (i, source) in sources.enumerated() {
-            row(i, source.0, source.1, source.2, onMac == (i == 1)) { [unowned self] in switchLibrary(i == 1) }
+        #if LUMA_PREVIEW
+        row("当前图库", "photo.stack", combined.count, true) { [unowned self] in showUnifiedLibrary() }
+        row("内置示例", "photo", nil, root == LibrarySettings.demo) { [unowned self] in openDemo() }
+        row("共享图库…", "network", nil, sharedCheckpoint != nil) { [unowned self] in sharedDialog() }
+        #else
+        #if !LUMA2
+        row("全部照片", "photo.stack", combined.count, unified && day == nil) { [unowned self] in showUnifiedLibrary() }
+        row("照片来源", "externaldrive.connected.to.line.below", library.count, !unified && !onMac) {
+            [unowned self] in switchLibrary(false)
         }
+        #endif
+        if !singlePhoto {
+            let position = nextRow()
+            let choosePosition = { [unowned self] in
+                _ = self.filterOptions(locationsOnly: true).popUp(positioning: nil,
+                    at: NSPoint(x: position.minX, y: position.maxY), in: self)
+            }
+            #if LUMA2
+            let selected = locationFilter != .all
+            if selected || position.contains(hover) { box(position, selected ? active : over, 7) }
+            icon("mappin.and.ellipse", R(x: 16, y: position.minY, width: 30, height: 31), 13, selected ? accent : sub)
+            label("位置", R(x: 49, y: position.minY, width: 42, height: 31), 13, selected ? accent : ink, .medium)
+            label(selected ? locationTitle(locationFilter) : "全部", R(x: 91, y: position.minY, width: w - 128, height: 31),
+                  12, selected ? accent : sub, .medium, .right)
+            hit(position, choosePosition)
+            #else
+            button(position, "mappin.and.ellipse", "位置 · " + locationFilter.title, locationFilter != .all, choosePosition)
+            #endif
+            icon("chevron.down", R(x: position.maxX - 25, y: position.minY, width: 20, height: 30), 10, sub)
+        }
+        #endif
         var groups: [(Filter, String, Int)] = [
-            (.unrated, "circle.dashed", (onMac ? macEligibleCount : eligibleCount) - scopeRated), (.rated, "star", scopeRated),
+            (.unrated, "circle.dashed", scopeUnrated), (.rated, "star", scopeRated),
         ]
         if onMac {
             groups.append((.catalogued, "photo.stack", mac.catalogIDs.count))
             groups.append((.lrZero, "star.slash", lrZeroCount))
             groups.append((.unmanaged, "folder", mac.photos.count - mac.catalogIDs.count))
         }
-        for (i, item) in groups.enumerated() {
-            let count = item.0.requiresCatalog && mac.catalog == nil ? nil : item.2
-            row(i + 2, item.0.title, item.1, count, day == nil && filter == item.0) { [unowned self] in
-                day = nil
-                prefs.removeObject(forKey: dayKey)
+        for item in groups {
+            let count = searching || (item.0.requiresCatalog && mac.catalog == nil) ? nil : item.2
+            row(item.0.title, item.1, count, filter == item.0) { [unowned self] in
                 query = ""
-                filter = item.0
-                rebuild()
+                setFilter(item.0)
             }
         }
-        let start = CGFloat(2 + groups.count) * 33 + 104
+        #if LUMA2
+        row("人物", "person.2", peopleFilter?.selection.groups.count, peopleFilter != nil) {
+            [unowned self] in showPeopleDirectory()
+        }
+        #endif
+        row("收藏与相册", "heart.text.square", nil, inspectorMode == .organize || photoSearch.collection != nil) {
+            [unowned self] in showCollections()
+        }
+        row("智能相册与续选", "rectangle.stack.badge.play", nil, inspectorMode == .albums) {
+            [unowned self] in showSavedViews()
+        }
+        if !db.legacy.unmatched.isEmpty {
+            row("未匹配旧评分", "star.bubble", db.legacy.unmatched.count, false) {
+                [unowned self] in reviewLegacyRatings()
+            }
+        }
+        let start = rowY + 11
         box(R(x: 18, y: start, width: w - 36, height: 1), line)
-        label(onMac ? "本机拍摄日期" : "来源拍摄日期", R(x: 20, y: start + 7, width: 160, height: 24), 11, dim, .semibold)
-        let clip = R(x: 0, y: start + 35, width: w, height: h - start - 35 - 98)
-        let dates = scopeDates
-        let years = Set(dates.map(year)).sorted(by: >)
-        let length = CGFloat(years.count) * 32 + CGFloat(dates.filter { !folded.contains(year($0)) }.count) * 31
+        #if LUMA2
+        label("拍摄日期", R(x: 20, y: start + 7, width: 84, height: 24), 11, dim, .semibold)
+        label("已评分 / 总数", R(x: 104, y: start + 7, width: w - 124, height: 24), 11, sub, .medium, .right)
+        var visibleDates = [String]()
+        #else
+        label(unified ? "全部拍摄日期" : onMac ? "本机拍摄日期" : "来源拍摄日期", R(x: 20, y: start + 7, width: 160, height: 24), 11, dim, .semibold)
+        #endif
+        #if LUMA2
+        let syncHeight: CGFloat = sharedCheckpoint != nil ? 60 : macRatingGrant != nil ? 24 : 0
+        if sharedCheckpoint == nil, macRatingGrant != nil {
+            let rating = R(x: 16, y: h - 120, width: w - 30, height: 22)
+            label("评分 " + sharedRatingStatus, rating, 11, sub)
+            hit(rating) { [unowned self] in showMacRatingSync() }
+        }
+        #else
+        let syncHeight: CGFloat = sharedCheckpoint == nil ? 0 : 60
+        #endif
+        let clip = R(x: 0, y: start + 35, width: w, height: h - start - 35 - 98 - syncHeight)
+        if let state = sharedCheckpoint {
+            let sync = R(x: 12, y: h - 156, width: w - 24, height: 40)
+            let time = state.lastSync?.formatted(date: .numeric, time: .shortened) ?? "尚未完成"
+            label("共享索引  \(library.count) / \(state.total)" + (state.complete ? "" : " · 待续传"),
+                  R(x: 16, y: sync.minY, width: w - 30, height: 20), 12, state.complete ? accent : gold)
+            label("上次同步  " + time, R(x: 16, y: sync.minY + 20, width: w - 30, height: 20), 11, sub)
+            hit(sync) { [unowned self] in sharedDialog() }
+            let rating = R(x: 16, y: sync.maxY, width: w - 30, height: 20)
+            label("评分 " + sharedRatingStatus, rating, 11, combined.sharedConflicts.isEmpty ? sub : gold)
+            hit(rating) { [unowned self] in showSharedRatingSync() }
+        }
+        var dates = [String: [DateRow]]()
+        #if LUMA2
+        if showsSourceSidebar { dates = sourceSidebar.sections }
+        #endif
+        if dates.isEmpty {
+            for d in scopeDates {
+                dates[year(d), default: []].append(DateRow(path: d, title: displayDate(d), count: scopeDays[d]?.count))
+            }
+        }
+        let years = dates.keys.sorted { $0 == "其他" ? false : $1 == "其他" || $0 > $1 }
+        let length = years.reduce(CGFloat.zero) { total, yr in
+            total + 32 + (folded.contains(yr) ? 0 : CGFloat(dates[yr]?.count ?? 0) * 31)
+        }
         maxSide = max(0, length - clip.height)
         sideY = min(sideY, maxSide)
         var y = clip.minY - sideY
@@ -310,26 +596,57 @@ extension Browser {
                 }
                 y += 32
                 if fold { continue }
-                for d in dates where year(d) == yr {
+                for item in dates[yr] ?? [] {
+                    let d = item.path
                     let r = R(x: 10, y: y, width: w - 20, height: 30)
                     defer { y += 31 }
                     if !clip.intersects(r) { continue }
-                    folderRows.append((r.intersection(clip), d))
-                    if markedDates.contains(d) {
-                        icon("minus.circle", R(x: 15, y: y, width: 20, height: 30), 12, gold)
+                    folderRows.append((r.intersection(clip), item))
+                    var marked = markedDates.contains(d)
+                    var on = day == d
+                    #if LUMA2
+                    if item.folder {
+                        if let path = item.datePath { visibleDates.append(path) }
+                        let path = d.isEmpty ? root : root + "/" + d
+                        marked = exclusion(path) != nil || effectiveExclusions.contains { $0.hasPrefix(path + "/") }
+                        on = currentSource?.folder.relative == d
                     }
-                    let on = day == d
+                    #endif
                     if on || r.contains(hover) { box(r, on ? active : over, 6) }
-                    label(
-                        displayDate(d), R(x: 40, y: y, width: 100, height: 30), 13, on ? accent : sub,
-                        on ? .semibold : .regular)
-                    label(
-                        number(scopeDays[d]?.count ?? 0), R(x: 131, y: y, width: w - 153, height: 30), 11,
-                        on ? accent : dim, .regular, .right, mono: true)
-                    hit(r.intersection(clip)) { [unowned self] in setDay(d) }
+                    if marked { icon("minus.circle", R(x: 15, y: y, width: 20, height: 30), 12, gold) }
+                    #if LUMA2
+                    let pending = item.folder && item.datePath == nil ? "" : "… / …"
+                    let progress = dateProgress(for: item)?.label ?? pending
+                    let countWidth = ceil((progress as NSString).size(withAttributes: [
+                        .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+                    ]).width) + 2
+                    let x = (marked ? 37 : 23) + CGFloat(min(3, item.depth)) * 10
+                    label(item.title, R(x: x, y: y, width: w - 26 - x - countWidth, height: 30), 13,
+                          on ? accent : sub, on ? .semibold : .regular)
+                    label(progress, R(x: w - 20 - countWidth, y: y, width: countWidth, height: 30), 11,
+                          on ? accent : sub, .medium, .right, mono: true)
+                    #else
+                    let x = 40 + CGFloat(min(3, item.depth)) * 13
+                    let end = item.count == nil ? w - 17 : w - 65
+                    label(item.title, R(x: x, y: y, width: end - x, height: 30), 13, on ? accent : sub,
+                          on ? .semibold : .regular)
+                    if let count = item.count {
+                        label(number(count), R(x: w - 62, y: y, width: 42, height: 30), 11,
+                              on ? accent : dim, .regular, .right, mono: true)
+                    }
+                    #endif
+                    hit(r.intersection(clip)) { [unowned self] in
+                        #if LUMA2
+                        if item.folder { selectSourceFolder(d); return }
+                        #endif
+                        setDay(d)
+                    }
                 }
             }
         }
+        #if LUMA2
+        requestDateProgress(visibleDates)
+        #endif
         if maxSide > 0 {
             let thumb = max(25, clip.height * clip.height / length)
             box(
@@ -337,18 +654,32 @@ extension Browser {
                 1.5)
         }
         box(R(x: 0, y: h - 91, width: w, height: 1), line)
-        icon("externaldrive.connected.to.line.below", R(x: 14, y: h - 82, width: 32, height: 36), 16, sub)
-        label(
-            sourceTitle,
-            R(x: 50, y: h - 85, width: w - 95, height: 26), 13, ink, .semibold)
-        box(R(x: 51, y: h - 55, width: 6, height: 6), online ? accent : gold, 3)
-        label(status, R(x: 63, y: h - 62, width: w - 78, height: 20), 11, sub)
+        #if LUMA2
+        let symbol = "photo.stack", title = libraryTitle, subtitle = librarySubtitle
+        let available = online || (root.isEmpty && !mac.photos.isEmpty)
+        #else
+        let symbol = "externaldrive.connected.to.line.below", title = sourceTitle, subtitle = status
+        let available = online
+        #endif
+        icon(symbol, R(x: 14, y: h - 82, width: 32, height: 36), 16, sub)
+        label(title, R(x: 50, y: h - 85, width: w - 95, height: 26), 13, ink, .semibold)
+        box(R(x: 51, y: h - 55, width: 6, height: 6), available ? accent : gold, 3)
+        label(subtitle, R(x: 63, y: h - 62, width: w - 78, height: 20), 11, sub)
         button(
             R(x: w - 42, y: h - 79, width: 30, height: 30),
             (onMac || scanning == nil) ? "arrow.clockwise" : "stop.circle"
         ) { [unowned self] in refresh() }
+        #if LUMA_PREVIEW
+        button(R(x: 11, y: h - 36, width: 90, height: 28), "photo", "打开照片") { [unowned self] in source() }
+        button(R(x: 104, y: h - 36, width: 100, height: 28), "network", "配对设备") { [unowned self] in pairPreview() }
+        #else
+        #if LUMA2
+        button(R(x: 11, y: h - 36, width: 90, height: 28), "folder", "打开…") { [unowned self] in source() }
+        #else
         button(R(x: 11, y: h - 36, width: 90, height: 28), "folder", "换目录") { [unowned self] in source() }
+        #endif
         button(R(x: 104, y: h - 36, width: 100, height: 28), "network", "连接 NAS") { [unowned self] in connect() }
+        #endif
         box(R(x: w - 1, y: 0, width: 1, height: h), line)
     }
 }
@@ -358,6 +689,15 @@ extension Browser {
         let sharp = zoom ? pipe.get(s, .detail) : nil
         let normal = pipe.get(s, .view)
         let area = media.insetBy(dx: 14, dy: 12)
+        if !zoom && inspectorMode == .people && peopleEditor?.draw(in: area) == true { return }
+        if let inspection, inspection.preview?.layers.isEmpty == false, let im = inspection.rendition {
+            withClip(media) {
+                let scale = zoom ? 1 / (window?.backingScaleFactor ?? 2) : nil
+                picture(im, area, false, scale, offset)
+                inspection.draw(on: pictureFrame(im, area, false, scale, offset))
+            }
+            return
+        }
         if let im = sharp ?? normal ?? pipe.get(s, .tile) {
             withClip(media) {
                 let factor = 1 / (window?.backingScaleFactor ?? 2)
@@ -372,7 +712,15 @@ extension Browser {
         let q: Quality = zoom ? .detail : .view
         if (zoom && sharp == nil) || normal == nil && sharp == nil {
             let error = pipe.failed(s, q)
-            let message = error ? "读取失败 · 点此重试" : zoom ? "读取原大照片…" : "读取预览…"
+            #if LUMA2
+            if !zoom && !error && pipe.hasCameraFrame(s) { return }
+            #endif
+        #if LUMA_PREVIEW
+            let failure = s.sharedDigests != nil ? "原片离线 · 暂无缓存" : "读取失败 · 点此重试"
+        #else
+            let failure = s.sharedDigests != nil && !online ? "原片离线 · 暂无缓存" : "读取失败 · 点此重试"
+        #endif
+            let message = error ? failure : zoom ? "读取原大照片…" : "读取预览…"
             let r = R(x: media.midX - 76, y: media.midY - 18, width: 152, height: 36)
             box(r, panelColor.withAlphaComponent(0.9), 10)
             label(message, r, 13, sub, .medium, .center)
@@ -381,7 +729,12 @@ extension Browser {
     }
     func thumb(_ s: Shot, _ r: R, _ selected: Bool, _ large: Bool) {
         box(r, panelColor, 5)
-        if let im = pipe.get(s, .view) ?? pipe.get(s, .tile) {
+        #if LUMA2
+        let thumbnail = visibleThumbnail(s)
+        #else
+        let thumbnail = pipe.get(s, .view) ?? pipe.get(s, .tile)
+        #endif
+        if let im = thumbnail {
             withClip(r, 5) { picture(im, r, false) }
         } else {
             icon(pipe.failed(s, .tile) ? "icloud.slash" : "photo", r, 14, dim.withAlphaComponent(0.6))
@@ -409,11 +762,20 @@ extension Browser {
             }
         }
     }
+    private func thumbnailFrame(_ i: Int) -> R {
+        if grid {
+            return R(x: sidebar + 18 + CGFloat(i % columns) * cell,
+                     y: media.minY + 16 + CGFloat(i / columns) * gridStep - gridY,
+                     width: cell - 12, height: gridStep - 34)
+        }
+        let start = max(16, round((width - CGFloat(list.count) * 112) * 0.5) + 5)
+        return R(x: sidebar + start + CGFloat(i) * 112 - stripX, y: rail.minY + 13, width: 102, height: 76)
+    }
     func drawFilm(_ visible: [Int]) {
         box(rail, bar)
         withClip(rail) {
             for i in visible {
-                let r = R(x: sidebar + 16 + CGFloat(i) * 112 - stripX, y: rail.minY + 13, width: 102, height: 76)
+                let r = thumbnailFrame(i)
                 thumb(list[i], r, i == index, false)
                 hit(r.insetBy(dx: -4, dy: -6).intersection(rail)) { [unowned self] in select(i) }
             }
@@ -423,19 +785,13 @@ extension Browser {
         withClip(media) {
             for i in visible {
                 let s = list[i]
-                let r = R(
-                    x: sidebar + 18 + CGFloat(i % columns) * cell,
-                    y: media.minY + 16 + CGFloat(i / columns) * gridStep - gridY, width: cell - 12,
-                    height: gridStep - 34)
+                let r = thumbnailFrame(i)
                 thumb(s, r, index == i, true)
                 label(
-                    s.stem, R(x: r.minX + 1, y: r.maxY + 3, width: r.width - 3, height: 25), 11,
+                    (searchEvidence[s.id] == nil ? "" : "候选 · ") + s.stem, R(x: r.minX + 1, y: r.maxY + 3, width: r.width - 3, height: 25), 11,
                     index == i ? accent : sub, .medium, .center)
                 hit(r.insetBy(dx: -4, dy: -6).intersection(media)) { [unowned self] in
-                    index = i
-                    direction = 1
-                    stripX = min(stripMax, max(0, CGFloat(i) * 112 + 68 - width * 0.5))
-                    prefs.set(s.id, forKey: lastKey)
+                    select(i)
                 }
             }
         }
@@ -446,35 +802,62 @@ extension Browser {
                 dim.withAlphaComponent(0.5), 2)
         }
     }
+    func copyStatus(_ shot: Shot) -> String? {
+        #if LUMA2
+        if singlePhoto { return "单张 · 原片只读" }
+        if mac.previousOnly.contains(shot.id) { return "本机副本 · 原片只读" }
+        if !onMac && !unified && filter != .unchecked { return db.backupState[shot.id]?.title }
+        #endif
+        return (db.backupState[shot.id] ?? .unchecked).title
+    }
     func drawControls(_ s: Shot, _ y: CGFloat) {
         let x = sidebar
-        let w = bounds.width
+        let w = sidebar + width
         let mid = sidebar + width / 2
         box(R(x: x, y: y, width: width, height: 56), panelColor)
         box(R(x: x, y: y, width: width, height: 1), line)
-        let len = min(285, width / 2 - 144)
-        label(s.stem, R(x: x + 19, y: y + 6, width: len, height: 24), 14, ink, .semibold)
+        let previous = R(x: mid - 126, y: y + 11, width: 34, height: 34)
+        let fileArea = R(x: x, y: y, width: min(305, previous.minX - x - 4), height: 56)
+        let len = fileArea.width - 20
+        let warning = db.conflict(s) != nil ? "评分冲突 · " : s.unidentified == true ? "身份待确认 · " : ""
+        let prefix = warning + (searchEvidence[s.id] == nil ? "" : "候选 · ")
+        label(prefix + s.stem, R(x: x + 19, y: y + 6, width: len, height: 24), 14, ink, .semibold,
+              lineBreak: prefix.isEmpty ? .byTruncatingMiddle : .byTruncatingTail)
+        #if LUMA_PREVIEW
+        label("原片只读 · " + s.format + " · " + s.date,
+              R(x: x + 19, y: y + 29, width: len, height: 20), 11, gold, .medium)
+        #else
         label(
-            s.format + "   ·   " + s.date
+            [copyStatus(s), s.format, s.date].compactMap { $0 }.joined(separator: " · ")
                 + (onMac ? (mac.catalog == nil ? "   ·   导入状态未知" : db.catalogStars[s.id] == nil ? "   ·   本机" : "   ·   LrC") : ""),
             R(x: x + 19, y: y + 29, width: len, height: 20), 11, sub, .medium)
-        hit(R(x: x, y: y, width: len + 20, height: 56)) { [unowned self] in revealFile() }
+        #endif
+        hit(fileArea) { [unowned self] in revealFile() }
+        let stacked = width < 720
         let rating = db.value(s)
         for i in 1...5 {
-            let r = R(x: mid + CGFloat(i - 3) * 30 - 15, y: y + 9, width: 30, height: 38)
+            let r = R(x: mid + CGFloat(i - 3) * 30 - 15, y: y + (stacked ? 2 : 9),
+                      width: 30, height: stacked ? 34 : 38)
             let on = rating >= i
             icon(on ? "star.fill" : "star", r, 18, r.contains(hover) ? ink : on ? gold : dim, .regular)
             hit(r) { [unowned self] in rate(rating == i ? 0 : i) }
         }
-        button(R(x: mid - 126, y: y + 11, width: 34, height: 34), "chevron.left") { [unowned self] in
+        button(previous, "chevron.left") { [unowned self] in
             select(index - 1)
         }
         button(R(x: mid + 92, y: y + 11, width: 34, height: 34), "chevron.right") { [unowned self] in
             select(index + 1)
         }
-        label(
-            number(index + 1) + " / " + number(list.count), R(x: w - 225, y: y + 10, width: 122, height: 36), 12,
-            sub, .medium, .right, mono: true)
+        let compare: CGFloat = list.count < 2 || width < 660 ? 0 : width >= 790 ? 74 : 40
+        if compare > 0 {
+            button(R(x: w - 88 - compare, y: y + 12, width: compare - 6, height: 32),
+                   "rectangle.split.2x1", compare > 40 ? "对比" : "") { [unowned self] in compareDetails() }
+        }
+        let position = stacked
+            ? R(x: mid - 75, y: y + 36, width: 150, height: 16)
+            : R(x: mid + 130, y: y + 10, width: width / 2 - 223 - compare, height: 36)
+        label(number(index + 1) + " / " + number(list.count), position, 12, sub, .medium,
+              stacked ? .center : .right, mono: true)
         button(
             R(x: w - 88, y: y + 12, width: 34, height: 32),
             zoom ? "minus.magnifyingglass" : "plus.magnifyingglass", "", zoom
@@ -492,8 +875,18 @@ extension Browser {
         let x = sidebar
         let y = bounds.height - 32
         let w = bounds.width
+        let width = w - x
         box(R(x: x, y: y, width: width, height: 32), panelColor)
         box(R(x: x, y: y, width: width, height: 1), line)
+        #if LUMA2
+        if readingSourceFolder {
+            label(job, R(x: x + 18, y: y, width: width - 146, height: 32), 12, accent, .medium, mono: true)
+            button(R(x: w - 118, y: y + 3, width: 108, height: 26), "stop.circle", "停止   Esc", true) {
+                [unowned self] in refresh()
+            }
+            return
+        }
+        #endif
         let sourceJob = onMac ? (macLoading ? "正在更新本机照片和 LrC 星级…" : "") : job
         let task = batchStatus.isEmpty ? (sourceJob.isEmpty ? warmStatus : sourceJob) : batchStatus
         if !task.isEmpty {
@@ -513,9 +906,7 @@ extension Browser {
                 grid ? "预读设置" : zoom ? "原大 · 拖动查看" : "已预读 \(ready) 张", R(x: x + 36, y: y, width: 103, height: 32),
                 11, sub, .medium)
             icon("chevron.up", R(x: x + 110, y: y, width: 18, height: 32), 9, dim)
-            label(
-                onMac && mac.catalog == nil ? "LrC 导入状态未知 · 请检查目录后按 ⌘R 刷新" : "↑ ↓  或双指滑动切换      1–5  评分      · / 0  清除      ⌘ Z  撤销",
-                R(x: x + 147, y: y, width: width - 343, height: 32), 11, dim, .medium)
+            drawFooterHint(R(x: x + 147, y: y, width: width - 322, height: 32))
         }
         if task.isEmpty || (batchStatus.isEmpty && job.isEmpty) {
             hit(R(x: x + 7, y: y, width: task.isEmpty ? 130 : width - 220, height: 32)) { [unowned self] in
@@ -527,5 +918,19 @@ extension Browser {
             auto
         ) { [unowned self] in toggleAuto() }
         button(R(x: w - 41, y: y + 3, width: 31, height: 26), "questionmark.circle") { [unowned self] in help() }
+    }
+    func drawFooterHint(_ frame: R) {
+        #if LUMA2
+        if let currentSource { drawSourceFooter(currentSource, in: frame); return }
+        if (unified || onMac) && sourceFolder != nil {
+            let back = R(x: frame.maxX - 148, y: frame.minY + 3, width: 148, height: 26)
+            label(SourceSelection.scope, R(x: frame.minX, y: frame.minY, width: frame.width - 153, height: frame.height),
+                  11, sub, .medium)
+            button(back, "arrow.uturn.backward", "返回拍摄日期  ⌘1") { [unowned self] in returnToDates() }
+            return
+        }
+        #endif
+        label(onMac && mac.catalog == nil ? "LrC 导入状态未知 · 请检查目录后按 ⌘R 刷新" : "↑ ↓  或双指滑动切换      1–5  评分      · / 0  清除      ⌘ Z  撤销",
+              frame, 11, dim, .medium)
     }
 }

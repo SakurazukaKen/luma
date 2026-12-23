@@ -1,0 +1,37 @@
+# Optional CPU query service after compose.yaml and web.yaml, with or without semantic.yaml.
+services:
+  gemma:
+    build:
+      context: .
+      dockerfile: Dockerfile.gemma
+      additional_contexts:
+        semantic: ../Semantic
+    user: "${WEB_UID:?set WEB_UID}:${WEB_GID:?set WEB_GID}"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ulimits:
+      core: 0
+    tmpfs: ["/tmp:mode=1777,noexec,nosuid,nodev,size=128m"]
+    restart: on-failure:3
+    cpus: 2
+    mem_limit: 5g
+    memswap_limit: 5g
+    volumes:
+      - type: bind
+        source: ${MODELS:?set models}/gemma-560
+        target: /model
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${WEB_STATE:?set WEB_STATE}/encoder
+        target: /encoder
+        bind: {create_host_path: false}
+  web:
+    volumes:
+      - type: bind
+        source: ${WEB_STATE:?set WEB_STATE}/encoder
+        target: /encoder
+        read_only: true
+        bind: {create_host_path: false}

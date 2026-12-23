@@ -1,0 +1,7 @@
+psql -X -v ON_ERROR_STOP=1 -U postgres -d luma <<'SQL'
+\getenv password LUMA_PASSWORD
+CREATE ROLE luma LOGIN PASSWORD :'password';
+REVOKE ALL ON DATABASE luma FROM PUBLIC;
+GRANT CONNECT, TEMPORARY ON DATABASE luma TO luma;
+GRANT USAGE, CREATE ON SCHEMA public TO luma;
+SQL

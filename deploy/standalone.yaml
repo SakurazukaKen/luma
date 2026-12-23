@@ -1,0 +1,29 @@
+services:
+  server:
+    environment:
+      PGHOST: db
+      PGPORT: 5432
+    depends_on:
+      db:
+        condition: service_healthy
+  archives:
+    environment:
+      PGHOST: db
+      PGPORT: 5432
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${ADMIN_PASSWORD:?set separate ADMIN_PASSWORD}
+      LUMA_PASSWORD: ${LUMA_PASSWORD:?set LUMA_PASSWORD}
+      POSTGRES_DB: luma
+    volumes:
+      - type: bind
+        source: ${PGDATA_SSD:?set empty PGDATA_SSD}
+        target: /var/lib/postgresql/data
+        bind: {create_host_path: false}
+      - ./init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-d", "luma", "-U", "postgres"]
+      interval: 5s
+      retries: 20

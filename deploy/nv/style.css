@@ -1,0 +1,120 @@
+:root {
+  color-scheme: dark;
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  font-variant-numeric: tabular-nums;
+  --ink: #f2f3f6;
+  --muted: #b0b4bd;
+  --line: #34373d;
+  --panel: #1c1e22;
+  --field: #2a2d33;
+  --mint: #84e2cd;
+  --amber: #ffca76;
+  --error: #ffaba2;
+  color: var(--ink);
+  background: #131518;
+}
+* { box-sizing: border-box }
+[hidden], [role=alert]:empty { display: none !important }
+body, h1, h2, h3, p, ol, dl, dd, fieldset { margin: 0 }
+svg {
+  width: 18px; height: 18px; flex: none;
+  stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; fill: none;
+}
+.wrap { width: min(100% - 64px, 1000px); margin-inline: auto }
+header { background: var(--panel); border-bottom: 1px solid var(--line) }
+header .wrap, .brand, .local, h2, .heading, #controls, button, dl > div, li {
+  display: flex; align-items: center; gap: 8px;
+}
+header .wrap { height: 58px; gap: 18px }
+.brand { font-size: 20px; font-weight: 700; letter-spacing: -.04em }
+.brand svg { width: 25px; height: 25px; stroke-width: 2.6; color: var(--mint) }
+h1 { padding-left: 18px; border-left: 1px solid #474b53; color: #d8dae0; font-size: 14px; font-weight: 500 }
+.local, .flag, .hint { font-size: 13px; color: var(--muted) }
+.local { margin-left: auto; gap: 6px }
+.local svg { width: 16px }
+main { --status: var(--mint); padding-bottom: 36px }
+main:is([data-state=paused], [data-state=disabled], [data-state=game], [data-state=offline]) { --status: var(--amber) }
+main[data-state=error] { --status: var(--error) }
+.summary {
+  display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 20px;
+  padding-block: clamp(24px, 5vh, 48px);
+}
+.chip { width: 64px; height: 64px; stroke-width: 2.5; color: var(--status) }
+.chip rect { fill: currentColor; fill-opacity: .08 }
+.chip path:last-child { fill: currentColor; stroke: none }
+#state { font-size: 28px; font-weight: 600; line-height: 1.3 }
+#message { margin-top: 6px; color: var(--muted); overflow-wrap: anywhere }
+main[data-state=error] #message, [role=alert], #failed[data-warning=true] { color: var(--error) }
+#notice { margin-bottom: 20px }
+button, input { border: 1px solid #42464e; color: inherit; border-radius: 7px; font: inherit; min-height: 39px }
+button {
+  background: var(--field); padding: 8px 15px; justify-content: center;
+  cursor: pointer; font-weight: 500; white-space: nowrap;
+}
+button.primary { background: var(--mint); color: #102e29; border-color: transparent; font-weight: 600 }
+button:enabled:hover { background: #383c43; border-color: #5a606a }
+button.primary:enabled:hover { background: #a6efde; border-color: transparent }
+button:enabled:active { transform: translateY(1px) }
+button:disabled, fieldset:disabled { opacity: .5 }
+:disabled { cursor: default }
+:focus-visible { outline: 2px solid var(--mint); outline-offset: 3px }
+#workspace { display: grid; grid-template-columns: 1.07fr 1fr; gap: 20px }
+.card {
+  display: flex; flex-direction: column; min-width: 0;
+  padding: 22px 24px; background: var(--panel); border: 1px solid var(--line); border-radius: 13px;
+}
+.heading, dl > div { justify-content: space-between }
+.heading { padding-bottom: 16px; border-bottom: 1px solid var(--line) }
+h2 { font-size: 17px; font-weight: 600 }
+h2 svg { color: var(--muted); width: 20px; height: 20px }
+.flag { display: inline-flex; align-items: center; gap: 7px }
+.flag::before { content: ""; background: currentColor; width: 7px; height: 7px; border-radius: 50% }
+.flag[data-ok=true], #completed { color: var(--mint) }
+#warning { margin-top: 14px; color: var(--amber) }
+#capabilities, #surface-state { text-wrap: pretty }
+#pending h3 { border: none }
+#pending p { margin-top: 12px; color: var(--muted); line-height: 1.8 }
+form { margin-top: 18px }
+fieldset { display: grid; gap: 14px; min-width: 0; padding: 0; border: none }
+.address { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr) 104px }
+label { display: grid; gap: 6px; color: #d8dae0; min-width: 0; font-size: 13px }
+input { min-width: 0; width: 100%; background: #141619; border-color: #3d4149; color: var(--ink); padding: 7px 11px; font-size: 14px }
+input::placeholder { color: #9298a3 }
+input:focus { outline-offset: 1px }
+#pair { margin-top: 3px }
+dl { display: flex; flex-direction: column; flex: 1 }
+dl > div { flex: 1; gap: 18px; padding-block: 15px }
+dl > div + div, li + li { border-top: 1px solid #2d3036 }
+dt { flex: none; color: var(--muted) }
+dd { font-weight: 500; text-align: right; overflow-wrap: anywhere }
+h3 { border-top: 1px solid var(--line); padding-top: 18px; font-size: 15px; font-weight: 600 }
+.counts { flex-direction: row; margin-block: 15px }
+.counts > div { display: block; padding: 0; min-width: 0 }
+.counts > div + div { border: none; border-left: 1px solid var(--line); padding-left: 24px }
+.counts dt { font-size: 13px }
+.counts dd { font-size: 28px; text-align: left; font-weight: 600 }
+#activity, footer { grid-column: 1 / -1 }
+#events { padding: 0 }
+li { gap: 24px; padding-block: 10px }
+li:last-child { padding-bottom: 0 }
+time { color: var(--muted); font-size: 13px }
+footer { color: var(--muted); font-size: 13px; text-align: center }
+
+@media (max-width: 780px) {
+  .wrap { width: min(100% - 36px, 580px) }
+  #workspace { grid-template-columns: 1fr; gap: 16px }
+  .summary { grid-template-columns: auto 1fr; gap: 16px }
+  #controls { grid-column: 1 / -1 }
+  #controls button { flex: 1 }
+  .chip { width: 52px; height: 52px }
+  #state { font-size: 24px }
+  .card { padding: 18px }
+}
+@media (max-width: 430px) {
+  header .wrap { gap: 10px }
+  h1 { padding-left: 10px; font-size: 13px }
+  .local svg { display: none }
+  .address { grid-template-columns: minmax(0, 1fr) 82px; gap: 10px }
+  .heading .hint { max-width: 50%; text-align: right }
+  .counts dd { font-size: 23px }
+}

@@ -1,0 +1,340 @@
+"""NAS enrollment and controls for the rated photos queue."""
+import jobs
+import people
+import protection
+import ratings
+import scheduler
+import views
+from server import database
+
+
+MODULES = ("pose", "gemma", "face")
+
+
+def profiles(approved):
+    return {name: jobs.POSE_V4 if name == "pose" else jobs.PROFILES[name]
+            for name in MODULES if jobs.PROFILES.get(name) in approved}
+
+
+def valid(payload):
+    return (not payload or (payload.keys() == {"paused", "policy"} and type(payload["paused"]) is bool
+            and isinstance(payload["policy"], str) and 0 < len(payload["policy"]) <= 128))
+
+
+def mac(db, device, payload):
+    if not valid(payload):
+        return dict(state="invalid")
+    return control(db, payload)
+
+
+def control(db, payload):
+    epoch, _ = protection.head(db)
+    approved = jobs.approvals(db)
+    if not approved or not db.execute("SELECT to_regclass('luma_ai.rated_queue')").fetchone()[0]:
+        return dict(state="disabled")
+    if db.execute("SELECT online FROM public.nas_volume").fetchone() != (True,):
+        return dict(state="offline")
+    if payload:
+        # Claims lock their module's schedule until the lease commits.
+        # Serialize with them and other toggles without blocking ratings
+        # or changing the AI policy, quota, worker target or working hours.
+        db.execute("SELECT profile FROM luma_ai.schedules ORDER BY profile FOR UPDATE")
+    paused, generation = db.execute("SELECT paused,generation FROM luma_ai.rated_queue").fetchone()
+    if payload:
+        if payload["policy"] != f"{epoch}.{generation}":
+            return dict(state="stale")
+        if paused != payload["paused"]:
+            paused, generation = db.execute("""
+                UPDATE luma_ai.rated_queue SET paused=%s,generation=generation+1 RETURNING paused,generation
+            """, (payload["paused"],)).fetchone()
+    enabled = profiles(approved)
+    modules = []
+    for name in MODULES:
+        model = enabled.get(name)
+        workers = scheduler.nodes(db, model) if model else []
+        modules.append(dict(module=name, enabled=bool(model), total=0, waiting=0, active=0,
+                            completed=0, held=0, failed=0,
+                            workers=[dict(id=n["id"], name=n["name"], online=n["online"],
+                                          pressure=n["pressure"], active=0, compatible=bool(n["compatible"]))
+                                     for n in workers]))
+    count = counts(db, enabled, modules)
+    return dict(state="ok", paused=paused, policy=f"{epoch}.{generation}", rated=count, modules=modules)
+
+
+def frame_format(photo, files):
+    primary = ratings.primary(files)
+    if primary and primary["sha256"] == photo:
+        return (people.paired_jpeg(files) or primary)["path"].rpartition(".")[2].lower()
+
+
+def upgrade(db):
+    """Routing metadata only. Never approve a model or enroll a copy during installation."""
+    if db.execute("SELECT to_regclass('luma_ai.pose_inputs')").fetchone()[0]:
+        db.execute(f"""
+            CREATE INDEX IF NOT EXISTS dispatch_sam_jobs
+                ON luma_ai.jobs(focus DESC,priority DESC,added,frame)
+                WHERE profile='{jobs.POSE_V4}' AND pose IS NULL AND attempts<{jobs.MAX_ATTEMPTS} AND NOT held
+        """)
+    if db.execute("SELECT to_regclass('luma_ai.rated_queue')").fetchone()[0]:
+        return
+    db.execute("""
+        ALTER TABLE luma_ai.jobs ADD COLUMN rated boolean NOT NULL DEFAULT false;
+        ALTER TABLE luma_ai.capabilities ADD COLUMN last_claim timestamptz;
+        CREATE TABLE luma_ai.rated_queue(
+            singleton boolean PRIMARY KEY CHECK(singleton), paused boolean NOT NULL DEFAULT false,
+            generation bigint NOT NULL DEFAULT 0, journal bigint NOT NULL DEFAULT 0,
+            inventory bigint NOT NULL DEFAULT 0, models text[] NOT NULL DEFAULT '{}',
+            exclusions bigint NOT NULL DEFAULT 0, checked bigint NOT NULL DEFAULT 0,
+            next_check timestamptz NOT NULL DEFAULT now());
+        INSERT INTO luma_ai.rated_queue(singleton,exclusions)
+            SELECT true,count(*) FROM public.nas_exclusions WHERE ai;
+        CREATE TABLE luma_ai.rated_inputs(
+            revision bigint PRIMARY KEY, location text UNIQUE NOT NULL,
+            frame text NOT NULL, supported boolean NOT NULL);
+        CREATE INDEX rated_photos ON luma_ai.rated_inputs(split_part(frame,'.',1));
+        CREATE INDEX rated_supported ON luma_ai.rated_inputs(revision) WHERE supported;
+        REVOKE ALL ON luma_ai.rated_queue,luma_ai.rated_inputs FROM PUBLIC;
+    """)
+
+
+def reconcile(db, blocked, clearing):
+    # Called under the exclusive permission lock. A narrowing must remove
+    # even unsupported entries immediately. A widening replays prior ratings.
+    if not db.execute("SELECT to_regclass('luma_ai.rated_queue')").fetchone()[0]:
+        return
+    previous, current = db.execute("""
+        SELECT exclusions,(SELECT count(*) FROM public.nas_exclusions WHERE ai) FROM luma_ai.rated_queue
+    """).fetchone()
+    if blocked or clearing or previous != current:
+        db.execute("DELETE FROM luma_ai.rated_inputs")
+        db.execute("UPDATE luma_ai.rated_queue SET models='{}',exclusions=%s", (current,))
+    db.execute("UPDATE luma_ai.rated_queue SET checked=0,next_check=now()")
+
+
+def counts(db, enabled, modules):
+    # One statement, one snapshot. The background task already resolved
+    # exclusions and formats. Only inspect result presence, never bytes.
+    if not enabled:
+        return 0
+    by_model = {enabled[m["module"]]: m for m in modules if m["enabled"]}
+    complete = " OR ".join(f"(j.profile='{p}' AND j.{jobs.RESULT[p]} IS NOT NULL)" for p in by_model)
+    joins = mesh = ""
+    outputs = {}
+    if jobs.POSE_V4 in by_model and jobs.surface_store.installed(db):
+        # A local view published after automatic enrollment also satisfies
+        # this frame. An explicit worker request on another copy is separate.
+        joins = f"""LEFT JOIN (
+                SELECT s.frame,bool_or(s.origin='mac') AS published FROM luma_ai.surface_views s
+                JOIN frames f ON f.frame=s.frame AND f.supported GROUP BY s.frame
+            ) v ON j.profile='{jobs.POSE_V4}' AND v.frame=j.frame
+            LEFT JOIN luma_ai.surface_cameras c ON c.profile=j.profile AND c.frame=j.frame"""
+        outputs[jobs.POSE_V4] = "v.frame IS NOT NULL"
+        # A completed projection can still be collecting this lease's
+        # bodies. A missed deadline must not count as a cached mesh.
+        mesh = "WHEN j.rated AND v.published THEN 'completed' " + jobs.surface_store.progress_sql()
+    if jobs.FACE_PROFILE in by_model and db.execute("SELECT to_regclass('luma_ai.face_members')").fetchone()[0]:
+        # Indexing may lag processing. A retained manual assignment without
+        # a current detection (NULL slot) is not a face result.
+        joins += f""" LEFT JOIN (
+                SELECT DISTINCT m.frame FROM luma_ai.face_members m
+                JOIN frames f ON f.frame=m.frame AND f.supported WHERE m.slot IS NOT NULL
+            ) a ON j.profile='{jobs.FACE_PROFILE}' AND a.frame=j.frame"""
+        outputs[jobs.FACE_PROFILE] = "a.frame IS NOT NULL"
+    present = " OR ".join(outputs.values()) or "false"
+    rows = db.execute(f"""
+        WITH frames AS MATERIALIZED (
+            SELECT frame,bool_or(supported) AS supported FROM luma_ai.rated_inputs GROUP BY frame
+        ), queue AS (
+            SELECT j.profile,j.device,({present}) AS present,CASE {mesh} WHEN {complete} THEN 'completed'
+                WHEN j.expires>now() THEN 'active' WHEN j.held THEN 'held'
+                WHEN j.attempts>={jobs.MAX_ATTEMPTS} THEN 'failed' ELSE 'waiting' END AS state
+            FROM frames r JOIN luma_ai.jobs j ON j.frame=r.frame {joins}
+            WHERE r.supported AND j.profile=ANY(%s::text[])
+        )
+        SELECT profile,state,CASE WHEN state='active' THEN device::text END,count(*),
+               count(*) FILTER (WHERE state='completed' AND present)
+        FROM queue GROUP BY 1,2,3
+        UNION ALL SELECT NULL,NULL,NULL,count(DISTINCT split_part(frame,'.',1)),NULL FROM frames
+    """, (list(by_model),))
+    for profile, state, device, count, available in rows:
+        if profile is None:
+            rated = count
+            continue
+        module = by_model[profile]
+        module["total"] += count
+        module[state] += count
+        if state == "completed" and profile in outputs:
+            module["outputs"] = available
+        if device:
+            for node in module["workers"]:
+                if node["id"] == device:
+                    node["active"] = count
+    return rated
+
+
+# Same settled stars as the gallery, including an undo with an empty set
+# of choices and multiple concurrent versions with the same positive value.
+def positive(photo):
+    return f"""(SELECT {views.ACTIVE_VALUES} FROM public.rating_events r
+                WHERE r.active AND r.field='rating' AND r.photo={photo}) IN (2,4,8,16,32)"""
+
+
+def is_rated(db, frame):
+    return bool(db.execute("SELECT " + positive("%s"), (frame.partition(".")[0],)).fetchone()[0])
+
+
+def enroll(db, model, inputs):
+    if not inputs:
+        return
+    frames = sorted({row[3] for row in inputs})
+    if model == jobs.POSE_V4:
+        # Never turn an orphaned upgrade into its own permission. A completed
+        # Mac placeholder is not permission to dispatch another copy.
+        blocked = {frame for frame, in db.execute("""
+            SELECT j.frame FROM luma_ai.jobs j
+            WHERE j.profile=ANY(%s::text[]) AND j.frame=ANY(%s::text[])
+            AND (j.reason=%s OR NOT EXISTS (
+                SELECT FROM luma_ai.jobs base WHERE base.profile=%s AND base.frame=j.frame))
+        """, (list(jobs.POSE_PROFILES), frames, jobs.surface_store.MAC, jobs.POSE_PROFILE))}
+        frames = [frame for frame in frames if frame not in blocked]
+        inputs = [row for row in inputs if row[3] not in blocked]
+        if not frames:
+            return
+        db.execute("""
+            INSERT INTO luma_ai.jobs(profile,frame,reason)
+            SELECT %s,unnest(%s::text[]),%s ON CONFLICT(profile,frame) DO NOTHING
+        """, (jobs.POSE_PROFILE, frames, jobs.WINDOWS_ONLY))
+    jobs.register_inputs(db, inputs, model)
+    # Preserve holds on older SAM permission rows too, including a user's
+    # explicit "clear" before the first automatic v4 job was created.
+    held = "false"
+    if model == jobs.POSE_V4:
+        held = f"""EXISTS (SELECT FROM luma_ai.jobs base
+                   WHERE base.profile='{jobs.POSE_PROFILE}' AND base.frame=f.frame AND base.held)"""
+    db.execute(f"""
+        INSERT INTO luma_ai.jobs(profile,frame,rated,held,priority)
+        SELECT %s,f.frame,true,{held},-1 FROM unnest(%s::text[]) f(frame)
+        ON CONFLICT(profile,frame) DO NOTHING
+    """, (model, frames))
+    if model == jobs.POSE_V4:
+        jobs.surface_store.enroll_missing(db, frames)
+
+
+def refresh(db, photos, models):
+    rows = db.execute(f"""
+        SELECT g.location,g.revision,g.photo,g.files FROM public.nas_groups g
+        WHERE g.state='ready' AND g.photo=ANY(%s::text[]) AND {positive("g.photo")}
+        ORDER BY g.location
+    """, (photos,)).fetchall()
+    formats = {revision: frame_format(photo, files) for _, revision, photo, files in rows}
+    verified = [row for row in rows if formats[row[1]]]
+    allowed = jobs.eligible_inputs(db, verified, jobs.exclusions(db))
+    # The worker may claim TIFF only after advertising support for that extension.
+    # Report other rated identities, without creating permanently unclaimable jobs.
+    supported = [row for row in allowed if formats[row[2]] in jobs.WORKER_FORMATS]
+    old = {frame for frame, in db.execute("""
+        DELETE FROM luma_ai.rated_inputs WHERE split_part(frame,'.',1)=ANY(%s::text[]) RETURNING frame
+    """, (photos,))}
+    with db.cursor() as cur:
+        # A rating page may overtake the inventory page for a replacement.
+        cur.executemany("""
+            INSERT INTO luma_ai.rated_inputs VALUES(%s,%s,%s,%s)
+            ON CONFLICT(location) DO UPDATE SET revision=excluded.revision,frame=excluded.frame,
+                supported=excluded.supported
+        """, [(rev, path, frame, formats[rev] in jobs.WORKER_FORMATS) for path, _, rev, frame in allowed])
+    removed = sorted(old - {row[3] for row in supported})
+    for model in models:
+        if removed:
+            # Retire only pending automatic requests. Keep user holds,
+            # failed attempts, live leases, completed jobs and Mac views.
+            protect = ""
+            if model == jobs.POSE_V4 and jobs.surface_store.installed(db):
+                protect = " AND NOT EXISTS (SELECT FROM luma_ai.surface_views v WHERE v.frame=j.frame)"
+            db.execute(f"""
+                DELETE FROM luma_ai.jobs j WHERE j.profile=%s AND j.frame=ANY(%s::text[])
+                AND j.rated AND NOT j.held AND j.target IS NULL AND j.{jobs.RESULT[model]} IS NULL
+                AND j.attempts<{jobs.MAX_ATTEMPTS} AND (j.expires IS NULL OR j.expires<=now())
+            """ + protect, (model, removed))
+        enroll(db, model, supported)
+
+
+PAGE = 256
+
+
+def repair(db, models, after):
+    # Missing jobs can also result from an explicit scoped clear or a
+    # disappearing Mac publication. Inspect one indexed page when idle.
+    # Never re-register a rejected source merely because its input is gone.
+    page = db.execute("""
+        SELECT i.revision,CASE WHEN EXISTS (
+            SELECT FROM unnest(%s::text[]) m(profile) WHERE NOT EXISTS (
+                SELECT FROM luma_ai.jobs j WHERE j.profile=m.profile AND j.frame=i.frame)
+        ) THEN split_part(i.frame,'.',1) END
+        FROM luma_ai.rated_inputs i WHERE i.supported AND i.revision>%s ORDER BY i.revision LIMIT %s
+    """, (models, after, PAGE)).fetchall()
+    if after or page:
+        db.execute("""
+            UPDATE luma_ai.rated_queue SET checked=%s,next_check=now()+%s*interval '1 second'
+        """, (page[-1][0] if len(page) == PAGE else 0, 5 if len(page) == PAGE else 60))
+    return sorted({photo for _, photo in page if photo})
+
+
+def advance():
+    """Apply one bounded page from both ordered journals. True means more work."""
+    with database() as db:
+        db.execute("SET LOCAL lock_timeout='250ms'")
+        approved = jobs.approvals(db)
+        models = sorted(profiles(approved).values())
+        if not models or not db.execute("SELECT to_regclass('luma_ai.rated_queue')").fetchone()[0]:
+            return False
+        state = db.execute("""
+            SELECT journal,inventory,models,checked,next_check<=now() FROM luma_ai.rated_queue
+            FOR UPDATE SKIP LOCKED
+        """).fetchone()
+        if not state or db.execute("SELECT online FROM public.nas_volume").fetchone() != (True,):
+            return False
+        journal, inventory, previous, checked, due = state
+        # The common idle pass only probes the two revision indexes. Take
+        # the scan lock before advancing either cursor, never on idle polls.
+        if previous == models and not db.execute("""
+            SELECT 1 WHERE EXISTS (SELECT FROM public.nas_groups WHERE revision>%s)
+                OR EXISTS (SELECT FROM public.rating_events WHERE revision>%s)
+        """, (inventory, journal)).fetchone():
+            if due and (photos := repair(db, models, checked)):
+                db.execute("LOCK TABLE public.nas_groups IN SHARE MODE")
+                refresh(db, photos, models)
+            return False
+        db.execute("LOCK TABLE public.nas_groups IN SHARE MODE")
+        if previous != models:
+            # Existing ratings are the smaller source of the initial backfill.
+            # Future inventory revisions catch verified copies arriving later.
+            journal = 0
+            inventory, = db.execute("SELECT coalesce(max(revision),0) FROM public.nas_groups").fetchone()
+        edits = db.execute("""
+            SELECT revision,CASE WHEN field='rating' AND accepted THEN photo END
+            FROM public.rating_events WHERE revision>%s ORDER BY revision LIMIT %s
+        """, (journal, PAGE)).fetchall()
+        changes = db.execute("""
+            SELECT revision,photo,location FROM public.nas_groups WHERE revision>%s ORDER BY revision LIMIT %s
+        """, (inventory, PAGE)).fetchall()
+        if changes:
+            db.execute("DELETE FROM luma_ai.rated_inputs WHERE location=ANY(%s::text[])",
+                       ([row[2] for row in changes],))
+        photos = sorted({row[1] for row in edits + changes if row[1]})
+        if photos:
+            refresh(db, photos, models)
+        if edits or changes or previous != models:
+            db.execute("""
+                UPDATE luma_ai.rated_queue SET journal=%s,inventory=%s,models=%s
+            """, (edits[-1][0] if edits else journal, changes[-1][0] if changes else inventory, models))
+        return len(edits) == PAGE or len(changes) == PAGE
+
+
+def choose(offers, loaded):
+    """Keep interactive SAM priority; drain one automatic model before warming the next."""
+    def rank(profile):
+        focused, priority, added, rated = offers[profile]
+        if rated and not focused:
+            return (2, profile != loaded, scheduler.AUTOMATIC.index(profile))
+        return (0 if focused else 1, profile != jobs.POSE_V4, -priority, added, profile)
+    return min(offers, key=rank)

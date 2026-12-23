@@ -22,53 +22,11 @@ func requireNAS(_ root: String) throws -> URL {
 }
 
 func backupGroup(_ item: BackupItem, base: URL) throws -> BackupReceipt {
-    let shot = item.photo
-    // Use the LrC capture date when present. The import folder may contain several shooting days.
-    guard
-        let date = try item.catalogDate.flatMap(canonicalDate)
-            ?? canonicalDate(captureDay(shot, staged: dir(shot.folder)))
-    else {
-        throw ImportConflict(message: "拍摄日期无法确定")
-    }
-    let day = String(date.dropFirst(2)).replacingOccurrences(of: "-", with: "")
-    let folder = base.appendingPathComponent(day, isDirectory: true)
-    guard folder.resolvingSymlinksInPath().path == folder.path,
-        folder.path != dir(shot.folder).resolvingSymlinksInPath().path
-    else { throw fault("目的地无效") }
-    if !fm.fileExists(atPath: folder.path) {
-        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
-    }
-    var needed = [String]()
-    for name in shot.files {
-        let target = folder.appendingPathComponent(name, isDirectory: false)
-        var st = stat()
-        guard lstat(target.path, &st) == 0 else {
-            if errno != ENOENT { throw fault("无法打开 NAS 目标文件 · " + name) }
-            needed.append(name)
-            continue
-        }
-        let source = file(shot.path(name))
-        let info = try fm.attributesOfItem(atPath: source.path)
-        guard (st.st_mode & S_IFMT) == S_IFREG, info[.type] as? FileAttributeType == .typeRegular,
-            (info[.size] as? NSNumber)?.int64Value == st.st_size,
-            fm.contentsEqual(atPath: source.path, andPath: target.path)
-        else {
-            throw ImportConflict(message: "同名内容不同，整组跳过 · " + target.path)
-        }
-    }
-    if !needed.isEmpty {
-        let stage = folder.appendingPathComponent(".transfer-" + UUID().uuidString, isDirectory: true)
-        try fm.createDirectory(at: stage, withIntermediateDirectories: false)
-        defer { try? fm.removeItem(at: stage) }
-        for name in needed {
-            try verifiedCopy(file(shot.path(name)), stage.appendingPathComponent(name, isDirectory: false))
-        }
-        // Never overwrite a destination or delete an original. A retry can reuse any verified file.
-        for name in needed {
-            try fm.moveItem(at: stage.appendingPathComponent(name), to: folder.appendingPathComponent(name))
-        }
-    }
-    return BackupReceipt(item: item, day: day, existing: needed.isEmpty)
+    let input = BatchInput(photo: item.photo, rating: item.value, catalogDate: item.catalogDate)
+    let staged = try StagedGroup(input, base: base, nas: true, direct: true)
+    try staged.write(editRating: false) { _,_ in }
+    _ = try staged.verify { _,_ in }
+    return BackupReceipt(item: item, day: staged.folder.lastPathComponent, existing: staged.existing)
 }
 
 func extendIndex(_ root: String, receipts: [BackupReceipt]) throws {
@@ -88,12 +46,15 @@ func extendIndex(_ root: String, receipts: [BackupReceipt]) throws {
 
 extension Browser {
     func backupDialog() {
+        guard !singlePhoto else { toast("备份前请用 ⌘O 选择 NAS 照片文件夹"); return }
         guard !root.isEmpty else { settings(); return }
-        guard onMac, !macLoading, scanning == nil, copying == nil else {
+        guard backingUpSelection, !macLoading, scanning == nil else {
             toast("请等待索引或传输完成")
             return
         }
-        guard !list.isEmpty else {
+        let managed = mac.managedPhotos
+        guard !managed.isEmpty else {
+            if !mac.previousOnly.isEmpty { toast(LocalIndex.readOnlyNotice); return }
             toast("当前范围没有照片")
             return
         }
@@ -103,13 +64,16 @@ extension Browser {
                 bytes: mac.bytes[s.id] ?? 0)
         }
         let choices: [(String, MigrationScope)] = [
+            ("全量备份 · 接收目录", .all), ("补同步 · 全部已评分照片", .ratedBackup),
             ("已导入 LrC 的 0 星", .catalogZero), ("未导入 LrC 且未评分", .unmanagedZero),
             ("全部未评分", .unrated), ("当前照片", .current), ("当前筛选的全部照片", .all),
         ]
-        let groups = choices.map { candidates($0.1) }
+        var groups = choices.map { candidates($0.1, backup: true) }
+        groups[0] = Candidates(photos: managed.filter { $0.folder == target.path || $0.folder.hasPrefix(target.path + "/") })
+        groups[1] = Candidates(photos: managed.filter { max(db.value($0), db.catalogStars[$0.id] ?? 0) > 0 })
         let a = NSAlert()
         a.messageText = "同步到 NAS"
-        a.informativeText = "按拍摄日期分文件夹，整组复制并校验。已有文件内容相同则复用，不同则跳过整组。保留本机原片和 Lightroom 目录记录。"
+        a.informativeText = "按拍摄日期分文件夹，整组复制并校验。已有文件内容相同则复用，不同则跳过整组。包含已排除文件夹。同步后可单独回收未评分的本机副本。补同步覆盖全部本机扫描目录。"
         let view = NSView(frame: R(x: 0, y: 0, width: 550, height: 119))
         let title = NSTextField(labelWithString: "同步范围")
         title.frame = R(x: 0, y: 91, width: 90, height: 22)
@@ -129,14 +93,14 @@ extension Browser {
                 fromByteCount: photos.reduce(0) { $0 + $1.bytes }, countStyle: .file)
             picker.addItem(withTitle: "\(label)    ·    \(number(photos.count)) 组    ·    \(size)   \(group.summary)")
         }
-        if mac.catalog == nil { picker.select(nil) } else { picker.selectItem(at: 0) }
+        picker.selectItem(at: 0)
         view.addSubview(picker)
         let label = NSTextField(labelWithString: "目标    " + root + "/拍摄日期（如 260913）/")
         label.frame = R(x: 3, y: 26, width: 427, height: 20)
         label.lineBreakMode = .byTruncatingMiddle
         label.toolTip = root
         view.addSubview(label)
-        let hint = NSTextField(labelWithString: "同组取最高星级。任一 LrC 记录有星级，就不属于 LrC 0 星。")
+        let hint = NSTextField(labelWithString: "LrC 0 星按主照片判断。同组其他原片有星级时，跳过未评分批量同步。")
         hint.textColor = .secondaryLabelColor
         hint.font = .systemFont(ofSize: 11)
         hint.frame = R(x: 3, y: 0, width: 427, height: 20)
@@ -155,105 +119,20 @@ extension Browser {
     }
 
     func startBackup(_ queue: [BackupItem], scope: MigrationScope) {
-        let path = root
-        let catalog = mac.catalog
-        let flag = StopFlag()
-        copying = flag
-        batchStatus = "检查 NAS 连接…"
-        needsDisplay = true
-        cancelWarm()
-        DispatchQueue.global(qos: .utility).async { [self] in
-            var receipts = [BackupReceipt]()
-            var problem = ""
-            var skipped = 0
-            var failedName = ""
-            var logURL: URL?
-            do {
-                let base = try requireNAS(path)
-                let logs = support.appendingPathComponent("TransferLogs", isDirectory: true)
-                try fm.createDirectory(at: logs, withIntermediateDirectories: true)
-                let log = logs.appendingPathComponent("NAS-" + UUID().uuidString + ".csv")
-                logURL = log
-                try Data("\u{FEFF}来源,目标,星级,结果\n".utf8).write(to: log, options: .withoutOverwriting)
-                let handle = try FileHandle(forWritingTo: log)
-                defer { try? handle.close() }
-                try handle.seekToEnd()
-                var ratings = [String: Int]()
-                var checked = Date.distantPast
-                for (i, item) in queue.enumerated() {
-                    if flag.value { break }
-                    let s = item.photo
-                    failedName = s.main
-                    DispatchQueue.main.async { [self] in
-                        batchStatus = "同步到 NAS   \(i+1) / \(queue.count)    " + s.stem
-                        needsDisplay = true
-                    }
-                    var result = ""
-                    var dest = ""
-                    do {
-                        if scope.requiresZero {
-                            if catalog != nil && Date().timeIntervalSince(checked) > 20 {
-                                guard let catalog, Lightroom.active?.path == catalog.path else {
-                                    throw fault("当前 LrC 目录已切换或不可用，请刷新本机图库。")
-                                }
-                                ratings = try LocalIndex.catalogInfo(catalog).mapValues { $0.rating }
-                                checked = Date()
-                            }
-                            let latest = DispatchQueue.main.sync { self.db.value(s) }
-                            if latest > 0 || (ratings[s.id] ?? 0) > 0 || (scope == .catalogZero && ratings[s.id] != 0)
-                                || (scope == .unmanagedZero && ratings[s.id] != nil)
-                            {
-                                throw ImportConflict(message: "星级或入库状态已变更，已跳过")
-                            }
-                        }
-                        let receipt = try autoreleasepool { try backupGroup(item, base: base) }
-                        receipts.append(receipt)
-                        dest = path + "/" + receipt.day + "/" + s.main
-                        result = receipt.existing ? "已存在且相同" : "已校验"
-                        let remote = path + "/" + receipt.day + "/" + s.stem.lowercased()
-                        try DispatchQueue.main.sync { [self] in
-                            try self.db.link(remote, s.id)
-                            if self.db.stars[remote] == nil && item.value > 0 {
-                                try self.db.set(remote, item.value)
-                            }
-                        }
-                    } catch let conflict as ImportConflict {
-                        skipped += 1
-                        result = conflict.message
-                    }
-                    let line = [s.path(s.main), dest, String(item.value), result].map {
-                        "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-                    }.joined(separator: ",")
-                    try handle.write(contentsOf: Data((line + "\n").utf8))
-                }
-            } catch { problem = failedName + "  " + error.localizedDescription }
-            do { try extendIndex(path, receipts: receipts) } catch { problem += " 请手动刷新 NAS 索引。" }
-            let total = receipts.count
-            let reused = receipts.filter { $0.existing }.count
-            let conflicts = skipped
-            let errorText = problem
-            let log = logURL
-            DispatchQueue.main.async { [self] in
-                copying = nil
-                batchStatus = ""
-                needsDisplay = true
-                if total > 0 { load() }
-                let a = NSAlert()
-                a.messageText =
-                    (!errorText.isEmpty ? "同步中断" : flag.value ? "同步已停止" : "同步完成")
-                    + "   \(total) / \(queue.count) 组"
-                a.informativeText =
-                    "新增或补全 \(total-reused) 组，复用 \(reused) 组，跳过 \(conflicts) 组。\n本机原片和 LrC 记录均保留。\n" + errorText
-                a.addButton(withTitle: "关闭")
-                if let log {
-                    a.addButton(withTitle: "查看同步记录")
-                    if a.runModal() == .alertSecondButtonReturn {
-                        NSWorkspace.shared.activateFileViewerSelecting([log])
-                    }
-                } else {
-                    a.runModal()
-                }
+        guard !queue.contains(where: { mac.previousOnly.contains($0.photo.id) }) else {
+            toast(LocalIndex.readOnlyNotice); return
+        }
+        withIdentified(queue.map(\.photo)) { [self] photos in
+            guard photos.allSatisfy({ $0.evidence != nil && (scope == .current || scope.includes($0, db)) }) else {
+                toast("照片或评分已变化，请重新选择同步范围")
+                return
             }
+            let items = zip(photos, queue).map {
+                BatchInput(photo: $0, rating: db.value($0), catalogDate: $1.catalogDate, bytes: $1.bytes)
+            }
+            enqueue(TransferJob(route: .backup, source: target.path, destination: root,
+                items: items, catalog: mac.catalog, requireZero: scope.requiresZero,
+                requireCatalogued: scope == .catalogZero ? true : scope == .unmanagedZero ? false : nil))
         }
     }
 }

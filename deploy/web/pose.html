@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; img-src data:; connect-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+<title>Luma · 三维人体白模</title>
+<link rel="stylesheet" href="pose.css">
+<script defer src="pose-female.js"></script>
+<script defer src="pose-model.js"></script>
+<script defer src="pose.js"></script>
+<script defer src="pose-export.js"></script>
+</head>
+<body data-loading>
+<p id="viewer-loading" role="status">正在打开…</p>
+<header>
+  <h1 aria-live="polite">三维人体白模</h1>
+  <button id="look-toggle" aria-expanded="false" aria-controls="looks">角色搭配</button>
+  <select id="figure" aria-label="白模外形" title="只更换示范外形，保留姿势与视角">
+    <option value="female">日系女性</option>
+    <option value="neutral">中性素体</option>
+  </select>
+  <select id="face" aria-label="脸型" title="标准 SAM 脸型" autocomplete="off" hidden></select>
+  <select id="hair" aria-label="发型">
+    <option value="short">齐颌短发</option>
+    <option value="crop">露耳短发</option>
+    <option value="long">长直发</option>
+    <option value="waves">长波浪</option>
+    <option value="lowPony">低马尾</option>
+    <option value="pony">高马尾</option>
+    <option value="twin">双马尾</option>
+    <option value="bun">高盘发</option>
+    <option value="doubleBun">双丸子</option>
+    <option value="none">无发</option>
+  </select>
+  <span id="title">示范动作 · 左手招呼</span>
+  <div class="view-settings">
+    <button id="completion" hidden title="切换可信模式与推测补全">可信 · 隐藏推测</button>
+    <button id="ground" aria-pressed="true">地面</button>
+    <select aria-label="背景" id="background">
+      <option value="dark">深色背景</option>
+      <option value="light">浅色背景</option>
+      <option value="transparent">透明背景</option>
+    </select>
+    <button id="reset">视角复位</button>
+  </div>
+  <button id="edit" aria-pressed="false">编辑姿势</button>
+  <button id="surface-edit" aria-describedby="surface-status" title="保留动作与造型，清除临时网格，改用可保存的标准体型" hidden>用标准 SAM 编辑</button>
+  <button id="export" aria-haspopup="dialog">导出</button>
+  <button id="independent" title="只展示白模，移除实拍对照并收起编辑和导出">独立示范</button>
+</header>
+<section id="looks" hidden aria-label="角色搭配">
+  <div id="look-controls">
+    <select id="character" aria-label="已存角色">
+      <option value="">新建搭配</option>
+    </select>
+    <input id="character-name" placeholder="角色名" aria-label="角色名" autocomplete="off" maxlength="60">
+    <button id="save-look">保存搭配</button>
+    <button id="delete-look" disabled>删除</button>
+    <span id="look-status" role="status">只在本机保存体型和发型</span>
+  </div>
+</section>
+<dialog id="export-panel" aria-labelledby="export-title">
+  <h2 id="export-title">导出当前白模</h2>
+  <p>PNG 显示当前白模，JSON 记录姿势和视角。两者都不含原片、个人网格或人物档案。<span id="lens-export-note" hidden>当前透视仅用于单视角 PNG。多视角 PNG 使用正交投影，JSON 不保存焦距。</span></p>
+  <p id="export-warning" hidden>含推测补全，关节来源详见 JSON。</p>
+  <div id="export-formats">
+    <p id="export-help" hidden>点格式直接下载，或预览后选择保存方式。</p>
+    <div><button data-export="png">普通 PNG · 当前视角</button></div>
+    <div><button data-export="transparent">透明 PNG · 不含地面</button></div>
+    <div><button data-export="views">多视角 PNG · 正面、左侧、背面</button></div>
+    <div><button data-export="json">姿态 JSON</button></div>
+  </div>
+  <section id="export-preview" hidden aria-label="导出预览">
+    <div id="export-content"></div>
+    <p id="export-file"></p>
+    <div id="export-actions">
+      <button id="export-download">下载文件</button>
+      <button id="export-share" hidden>系统分享</button>
+      <button id="export-back">重选格式</button>
+    </div>
+  </section>
+  <p id="export-status" role="status"></p>
+  <p id="export-error" role="alert" hidden>无法导出，请重试。</p>
+  <button id="export-cancel">取消</button>
+</dialog>
+<dialog id="switch-warning" aria-labelledby="switch-title">
+  <h2 id="switch-title">切换拍摄主体？</h2>
+  <p>切换后会丢失当前人物未保存的调整和名称。要保留这些内容，请先另存姿势。</p>
+  <nav>
+    <button id="keep-subject" autofocus>留在此人</button>
+    <button id="discard-subject">放弃修改并切换</button>
+  </nav>
+</dialog>
+<section hidden id="editor" aria-label="编辑姿势">
+  <nav aria-label="动作调整">
+    <select id="edit-target" aria-label="调整部位" title="部位重叠时可按人物自身左右选择">
+      <option value="">自动选择</option>
+      <option value="leftWrist">左手</option>
+      <option value="rightWrist">右手</option>
+      <option value="leftAnkle">左脚</option>
+      <option value="rightAnkle">右脚</option>
+      <option value="centerHead">头部</option>
+      <option value="centerShoulder">躯干</option>
+    </select>
+    <button id="pose-undo" aria-keyshortcuts="Meta+Z Control+Z" title="撤销上一步 (⌘Z / Ctrl+Z)" disabled>撤销</button>
+    <button id="pose-redo" aria-keyshortcuts="Meta+Shift+Z Control+Shift+Z Control+Y" title="重做 (⇧⌘Z / Ctrl+Y)" disabled>重做</button>
+    <button id="mirror" aria-pressed="false">镜像</button>
+    <button id="restore" aria-label="恢复初始姿势">恢复<span>初始姿势</span></button>
+  </nav>
+  <nav aria-label="自定义姿势版本">
+    <input aria-label="姿势名称" maxlength="60" id="pose-name" placeholder="姿势名称">
+    <button id="save-pose">另存</button>
+    <select aria-label="自定义姿势" id="saved-poses" disabled><option value="">暂无已存姿势</option></select>
+    <button id="open-pose" disabled>打开</button>
+  </nav>
+</section>
+<section id="comparison" hidden aria-label="实拍对照">
+  <select id="subject" aria-label="拍摄主体"></select>
+  <button id="surface" aria-describedby="surface-status" hidden>生成原生网格</button>
+  <div id="surface-style-tools" role="group" aria-label="SAM 造型" hidden>
+    <button id="surface-original" aria-describedby="surface-status" hidden>查看原始 SAM</button>
+    <select id="surface-face" aria-label="预览脸型" autocomplete="off" hidden></select>
+    <select id="surface-hair" aria-label="预览发型" autocomplete="off" hidden></select>
+  </div>
+  <button id="hide-figure">隐藏白模</button>
+  <button id="pair">并排</button>
+  <button id="overlay">叠加</button>
+  <button id="focus-subject" aria-pressed="false">聚焦人物</button>
+  <button id="estimated" title="恢复当前照片或聚焦范围的近似投影">原片视角</button>
+  <button id="whole-body" aria-pressed="false" title="移开取景框查看整具白模，保留可信或推测显示">全身取景</button>
+  <nav id="overlay-tools" aria-label="叠加对照" hidden>
+    <label for="figure-opacity">白模</label>
+    <input id="figure-opacity" type="range" aria-label="白模不透明度" min="10" max="100" value="62">
+    <output id="opacity-value" for="figure-opacity">62%</output>
+    <button id="peek-original" aria-pressed="false">按住看原片</button>
+  </nav>
+  <div id="photo-notes" role="status">
+    <span id="surface-status"></span>
+    <span id="photo-status"></span>
+    <span id="photo-evidence"></span>
+  </div>
+</section>
+<main>
+  <div id="photo-frame"></div>
+  <canvas tabindex="0" aria-label="三维姿势，拖动旋转，双指平移或缩放。方向键旋转，按住 Shift 平移，加减键缩放，0 复位"></canvas>
+  <p id="error" hidden role="alert">暂时无法显示白模，请重新打开窗口。</p>
+</main>
+<footer>
+  <nav aria-label="观察方向">
+    <button data-view="front">正面</button>
+    <button data-view="left">左侧</button>
+    <button data-view="back">背面</button>
+    <button data-view="right">右侧</button>
+    <button data-view="top">俯视</button>
+    <button data-view="threeQuarter">斜侧</button>
+  </nav>
+  <span id="view-guide">拖动旋转 · 双指或 Shift 平移 · 捏合或滚轮缩放</span>
+  <span id="pose-status" role="status"></span>
+  <span id="edit-guide" hidden role="status"></span>
+  <section id="lens-panel" aria-label="透视 · 35 mm 等效焦距" hidden>
+    <div><label for="lens-range">等效焦距</label><output id="lens-reading" for="lens-range">正交</output></div>
+    <input id="lens-range" type="range" title="手调 12–200 mm，焦距越短，近大远小越明显" min="12" max="200" step="1" value="50" autocomplete="off" aria-label="35 mm 等效焦距（毫米）">
+    <div role="group" aria-label="常用等效焦距（毫米）">
+      <button data-focal="24">24</button>
+      <button data-focal="35">35</button>
+      <button data-focal="50">50</button>
+      <button data-focal="85">85</button>
+      <button data-focal="135">135</button>
+      <button id="lens-reset">恢复正交</button>
+    </div>
+  </section>
+  <nav aria-label="操作">
+    <button id="pan" aria-pressed="false">平移</button>
+    <button id="out" aria-label="缩小">−</button>
+    <output id="zoom">100%</output>
+    <button id="in" aria-label="放大">＋</button>
+  </nav>
+</footer>
+<section hidden id="stop-comparison" role="alert">
+  <h2>实拍对照已停止</h2>
+  <p id="stop-reason"></p>
+  <p>请回图库重新打开人物面板，核对并重新选择拍摄主体。</p>
+  <button id="close-comparison">关闭此页</button>
+</section>
+</body>
+</html>

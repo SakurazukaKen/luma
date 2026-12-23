@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Luma · RTX 计算节点</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M4 8V4h5m14 0h5v4M4 24v4h5m14 0h5v-4"/><circle cx="16" cy="16" r="7"/></svg>
+      Luma
+    </div>
+    <h1 id="heading">RTX 计算节点</h1>
+    <span class="local">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>
+      仅限本机
+    </span>
+  </div>
+</header>
+<main class="wrap" id="panel">
+  <section class="summary" aria-labelledby="state">
+    <svg class="chip" viewBox="0 0 64 64" aria-hidden="true">
+      <path d="M19 11V5m9 6V5m8 6V5m9 6V5M19 59v-6m9 6v-6m8 6v-6m9 6v-6M11 19H5m6 9H5m6 8H5m6 9H5m54-26h-6m6 9h-6m6 8h-6m6 9h-6"/>
+      <rect x="11" y="11" width="42" height="42" rx="7"/>
+      <path d="M21 21h9v9h-9zm13 0h9v9h-9zM21 34h9v9h-9zm13 0h9v9h-9z"/>
+    </svg>
+    <div role="status">
+      <h2 id="state">连接本机</h2>
+      <p id="message">正在读取节点状态…</p>
+      <noscript>请启用 JavaScript，再从系统托盘打开管理页。</noscript>
+    </div>
+    <div id="controls" hidden>
+      <button id="check" type="button" title="检查本机可用的模型和运行环境">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0-2 8m2-14v6h-6"/></svg>
+        重新检查
+      </button>
+      <button id="start" type="button" class="primary" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4v16l14-8z" fill="currentColor"/></svg>
+        <span id="start-label">继续自动接收</span>
+      </button>
+      <button id="pause" type="button" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14m8-14v14" stroke-width="4"/></svg>
+        暂停本机
+      </button>
+    </div>
+  </section>
+  <p id="notice" role="alert"></p>
+  <div id="workspace" hidden>
+    <section class="card" aria-labelledby="connection">
+      <div class="heading">
+        <h2 id="connection">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 9 5-5a4.24 4.24 0 0 1 6 6l-4 4m-8-4-4 4a4.24 4.24 0 0 0 6 6l5-5m-7 1 8-8"/></svg>
+          NAS 连接
+        </h2>
+        <span class="flag" id="pair-state"></span>
+      </div>
+      <div id="pending" hidden>
+        <h3>本机检查通过后确认配对状态</h3>
+        <p>检查会在这台电脑上验证 GPU、运行库、模型文件和凭据保护，无需连接 NAS。</p>
+        <p>首次使用时，请准备 NAS 的内网 IP、设备端口和计算节点专用配对码。</p>
+      </div>
+      <form id="pairing" method="post" autocomplete="off" spellcheck="false" novalidate hidden>
+        <fieldset id="fields">
+          <div class="address">
+            <label>NAS 内网 IP<input id="host" required placeholder="192.168.1.10" inputmode="decimal" maxlength="15"></label>
+            <label>设备端口<input id="port" required type="number" min="1" max="65535" inputmode="numeric"></label>
+          </div>
+          <label>节点名称<input id="name" required placeholder="例如 影像工作站" maxlength="64"></label>
+          <label>一次性配对码<input id="code" required type="password" autocomplete="one-time-code"
+              placeholder="粘贴 NAS 生成的计算节点配对码" autocapitalize="off" autocorrect="off"></label>
+          <p class="hint">配对后自动接收 NAS 已授权的任务，有任务才加载模型。可在本机暂停，重开后仍保持暂停。</p>
+          <p id="form-error" role="alert"></p>
+          <button id="pair" type="submit" class="primary">配对并自动待命</button>
+        </fieldset>
+      </form>
+      <div id="identity" hidden>
+        <dl>
+          <div><dt>节点名称</dt><dd id="node-name"></dd></div>
+          <div><dt>设备地址</dt><dd id="endpoint"></dd></div>
+        </dl>
+        <h3>本次运行</h3>
+        <dl class="counts">
+          <div><dt>NAS 已接收</dt><dd id="completed"></dd></div>
+          <div><dt>失败尝试</dt><dd id="failed"></dd></div>
+        </dl>
+        <p class="hint">合计本次运行的所有任务。失败尝试包含 NAS 要求重试的任务。</p>
+      </div>
+    </section>
+    <section class="card" aria-labelledby="device">
+      <div class="heading">
+        <h2 id="device">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>
+          本机环境
+        </h2>
+        <span class="flag" id="health"></span>
+      </div>
+      <p id="warning" role="alert"></p>
+      <dl>
+        <div><dt>GPU 运行环境</dt><dd id="cuda"></dd></div>
+        <div><dt>计算能力</dt><dd id="capability"></dd></div>
+        <div><dt>总显存</dt><dd id="vram"></dd></div>
+        <div><dt>凭据保护</dt><dd id="dpapi"></dd></div>
+        <div><dt>已检测到</dt><dd id="capabilities"></dd></div>
+        <div><dt id="model-label">当前模型</dt><dd id="model"></dd></div>
+        <div id="vector"><dt>向量维度</dt><dd id="dimensions"></dd></div>
+        <div id="surface" hidden><dt>SAM 原生网格</dt><dd id="surface-state"></dd></div>
+        <div id="configuration"><dt>任务配置</dt><dd id="profile"></dd></div>
+      </dl>
+    </section>
+    <section id="activity" class="card" hidden aria-labelledby="recent">
+      <div class="heading">
+        <h2 id="recent">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11a8 8 0 1 1 2 7M4 6v5h5m3-4v5l3 2"/></svg>
+          近期活动
+        </h2>
+        <span class="hint">此页打开后观察到的变化</span>
+      </div>
+      <ol id="events"></ol>
+    </section>
+    <footer>关闭此页后托盘继续运行。游戏全屏时自动让行，手动暂停只能在本机恢复。</footer>
+  </div>
+</main>
+</body>
+</html>

@@ -1,0 +1,640 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Luma · NAS 图库</title>
+<link rel="icon" href="/luma.png" type="image/png">
+<link rel="stylesheet" href="/static/luma.css">
+<link rel="stylesheet" href="/static/face-groups.css">
+<script type="module" src="/static/gallery.js"></script>
+</head>
+<body>
+<header id="library">
+  <h1><img src="/luma.png" alt="" width="30" height="30">Luma</h1>
+  <h2>NAS 图库</h2>
+  <span id="total"></span>
+  <select id="collection" aria-label="按收藏、标签或普通相册查看">
+    <option value="">全部照片</option>
+  </select>
+  <button id="unrated" aria-pressed="false">仅未评分</button>
+  <div id="search-box">
+    <input id="description" type="search" aria-label="画面描述" aria-controls="face-panel" aria-expanded="false" placeholder="搜索人物、日期或 AI 描述" maxlength="1024"
+           autocomplete="off" spellcheck="false" autocorrect="off">
+    <button id="search" title="搜索 (↵)" aria-label="搜索">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="6"/><path d="m13 13 5 5"/></svg>
+    </button>
+    <button id="show-folders" hidden aria-controls="folders" aria-expanded="false" aria-label="选择日期">日期</button>
+    <button id="clear-folder" hidden title="清除日期筛选"></button>
+    <button id="filter" aria-controls="semantic" aria-expanded="false" title="编辑筛选条件">筛选</button>
+  </div>
+  <button id="faces" aria-expanded="false" aria-controls="face-panel" title="人物管理与同框搜索">
+    <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8" cy="6" r="3.25"/><path d="M2 17c0-7.6 12-7.6 12 0M14 3.3a3 3 0 0 1 0 5.4M15 11.7q3 .7 3 4.5"/></svg>
+    人物
+  </button>
+  <button id="views" aria-controls="view-dialog" aria-expanded="false" title="智能相册与续选">相册</button>
+  <button id="analysis" aria-expanded="false" aria-controls="analysis-dialog" title="共享任务与分析管理">
+    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2a8 8 0 1 0 8 8h-8zM14 2.8A8 8 0 0 1 17.2 6H14z"/></svg>
+    <span>任务</span><span id="task-count"></span>
+  </button>
+  <button id="settings" aria-controls="settings-panel" aria-label="设置与退出" title="设置、设备配对与密码" aria-expanded="false">
+    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h5m4 0h5M3 15h9m4 0h1M3 10h1m4 0h9"/><circle cx="10" cy="5" r="2"/><circle cx="6" cy="10" r="2"/><circle cx="14" cy="15" r="2"/></svg>
+    <span>设置</span>
+  </button>
+</header>
+<section id="face-panel" aria-label="人物和搜索" hidden>
+  <div class="face-header">
+    <button id="face-back" hidden>‹ 全部人物</button>
+    <h2 id="face-title">人物</h2>
+    <small id="face-count"></small>
+    <label id="face-find">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="6"/><path d="m13 13 5 5"/></svg>
+      <input id="face-query" type="search" aria-label="按人物名字查找" placeholder="按人物名字查找" maxlength="48" autocomplete="off" spellcheck="false">
+    </label>
+    <button id="face-browse">全部人物 <span aria-hidden="true">›</span></button>
+    <button id="face-merge-start" class="primary" hidden>合并人脸</button>
+    <button id="face-close" aria-label="关闭人物和搜索">×</button>
+  </div>
+  <div id="face-keep" role="status" hidden></div>
+  <div id="face-scroll">
+    <div id="face-grid"></div>
+    <p id="face-status" role="status"></p>
+    <button id="face-more" hidden>加载更多</button>
+    <div id="quick-conditions">
+      <div class="quick-row">
+        <label for="quick-start">拍摄日期</label>
+        <input id="quick-start" type="date" aria-label="起始日期" autocomplete="off">
+        <span>至</span>
+        <input id="quick-end" type="date" aria-label="结束日期" autocomplete="off">
+        <select id="quick-rating" aria-label="星级" autocomplete="off">
+          <option value="">全部星级</option><option value="5">仅 5 星</option><option value="4">4 星以上</option>
+          <option value="3">3 星以上</option><option value="2">2 星以上</option><option value="1">已评分</option>
+          <option value="0">未评分</option>
+        </select>
+      </div>
+      <div class="quick-row">
+        <label for="quick-text">搜索方式</label>
+        <select id="quick-text" autocomplete="off">
+          <option value="auto">智能识别条件</option>
+          <option value="whole">AI 画面描述</option>
+          <option value="text">文件名或路径</option>
+        </select>
+        <select id="quick-model" aria-label="AI 描述模型" autocomplete="off">
+          <option value="semantic">SigLIP 2 Large</option>
+          <option value="gemma">Gemma 2</option>
+        </select>
+        <button id="quick-more">更多筛选</button>
+      </div>
+    </div>
+  </div>
+  <div id="face-menu" hidden></div>
+  <div id="face-tools">
+    <div id="face-chosen" class="face-chips"></div>
+    <p id="face-note" role="status"></p>
+    <div class="face-actions" id="merge-actions" hidden>
+      <span id="merge-tip"></span>
+      <button id="merge-cancel">取消合并</button>
+      <button id="merge-apply" class="primary" disabled>合并已选</button>
+    </div>
+    <div class="face-actions" id="member-actions" hidden>
+      <span id="member-tip"></span>
+      <button id="member-clear">清空选择</button>
+      <button id="face-cover">设为封面</button>
+      <button id="face-split" class="primary">拆分到新组</button>
+    </div>
+    <div class="face-actions" id="face-verify" hidden>
+      <span id="face-question"></span>
+      <button id="face-cancel">取消</button>
+      <button id="face-confirm" class="primary">确认</button>
+    </div>
+    <div class="face-actions" id="group-actions">
+      <span id="face-tip">点选人物，可多选查找同框照片</span>
+      <div id="face-mode" role="group" aria-label="人物匹配方式">
+        <button id="face-all" aria-pressed="true">全部同框</button>
+        <button id="face-any" aria-pressed="false">任意一人</button>
+      </div>
+      <button id="face-merge" hidden>合并</button>
+      <button id="face-clear">清空</button>
+      <button id="face-global" hidden>全库查人</button>
+      <button class="primary" id="face-apply">查看照片</button>
+    </div>
+  </div>
+</section>
+<div id="face-applied" class="face-chips" role="group" aria-label="已选人物" hidden></div>
+  <details id="applied-search" hidden>
+    <summary id="applied-title"></summary>
+    <div id="applied-rules"></div>
+  </details>
+<main>
+<aside id="folders" aria-label="日期文件夹" hidden>
+  <button id="all-folders" aria-current="true">
+    <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="3" width="16" height="14" rx="2"/><circle cx="13" cy="7" r="1"/><path d="m3 14 5-6 4 4 2-2 4 4"/></svg>
+    <span>全部照片</span><small></small>
+  </button>
+  <h3>拍摄日期<small id="folder-count-label" hidden>已评分/全部</small></h3>
+  <div id="folder-list"></div>
+</aside>
+<div id="workspace">
+  <section id="compare-tools" aria-label="对比工具" hidden>
+    <button id="multi" aria-pressed="false" hidden>多图</button>
+    <button id="link-pan" aria-pressed="true">联动平移</button>
+    <select id="compare-person" aria-label="本次对比的人物"></select>
+    <button id="place-face" aria-pressed="false">点脸</button>
+    <button id="place-eyes" aria-pressed="false">点眼</button>
+    <small id="align-hint" aria-live="polite">双击放大细节，关闭联动后可分别拖动对齐</small>
+  </section>
+  <section id="batch-results" hidden>
+    <button id="batch-dismiss">关闭</button>
+    <strong>批量冲突 · 请核对以下字段</strong>
+    <div id="batch-conflicts" role="status"></div>
+  </section>
+  <div id="view-status" role="status"></div>
+  <div id="message" role="status">正在读取 NAS 图库…</div>
+  <div id="viewer" hidden>
+    <section id="stage" aria-label="单张"></section>
+    <section id="white-preview" aria-label="实拍与白模对照" data-mode="pair" hidden>
+      <canvas id="white-photo" aria-label="已核对的原片画面"></canvas>
+      <canvas id="white-figure" aria-label="估计的白模动作"></canvas>
+    </section>
+    <section id="region-editor" hidden aria-label="人物框选"><div id="people-canvas"></div></section>
+    <section id="comparison" aria-label="锁图对比" hidden></section>
+  </div>
+  <section id="frames" aria-label="网格"></section>
+  <section id="selection" aria-label="多选" hidden>
+    <strong id="selected-count" role="status"></strong>
+    <button id="select-page">全选本页</button>
+    <button id="batch" aria-controls="batch-dialog" aria-expanded="false">批量修改</button>
+    <button id="review">查看所选</button>
+    <button id="cancel-selection">取消多选</button>
+  </section>
+  <div id="toolbar">
+  <nav aria-label="浏览工具">
+    <div id="pager">
+      <button id="prev" aria-label="上一页" disabled><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m12 4-6 6 6 6"/></svg></button>
+      <span id="position" aria-live="polite"></span>
+      <button id="next" aria-label="下一页" disabled><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m8 4 6 6-6 6"/></svg></button>
+    </div>
+    <div id="view-mode">
+    <button id="sidebar" aria-controls="library folders" aria-expanded="true" aria-label="图库面板" title="图库面板">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="3" width="16" height="14" rx="1"/><path d="M8 3v14"/></svg>
+    </button>
+    <div class="switch">
+      <button id="grid" aria-label="网格" title="网格 (G)" aria-pressed="true">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 2h6v6H2z M12 2h6v6h-6z M2 12h6v6H2z M12 12h6v6h-6z"/></svg><span>网格</span>
+      </button>
+      <button id="single" aria-label="单张" title="单张 (E)" aria-pressed="false" disabled>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="3" width="16" height="14" rx="1"/><path d="m3 14 5-6 4 4 2-2 4 4"/></svg><span>单张</span>
+      </button>
+    </div>
+    <span id="order">路径降序</span>
+    <button id="pick" title="从当前照片开始多选">多选</button>
+    <div id="tools" hidden>
+      <button id="compare" aria-pressed="false" aria-label="锁图对比" title="锁图对比">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 4h6v12H2z M12 4h6v12h-6z"/></svg><span>对比</span>
+      </button>
+      <button id="zoom" title="原大 (Z)" aria-pressed="false">原大</button>
+      <button id="film" aria-controls="frames" aria-pressed="true" aria-label="胶片带" title="胶片带">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="3" width="16" height="14" rx="1"/><path d="M2 7h16M2 13h16M7 3v4m6-4v4M7 13v4m6-4v4"/></svg><span>胶片带</span>
+      </button>
+    </div>
+    </div>
+  </nav>
+  <footer aria-label="快速选片">
+    <div id="stars" role="group" aria-label="Luma 评分">
+      <button id="clear" title="清除评分 (0)" aria-label="清除评分">清分</button>
+      <button aria-label="1 星" title="1 星 (1)">★</button>
+      <button aria-label="2 星" title="2 星 (2)">★</button>
+      <button aria-label="3 星" title="3 星 (3)">★</button>
+      <button aria-label="4 星" title="4 星 (4)">★</button>
+      <button aria-label="5 星" title="5 星 (5)">★</button>
+    </div>
+    <div id="actions">
+      <div id="delivery">
+        <span id="sync" role="status"></span>
+        <button id="resend" hidden>重试</button>
+      </div>
+      <button id="advance" aria-pressed="false" title="自动前进 (A)" aria-label="自动前进"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 3 10 7-10 7zM16 3v14"/></svg><span>自动前进</span></button>
+      <button id="undo" aria-label="撤销" title="撤销评分或整理 (⌘ Z / Ctrl Z)" disabled>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 3 3 8l5 5M4 8h8a5 5 0 0 1 0 10H9"/></svg><span>撤销</span>
+      </button>
+    </div>
+  </footer>
+  <div id="photo-tools" role="group" aria-label="照片工具">
+      <button id="info" title="照片信息 (I)" aria-controls="details" aria-pressed="false" aria-label="照片信息" hidden>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="M10 9v5m0-8v.3"/></svg><span>信息</span>
+      </button>
+      <button id="people" aria-controls="people-panel" aria-expanded="false" title="人物标注与模特档案">标注</button>
+      <button id="white" aria-controls="white-panel" aria-expanded="false" aria-label="照片转白模" hidden title="照片转白模"><span>照片转</span>白模</button>
+      <button id="organize" aria-controls="organizer" aria-expanded="false">整理</button>
+  </div>
+  </div>
+</div>
+<aside id="inspector" aria-label="检查器" hidden>
+<section id="details" aria-label="照片信息" hidden></section>
+<section id="white-panel" aria-label="照片转白模" hidden>
+  <div class="heading">
+    <h3>照片转白模</h3>
+    <button id="white-close" aria-label="收起白模">×</button>
+  </div>
+  <strong id="white-name"></strong>
+  <p id="white-status" role="status"></p>
+  <p id="white-3d-status" role="status"></p>
+  <div class="row" id="white-routing" hidden>
+    <label for="white-target">本次派给</label>
+    <select id="white-target" autocomplete="off"></select>
+  </div>
+  <button id="white-enqueue3d" class="primary" aria-controls="white-confirm3d" hidden>分析当前照片</button>
+  <div id="white-confirm3d" hidden>
+    <p id="white-3d-scope"></p>
+    <p id="white-3d-consent">仅有一位可选人物时，自动生成并保存该人物的 SAM 网格。必要时会再次发送整张原片，包含同框其他人。多位可选时先选人。已有网格直接读取。</p>
+    <div class="row">
+      <button id="white-cancel3d">取消</button>
+      <button id="white-submit3d" class="primary" aria-describedby="white-name white-3d-scope white-3d-consent">确认分析并预览</button>
+    </div>
+  </div>
+  <div id="white-choices" role="group" aria-label="切换拍摄主体"></div>
+  <button id="white-surface" aria-describedby="white-name white-status" hidden>生成 SAM 网格（发送整图）</button>
+  <div id="white-controls" hidden>
+    <div class="row" role="group" aria-label="对照方式">
+      <button id="white-pair" aria-pressed="true">并排</button>
+      <button id="white-overlay" aria-pressed="false">叠加</button>
+      <button id="white-focus" aria-pressed="false">聚焦人物</button>
+    </div>
+    <label class="row" id="white-opacity-row" hidden>白模
+      <input id="white-opacity" type="range" aria-label="白模不透明度" min="10" max="100" value="62">
+      <output for="white-opacity" id="white-percent">62%</output>
+    </label>
+    <div class="row" id="white-style-tools" role="group" aria-label="SAM 造型" hidden>
+      <select id="white-surface-face" aria-label="预览脸型" autocomplete="off" hidden></select>
+      <select id="white-surface-hair" aria-label="预览发型" autocomplete="off" hidden></select>
+    </div>
+    <div class="row" id="white-surface-tools" hidden>
+      <button id="white-surface-reset">原片视角</button>
+      <button id="white-surface-whole" aria-pressed="false">全身取景</button>
+    </div>
+    <div id="white-lens" role="group" aria-label="透视 · 35 mm 等效焦距" hidden>
+      <div class="row"><label for="white-lens-range">透视</label>
+        <output id="white-lens-reading" for="white-lens-range"></output>
+        <button id="white-lens-reset" title="仅恢复焦距，保留当前视角">恢复 EXIF</button>
+      </div>
+      <input id="white-lens-range" type="range" min="12" max="200" step="1" autocomplete="off">
+      <div class="row" aria-label="焦距预设（毫米）" role="group">
+        <button data-focal="24">24</button><button data-focal="35">35</button><button data-focal="50">50</button>
+        <button data-focal="85">85</button><button data-focal="135">135</button>
+      </div>
+    </div>
+    <p id="white-surface-status" role="status"></p>
+  </div>
+  <div class="row">
+    <button id="white-refresh">刷新进度</button>
+    <button id="white-tasks">姿态任务</button>
+  </div>
+  <small>白模仅估计动作，深度和接触关系未知。</small>
+  <a id="pose-demo" href="/static/pose.html" target="_blank" rel="noopener noreferrer" title="独立示范不使用当前照片和人物标注">独立白模示范 ↗</a>
+</section>
+<section id="analysis-dialog" aria-labelledby="analysis-title" hidden>
+  <div id="analysis-toolbar">
+    <h3 id="analysis-title">共享任务</h3>
+    <button id="analysis-refresh">刷新进度</button><button id="analysis-close" aria-label="收起任务">×</button>
+  </div>
+  <nav class="switch" aria-label="任务视图">
+    <button id="analysis-auto" aria-controls="analysis-rated" aria-pressed="true">自动任务</button>
+    <button id="analysis-manage" aria-controls="analysis-manual" aria-pressed="false">手动派单与调度</button>
+  </nav>
+  <section id="analysis-rated" aria-label="已评分照片的自动任务">
+    <p id="analysis-rated-status" role="status"></p>
+    <section id="analysis-summary" hidden>
+      <div class="row">
+        <span>已评分照片 <strong id="analysis-count"></strong> 张</span>
+        <button id="analysis-pause" class="primary" disabled>暂停全部</button>
+      </div>
+      <p id="analysis-rated-note" aria-live="polite"></p>
+      <ul id="analysis-modules" aria-label="按画面版本统计的任务进度"></ul>
+      <small>仅处理 NAS 上已核验、获准分析的 1–5 星照片。人脸识别只生成候选，不自动认定模特。</small>
+      <details>
+        <summary>如何统计进度</summary>
+        <p>照片按身份去重，任务按画面版本去重。配对和格式支持可能影响任务总数。清分或评分冲突后停止新增自动任务，保留已有结果。</p>
+        <p>等待表示尚未领取。节点领取后显示处理中。完成表示已有结果，未检出人体或人脸也算完成。</p>
+        <p>暂停全部会停止领取自动和手动任务。继续后仍遵循各模块的暂停、运行时段和节点设置。</p>
+        <p>失败项可在「手动派单与调度」查看并重试。搁置项已单独暂停，需恢复对应范围。</p>
+      </details>
+    </section>
+  </section>
+  <section id="analysis-manual" aria-label="手动派单与调度" hidden>
+  <div>
+    <label for="analysis-module">分析模块</label>
+    <select id="analysis-module" autocomplete="off">
+      <option value="semantic">SigLIP 2 Large · 1024 维</option>
+      <option value="gemma">Gemma 2 · 560（768 维）</option>
+      <option value="pose">人体姿态 · SAM 3D Body</option>
+      <option value="face">人脸识别</option>
+    </select>
+  </div>
+  <small id="analysis-dependency"></small>
+  <p id="analysis-status" role="status"></p>
+  <fieldset id="analysis-controls" disabled>
+    <legend>任务与调度</legend>
+    <div>
+      <label for="analysis-scope">任务范围</label>
+      <select id="analysis-scope" aria-label="任务范围">
+        <option value="all">全部已排队画面</option><option value="page">当前页</option>
+        <option value="current">当前照片</option><option value="selected">所选照片</option>
+        <option value="folder">文件夹与子目录</option>
+      </select>
+      <input hidden id="analysis-folder" placeholder="相对目录，如 展会/周日" aria-label="NAS 相对目录">
+      <button id="analysis-apply" hidden>查看范围</button>
+    </div>
+    <section id="analysis-report" hidden>
+      <progress id="analysis-bar" aria-label="分析进度"></progress>
+      <p id="analysis-progress"></p>
+      <p id="analysis-hint" role="status"></p>
+      <ul id="analysis-tasks" aria-label="逐张任务进度" hidden></ul>
+      <div id="analysis-routing" hidden>
+        <label for="analysis-target">本次派给</label>
+        <select id="analysis-target" autocomplete="off"></select>
+      </div>
+      <button id="analysis-enqueue" data-task="enqueue" hidden></button>
+      <p id="analysis-cost"></p>
+      <p id="analysis-failures"></p>
+      <section id="analysis-failed" aria-label="待复核的失败画面"></section>
+      <div id="analysis-actions">
+        <button data-task="focus">优先已入队项</button><button data-task="unfocus">取消范围优先</button>
+        <button data-task="hold">暂停范围</button><button data-task="resume">恢复范围</button>
+        <button data-task="retry" id="analysis-retry">重试失败项</button>
+        <button data-task="rebuild">重建范围</button><button data-task="clear">清理派生结果</button>
+      </div>
+      <small>按画面版本去重，优先级和任务状态由同画面的获准副本共享。保留原片、评分和人工标注。</small>
+      <h3>模块调度 · 所有范围</h3>
+      <p id="analysis-version"></p>
+      <p id="analysis-nodes"></p>
+      <div>
+        <label for="analysis-node">模块偏好</label>
+        <select id="analysis-node"></select>
+        <select id="analysis-mode" aria-label="资源模式">
+          <option value="paused">暂停</option><option value="eco">节能</option>
+          <option value="balanced">均衡</option><option value="full">全速</option>
+        </select>
+      </div>
+      <div>
+        <label>UTC 从 <input id="analysis-start" type="number" min="0" max="23" required></label>
+        <label>至 <input id="analysis-end" type="number" min="0" max="23" required> 点</label>
+        <small>相同为全天，可跨午夜</small>
+      </div>
+      <div><button id="analysis-save">应用并取消采样上限</button><button id="analysis-sample">仅采样 20 次</button></div>
+      <small>模块偏好仅用于自动分配。手动暂停、Mac 选片或用电池、Windows 全屏游戏时暂停领取。指定任务会等待该节点恢复。</small>
+    </section>
+  </fieldset>
+  <details>
+    <summary>NAS 入库与空间</summary>
+    <p id="analysis-ingest" role="status"></p>
+    <small id="analysis-inventory"></small>
+    <p id="analysis-space"></p><button id="analysis-measure">统计两级缓存与备份</button>
+  </details>
+  </section>
+</section>
+  <section hidden id="view-dialog" aria-label="智能相册与跨端续选">
+    <div class="heading"><h3>智能相册与续选</h3><button id="view-close" aria-label="收起相册">×</button></div>
+    <div id="saved-list"></div>
+    <p id="view-summary"></p>
+    <small>沿用当前范围。Web 仅显示 NAS 照片，保存已应用的严格条件，不保存画面描述、相似度或临时参考。</small>
+    <div><input id="view-text" aria-label="新增文件名或路径条件" placeholder="文件名或相对路径" maxlength="256"></div>
+    <div>
+      <select id="view-filter" aria-label="星级和照片组">
+        <option value="0">不限星级</option><option value="1">未评分</option><option value="2">已评分</option>
+        <option value="3">三星以上</option><option value="4">四星以上</option><option value="5">五星</option>
+        <option value="6">RAW + JPG</option><option value="16">评分冲突</option>
+      </select>
+      <select id="view-order" aria-label="排序"><option value="descending">路径降序</option><option value="ascending">路径升序</option></select>
+    </div>
+    <div><input id="view-name" placeholder="智能相册名称" aria-label="智能相册名称" maxlength="80"><button id="save-album">保存智能相册</button></div>
+    <div><button id="save-position">保存续选位置</button><button id="view-clear">显示全部</button></div>
+    <span id="view-warning" role="status"></span>
+  </section>
+<section hidden id="batch-dialog" aria-labelledby="batch-title">
+  <h2 id="batch-title">批量修改评分和标签</h2>
+  <select id="batch-stars" aria-label="批量评分">
+    <option value="">评分不变</option><option value="0">清分</option>
+    <option value="1">1 星</option><option value="2">2 星</option><option value="3">3 星</option>
+    <option value="4">4 星</option><option value="5">5 星</option>
+  </select>
+  <select id="batch-mode" aria-label="批量标签">
+    <option value="">标签不变</option><option value="append">追加标签</option>
+    <option value="remove">移除标签</option><option value="replace">覆盖标签</option>
+  </select>
+  <input id="batch-tags" aria-label="标签" placeholder="标签用逗号分隔">
+  <p id="batch-replace" hidden>移除未列出的标签。留空将清除全部无冲突的标签。</p>
+  <p id="batch-count" role="status"></p>
+  <div id="batch-rows"></div>
+  <button id="batch-cancel">取消</button>
+  <button id="batch-apply" disabled>应用修改</button>
+</section>
+  <section id="organizer" aria-label="整理当前照片" hidden>
+    <div class="heading"><h3>整理照片</h3><button id="organizer-close" aria-label="收起整理">×</button></div>
+    <div>
+      <button id="favorite" aria-pressed="false">♡ 收藏</button>
+      <select id="mark-kind" aria-label="整理类型">
+        <option value="tag:">标签</option>
+        <option value="album:">普通相册</option>
+      </select>
+      <input id="mark-name" placeholder="输入或选择名称" aria-label="名称" list="mark-options">
+      <datalist id="mark-options"></datalist>
+      <button id="mark-add">添加</button>
+    </div>
+    <div id="memberships"></div>
+    <span id="mark-warning" role="status"></span>
+  </section>
+<section hidden id="people-panel" aria-label="逐人标注与模特档案">
+  <div class="people-title heading">
+    <strong id="people-title">逐人标注</strong><span role="status" id="people-status"></span>
+    <button id="person-save" class="primary" disabled>保存此人</button><button id="people-close" aria-label="收起标注">×</button>
+  </div>
+  <button id="drop-draft" hidden>放弃此人草稿并读取最新标注</button>
+  <fieldset id="people-editor" disabled>
+    <div>
+      <div class="row"><strong>拍摄主体</strong><button id="edit-region" aria-pressed="false">调整人物框</button></div>
+      <small id="region-hint" hidden>在照片上拖框。调整范围将撤回原框的配色与姿势。</small>
+      <div id="people-list"></div>
+    </div>
+    <div>
+      <label>主次 <select id="person-role">
+        <option value="primary">主要</option><option value="secondary">次要</option>
+        <option value="background">背景</option><option value="ignored">忽略</option>
+      </select></label>
+      <label>模特 <select id="person-model"></select></label>
+      <label>作品 <select id="person-work"></select></label>
+      <label>角色 <select id="person-character"></select></label>
+      <label>服装版本 <select id="person-costume"></select></label>
+      <div id="person-colors" hidden>
+        <div class="row"><strong>此人配色</strong><button id="clear-person-colors">清空三项</button></div>
+        <label>发色 <input id="person-hair" autocomplete="off" placeholder="如 银、粉"></label>
+        <label>衣色 <input id="person-clothing" autocomplete="off" placeholder="如 黑、白"></label>
+        <label>瞳色 <input id="person-iris" autocomplete="off" placeholder="如 金、蓝"></label>
+      </div>
+      <div id="color-palette" hidden></div>
+      <small id="person-colors-note"></small>
+      <div id="whole-photo"></div>
+      <details id="cos-notes"><summary>作品与角色资料</summary><div id="person-cos"></div></details>
+      <details id="person-proposal">
+        <summary>人工候选</summary>
+        <label>候选模特 <select id="proposal-model"></select></label>
+        <label>候选作品 <select id="proposal-work"></select></label>
+        <label>候选角色 <select id="proposal-character"></select></label>
+        <label>候选服装 <select id="proposal-costume"></select></label>
+      </details>
+      <details id="look-notes">
+        <summary>妆造与场次</summary>
+      <label>妆造 <input id="person-look" maxlength="160"></label>
+      <label>拍摄场次 <input id="person-session" maxlength="160" placeholder="日期、场次或地点"></label>
+      <label><input type="checkbox" id="person-cover"> 作为代表照</label>
+      </details>
+      <details id="pose-notes">
+      <summary>人工姿势</summary>
+      <div id="person-pose" hidden>
+        <label>人工姿势 <select id="person-pose-action">
+          <option value="withdraw">未确认</option>
+          <option value="confirm">确认标签</option>
+          <option value="reject">否决全部</option>
+        </select></label>
+        <label>姿势标签 <input id="person-pose-tags" placeholder="如 坐姿、扶帽"></label>
+      </div>
+      <p id="person-pose-note"></p>
+      </details>
+      <div id="person-comparison" hidden>
+        <button id="person-compare">查看此人 SAM 白模</button>
+        <small>按已保存的人物框匹配。</small>
+      </div>
+      <details id="people-profile">
+        <summary>模特档案</summary>
+        <p id="profile-source"></p>
+        <label>CN <input id="profile-cn" maxlength="80" placeholder="必填"></label>
+        <label>别名 <input id="profile-aliases" maxlength="400"></label>
+        <label>主页 <input id="profile-homepage" maxlength="400"></label>
+        <label>备注 <input id="profile-notes" maxlength="400"></label>
+        <button id="profile-save">保存档案</button>
+        <div id="profile-records"></div>
+      </details>
+    </div>
+  </fieldset>
+</section>
+<section id="semantic" hidden aria-label="搜索与筛选">
+  <div class="heading">
+    <h3>筛选条件</h3>
+    <button id="filter-close" aria-label="收起筛选">×</button>
+  </div>
+  <div id="face-draft" aria-label="待应用的人物筛选" hidden></div>
+  <div class="row" id="search-actions">
+    <button id="apply-search" class="primary">应用筛选</button>
+    <button id="reset-search">清除</button>
+    <button id="search-save">存为相册</button>
+  </div>
+  <div class="row" id="semantic-choice">
+    <label for="semantic-model">语义模型</label>
+    <select id="semantic-model" autocomplete="off">
+      <option value="semantic">SigLIP 2 Large · 1024 维</option>
+      <option value="gemma">Gemma 2 · 560（768 维）</option>
+    </select>
+  </div>
+  <label><input type="checkbox" id="whole-description" autocomplete="off">整句作为画面描述</label>
+  <small>勾选后不拆分文字，仍使用下方筛选条件。</small>
+  <p id="condition-note" role="status"></p>
+  <small id="coverage" role="status"></small>
+  <div id="conditions"></div>
+  <datalist id="background-options"></datalist>
+  <button id="add-condition">＋ 添加条件</button>
+  <label><input type="checkbox" id="any">任一包含条件</label>
+  <label><input type="checkbox" id="candidates">纳入人工候选</label>
+  <small>人物条件同时匹配同一人。背景、机位按整张照片的人工标签筛选。</small>
+  <details>
+    <summary>多人同框与条件示例</summary>
+    <p>例如「发色银、衣色白、瞳色蓝、背景枫叶」。</p>
+    <p>查两位模特请用「甲与乙同框」。目前不能为同框的不同人物分别指定配色。姿势只查人工标签，如「姿势持剑」。</p>
+  </details>
+  <h4>相似画面 · 实验</h4>
+  <button id="similar">以当前照片搜相似</button>
+  <input id="paste" placeholder="粘贴临时截图" autocomplete="off" aria-label="粘贴临时截图">
+  <small>画面描述仅在 NAS 排序。粘贴时只临时发送缩小画面至 NAS，请勿粘贴排除内容。</small>
+  <div class="row">
+    <button id="gaps">未分析</button>
+    <button id="analysis-current" aria-controls="analysis-dialog">查看当前照片索引</button>
+    <button id="analysis-page" aria-controls="analysis-dialog">查看本页分析</button>
+  </div>
+</section>
+<section id="settings-panel" aria-label="设置与退出" hidden>
+  <div class="heading"><h3>设置</h3><button id="settings-close" aria-label="收起设置">×</button></div>
+  <div class="row" id="account">
+    <strong>admin</strong>
+    <button id="password-open" aria-controls="password-form" aria-expanded="false">修改密码</button>
+    <button id="logout" aria-haspopup="dialog" disabled>退出登录</button>
+  </div>
+  <form id="password-form" method="post" action="/api/password" hidden>
+    <input name="username" autocomplete="username" value="admin" hidden>
+    <label>当前密码<input name="current" type="password" autocomplete="current-password" required></label>
+    <label>新密码<input name="new" type="password" autocomplete="new-password" placeholder="最多 256 个字符" required></label>
+    <label>确认新密码<input name="confirm" type="password" autocomplete="new-password" required></label>
+    <small>修改后，所有浏览器都需重新登录。待同步的评分会保留在此设备上。</small>
+    <p id="password-error" role="alert"></p>
+    <div class="row"><button type="button" id="password-cancel">取消</button>
+      <button class="primary" id="password-save">保存并重新登录</button></div>
+  </form>
+  <details id="device-access">
+    <summary>设备配对与授权</summary>
+    <div class="row" id="device-actions">
+      <button id="device-mac" disabled>配对 Mac</button>
+      <button id="device-worker" disabled>配对计算节点</button>
+      <button id="device-refresh">刷新</button>
+    </div>
+    <small id="device-setup" hidden>暂不能配对。请在 NAS 确认设备服务已启动，并在 Server 容器内运行 python3 devices.py publish 登记指纹，再点刷新。</small>
+    <form id="device-form" method="post" action="/api/devices" autocomplete="off" hidden>
+      <strong id="device-intent"></strong>
+      <label>管理员密码<input id="device-current" type="password" autocomplete="off" required></label>
+      <div class="row">
+        <button type="button" id="device-cancel">取消</button>
+        <button class="primary" id="device-confirm">生成配对码</button>
+      </div>
+    </form>
+    <div id="device-ticket" hidden>
+      <strong id="device-note"></strong>
+      <small>10 分钟内有效，仅限一次。请把完整配对码输入自己的设备。</small>
+      <code id="device-code"></code>
+      <div class="row">
+        <button id="device-copy">复制配对码</button>
+        <button id="device-done" class="primary">完成并刷新</button>
+      </div>
+    </div>
+    <p id="device-message" role="status"></p>
+    <ul id="device-list" aria-label="设备授权记录"></ul>
+  </details>
+  <h4>HTTPS 连接</h4>
+  <!-- certificate -->
+  <h4>浏览偏好</h4>
+  <div id="preferences">
+    <button id="hand" aria-pressed="false" title="左右手布局">左手模式</button>
+    <button id="theme" aria-pressed="false">浅色模式</button>
+  </div>
+  <details>
+  <summary>快捷键</summary>
+  <dl>
+    <dt>上一张、下一张</dt><dd>←　→</dd>
+    <dt>评分、清分</dt><dd>1 – 5　0</dd>
+    <dt>自动前进</dt><dd>A</dd>
+    <dt>网格、单张</dt><dd>G　E</dd>
+    <dt>原大、适应</dt><dd>Z</dd>
+    <dt>信息、胶片带</dt><dd>I　F</dd>
+    <dt>撤销</dt><dd>⌘ Z / Ctrl Z</dd>
+  </dl>
+  </details>
+</section>
+</aside>
+</main>
+<dialog id="exit" aria-labelledby="exit-title">
+  <h2 id="exit-title">退出登录</h2>
+  <p id="exit-count" role="status"></p>
+  <p>退出前会先同步修改，默认保留预览。浏览器或系统清除站点数据后，未同步的操作可能丢失。</p>
+  <label><input type="checkbox" id="clear-local"> 清除本机预览和偏好设置</label>
+  <label id="discard-row" hidden><input type="checkbox" id="discard"> 放弃待同步操作（已送达的修改无法撤回）</label>
+  <p id="exit-error" role="alert"></p>
+  <label id="skip-row" hidden><input type="checkbox" id="skip-check"> 放弃本次同步并退出，保留本地数据供下次登录重试</label>
+  <div><button id="cancel-exit">取消</button><button id="leave" data-action="/logout">确认退出</button></div>
+</dialog>
+</body>
+</html>

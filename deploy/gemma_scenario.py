@@ -1,0 +1,197 @@
+"""Tiny Gemma workflow on an empty, Unix-only test cluster. Run via test_gemma_pg.sh."""
+import asyncio
+import base64
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from uuid import uuid4
+
+from PIL import Image
+
+scratch = Path(sys.argv[1]).resolve(strict=True)
+if not os.environ.get("PGHOST", "").startswith("/") or not scratch.is_relative_to(Path("/tmp").resolve()):
+    raise RuntimeError("Use a private Unix socket and a temporary test directory")
+os.environ.update(WEB_ORIGINALS=str(scratch / "originals"), LUMA_JOB_ORIGINALS=str(scratch / "originals"),
+                  LUMA_IO_PRESSURE=str(scratch / "io"), LUMA_GEMMA_ENCODER=str(scratch / "gemma.sock"),
+                  LUMA_ENCODER=str(scratch / "query.sock"))
+
+
+import analysis_admin
+import devices
+import ingest
+import jobs
+import people
+import protection
+import ratings
+from server import database
+from test_gemma_semantic import GEMMA, LARGE, LAST, FIRST
+
+
+def cli(*args):
+    return json.loads(subprocess.check_output([sys.executable, "-B", "-s", str(Path(__file__).with_name("jobs.py")), *args]))
+
+
+def call(role, op, **payload):
+    response = devices.dispatch(dict(token=role, op=op, payload=payload))
+    assert "result" in response, response
+    return response["result"]
+
+
+def panel(action, module="gemma", **fields):
+    return analysis_admin.panel(dict(module=module, action=action, **fields))
+
+
+root = Path(os.environ["WEB_ORIGINALS"])
+root.mkdir()
+for name, color in (("a", "red"), ("b", "blue")):
+    Image.new("RGB", (16, 16), color).save(root / (name + ".png"))
+with database() as db:
+    assert db.execute("SELECT inet_server_addr() IS NULL, current_setting('listen_addresses')").fetchone() == (True, "")
+    if db.execute("SELECT FROM pg_tables WHERE schemaname IN ('public','luma_ai') LIMIT 1").fetchone():
+        raise RuntimeError("The temporary database must be empty")
+    ingest.install(db)
+    ratings.install(db)
+    people.install(db)
+    db.execute("""
+        CREATE TABLE public.devices(id uuid DEFAULT gen_random_uuid(), name text, role text,
+            revoked timestamptz, digest text, last_seen timestamptz, worker_seen timestamptz, joined_epoch bigint DEFAULT 0);
+        CREATE TABLE public.web_sessions(digest text, expires timestamptz);
+        INSERT INTO public.web_sessions VALUES ('session', now()+interval '1 hour');
+    """)
+    for role in ("worker", "mac"):
+        db.execute("INSERT INTO public.devices(name,role,digest) VALUES (%s,%s,%s)", (role,role,devices.digest(role)))
+assert ingest.scan(root) and ingest.scan(root, settle=0)
+assert cli("enqueue", "--experimental")["waiting"] == 2
+assert panel("status")["state"] == "disabled"
+assert cli("init-gemma", "--experimental") == dict(state="initialized")
+assert cli("init-gemma", "--experimental") == dict(state="unchanged")
+assert cli("status", "--module", "gemma")["waiting"] == 0
+assert panel("status", "semantic")["waiting"] == 2
+assert call("worker", "jobs.check", profile=GEMMA)["state"] == "ready"
+assert call("worker", "jobs.claim", profile=GEMMA, backend="cuda")["state"] == "waiting"
+assert jobs.auto_enqueue() == "ok"
+assert panel("status")["total"] == 0
+print("PASS independent opt-in does not enroll the gallery or change Large")
+
+
+def b64(raw):
+    return base64.b64encode(raw).decode()
+
+
+def inventory():
+    policy = call("mac", "protection.sync")
+    assert call("mac", "protection.ack", token=policy["token"], epoch=policy["epoch"])["accepted"]
+    page = call("mac", "library.sync", policy=policy["epoch"])
+    assert page["complete"]
+    return dict(token=policy["token"], inventory=page["cursor"], profile=GEMMA), {
+        row["location"]: row for row in page["groups"]}
+
+
+auth, groups = inventory()
+rev = str(groups["a"]["revision"])
+prior = call("mac", "semantic.sync", **auth)
+assert prior["state"] == "ok" and prior["rows"] == [] and prior["reset"]
+queued = panel("enqueue", profile=GEMMA, policy="0", revisions=[rev])
+assert queued["waiting"] == 1 and queued["profile"] == GEMMA
+lease = call("worker", "jobs.claim", profile=GEMMA, backend="cuda", extensions=["png"])
+assert lease["state"] == "leased" and lease["frame"] == groups["a"]["files"][0]["sha256"]
+task = dict(profile=GEMMA, lease=lease["lease"])
+assert call("worker", "jobs.input", **task, offset=0)["digest"] == lease["frame"]
+assert call("worker", "jobs.submit", **task, vector=b64(FIRST + bytes(1024)))["state"] == "invalid"
+for _ in range(2):
+    assert call("worker", "jobs.submit", **task, vector=b64(LAST))["state"] == "accepted"
+assert panel("status")["vectorBytes"] == 3072 and panel("status")["completed"] == 1
+delta = call("mac", "semantic.sync", **auth, cursor=prior["cursor"])
+assert not delta["reset"] and delta["rows"] == [dict(location="a", frame=lease["frame"], vector=b64(LAST))]
+large = call("mac", "semantic.sync", **dict(auth, profile=LARGE), cursor=delta["cursor"])
+assert large["reset"] and len(large["rows"]) == 2 and all("vector" not in r for r in large["rows"])
+assert not call("mac", "semantic.sync", **auth, cursor=delta["cursor"])["reset"]
+print("PASS a worker submission reaches only the correct mirror and keeps independent cursors")
+
+
+def publish(authorized, *rows):
+    return call("mac", "semantic.publish", **authorized, rows=list(rows))
+
+
+a = dict(location="a", frame=lease["frame"], vector=b64(FIRST))
+b = dict(location="b", frame=groups["b"]["files"][0]["sha256"], vector=b64(FIRST))
+assert devices.dispatch(dict(token="worker", op="semantic.publish", payload=dict(auth, rows=[a]))) == {"error":"forbidden"}
+assert publish(dict(auth, token="old"), b)["state"] == "changed"
+assert publish(dict(auth, inventory="other"), b)["state"] == "inventory"
+assert publish(auth, dict(b, frame=a["frame"]))["skipped"] == 1
+assert panel("status")["total"] == 1
+for _ in range(2):
+    assert publish(auth, a, b) == dict(state="ok", profile=GEMMA, token=auth["token"], accepted=2, skipped=0)
+    mirror = call("mac", "semantic.sync", **auth)
+    current = {r["location"]: r["vector"] for r in mirror["rows"]}
+    assert current == {"a":b64(LAST), "b":b64(FIRST)}
+assert panel("status")["completed"] == 2 and panel("status", "semantic")["waiting"] == 2
+assert call("worker", "jobs.claim", profile=GEMMA, backend="cuda")["state"] == "waiting"
+assert publish(auth, b)["accepted"] == 1
+assert call("mac", "semantic.sync", **auth, cursor=mirror["cursor"])["rows"] == []
+print("PASS matching Mac results are insert-only, no implicit jobs or replay deltas")
+
+
+async def check_web():
+    import struct
+    from unittest.mock import MagicMock, AsyncMock
+    from aiohttp import web
+    import retrieval
+
+    async def search(**params):
+        req = MagicMock(content_type="application/json")
+        req.__getitem__.return_value = "session"
+        req.clone.return_value.json = AsyncMock(return_value=params)
+        return json.loads((await retrieval.search(req)).body)
+
+    hits = await search(profile=GEMMA, reference=rev)
+    assert hits["profile"] == GEMMA and hits["coverage"] == 2 and hits["items"][0]["revision"] == rev
+    assert (await search(pending=True))["count"] == 2
+    assert (await search(profile=GEMMA, pending=True))["count"] == 0
+    try:
+        await search(profile=GEMMA, query="红发")
+        raise AssertionError("missing encoder")
+    except web.HTTPServiceUnavailable as error:
+        assert "Gemma" in error.text
+
+    sent = []
+    async def respond(reader, writer):
+        n, = struct.unpack(">I", await reader.readexactly(4))
+        sent.append(await reader.readexactly(n))
+        writer.write(GEMMA.encode() + b"\n" + FIRST)
+        await writer.drain()
+        writer.close()
+
+    text = "夕阳下回头的女生" * 32
+    rgb = bytes(256 * 256 * 3)
+    async with await asyncio.start_unix_server(respond, os.environ["LUMA_GEMMA_ENCODER"]):
+        for query in [dict(query=text), dict(screenshot=b64(rgb))]:
+            page = await search(profile=GEMMA, **query)
+            assert page["items"][0]["revision"] == str(groups["b"]["revision"]) and page["coverage"] == 2
+    assert sent == [text.encode(), rgb]
+    print("PASS Gemma text, image and reference queries, coverage and missing weights")
+
+
+asyncio.run(check_web())
+
+assert panel("clear", profile=GEMMA, revisions=[rev], policy="0")["held"] == 1
+assert publish(auth, a)["state"] == "changed"
+auth, _ = inventory()
+assert publish(auth, a)["skipped"] == 1
+assert panel("status")["completed"] == 1 and panel("status", "semantic")["waiting"] == 2
+Image.new("RGB", (16, 16), "green").save(root / "b.png")
+assert publish(auth, b)["skipped"] == 1
+assert ingest.scan(root) and ingest.scan(root, settle=0)
+assert publish(auth, b)["state"] == "inventory"
+with database() as db:
+    protection.exclude(db, ".", False)
+auth, _ = inventory()
+assert publish(auth, a, b)["skipped"] == 2
+assert not any("vector" in row for row in call("mac", "semantic.sync", **auth)["rows"])
+call("mac", "protection.clear", id=str(uuid4()))
+auth, _ = inventory()
+assert publish(auth, a)["state"] == "disabled"
+assert panel("status")["state"] == "disabled"
+print("PASS clear, changed files, stale inventory, exclusions and authorization reset")

@@ -1,0 +1,567 @@
+#if LUMA2
+import SwiftUI
+
+// This view of the library deliberately ignores the active page, day and
+// selection. Capture both arrays without concatenating them on the UI thread.
+private extension Browser {
+    func peopleLibrary() -> () throws -> PeopleLibrary {
+        let url = db.url, root = root, state = sharedCheckpoint
+        let corrections = db.identities.corrections, local = combined.local.photos
+        let source = combined.source.photos
+        let exclusions = localAIExcluded, access = analysisAccessReader()
+        return {
+            try PeopleLibrary(url: url, root: root, checkpoint: state, photos: local + source,
+                              corrections: corrections, access: access(), exclusions: exclusions)
+        }
+    }
+}
+
+// Keep only one local directory warm during repeated searches. Its list()
+// always checks current database revisions and allowed copies. Never cache a
+// paired device or make a background request after leaving the UI.
+final class PeopleCache {
+    typealias Entry = (directory: PeopleDirectory, portraits: PeoplePortraits)
+    let queue = DispatchQueue(label: "Luma.people", qos: .userInitiated)
+    private var local: Entry?
+    private var generation: UUID?
+    private var expiry: DispatchWorkItem?
+
+    func cached(_ generation: UUID) -> Entry? { self.generation == generation ? local : nil }
+
+    func clear() {
+        expiry?.cancel()
+        expiry = nil
+        local = nil
+    }
+
+    func remember(_ entry: Entry, for generation: UUID) {
+        expiry?.cancel()
+        local = entry
+        self.generation = generation
+        let timer = DispatchWorkItem { [weak self] in self?.clear() }
+        expiry = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: timer)
+    }
+}
+
+final class PeopleSession: ObservableObject, WorkspaceTool {
+    typealias Factory = (PeopleSource, PeopleLibrary, StopFlag, Bool) throws -> PeopleDirectory
+    private weak var browser: Browser?
+    private let make: Factory
+    private let cache: PeopleCache
+    private var loaded: PeopleCache.Entry?
+    private(set) var inventory: StopFlag?
+    private var active: StopFlag?
+    private var version: String?
+    private var started = false
+    private var resetting = false
+
+    @Published private(set) var source: PeopleSource
+    @Published private(set) var groups = [PeopleGroup]()
+    @Published private(set) var total = 0
+    @Published private(set) var detail: PeopleGroup?
+    @Published private(set) var members = [PeopleFace]()
+    @Published private(set) var memberTotal = 0
+    @Published private(set) var checked = Set<String>()
+    @Published private(set) var selection = PeopleSelection()
+    // Keep the search, its loaded pages and any open group intact on cancel.
+    struct MergeDraft {
+        var target: PeopleGroup?
+        var selected = [PeopleGroup]()
+        var query = ""
+        var groups = [PeopleGroup]()
+        var total = 0
+    }
+    @Published private(set) var mergeDraft: MergeDraft?
+    var mergeQuery: String {
+        get { mergeDraft?.query ?? "" }
+        set {
+            guard let draft = mergeDraft, newValue != draft.query, !locked else { return }
+            mergeDraft?.query = newValue
+            mergePage(delay: 0.22)
+        }
+    }
+    @Published private(set) var issue = ""
+    @Published private(set) var notice = ""
+    @Published private(set) var progress = ""
+    @Published private(set) var blocked = false
+    @Published var query = "" {
+        didSet {
+            guard query != oldValue, !resetting else { return }
+            list(delay: 0.22)
+        }
+    }
+    var mode: PeopleMode {
+        get { selection.mode }
+        set { selection.mode = newValue }
+    }
+    var busy: Bool { active != nil }
+    private(set) var listing = false
+    var locked: Bool { busy && !listing }
+
+    init(_ browser: Browser, make: Factory? = nil) {
+        self.browser = browser
+        if make == nil {
+            cache = browser.peopleCache ?? PeopleCache()
+            browser.peopleCache = cache
+        } else { cache = PeopleCache() }
+        let saved = browser.peopleFilter
+        source = saved?.source ?? (browser.sharedCheckpoint == nil ? .local : .nas)
+        if let saved {
+            if saved.matches != nil { version = saved.version }
+            blocked = true // Do not widen a previous query while validating it.
+        }
+        let paired = browser.sharedDevice
+        self.make = make ?? { source, library, flag, refresh in
+            switch source {
+            case .local: return try LocalPeople(library: library, flag: flag)
+            case .nas:
+                guard let device = try paired() else { throw fault("请在设备设置中配对这台 Mac。") }
+                return try NASPeople(library: library, device: device, flag: flag, refresh: refresh)
+            }
+        }
+    }
+
+    deinit { active?.stop() }
+
+    @MainActor func portrait(_ face: PeopleFace) async -> CGImage? {
+        guard let portraits = loaded?.portraits, let shot = face.shot, shot.frameVersion == face.frame,
+              let (picture, file) = browser?.pipe.peoplePreview(shot) else { return nil }
+        let image = await portraits.image(face, preview: picture, file: file)
+        return loaded?.portraits === portraits && !Task.isCancelled ? image : nil
+    }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        list()
+    }
+
+    func stop() {
+        if browser?.searchSession?.people === self {
+            if mergeDraft != nil {
+                guard !locked else { return }
+                cancelMerge()
+            }
+            if detail != nil { back() }
+        } else { cancel() }
+    }
+
+    func handle(_ event: NSEvent) -> Bool {
+        guard event.keyCode == 53 else { return false }
+        if mergeDraft != nil { cancelMerge(); return true }
+        guard detail != nil, !busy else { return false }
+        back()
+        return true
+    }
+
+    private func cancel() {
+        active?.stop()
+        active = nil
+        progress = ""
+    }
+
+    private func request<Value>(_ message: String, listing: Bool = false, delay: TimeInterval = 0, refresh: Bool = false,
+                                work: @escaping (PeopleDirectory, StopFlag) throws -> Value,
+                                then: @escaping (PeopleSession, Value) -> Void) {
+        guard let browser else { return }
+        cancel()
+        guard browser.sharedSync == nil, !browser.clearingAnalysis else {
+            invalidate("正在更新图库权限，请稍后刷新。")
+            return
+        }
+        let root = browser.root, load = browser.peopleLibrary()
+        if source == .nas && (browser.singlePhoto || root.isEmpty) {
+            invalidate("请先打开 NAS 照片来源，或切换至本机。")
+            return
+        }
+        // Only an explicit switch to NAS or refresh can update the lightweight
+        // inventory. Share the existing synchronization lock with task dispatch.
+        let sync = refresh && source == .nas && browser.sharedCheckpoint == nil
+        let resume = sync && browser.semanticTask != nil
+        let flag = StopFlag()
+        if sync {
+            guard browser.resultSync == nil, browser.scanning == nil, !browser.macLoading,
+                  !browser.clearingPoseCache, !browser.convertingPose, !browser.comparingModels,
+                  browser.copying == nil, !browser.transfers.busy else {
+                issue = "请等待图库更新或传输完成，再刷新 NAS 人物。"
+                return
+            }
+            inventory = flag
+            browser.sharedSync = flag
+            browser.stopSemanticAnalysis()
+        }
+        let generation = browser.analysisGeneration, correction = browser.db.identities.corrections.events.count
+        let current = loaded ?? (source == .local && !refresh ? cache.cached(generation) : nil)
+        active = flag
+        self.listing = listing && !sync
+        progress = sync ? "正在核对 NAS 清单和授权…" : message
+        issue = ""
+        cache.queue.asyncAfter(deadline: .now() + delay) { [weak self, weak browser, make, source] in
+            let result = Result { () throws -> (PeopleDirectory, PeoplePortraits, Value) in
+                try flag.checkpoint()
+                let service: PeopleDirectory, portraits: PeoplePortraits
+                if let current {
+                    (service, portraits) = current
+                } else {
+                    let library = try load()
+                    service = try make(source, library, flag, sync)
+                    portraits = PeoplePortraits(access: (service as? NASPeople)?.previewAccess ?? library.access)
+                }
+                try flag.checkpoint()
+                return try (service, portraits, work(service, flag))
+            }
+            DispatchQueue.main.async { [weak self, weak browser] in
+                guard let browser else { return }
+                let unchanged = browser.analysisGeneration == generation && browser.root == root &&
+                    browser.db.identities.corrections.events.count == correction
+                if sync, browser.sharedSync === flag {
+                    browser.sharedSync = nil
+                    self?.inventory = nil
+                    if resume, browser.root == root { browser.scheduleSemanticAnalysis() }
+                }
+                guard let self, self.active === flag else { return }
+                self.active = nil
+                self.progress = ""
+                guard unchanged else {
+                    self.invalidate()
+                    return
+                }
+                switch result {
+                case let .success((service, portraits, response)):
+                    self.loaded = (service, portraits)
+                    if source == .local { self.cache.remember((service, portraits), for: generation) }
+                    then(self, response)
+                case .failure(PeopleDirectoryError.conflict) where self.mergeDraft != nil:
+                    self.issue = PeopleDirectoryError.conflict.localizedDescription
+                case .failure(let error):
+                    self.invalidate(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func reset() {
+        cancel()
+        version = nil
+        loaded = nil
+        groups = []
+        total = 0
+        detail = nil
+        members = []
+        memberTotal = 0
+        checked = []
+        mergeDraft = nil
+        notice = ""
+        if !selection.groups.isEmpty { blocked = true }
+        selection = PeopleSelection()
+    }
+
+    func invalidate(_ reason: String = "人物分组或授权已变化，请刷新后重新选择。") {
+        if source == .local { cache.clear() }
+        reset()
+        issue = reason
+        if browser?.peopleFilter?.source == source { browser?.invalidatePeople() }
+    }
+
+    func reload() {
+        reset()
+        list(refresh: true)
+    }
+
+    func choose(_ value: PeopleSource) {
+        guard source != value else { return }
+        reset()
+        source = value
+        resetting = true
+        query = ""
+        resetting = false
+        list(refresh: true)
+    }
+
+    private func list(offset: Int = 0, delay: TimeInterval = 0, refresh: Bool = false) {
+        if offset == 0 { groups = []; total = 0 }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = source == .nas ? "正在读取 NAS 人物…" : "正在整理本机人脸…"
+        request(message, listing: true, delay: delay, refresh: refresh) { [version] directory, flag in
+            try directory.list(q: q, offset: offset, limit: 48, version: version, flag: flag)
+        } then: { state, page in
+            guard state.version == nil || state.version == page.version else { state.invalidate(); return }
+            if state.blocked, let saved = state.browser?.peopleFilter, saved.source == state.source,
+               saved.matches != nil, saved.version == page.version {
+                state.selection = saved.selection
+                state.blocked = false
+            }
+            state.version = page.version
+            state.total = page.total
+            state.groups += page.rows.enumerated().map { index, item in
+                var row = item
+                row.number = offset + index + 1
+                return row
+            }
+        }
+    }
+
+    func more() {
+        guard !busy else { return }
+        if let draft = mergeDraft {
+            if draft.groups.count < draft.total { mergePage(offset: draft.groups.count) }
+        } else if let detail, members.count < memberTotal { open(detail, offset: members.count) }
+        else if detail == nil, groups.count < total { list(offset: groups.count) }
+    }
+
+    func beginMerge(_ target: PeopleGroup? = nil, including selected: [PeopleGroup] = []) {
+        guard !busy, version != nil else { return }
+        issue = ""
+        notice = ""
+        mergeDraft = MergeDraft(target: target, selected: selected)
+        if target == nil && query.isEmpty {
+            mergeDraft?.groups = groups
+            mergeDraft?.total = total
+        } else { mergePage() }
+    }
+
+    func chooseKeeper(_ group: PeopleGroup) {
+        guard let draft = mergeDraft, draft.target == nil, draft.groups.contains(where: { $0.id == group.id }) else { return }
+        beginMerge(group)
+    }
+
+    func cancelMerge() {
+        guard mergeDraft != nil, !locked else { return }
+        cancel()
+        mergeDraft = nil
+        issue = ""
+    }
+
+    private func mergePage(offset: Int = 0, delay: TimeInterval = 0) {
+        guard let version, let draft = mergeDraft else { return }
+        if offset == 0 { mergeDraft?.groups = []; mergeDraft?.total = 0 }
+        let q = draft.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard q.isEmpty || PhotoCollection.validText(q, limit: 48) else {
+            cancel()
+            issue = "请填写 48 字以内的组名。"
+            return
+        }
+        let target = draft.target?.id
+        request(target == nil ? "正在读取人物…" : "正在按相似度排序…", listing: true, delay: delay) { directory, flag in
+            if let target {
+                return try directory.similar(group: target, q: q, offset: offset, limit: 48, version: version, flag: flag)
+            }
+            return try directory.list(q: q, offset: offset, limit: 48, version: version, flag: flag)
+        } then: { state, page in
+            guard var current = state.mergeDraft, current.target?.id == target, page.version == version,
+                  current.groups.count == offset, offset == 0 || current.total == page.total,
+                  Set(current.groups.map(\.id)).isDisjoint(with: page.rows.map(\.id)) else {
+                state.invalidate()
+                return
+            }
+            current.total = page.total
+            for var row in page.rows {
+                row.number = current.groups.count + 1
+                current.groups.append(row)
+            }
+            state.mergeDraft = current
+        }
+    }
+
+    func toggleMerge(_ group: PeopleGroup) {
+        guard !busy, var draft = mergeDraft, let target = draft.target, target.id != group.id else { return }
+        if let index = draft.selected.firstIndex(where: { $0.id == group.id }) {
+            draft.selected.remove(at: index)
+        } else {
+            guard draft.groups.contains(where: { $0.id == group.id }) else { return }
+            guard draft.selected.count < 11 else { issue = "含保留组在内，一次最多合并 12 组。"; return }
+            draft.selected.append(group)
+        }
+        mergeDraft = draft
+        issue = ""
+    }
+
+    func toggle(_ group: PeopleGroup) {
+        guard !busy else { return }
+        if let position = selection.groups.firstIndex(where: { $0.id == group.id }) {
+            selection.groups.remove(at: position)
+        } else {
+            guard selection.groups.count < 12 else { issue = "一次最多选择 12 组人脸。"; return }
+            selection.groups.append(group)
+        }
+        issue = ""
+        blocked = false
+    }
+
+    func clearSelection() {
+        selection = PeopleSelection()
+        blocked = false
+        if !groups.isEmpty { issue = "" }
+    }
+
+    var fromSearch: Bool { browser?.searchSession?.people === self }
+    func returnToSearch() { browser?.closeWorkspace() }
+    func manage() { browser?.showPeopleDirectory() }
+    func samples() { browser?.showFaces() }
+    func models() { browser?.showModels() }
+    func tasks() { browser?.toggleTasks() }
+    func annotate(_ face: PeopleFace) {
+        guard let shot = face.shot else { return }
+        browser?.showPeople(shot, initialBox: face.box)
+    }
+
+    func viewPhotos(_ group: PeopleGroup? = nil) {
+        guard !busy, let browser else { return }
+        if let group { selection = PeopleSelection(groups: [group]); blocked = false }
+        guard !selection.groups.isEmpty else { return }
+        if let search = browser.searchSession, search.people === self {
+            browser.closeWorkspace()
+            search.parse(applyNow: true)
+        } else {
+            resolve { [weak self] result in
+                guard let self, let result, self.browser?.workspace?.tool === self else { return }
+                self.browser?.showPeopleMatches(result)
+            }
+        }
+    }
+
+    func open(_ group: PeopleGroup, offset: Int = 0) {
+        guard let version else { return }
+        if offset == 0 { detail = group; members = []; memberTotal = group.count; checked = [] }
+        request("正在读取人脸…") { directory, flag in
+            try directory.members(group: group.id, offset: offset, limit: 48, version: version, flag: flag)
+        } then: { state, page in
+            guard page.version == version else { state.invalidate(); return }
+            state.memberTotal = page.total
+            state.members += page.rows
+        }
+    }
+
+    func back() {
+        cancel()
+        detail = nil
+        members = []
+        checked = []
+    }
+
+    func resolve(_ done: @escaping (PeopleFilter?) -> Void) {
+        guard !blocked else { issue = "请重新选择人物或清除人物筛选。"; return }
+        if selection.groups.isEmpty { done(nil); return }
+        guard let version, !busy else { return }
+        let selection = selection
+        request("正在查找照片…") { directory, flag in
+            try directory.search(groups: selection.groups.map(\.id), mode: selection.mode, version: version, flag: flag)
+        } then: { state, matches in
+            if matches.total > 0, matches.represented == 0 {
+                state.issue = "匹配 \(matches.total) 张，但当前图库没有已核验的对应照片。请载入原片或同步共享图库。"
+                return
+            }
+            done(PeopleFilter(source: state.source, version: version, selection: selection, matches: matches))
+        }
+    }
+
+    func check(_ face: PeopleFace) {
+        guard !busy else { return }
+        if checked.contains(face.id) { checked.remove(face.id) }
+        else if checked.count < 1_000 { checked.insert(face.id) }
+        else { issue = "一次最多拆分 1,000 张人脸。"; return }
+        issue = ""
+        notice = ""
+    }
+
+    private func edit(_ change: PeopleChange, message: String,
+                      saved: @escaping (PeopleSession, String) -> Void) {
+        guard let version, !busy else { return }
+        notice = ""
+        request("正在保存…") { directory, flag in
+            try directory.change(change, version: version, flag: flag)
+        } then: { state, update in
+            state.version = update.version
+            state.checked = []
+            state.notice = message
+            saved(state, update.group)
+        }
+    }
+
+    private func replace(_ old: String, with group: PeopleGroup) {
+        if let index = groups.firstIndex(where: { $0.id == old }) { groups[index] = group }
+        if let index = selection.groups.firstIndex(where: { $0.id == old }) { selection.groups[index] = group }
+        if detail?.id == old { detail = group }
+        // Cover and label changes do not affect the qualifying photos.
+        if let browser, let previous = browser.peopleFilter, previous.source == source,
+           previous.matches != nil, let version {
+            var retained = previous.selection
+            if let row = retained.groups.firstIndex(where: { $0.id == old }) { retained.groups[row] = group }
+            browser.peopleFilter = PeopleFilter(source: source, version: version,
+                                                selection: retained, matches: previous.matches)
+            browser.updateInspector()
+        }
+    }
+
+    func rename(_ group: PeopleGroup, _ name: String) {
+        let value = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard value != group.name else { return }
+        guard (1...48).contains(value.unicodeScalars.count) else { issue = "请填写 1 到 48 字的组名。"; return }
+        edit(.rename(group: group.id, name: value), message: "已更改组名") { state, id in
+            state.replace(group.id, with: PeopleGroup(id: id, name: value, count: group.count, cover: group.cover,
+                                                       number: group.number))
+            if !state.query.isEmpty { state.list() }
+        }
+    }
+
+    func cover(_ face: PeopleFace) {
+        guard let group = detail, face.id != group.cover.id else { return }
+        edit(.cover(group: group.id, member: face.id), message: "已设为封面") { state, id in
+            state.replace(group.id, with: PeopleGroup(id: id, name: group.name, count: group.count, cover: face,
+                                                       number: group.number))
+        }
+    }
+
+    func split() {
+        guard let group = detail, !checked.isEmpty, checked.count < memberTotal else { return }
+        let selected = members.filter { checked.contains($0.id) }.map(\.id)
+        edit(.split(group: group.id, members: selected), message: "已拆出 \(selected.count) 张人脸") { state, _ in
+            state.afterRegrouping()
+        }
+    }
+
+    func merge() {
+        guard let version, let draft = mergeDraft, let target = draft.target, (1...11).contains(draft.selected.count) else { return }
+        let ids = [target.id] + draft.selected.map(\.id)
+        let affected = Set(ids)
+        guard affected.count == ids.count else { return }
+        edit(.merge(groups: ids), message: "已将 \(ids.count) 组合并到「\(target.title)」") { state, _ in
+            state.mergeDraft = nil
+            // A NAS merge returns the latest member horizon. New arrivals
+            // can change counts and matches even outside the merged groups.
+            if state.source == .nas, let updated = state.version,
+               version.prefix(while: { $0 != "." }) != updated.prefix(while: { $0 != "." }) {
+                state.afterRegrouping()
+                return
+            }
+            state.back()
+            let count = draft.selected.reduce(target.count) { $0 + $1.count }
+            let kept = PeopleGroup(id: target.id, name: target.name, count: count, cover: target.cover, number: target.number)
+            // Keep the search draft. A previously applied filter involving
+            // these faces needs an explicit search before results can widen.
+            var seen = Set<String>()
+            state.selection.groups = state.selection.groups.map { affected.contains($0.id) ? kept : $0 }
+                .filter { seen.insert($0.id).inserted }
+            if let browser = state.browser, let old = browser.peopleFilter, old.source == state.source {
+                if old.version == version, affected.isDisjoint(with: old.selection.groups.map(\.id)), let updated = state.version {
+                    browser.peopleFilter = PeopleFilter(source: old.source, version: updated,
+                                                        selection: old.selection, matches: old.matches)
+                } else {
+                    browser.invalidatePeople()
+                    state.blocked = state.selection.groups.isEmpty
+                }
+            }
+            if state.query.isEmpty { state.list() } else { state.query = "" }
+        }
+    }
+
+    private func afterRegrouping() {
+        back()
+        if browser?.peopleFilter?.source == source { browser?.invalidatePeople() }
+        selection = PeopleSelection()
+        blocked = browser?.peopleFilter != nil
+        if query.isEmpty { list() } else { query = "" }
+    }
+}
+#endif

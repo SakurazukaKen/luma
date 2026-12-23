@@ -2,19 +2,17 @@ import AppKit
 import CryptoKit
 import ImageIO
 
-let defaultTarget = fm.urls(for: .picturesDirectory, in: .userDomainMask)[0].appendingPathComponent("Luma", isDirectory: true)
 let xmpNS = "http://ns.adobe.com/xap/1.0/"
 let rdfNS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
-func sidecar(_ url: URL, _ stars: Int) throws {
+func ratedXMP(_ original: Data?, _ stars: Int) throws -> Data {
     let template = """
         <x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="\(rdfNS)"><rdf:Description rdf:about="" xmlns:xmp="\(xmpNS)" xmp:Rating="\(stars)"/></rdf:RDF></x:xmpmeta>
         """
-    if !fm.fileExists(atPath: url.path) {
-        try Data(template.utf8).write(to: url, options: .withoutOverwriting)
-        return
+    guard let original else {
+        return Data(template.utf8)
     }
     let xml = try XMLDocument(
-        data: Data(contentsOf: url), options: [.nodeLoadExternalEntitiesNever, .nodePreserveWhitespace])
+        data: original, options: [.nodeLoadExternalEntitiesNever, .nodePreserveWhitespace])
     let nodes = try xml.nodes(forXPath: "//* | //@*")
     let ratings = nodes.filter { $0.localName == "Rating" && $0.uri == xmpNS }
     if ratings.isEmpty {
@@ -31,44 +29,7 @@ func sidecar(_ url: URL, _ stars: Int) throws {
     }
     let data = xml.xmlData(options: [.nodePreserveWhitespace])
     _ = try XMLDocument(data: data, options: [.nodeLoadExternalEntitiesNever])
-    try data.write(to: url, options: .atomic)
-}
-func verifiedCopy(_ src: URL, _ dst: URL) throws {
-    let before = try fm.attributesOfItem(atPath: src.path)
-    guard before[.type] as? FileAttributeType == .typeRegular,
-        let size = before[.size] as? NSNumber, size.intValue > 0
-    else { throw fault("源文件异常 · " + src.lastPathComponent) }
-    let input = try FileHandle(forReadingFrom: src)
-    defer { try? input.close() }
-    try Data().write(to: dst, options: .withoutOverwriting)
-    let out = try FileHandle(forWritingTo: dst)
-    defer { try? out.close() }
-    var a = SHA256()
-    var b = SHA256()
-    var count = 0
-    while let block = try input.read(upToCount: 2 * 1024 * 1024), !block.isEmpty {
-        try out.write(contentsOf: block)
-        a.update(data: block)
-        count += block.count
-    }
-    try out.synchronize()
-    try out.close()
-    let after = try fm.attributesOfItem(atPath: src.path)
-    guard count == size.intValue, after[.size] as? NSNumber == size,
-        after[.modificationDate] as? Date == before[.modificationDate] as? Date
-    else { throw fault("源文件在传输时发生变化") }
-    let test = try FileHandle(forReadingFrom: dst)
-    defer { try? test.close() }
-    while let block = try test.read(upToCount: 2 * 1024 * 1024), !block.isEmpty { b.update(data: block) }
-    guard a.finalize() == b.finalize() else { throw fault("SHA-256 校验失败 · " + src.lastPathComponent) }
-    if let time = before[.modificationDate] {
-        try fm.setAttributes([.modificationDate: time], ofItemAtPath: dst.path)
-    }
-}
-
-func importRoot(_ stored: String?) -> URL {
-    guard let stored, !stored.isEmpty else { return defaultTarget }
-    return dir(stored).standardizedFileURL
+    return data
 }
 
 // Keep camera-local dates independent of the Mac's time zone.
@@ -114,6 +75,7 @@ struct ImportConflict: LocalizedError {
 }
 
 func prepareDestination(_ target: URL, root: String) throws -> URL {
+    try requireLiveLibrary()
     let base = target.standardizedFileURL.resolvingSymlinksInPath()
     let source = dir(root).resolvingSymlinksInPath().path
     guard base.path != source, !base.path.hasPrefix(source + "/") else { throw fault("请选择照片来源之外的本机文件夹") }
@@ -128,48 +90,9 @@ func prepareDestination(_ target: URL, root: String) throws -> URL {
 
 @discardableResult
 func transfer(_ shot: Shot, _ stars: Int, root: String, destination: URL) throws -> URL {
-    let temp = destination.appendingPathComponent("." + UUID().uuidString, isDirectory: true)
-    try fm.createDirectory(at: temp, withIntermediateDirectories: false)
-    defer { try? fm.removeItem(at: temp) }
     guard shot.folder == root || shot.folder.hasPrefix(root + "/") else { throw fault("来源已切换") }
-    for name in shot.files {
-        try verifiedCopy(file(shot.path(name)), temp.appendingPathComponent(name, isDirectory: false))
-    }
-    let date = try captureDay(shot, staged: temp)
-    var folder = destination
-    for component in [String(date.prefix(4)), date] {
-        folder = folder.appendingPathComponent(component, isDirectory: true)
-        guard folder.resolvingSymlinksInPath().path == folder.path else { throw fault("日期目录指向其他位置，已停止") }
-        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-    }
-    if stars > 0, let r = shot.raw, ext(r) != "dng" {
-        let name = shot.files.first { ext($0) == "xmp" } ?? shot.stem + ".xmp"
-        try sidecar(temp.appendingPathComponent(name), stars)
-    }
-    // Preflight the whole group before moving anything into an existing LrC folder.
-    var pending = [(URL, URL)]()
-    for src in try fm.contentsOfDirectory(at: temp, includingPropertiesForKeys: nil) {
-        let dst = folder.appendingPathComponent(src.lastPathComponent, isDirectory: false)
-        if fm.fileExists(atPath: dst.path) {
-            let info = try fm.attributesOfItem(atPath: dst.path)
-            guard info[.type] as? FileAttributeType == .typeRegular,
-                fm.contentsEqual(atPath: src.path, andPath: dst.path)
-            else {
-                throw ImportConflict(message: "本机同名文件内容不同，已保留原文件 · " + dst.path)
-            }
-        } else {
-            pending.append((src, dst))
-        }
-    }
-    var moved = [URL]()
-    do {
-        for (src, dest) in pending {
-            try fm.moveItem(at: src, to: dest)
-            moved.append(dest)
-        }
-    } catch {
-        for url in moved { try? fm.removeItem(at: url) }
-        throw error
-    }
-    return folder
+    let staged = try StagedGroup(BatchInput(photo: shot, rating: stars), base: destination, nas: false)
+    try staged.write(editRating: true) { _,_ in }
+    _ = try staged.verify { _,_ in }
+    return staged.folder
 }

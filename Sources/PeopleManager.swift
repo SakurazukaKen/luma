@@ -1,0 +1,536 @@
+#if LUMA2
+import SwiftUI
+
+private let mint = Color(nsColor: accent)
+private let quiet = Color(nsColor: sub)
+
+private struct Portrait: View {
+    let session: PeopleSession
+    let face: PeopleFace
+    let size: CGFloat
+    var selected = false
+    var square = false
+    var number: Int?
+    @State private var image: CGImage?
+    @State private var done = false
+
+    var body: some View {
+        let edge = square ? AnyShape(RoundedRectangle(cornerRadius: 10, style: .continuous)) : AnyShape(Circle())
+        ZStack {
+            Color(nsColor: over)
+            if let image {
+                Image(decorative: image, scale: 1).resizable().scaledToFill()
+            } else if done || face.shot == nil {
+                VStack(spacing: 5) {
+                    Image(systemName: "person.crop.circle").font(.system(size: size * 0.31, weight: .light))
+                    if size >= 70 {
+                        let status = face.shot == nil ? "未载入" : "无预览" + (number.map { " · \($0)" } ?? "")
+                        Text(status).font(.caption)
+                    }
+                }.foregroundStyle(quiet)
+            } else if size >= 70 {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .frame(width: size, height: size).clipShape(edge)
+        .overlay { edge.stroke(.white.opacity(0.08), lineWidth: 1) }
+        .overlay {
+            if selected { edge.stroke(mint, lineWidth: 2).padding(-3) }
+        }
+        .overlay(alignment: square ? .topLeading : .bottomTrailing) {
+            if selected {
+                Image(systemName: "checkmark.circle.fill").font(.system(size: 21, weight: .semibold))
+                    .symbolRenderingMode(.palette).foregroundStyle(Color(nsColor: bg), mint)
+                    .background(Color(nsColor: panelColor), in: Circle()).padding(square ? 7 : 1)
+            }
+        }
+        .task(id: face.id + face.frame) {
+            image = nil
+            done = false
+            let portrait = await session.portrait(face)
+            if !Task.isCancelled { image = portrait; done = true }
+        }
+        .onDisappear { image = nil }
+    }
+}
+
+private struct NameField: View {
+    let group: PeopleGroup
+    let save: (String) -> Void
+    @State private var value = ""
+    @State private var editing = false
+    @FocusState private var focus: Bool
+    @State private var hover = false
+
+    var body: some View {
+        Group {
+            if editing {
+                TextField("人物组名", text: $value).focused($focus)
+                    .multilineTextAlignment(.center)
+                    .onAppear { focus = true }
+                    .onSubmit { editing = false; save(value) }
+                    .onExitCommand { editing = false }
+                    .onChange(of: focus) { _, on in if !on { editing = false } }
+                    .help("回车保存组名，Esc 取消")
+            } else {
+                Button {
+                    value = group.name
+                    editing = true
+                } label: {
+                    Text(group.title).lineLimit(1).truncationMode(.tail)
+                        .fontWeight(group.name.isEmpty ? .regular : .medium)
+                        .foregroundStyle(hover ? mint : group.name.isEmpty ? quiet : Color(nsColor: ink))
+                        .padding(.horizontal, 4).frame(maxWidth: .infinity, minHeight: 24)
+                        .background(hover ? Color(nsColor: over) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                }.buttonStyle(.plain).onHover { hover = $0 }
+                    .help("点击修改组名 · " + group.title).accessibilityLabel("修改组名，" + group.title)
+            }
+        }.frame(height: 25)
+    }
+}
+
+private struct GroupTile: View {
+    let session: PeopleSession
+    let group: PeopleGroup
+    let selected, choosing: Bool
+    @State private var hover = false
+    @FocusState private var focus: Bool
+    @FocusState private var menuFocus: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button {
+                if choosing { session.toggle(group) } else { session.open(group) }
+            } label: {
+                Portrait(session: session, face: group.cover, size: 122, selected: selected, number: group.number)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain).focused($focus)
+            .accessibilityLabel((choosing ? "选择" : "查看人脸，") + group.title)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .overlay(alignment: .topTrailing) {
+                Menu {
+                    Button("查看全部人脸") { session.open(group) }
+                    Button("查看照片") { session.viewPhotos(group) }
+                    Button("合并人脸") { session.beginMerge(group) }
+                    Button(selected ? "取消选择" : "加入选择") { session.toggle(group) }
+                } label: { Image(systemName: "ellipsis.circle").font(.title2) }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .foregroundStyle(mint).focused($menuFocus)
+                    .opacity(hover || focus || menuFocus ? 1 : 0)
+                    .offset(x: 2, y: -2)
+                    .accessibilityLabel(group.title + "的操作")
+            }
+            NameField(group: group) { session.rename(group, $0) }
+                .frame(width: 125).padding(.top, 8)
+            Text("\(group.count) 张人脸").font(.caption).foregroundStyle(.secondary).monospacedDigit()
+        }.onHover { hover = $0 }
+    }
+}
+
+private struct FaceTile: View {
+    let session: PeopleSession
+    let face: PeopleFace
+    let cover, selected: Bool
+
+    var body: some View {
+        VStack(spacing: 7) {
+            Button { session.check(face) } label: {
+                Portrait(session: session, face: face, size: 137, selected: selected, square: true)
+            }.buttonStyle(.plain).accessibilityLabel("选择人脸，" + (face.shot?.main ?? "未载入"))
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            HStack {
+                if cover {
+                    Label("封面", systemImage: "star.fill").foregroundStyle(mint)
+                } else {
+                    Button("设为封面") { session.cover(face) }.buttonStyle(.borderless)
+                }
+                Spacer()
+                if let shot = face.shot {
+                    Button {
+                        session.annotate(face)
+                    } label: { Image(systemName: "person.crop.rectangle") }
+                        .buttonStyle(.borderless).help("标注此人 · " + shot.main)
+                        .accessibilityLabel("在原图中标注此人")
+                }
+            }.font(.callout).frame(width: 133, height: 21)
+        }
+    }
+}
+
+private struct SourcePicker: View {
+    @ObservedObject var session: PeopleSession
+    var body: some View {
+        Picker("人物来源", selection: Binding(get: { session.source }, set: session.choose)) {
+            Text("本机").tag(PeopleSource.local)
+            Text("NAS").tag(PeopleSource.nas)
+        }.pickerStyle(.segmented).labelsHidden().fixedSize().disabled(session.locked)
+    }
+}
+
+private struct ModePicker: View {
+    @ObservedObject var session: PeopleSession
+    var body: some View {
+        Picker("匹配人物", selection: $session.mode) {
+            Text("全部同框").tag(PeopleMode.all)
+            Text("任意一人").tag(PeopleMode.any)
+        }.pickerStyle(.segmented).labelsHidden().fixedSize().disabled(session.locked)
+    }
+}
+
+private struct SelectedPeople: View {
+    @ObservedObject var session: PeopleSession
+    var merging = false
+    var body: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+                ForEach(merging ? (session.mergeDraft?.selected ?? []) : session.selection.groups) { item in
+                    Button {
+                        if merging { session.toggleMerge(item) } else { session.toggle(item) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Portrait(session: session, face: item.cover, size: 26)
+                            Text(item.title).lineLimit(1).frame(maxWidth: 102)
+                            Image(systemName: "xmark").font(.caption.bold()).foregroundStyle(quiet)
+                        }.padding(.leading, 3).padding(.trailing, 10).padding(.vertical, 3)
+                            .background(Color(nsColor: over), in: Capsule())
+                    }.buttonStyle(.plain).accessibilityLabel("移除" + item.title)
+                }
+            }
+        }.scrollIndicators(.hidden).frame(height: 36).disabled(session.busy)
+    }
+}
+
+private struct DirectoryStatus: View {
+    @ObservedObject var session: PeopleSession
+    var body: some View {
+        if !session.progress.isEmpty {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(session.progress).foregroundStyle(.secondary)
+            }
+        } else if !session.issue.isEmpty {
+            HStack {
+                Text(session.issue).foregroundStyle(Color(nsColor: gold)).fixedSize(horizontal: false, vertical: true)
+                if session.groups.isEmpty && session.mergeDraft == nil {
+                    Button("刷新", action: session.reload).buttonStyle(.borderless)
+                }
+            }
+        } else if !session.notice.isEmpty {
+            Label(session.notice, systemImage: "checkmark.circle").foregroundStyle(mint)
+        }
+    }
+}
+
+private struct GroupSearch: View {
+    @Binding var text: String
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("按组名查找", text: $text).textFieldStyle(.plain)
+            if !text.isEmpty {
+                Button { text = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("清空组名")
+            }
+        }.padding(.horizontal, 10).frame(width: 242, height: 32)
+            .background(Color(nsColor: bg), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private struct MergePeople: View {
+    @ObservedObject var session: PeopleSession
+    let draft: PeopleSession.MergeDraft
+
+    private func keeper(_ target: PeopleGroup) -> some View {
+        HStack(spacing: 14) {
+            Portrait(session: session, face: target.cover, size: 66, number: target.number)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("保留").foregroundStyle(mint).fontWeight(.semibold)
+                    Text(target.title).font(.headline).lineLimit(1).help(target.title)
+                    Text("\(target.count) 张人脸").foregroundStyle(.secondary)
+                    Button("更换") { session.beginMerge() }.buttonStyle(.borderless).disabled(session.busy)
+                }
+                Text("保留这组的名称和封面，其他组名不保留。模特标注不变。").foregroundStyle(.secondary)
+            }
+            Spacer()
+            Text("按相似度排序 · \(draft.total) 组").monospacedDigit().foregroundStyle(.secondary)
+        }
+    }
+
+    private func tile(_ group: PeopleGroup) -> some View {
+        let selected = draft.selected.contains { $0.id == group.id }
+        return Button {
+            if draft.target == nil { session.chooseKeeper(group) } else { session.toggleMerge(group) }
+        } label: {
+            VStack(spacing: 6) {
+                Portrait(session: session, face: group.cover, size: 116, selected: selected, number: group.number)
+                Text(group.title).lineLimit(1).frame(width: 125).foregroundStyle(selected ? mint : Color(nsColor: ink))
+                Text("\(group.count) 张人脸").font(.caption).foregroundStyle(.secondary)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain).help(group.title)
+            .accessibilityLabel((draft.target == nil ? "保留" : "选择合并") + group.title + "，\(group.count) 张人脸")
+            .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var candidates: some View {
+        ScrollView {
+            if draft.groups.isEmpty && !session.busy && session.issue.isEmpty {
+                VStack(spacing: 12) {
+                    if !draft.query.isEmpty {
+                        Text("没有匹配的组名").foregroundStyle(.secondary)
+                        Button("清空搜索") { session.mergeQuery = "" }
+                    } else {
+                        Text(draft.target == nil ? "暂无人物分组" : "没有可合并的其他人脸组").foregroundStyle(.secondary)
+                    }
+                }.padding(.top, 56)
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 14)], spacing: 24) {
+                ForEach(draft.groups) { group in tile(group) }
+            }.padding(.top, 5)
+            if draft.groups.count < draft.total {
+                Button("加载更多 · \(draft.groups.count) / \(draft.total)", action: session.more)
+                    .controlSize(.large).padding(.vertical, 22)
+            }
+        }.contentMargins(.horizontal, 29).contentMargins(.vertical, 16)
+            .disabled(session.busy).id(draft.target?.id)
+    }
+
+    private func confirmation(_ target: PeopleGroup) -> some View {
+        HStack(spacing: 14) {
+            Text("另选 \(draft.selected.count) / 11 组").monospacedDigit()
+            SelectedPeople(session: session, merging: true)
+            Button(action: session.merge) {
+                Text("合并到「\(target.title)」").lineLimit(1).truncationMode(.middle).frame(maxWidth: 230)
+            }.buttonStyle(.borderedProminent).controlSize(.large).help("保留「\(target.title)」的名称和封面")
+                .disabled(draft.selected.isEmpty || session.busy)
+        }.padding(.horizontal, 32).padding(.vertical, 14).background(Color(nsColor: bar))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 15) {
+                    Text("合并人脸").font(.system(size: 22, weight: .semibold))
+                    Text(session.source.rawValue).foregroundStyle(.secondary)
+                    Spacer()
+                    GroupSearch(text: $session.mergeQuery).disabled(session.locked)
+                    Button("取消", action: session.cancelMerge).disabled(session.locked)
+                }
+                if let target = draft.target { keeper(target) }
+                else { Text("先选择要保留的人脸组，再从相似组中多选。").foregroundStyle(.secondary) }
+                DirectoryStatus(session: session)
+            }.padding(.horizontal, 32).padding(.top, 24).padding(.bottom, 8)
+            candidates
+            if let target = draft.target {
+                Divider()
+                confirmation(target)
+            }
+        }
+    }
+}
+
+struct PeopleSearchSection: View {
+    @ObservedObject var session: PeopleSession
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Text("人物").font(.headline)
+                SourcePicker(session: session).controlSize(.small)
+                Spacer()
+                Button(action: session.manage) {
+                    HStack(spacing: 3) {
+                        Text(session.total > 0 ? "全部 \(session.total) 组" : "全部人物")
+                        Image(systemName: "chevron.right").font(.caption.bold())
+                    }
+                }.buttonStyle(.borderless).disabled(session.locked)
+            }
+            if !session.groups.isEmpty {
+                quickChoices
+            } else if !session.busy && session.issue.isEmpty {
+                Text(session.query.isEmpty ? "还没有相似人脸组" : "没有匹配的组名")
+                    .foregroundStyle(.secondary)
+            }
+            DirectoryStatus(session: session).font(.callout)
+            if !session.selection.groups.isEmpty {
+                SelectedPeople(session: session)
+                HStack {
+                    if session.selection.groups.count > 1 { ModePicker(session: session) }
+                    else { Text("相似人脸").foregroundStyle(.secondary) }
+                    Spacer()
+                    Button("清空人物", action: session.clearSelection).buttonStyle(.borderless)
+                }.disabled(session.busy)
+            } else if session.blocked {
+                Button("移除原人物筛选", action: session.clearSelection).buttonStyle(.borderless)
+            }
+        }.onAppear { session.start() }
+    }
+
+    private var quickChoices: some View {
+        GeometryReader { space in
+            let count = max(1, floor(space.size.width / 91))
+            let width = floor(space.size.width / count)
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 0) {
+                    ForEach(session.groups) { group in
+                        let selected = session.selection.groups.contains { $0.id == group.id }
+                        Button { session.toggle(group) } label: {
+                            VStack(spacing: 7) {
+                                Portrait(session: session, face: group.cover, size: 78, selected: selected, number: group.number)
+                                Text(group.title)
+                                    .lineLimit(1).frame(width: 80)
+                                    .foregroundStyle(selected ? mint : quiet).font(.callout)
+                            }.padding(.vertical, 5).frame(width: width)
+                        }.buttonStyle(.plain).help(group.title + " · \(group.count) 张人脸")
+                            .accessibilityLabel(group.title).accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }.scrollTargetLayout()
+            }.scrollIndicators(.hidden).scrollTargetBehavior(.viewAligned).disabled(session.busy)
+        }.frame(height: 111)
+    }
+}
+
+struct PeopleManager: View {
+    @ObservedObject var session: PeopleSession
+    @State var choosing: Bool
+
+    private var top: some View {
+        HStack(spacing: 15) {
+            Text("全部人物").font(.system(size: 22, weight: .semibold))
+            Text("\(session.total) 组").monospacedDigit().foregroundStyle(.secondary)
+            SourcePicker(session: session)
+            Spacer()
+            GroupSearch(text: $session.query).disabled(session.locked)
+            Button(action: session.reload) { Image(systemName: "arrow.clockwise") }
+                .buttonStyle(.borderless).help("刷新人物列表").disabled(session.busy)
+            Button("合并人脸") { session.beginMerge() }
+                .disabled(session.busy || (session.groups.isEmpty && session.query.isEmpty))
+            if session.fromSearch {
+                Button("返回搜索", action: session.returnToSearch).disabled(session.locked)
+            } else {
+                Button(choosing ? "结束多选" : "多选") { choosing.toggle() }.disabled(session.locked)
+            }
+            Menu {
+                Button("人脸候选与样本", action: session.samples)
+                Button("模特档案", action: session.models)
+                Button("分析任务", action: session.tasks)
+            } label: { Image(systemName: "ellipsis.circle").font(.title2) }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .accessibilityLabel("人物工具")
+        }
+    }
+
+    private func memberBar(_ group: PeopleGroup) -> some View {
+        HStack(spacing: 12) {
+            Button(action: session.back) { Label("全部人物", systemImage: "chevron.left") }
+            NameField(group: group) { session.rename(group, $0) }.font(.title3).frame(width: 170)
+            Text("\(session.memberTotal) 张人脸").foregroundStyle(.secondary)
+            Spacer()
+            if !session.checked.isEmpty {
+                Button("拆分 \(session.checked.count) 张为新组") { session.split() }
+                    .disabled(session.checked.count >= session.memberTotal)
+            }
+            Button("合并人脸") { session.beginMerge(group) }.help("保留这组的名称和封面")
+            Button("查看照片") { session.viewPhotos(group) }.buttonStyle(.borderedProminent)
+        }.disabled(session.locked)
+    }
+
+    private var helper: some View {
+        HStack {
+            if session.busy || !session.issue.isEmpty || !session.notice.isEmpty {
+                DirectoryStatus(session: session)
+            } else if session.detail != nil {
+                Text("点选人脸可拆分，封面从本组选择。").foregroundStyle(.secondary)
+            } else {
+                Text("按相似度自动分组，组名与模特标注分开。").foregroundStyle(.secondary)
+            }
+            Spacer()
+            if session.blocked {
+                Button("清除旧筛选", action: session.clearSelection).buttonStyle(.borderless)
+            }
+        }.frame(minHeight: 23)
+    }
+
+    private var selectionBar: some View {
+        HStack(spacing: 14) {
+            Text("已选 \(session.selection.groups.count)").fontWeight(.medium).monospacedDigit()
+            SelectedPeople(session: session)
+            Button("清空", action: session.clearSelection).buttonStyle(.borderless)
+            if session.selection.groups.count > 1 {
+                ModePicker(session: session)
+                Button("合并到首组") {
+                    session.beginMerge(session.selection.groups.first, including: Array(session.selection.groups.dropFirst()))
+                }
+                    .help("以最先选择的「\(session.selection.groups[0].title)」为目标合并")
+            }
+            Button("查看照片") { session.viewPhotos() }.buttonStyle(.borderedProminent)
+        }.controlSize(.large).disabled(session.busy)
+            .padding(.horizontal, 32).padding(.vertical, 14).background(Color(nsColor: bar))
+    }
+
+    private var empty: some View {
+        VStack(spacing: 15) {
+            Image(systemName: "person.2").font(.system(size: 44, weight: .light)).foregroundStyle(.secondary)
+            Text(session.query.isEmpty ? "暂无人物分组" : "没有匹配的组名").font(.title3.weight(.medium))
+            if !session.query.isEmpty {
+                Button("显示全部人物") { session.query = "" }
+            } else if session.source == .local {
+                Button("检测当前列表或核对样本", action: session.samples)
+            } else {
+                Button("查看分析任务", action: session.tasks)
+            }
+        }.frame(maxWidth: .infinity).padding(.top, 82)
+    }
+
+    private var tiles: some View {
+        ScrollView {
+            if let group = session.detail {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 144), spacing: 16)], spacing: 20) {
+                    ForEach(session.members) { face in
+                        FaceTile(session: session, face: face, cover: group.cover.id == face.id,
+                                 selected: session.checked.contains(face.id))
+                    }
+                }.disabled(session.busy)
+            } else if session.groups.isEmpty {
+                if !session.busy { empty }
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 14)], spacing: 26) {
+                    ForEach(session.groups) { group in
+                        GroupTile(session: session, group: group, selected: session.selection.groups.contains { $0.id == group.id },
+                                  choosing: choosing)
+                    }
+                }.disabled(session.busy).padding(.top, 5)
+            }
+            let loaded = session.detail == nil ? session.groups.count : session.members.count
+            let total = session.detail == nil ? session.total : session.memberTotal
+            if loaded < total {
+                Button("加载更多 · \(loaded) / \(total)", action: session.more)
+                    .controlSize(.large).disabled(session.busy).padding(.vertical, 22)
+            }
+        }.contentMargins(.horizontal, 29).contentMargins(.vertical, 16)
+    }
+
+    var body: some View {
+        if let draft = session.mergeDraft {
+            MergePeople(session: session, draft: draft)
+        } else { directory }
+    }
+
+    private var directory: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                if let group = session.detail { memberBar(group) }
+                else { top }
+                helper
+            }.padding(.horizontal, 32).padding(.top, 24).padding(.bottom, 8)
+            tiles.id(session.detail?.id)
+            if !session.selection.groups.isEmpty && session.detail == nil {
+                Divider()
+                selectionBar
+            }
+        }
+    }
+}
+#endif
