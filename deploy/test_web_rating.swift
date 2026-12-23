@@ -76,6 +76,20 @@ enum TestWebRating {
             else { throw fault("重启补传应保留双方历史并显示较晚的 Web 评分") }
             return
         }
+        if args.count > 4, args[4].hasPrefix("manual-") {
+            try db.exchangePeople(device, frames: [shot.annotationVersion!])
+            let saved = try db.people(on: shot)[0]
+            if args[4] == "manual-offline" {
+                var edited = saved.person!
+                edited.look = "Mac 离线修改"
+                let local = try db.savePerson(edited, on: shot, replacing: saved)
+                print(local.at!)
+            } else {
+                let conflict = try db.peopleConflict(saved)
+                print(conflict == nil ? saved.person!.look : "待核对")
+            }
+            return
+        }
         if args.count > 4, args[4].hasPrefix("views-") {
             let copy = db.directory.appendingPathComponent("A选.jpg")
             try Data("private".utf8).write(to: copy)

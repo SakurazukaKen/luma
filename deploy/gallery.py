@@ -925,13 +925,15 @@ async def character_names(request):
 
 
 async def annotations(request):
-    edit = None
+    edit = sent_at = None
     direct = request.method == "GET" and request.query.get("pose") == "1" and not request.query.get("model")
     if request.method == "POST":
         if request.content_type != "application/json":
             raise web.HTTPUnsupportedMediaType()
         try:
             edit = await request.json()
+            if "X-Luma-Sent-At" in request.headers:
+                sent_at = int(request.headers["X-Luma-Sent-At"])
             if not isinstance(edit, dict):
                 raise web.HTTPBadRequest()
         except ValueError:
@@ -947,7 +949,7 @@ async def annotations(request):
             if direct and not pose:
                 return None
             enabled = not direct and edit is None and not model and jobs.approved(db, jobs.POSE_PROFILE)
-            result = people.page(db, revision, model, edit)
+            result = people.page(db, revision, model, edit, sent_at)
             if direct and result:
                 epoch = protection.epoch(db)
                 binding = comparison.binding_for(request["session"], revision, epoch,

@@ -914,7 +914,7 @@ const ratings = new RatingQueue((photo, rating, field, journal) => {
     return renderPage(index, single, items[index]?.revision, true);
   }
   displayRatings();
-}, reportConflict, expireSession);
+}, reportConflict, expireSession, people.received);
 
 function reportConflict(title) {
   byId("batch-results").hidden = false;

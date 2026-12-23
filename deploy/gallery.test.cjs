@@ -3824,6 +3824,39 @@ test("save an inspected person's offline correction and replay it after restarti
   assert.ok(sent[0].device && sent[0].at);
 });
 
+test("a late Web upload reveals the newer Mac annotation in the open editor", async t => {
+  const library = crypto.randomUUID(), frame = Buffer.alloc(32).toString("base64");
+  const observed = { id: "S", version: "base", source: "Mac",
+    person: { frame, role: "primary", box: [0,0,1,1], model: "", look: "原始", session: "" } };
+  const sent = [];
+  function paired() {
+    const normal = global.fetch;
+    global.fetch = async (url, options) => {
+      if (url === "/api/people/1") {
+        if (!options.body) return Response.json({ frame, profiles: [], cos: [], people: [observed] });
+        sent.push(JSON.parse(options.body));
+        return Response.json({ status: "accepted", current: { ...observed, version: "winner",
+          person: { ...observed.person, look: "Mac 后改" } } });
+      }
+      const response = await normal(url, options);
+      response.headers.set("X-Luma-Library", library);
+      response.headers.set("X-Luma-Time", String(Date.now()));
+      return response;
+    };
+  }
+  const { get, key, window } = await openGallery(t, undefined, new IDBFactory(), undefined, paired);
+  key("e");
+  get("#people").click();
+  await until(() => get("#people-canvas img"));
+  get("#people-canvas img").dispatchEvent(new window.Event("load"));
+  get("#person-look").value = "旧装";
+  get("#person-save").click();
+  await until(() => get("#sync").textContent.includes("待同步 · 1"));
+  window.dispatchEvent(new window.Event("online"));
+  await until(() => sent.length && get("#sync").textContent.includes("已保存"));
+  assert.equal(get("#person-look").value, "Mac 后改");
+});
+
 test("person and profile drafts stay with their photo and person while rating and navigating", async t => {
   const { get, key, items, window } = await openGallery(t, edit => Response.json({
     id: edit.id, status: "accepted", rating: { stars: edit.stars, base: [edit.id] }
