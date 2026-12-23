@@ -258,6 +258,9 @@ func testAutomaticReception(_ base: URL) throws {
 
     let third = root.appendingPathComponent("Mac C")
     let fresh = try seed("ZNew")
+    let promote = try seed("Old1")
+    let partial = try seed("Old2")
+    let live = try seed("Current")
     peer.history = []
     peer.put(id, stars: 4)
     peer.history[0]["initial"] = true
@@ -276,6 +279,13 @@ func testAutomaticReception(_ base: URL) throws {
     sync()
     time.addTimeInterval(11)
     sync()
+    func awaitCompleted(_ count: Int) {
+        let deadline = Date().addingTimeInterval(4)
+        while client.transfers.jobs.filter({ $0.complete && $0.destination == third.path }).count < count && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+    }
+    awaitCompleted(3)
     let completed = client.transfers.jobs.filter { $0.complete && $0.destination == third.path }
     expect(Set(completed.filter { $0.historical == true }.compactMap { $0.items.first?.photo.stem }) == ["A", "Clear"],
            "首次接入前 Web 已评分的照片与旧评分都应进入历史补齐")
@@ -283,4 +293,114 @@ func testAutomaticReception(_ base: URL) throws {
     expect(completed.min(by: { $0.date < $1.date })?.items.first?.photo.stem == "ZNew",
            "可用传输槽应先接收新评分，历史原片排在后面")
     print("PASS · 新评分和历史评分同时可接收时优先新照片")
+
+    let day = third.appendingPathComponent("2025/2025-05-01")
+    let existing = day.appendingPathComponent("Old2.ARW")
+    try Data("Old2/Old2.ARW".utf8).write(to: existing)
+    let original = try FileStamp.read(existing)
+    let legacy = third.appendingPathComponent("250501/Other.JPG")
+    try fm.createDirectory(at: legacy.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("older".utf8).write(to: legacy)
+    for photo in [promote, partial] {
+        peer.put(photo, stars: 3)
+        peer.history[peer.history.count - 1]["initial"] = true
+    }
+    sync()
+    // Hold the device's final rating response while the user keeps browsing.
+    let gate = DispatchSemaphore(value: 0)
+    var checking = false
+    peer.onRatingCheck = {
+        peer.onRatingCheck = nil
+        DispatchQueue.main.async { checking = true }
+        _ = gate.wait(timeout: .now() + 10)
+    }
+    time.addTimeInterval(11)
+    client.resumePairedLibrary()
+    let limit = Date().addingTimeInterval(5)
+    while !checking && Date() < limit { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    expect(checking, "历史补齐应进入发布前核对")
+    for text in ["Old", "Current"] {
+        client.search()
+        client.searchField.stringValue = text
+        client.searchSession?.ordinaryText = true
+        client.searchSession?.parse(applyNow: true)
+        waitForPhotos(client)
+        expect(client.list.map(\.stem).sorted() == (text == "Old" ? ["Old1", "Old2"] : ["Current"]),
+               "历史接收不能阻塞检索 · " + client.searchSummary)
+        for index in client.list.indices {
+            client.select(index)
+            expect(client.current?.id == client.list[index].id, "补齐期间连续切换照片")
+        }
+    }
+    client.rate(5)
+    client.toggleTasks()
+    let history = client.workspace!.tool as! TaskWorkspace
+    let active = history.overview.queues[.historical]?.first { $0.photo == promote && $0.state == .active }
+    expect(active?.transferID != nil, "任务页显示正在接收的历史照片")
+    history.perform(.pause, queue: .historical)
+    client.toggleTasks()
+    // The local rating becomes stable while history still owns the writer.
+    time.addTimeInterval(11)
+    gate.signal()
+    sync()
+    sync()
+    let current = day.appendingPathComponent("Current.ARW")
+    let promoted = day.appendingPathComponent("Old1.ARW")
+    let missing = day.appendingPathComponent("Old2.xmp")
+    awaitCompleted(4)
+    expect((try? Data(contentsOf: current)) == Data("Current/Current.ARW".utf8) &&
+           !fm.fileExists(atPath: promoted.path) && !fm.fileExists(atPath: missing.path) &&
+           peer.sent.contains { $0["photo"] as? String == live },
+           "单独暂停历史补齐后，新评分仍可送达并完成原片接收 · \(client.sharedRatingStatus) · \(client.transfers.status)")
+    change(promote, 5)
+    sync()
+    client.toggleTasks()
+    let pending = (client.workspace!.tool as! TaskWorkspace).overview
+    expect(pending.queues[.download]?.contains { $0.photo == promote && $0.state == .waiting } == true &&
+           pending.queues[.historical]?.contains { $0.photo == promote } != true,
+           "新评分应提升已有工作并离开暂停的历史队列")
+    client.toggleTasks()
+    print("PASS · 历史补齐期间检索与打星，独立暂停后新任务继续，改星提升原任务")
+
+    time.addTimeInterval(11)
+    sync()
+    awaitCompleted(5)
+    let reused = client.transfers.jobs.filter { $0.items.first?.photo.stem == "Old1" }
+    expect(reused.count == 1 && reused.first?.id == active?.transferID && reused.first?.complete == true &&
+           reused.first?.historical == false, "暂停的历史传输被改星后应复用回执并核验全组")
+    change(promote, 0)
+    sync()
+    settings.minimumFreeGB = 100_000
+    settings.save()
+    client = try Browser(Ratings(root.appendingPathComponent("C/C.sqlite")))
+    client.ratingPeer = { peer }
+    client.transfers.clock = { time }
+    client.startLibrary()
+    waitForPhotos(client)
+    sync()
+    time.addTimeInterval(11)
+    sync()
+    client.toggleTasks()
+    let resumedPage = client.workspace!.tool as! TaskWorkspace
+    expect(resumedPage.paused(.historical) &&
+           resumedPage.overview.queues[.historical]?.contains { $0.photo == partial && $0.state == .held } == true &&
+           !fm.fileExists(atPath: missing.path), "重启保留历史队列的显式暂停")
+    resumedPage.perform(.resume, queue: .historical)
+    client.toggleTasks()
+    sync()
+    expect(client.transfers.status.contains("空间") && !fm.fileExists(atPath: missing.path),
+           "恢复历史补齐仍需遵守自动接收的剩余空间要求")
+    settings.minimumFreeGB = 1
+    settings.save()
+    client.applySettings()
+    waitForPhotos(client)
+    sync()
+    awaitCompleted(6)
+    let receipts = client.transfers.jobs.filter { $0.destination == third.path }
+    expect(try receipts.count == 6 && receipts.allSatisfy { $0.complete } &&
+           receipts.contains { $0.historical == true && $0.proofs.values.first?.count == 3 && $0.items.first?.photo.stem == "Old2" } &&
+           FileStamp.read(existing) == original && Data(contentsOf: missing) == Data("Old2/Old2.xmp".utf8) &&
+           Data(contentsOf: promoted) == Data("Old1/Old1.ARW".utf8) && Data(contentsOf: legacy) == Data("older".utf8),
+           "恢复只补剩余缺件，保留清分后的副本、已存在原片与旧目录")
+    print("PASS · 历史补齐跨重启保留暂停，空间恢复后只补缺件并保留旧目录")
 }

@@ -257,7 +257,9 @@ extension Browser {
                         transfers.earlyFrames = early
                         if !uploads.isEmpty, let task = readyUpload(uploads, policy: policy.access(local: localAIExcluded)),
                            task.historical != true { return true }
-                        if transfers.rated.requests.values.contains(where: { !$0.historical && $0.ready <= transfers.clock() }) {
+                        let now = transfers.clock()
+                        if transfers.ratingDeadlines.values.contains(where: { $0 <= now }) ||
+                            transfers.rated.requests.values.contains(where: { !$0.historical && $0.ready <= now }) {
                             transfers.rated.archives = archives
                             return readyDownload(preparing: snapshot.state.cursor)?.historical == false
                         }
