@@ -100,9 +100,21 @@ def sync(db, device, payload):
     if error := authorization(db, device, payload):
         return dict(state=error)
     profile = payload["profile"]
+    manifest = payload.get("manifest") is True
+    if "exchanging" in payload:
+        active = payload["exchanging"]
+        if type(active) is not bool or active != manifest or "fetch" in payload:
+            return dict(state="invalid")
+        # Yield only while the paired Mac is exchanging results against this
+        # inventory. Renew per page, expire automatically after a disconnect.
+        db.execute("""
+            UPDATE public.mac_cursors SET exchanging_until=CASE WHEN %s THEN now()+interval '30 seconds' END
+            WHERE device=%s AND token::text=%s
+        """, (active, device, payload["inventory"]))
+        if not active:
+            return dict(state="ok")
     if "fetch" in payload:
         return fetch(db, payload)
-    manifest = payload.get("manifest") is True
     delta = SEMANTIC_DELTAS[profile]
     # Wait for outstanding sequence allocations to commit before advancing.
     db.execute(f"LOCK TABLE {delta} IN SHARE MODE")
@@ -174,6 +186,10 @@ def publish(db, device, payload):
     epoch, _ = protection.head(db, writing=True)
     if error := authorization(db, device, payload):
         return dict(state=error)
+    db.execute("""
+        UPDATE public.mac_cursors SET exchanging_until=now()+interval '30 seconds'
+        WHERE device=%s AND token::text=%s AND exchanging_until IS NOT NULL
+    """, (device, payload["inventory"]))
     if db.execute("SELECT online FROM public.nas_volume FOR SHARE").fetchone() != (True,):
         return dict(state="offline")
     rows = db.execute("""

@@ -181,7 +181,10 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
   let timer, probe, interval;
   let overview, rated, changing, ratedTimer, countdown;
   const visible = () => !document.hidden && !dialog.hidden && !get("rated").hidden;
-  const toggle = get("pause");
+  const toggle = get("pause"), backfill = get("backfill");
+  backfill.onclick = () => {
+    if (typeof rated?.backfillPaused === "boolean") refreshRated(!rated.backfillPaused, false, null, "backfillPaused");
+  };
   toggle.onclick = () => { if (rated) refreshRated(!rated.paused); };
   function ratedError(text) {
     win.clearInterval(countdown);
@@ -197,6 +200,8 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
   function showRated(data) {
     const waiting = !data.paused && data.selectionWait > 0;
     get("early").hidden = !waiting;
+    backfill.hidden = typeof data.backfillPaused !== "boolean";
+    backfill.textContent = data.backfillPaused ? "继续全库语义补齐" : "暂停全库语义补齐";
     // Idle reads should leave the selection, scroll position and live message alone.
     if (rated?.paused !== data.paused || (rated?.selectionWait > 0) !== (data.selectionWait > 0) || JSON.stringify(rated?.modules) !== JSON.stringify(data.modules)) {
       const rows = Object.keys(ratedModules).map(key=>data.modules.find(row=>row.module===key));
@@ -229,7 +234,7 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
     const delay = waiting ? Math.min(5, data.selectionWait) : active ? 5 : 15;
     ratedTimer = win.setTimeout(()=>refreshRated(undefined,true), delay*1000);
   }
-  async function refreshRated(paused, polling=false, early) {
+  async function refreshRated(paused, polling=false, early, field="paused") {
     if (changing || !visible()) return;
     win.clearTimeout(ratedTimer);
     if (gallery().offline) return ratedError(offline);
@@ -238,11 +243,11 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
     const message = get("rated-status");
     get("manage").disabled = changing = paused !== undefined || !!early;
     if (!polling) {
-      get("refresh").disabled = toggle.disabled = true;
+      get("refresh").disabled = toggle.disabled = backfill.disabled = true;
       message.textContent = early ? "正在提前执行…" : changing ? (paused ? "正在暂停…" : "正在继续…") : "正在读取自动任务…";
     }
     try {
-      const body = early ? {action:"early",module:early} : changing ? {action:"rated",paused,policy:rated.policy} : {action:"rated"};
+      const body = early ? {action:"early",module:early} : changing ? {action:"rated",[field]:paused,policy:rated.policy} : {action:"rated"};
       const load = payload => request(payload,AbortSignal.any([signal,AbortSignal.timeout(15000)]),expireSession);
       let data = await load(body);
       if (signal.aborted || !visible()) return;
@@ -268,7 +273,7 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
     } finally {
       if (!signal.aborted) {
         get("manage").disabled = changing = get("refresh").disabled = false;
-        toggle.disabled = !rated;
+        toggle.disabled = backfill.disabled = !rated;
       }
     }
   }

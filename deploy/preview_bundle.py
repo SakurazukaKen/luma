@@ -37,7 +37,7 @@ def read_demo(folder):
 
 
 ROOT = Path(__file__).resolve().parent
-MODULES = ("ai_paths analysis_admin comparison device_client devices gallery ingest job_input job_results "
+MODULES = ("ai_paths analysis_admin comparison device_client devices gallery renditions ingest job_input job_results "
            "jobs mirror people poses preview_init protection query_cpu ratings retrieval scheduler server views webapp")
 
 

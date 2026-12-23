@@ -308,6 +308,8 @@ extension Browser {
         needsDisplay = true
         #if LUMA2
         let settings = LibrarySettings()
+        localThumbnails?.stop()
+        localThumbnails = nil
         let includePrevious = roots == nil && !singlePhoto && root == settings.source
         let roots = roots ?? Set(settings.localRoots).map(dir)
         // Old transfer links remain evidence, never a grant to rescan a removed directory.
@@ -366,6 +368,7 @@ extension Browser {
                 } else if filter.usesBackupState { rebuild(current?.id) }
                 #if LUMA2
                 reconcileCopies()
+                cacheLocalThumbnails()
                 #endif
                 if !result.warnings.isEmpty { toast(result.warnings.first!) }
                 needsDisplay = true

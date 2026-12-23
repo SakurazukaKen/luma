@@ -3,6 +3,7 @@
 !devices.py
 !device_client.py
 !ingest.py
+!renditions.py
 !protection.py
 !ai_paths.py
 !jobs.py

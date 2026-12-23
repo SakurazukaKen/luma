@@ -307,9 +307,10 @@
         <button id="analysis-pause" class="primary" disabled>暂停全部</button>
       </div>
       <p id="analysis-rated-note" aria-live="polite"></p>
+      <button id="analysis-backfill" hidden disabled>暂停全库语义补齐</button>
       <button id="analysis-early" hidden>提前执行全部选片等待项</button>
       <ul id="analysis-modules" aria-label="按画面版本统计的任务进度"></ul>
-      <small>仅处理 NAS 上已核验、获准分析的 1–5 星照片。人脸识别只生成候选，不自动认定模特。</small>
+      <small>上方统计已评分照片。全库语义补齐仅处理 NAS 已整组核验、获准分析且缺少 Gemma 向量的照片。人脸识别只生成候选，不自动认定模特。</small>
       <details>
         <summary>如何统计进度</summary>
         <p>照片按身份去重，任务按画面版本去重。配对和格式支持可能影响任务总数。清分或评分冲突后停止新增自动任务，保留已有结果。</p>

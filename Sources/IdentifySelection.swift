@@ -228,6 +228,7 @@ extension Browser {
             DispatchQueue.main.async { [weak self] in
                 guard let self, copyCheck === flag else { return }
                 copyCheck = nil
+                defer { cacheLocalThumbnails() }
                 guard !checked.isEmpty, !flag.value, path == root, generation == macGeneration,
                       scanning == nil, !macLoading else { return }
                 do {

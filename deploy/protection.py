@@ -258,6 +258,7 @@ def check(db, device, payload):
     if reply["current"] and "checkInventory" in payload:
         # A no-op poll must not rotate the cursor underlying active face
         # selections and task submissions.
+        reply["thumbnails"] = 1
         reply["inventoryCurrent"] = current_inventory(db, device, payload["checkInventory"])
     if reply["current"] and payload.get("capabilities") is True:
         import jobs
@@ -278,6 +279,7 @@ def check(db, device, payload):
         if gemma:
             reply["gemmaPublish"] = 1
             reply["gemmaManifest"] = 1
+            reply["gemmaPriority"] = 1
     return reply
 
 

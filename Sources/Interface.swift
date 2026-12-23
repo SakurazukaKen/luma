@@ -289,6 +289,9 @@ extension Browser: NSViewToolTipOwner {
     var librarySubtitle: String {
         if singlePhoto || welcomesSelection || awaitsConnection { return status }
         if root.isEmpty { return "本地" }
+        if let current, current.sharedDigests != nil, !online || pipe.failed(current, zoom ? .detail : .view) {
+            return "原片暂不可用"
+        }
         if !online {
             if scanning != nil { return "正在读取图库" }
             return (hasNAS ? "NAS" : "文件夹") + "离线"
@@ -745,8 +748,11 @@ extension Browser {
             let error = pipe.failed(s, q)
             #if LUMA2
             if !zoom && !error && pipe.hasCameraFrame(s) { return }
+            if s.sharedDigests != nil && !online && pipe.get(s, .tile) != nil { return }
             #endif
-        #if LUMA_PREVIEW
+        #if LUMA2
+            let failure = s.sharedDigests != nil ? "原片暂不可用" : "读取失败 · 点此重试"
+        #elseif LUMA_PREVIEW
             let failure = s.sharedDigests != nil ? "原片离线 · 暂无缓存" : "读取失败 · 点此重试"
         #else
             let failure = s.sharedDigests != nil && !online ? "原片离线 · 暂无缓存" : "读取失败 · 点此重试"

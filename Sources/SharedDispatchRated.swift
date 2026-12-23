@@ -47,16 +47,22 @@ struct NASRatedQueue: Decodable {
     let rated: Int
     let selectionWait: Int?
     let paused: Bool
+    let backfillPaused: Bool?
     let policy: String
     private(set) var modules: [Progress]
 
     fileprivate var owner: String?
 
-    static func read(_ device: MacRatingDevice, toggling prior: Self? = nil) throws -> Self {
+    static func read(_ device: MacRatingDevice, toggling prior: Self? = nil, backfill: Bool = false) throws -> Self {
         var payload: [String: Any] = [:]
         if let prior {
             guard prior.owner == device.pairingID else { throw DeviceFailure.identity }
-            payload = ["policy": prior.policy, "paused": !prior.paused]
+            if backfill {
+                guard let paused = prior.backfillPaused else { throw SharedResultFailure.incompatible }
+                payload = ["policy": prior.policy, "backfillPaused": !paused]
+            } else {
+                payload = ["policy": prior.policy, "paused": !prior.paused]
+            }
         }
         let response = try device.call("jobs.rated", payload)
         if prior != nil, response["state"] as? String == "stale" { throw SharedResultFailure.changed }
@@ -69,7 +75,12 @@ struct NASRatedQueue: Decodable {
               queue.modules.count == order.count, Set(queue.modules.map(\.module)) == Set(order),
               queue.modules.allSatisfy(\.valid) else { throw SharedResultFailure.incompatible }
         queue.modules = order.compactMap { module in queue.modules.first { $0.module == module } }
-        if let prior, queue.paused == prior.paused { throw SharedResultFailure.incompatible }
+        if let prior {
+            if backfill {
+                guard let paused = queue.backfillPaused, paused != prior.backfillPaused,
+                      queue.paused == prior.paused else { throw SharedResultFailure.incompatible }
+            } else if queue.paused == prior.paused { throw SharedResultFailure.incompatible }
+        }
         queue.owner = device.pairingID
         return queue
     }
@@ -106,10 +117,10 @@ final class NASRatedSession: ObservableObject {
         needsPairing = false
     }
 
-    func toggle(_ shown: NASRatedQueue) {
+    func toggle(_ shown: NASRatedQueue, backfill: Bool = false) {
         guard shown.policy == report?.policy, shown.owner == report?.owner,
-              shown.paused == report?.paused else { return }
-        load(toggling: shown)
+              shown.paused == report?.paused, shown.backfillPaused == report?.backfillPaused else { return }
+        load(toggling: shown, backfill: backfill)
     }
 
     func refresh() { load() }
@@ -138,7 +149,7 @@ final class NASRatedSession: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: next)
     }
 
-    private func load(toggling prior: NASRatedQueue? = nil, poll: Bool = false) {
+    private func load(toggling prior: NASRatedQueue? = nil, backfill: Bool = false, poll: Bool = false) {
         guard visible, !busy else { return }
         timer?.cancel()
         active?.stop()
@@ -163,7 +174,7 @@ final class NASRatedSession: ObservableObject {
                 let queue: NASRatedQueue
                 var stale = false
                 do {
-                    queue = try NASRatedQueue.read(device, toggling: prior)
+                    queue = try NASRatedQueue.read(device, toggling: prior, backfill: backfill)
                 } catch SharedResultFailure.changed where prior != nil {
                     // Another owner changed policy. Read the outcome without resubmitting.
                     try verifyOwner()

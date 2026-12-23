@@ -53,6 +53,9 @@ def install(db):
             device uuid, token uuid DEFAULT gen_random_uuid(), revision bigint NOT NULL,
             checked bigint NOT NULL, horizon bigint NOT NULL, total bigint NOT NULL,
             PRIMARY KEY(device, token));
+        ALTER TABLE public.mac_cursors ADD COLUMN IF NOT EXISTS priority text;
+        ALTER TABLE public.mac_cursors ADD COLUMN IF NOT EXISTS prioritized bigint NOT NULL DEFAULT 0;
+        ALTER TABLE public.mac_cursors ADD COLUMN IF NOT EXISTS exchanging_until timestamptz;
         CREATE TABLE IF NOT EXISTS public.nas_exclusions(
             folder text, ai boolean, PRIMARY KEY(folder, ai));
     """)
@@ -104,7 +107,7 @@ def sync(db, device, payload):
     if cursor is not None and not isinstance(cursor, str):
         raise ValueError("Invalid cursor")
     row = db.execute("""
-        SELECT revision, checked, horizon, total FROM public.mac_cursors
+        SELECT revision, checked, horizon, total, priority, prioritized FROM public.mac_cursors
         WHERE device=%s AND token::text=%s
     """, (device, cursor)).fetchone()
     # A scan commits one batch at a time. Keep the boundary, total and page
@@ -115,7 +118,11 @@ def sync(db, device, payload):
     horizon, = db.execute("SELECT coalesce(max(revision),0) FROM public.nas_groups").fetchone()
     if row and row[2] > horizon:
         row = None
-    after, checked, previous, total = row or (0, horizon, -1, 0)
+    priority = payload.get("priority")
+    if priority is not None and (not isinstance(priority, str) or len(priority) > 4096 or
+                                 any(part in ("", ".", "..") for part in priority.split("/"))):
+        raise ValueError("Invalid priority folder")
+    after, checked, previous, total, priority, prioritized = row or (0, horizon, -1, 0, priority, 0)
     if previous != horizon:
         total, = db.execute("SELECT count(*) FROM public.nas_groups WHERE state='ready'").fetchone()
     rules = db.execute("SELECT folder, ai FROM public.nas_exclusions ORDER BY folder").fetchall()
@@ -130,20 +137,36 @@ def sync(db, device, payload):
         checked = rows[-1][1]
         invalidate = [location for location, _ in rows]
     else:
-        rows = db.execute("""
-            SELECT location, files, capture, revision FROM public.nas_groups
-            WHERE revision>%s AND state='ready' ORDER BY revision LIMIT 250
-        """, (after,)).fetchall()
-        groups = [dict(location=location, files=files, capture=capture, revision=revision) for location, files, capture, revision in rows]
-        after = rows[-1][-1] if len(rows) == 250 else horizon
+        # Keep the preferred subtree's watermark independent. A higher
+        # revision in this folder must never skip a lower one elsewhere.
+        rows = []
+        if priority and after == 0:
+            rows = db.execute("""
+                SELECT location, files, capture, revision FROM public.nas_groups
+                WHERE revision>%s AND state='ready' AND starts_with(location,%s)
+                ORDER BY revision LIMIT 250
+            """, (prioritized, priority + "/")).fetchall()
+            if rows:
+                prioritized = rows[-1][-1]
+        if len(rows) < 250:
+            rows.extend(db.execute("""
+                SELECT location, files, capture, revision FROM public.nas_groups
+                WHERE revision>%s AND state='ready' AND (revision>%s OR NOT starts_with(location,%s))
+                ORDER BY revision LIMIT %s
+            """, (after, prioritized, (priority or "") + "/", 250 - len(rows))).fetchall())
+            after = rows[-1][-1] if len(rows) == 250 else horizon
+            if after >= prioritized:
+                priority, prioritized = None, 0
+        groups = [dict(location=location, files=files, capture=capture, revision=revision)
+                  for location, files, capture, revision in rows]
     # Keep the request checkpoint too, so a lost response can be replayed.
     db.execute("DELETE FROM public.mac_cursors WHERE device=%s AND token::text IS DISTINCT FROM %s",
                (device, cursor))
     token, = db.execute("""
-        INSERT INTO public.mac_cursors(device, revision, checked, horizon, total)
-        VALUES (%s,%s,%s,%s,%s) RETURNING token
-    """, (device, after, checked, horizon, total)).fetchone()
-    return dict(online=True, reset=row is None, count=total, groups=groups,
+        INSERT INTO public.mac_cursors(device, revision, checked, horizon, total, priority, prioritized)
+        VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING token
+    """, (device, after, checked, horizon, total, priority, prioritized)).fetchone()
+    return dict(online=True, thumbnails=1, reset=row is None, count=total, groups=groups,
                 complete=after == horizon, cursor=str(token), invalidate=invalidate,
                 excluded=[name for name, ai in rules if not ai],
                 aiExcluded=[] if "policy" in payload else [name for name, ai in rules if ai])
@@ -347,7 +370,7 @@ def verify_members(fd, groups):
                 raise Changed("File changed during scan; retry")
 
 
-def observe_batch(db, fd, folder, found, full, settle, check, markers):
+def observe_batch(db, fd, folder, found, full, settle, check, markers, *, backfill=False):
     previous = {location: ((state, stamps, observed, files), indexed, deleted)
                 for location, state, stamps, observed, files, indexed, deleted in db.execute("""
         SELECT location, state, stamps, observed, files, capture IS NOT NULL,
@@ -362,6 +385,7 @@ def observe_batch(db, fd, folder, found, full, settle, check, markers):
     # Digesting even one batch may take minutes. Leave no transaction open.
     db.commit()
     changes = []
+    published = False
     now = time.time()
     for location, members in found.items():
         prior, indexed, deleted = previous.get(location, ((None, {}, now, []), False, False))
@@ -375,6 +399,23 @@ def observe_batch(db, fd, folder, found, full, settle, check, markers):
             photo = ratings.identity(files)
             info = Jsonb(capture(fd, files, photo)) if photo else None
             changes.append((location, state, members, files, photo, info))
+            if backfill and state == "ready":
+                # Do not hold the first group's receipt hostage to a slow or
+                # interrupted sidecar readback in the next group.
+                published |= publish_groups(db, fd, found, changes, now, check)
+                changes.clear()
+                db.commit()
+                try:
+                    import jobs
+                    jobs.backfill_verified(db, location)
+                    db.commit()
+                except Exception as error:
+                    db.rollback()
+                    print(f"Gemma enrollment deferred ({type(error).__name__})", file=sys.stderr)
+    return publish_groups(db, fd, found, changes, now, check) or published
+
+
+def publish_groups(db, fd, found, changes, now, check):
     # Never publish a digest until all members in its group have been
     # rechecked. The final folder pass also covers previously verified rows.
     verified = [members for _, state, members, *_ in changes if state == "ready"]
@@ -439,7 +480,8 @@ def observe(db, fd, folder, full, settle, automatic, checked, attached):
                 if not stat.S_ISREG(info.st_mode):
                     raise Changed("File replaced during scan; retry")
                 members[name] = stamp(info)
-        published = observe_batch(db, fd, folder, batch, full, settle, check, markers)
+        published = observe_batch(db, fd, folder, batch, full, settle, check, markers,
+                                  backfill=os.getenv("LUMA_GEMMA_AUTO_ENQUEUE") == "experimental")
         checked += len(batch)
         if automatic:
             db.execute("UPDATE public.nas_scan SET checked=%s", (checked,))
