@@ -10,7 +10,6 @@ private final class StarPeer: MacRatingDevice {
     var groups = [[String: Any]]()
     var history = [[String: Any]]()
     var sent = [[String: Any]]()
-    var groups = [[String: Any]]()
     var disconnect = false
     var failBeforeCommit = false
 

@@ -333,7 +333,9 @@ final class SharedLibrary {
 
     func receive(_ device: LibraryDevice, root: String, flag: StopFlag? = nil,
                  firstRatingMode: SharedRatingMode? = nil) throws -> LibraryCheckpoint {
-        guard root.hasPrefix("/"), root != "/", dir(root).standardizedFileURL.path == root
+        // Validate components lexically. Foundation can block on a stale SMB
+        // mount or change the spelling of an existing, already granted root.
+        guard root.hasPrefix("/"), LibraryPage.valid(String(root.dropFirst()))
         else { throw fault("请先设置 NAS 照片来源") }
         try prepare()
         let previous = try checkpoint()
