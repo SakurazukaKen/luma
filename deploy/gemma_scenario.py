@@ -352,6 +352,19 @@ with database() as db:
 auth, _ = inventory()
 assert available(auth) == {}
 print("PASS verified duplicate reuses Gemma, final exclusion invalidates stale requests and restored coverage")
+# Soft-deleting the only permitted copy also invalidates the vector.
+# A verified restore of that path must not resurrect the old result.
+auth, latest = inventory()
+fresh = dict(b, frame=latest["b"]["files"][0]["sha256"])
+assert publish(auth, fresh)["accepted"] == 1
+removal = dict(id=str(uuid4()), location="b", frame=fresh["frame"], action="soft", files=["b.png"])
+call("mac", "protection.sync", records=[removal])
+assert publish(auth, fresh)["state"] == "changed"
+call("mac", "protection.sync", records=[dict(removal, action="restore")])
+assert ingest.scan(root) and ingest.scan(root, settle=0)
+auth, _ = inventory()
+assert available(auth) == {}
+print("PASS restoring the last deleted copy never republishes a stale Gemma vector")
 with database() as db:
     protection.exclude(db, ".", False)
 auth, _ = inventory()

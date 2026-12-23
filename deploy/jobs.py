@@ -210,12 +210,16 @@ def reconcile(db, previous, blocked, clearing):
             if db.execute("SELECT to_regclass(%s)", (table,)).fetchone()[0]:
                 db.execute(f"DELETE FROM {table}")
         return
-    if db.execute("SELECT to_regclass('luma_ai.face_links')").fetchone()[0]:
-        # Unlike other derived results, a face descriptor must not survive
-        # soft deletion of the last permitted copy. Include identical ready
-        # copies that were never individually scheduled for detection.
-        removed = {frame for frame, in db.execute("""
-            DELETE FROM luma_ai.face_inputs i
+    # No descriptor may return after the final permitted copy was
+    # withdrawn. Other verified copies need not have been scheduled.
+    for profile, inputs in stores(db):
+        if profile == FACE_PROFILE:
+            if not db.execute("SELECT to_regclass('luma_ai.face_links')").fetchone()[0]:
+                continue
+        elif profile != GEMMA_PROFILE:
+            continue
+        removed = {frame for frame, in db.execute(f"""
+            DELETE FROM {inputs} i
             WHERE (%s::text IS NOT NULL AND %s=ANY(i.parents))
                OR EXISTS (SELECT FROM public.ai_deletions d WHERE d.location=i.location
                   AND d.frame=i.frame AND d.revision=i.revision AND d.action<>'restore')
@@ -228,8 +232,8 @@ def reconcile(db, previous, blocked, clearing):
             """, ([frame.split(".")[0] for frame in removed],)).fetchall()
             matches = [item for item in eligible_inputs(db, siblings, exclusions(db)) if item[3] in removed]
             if matches:
-                register_inputs(db, matches, FACE_PROFILE)
-            prune(db, FACE_PROFILE)
+                register_inputs(db, matches, profile)
+            prune(db, profile)
     if blocked:
         for profile, inputs in stores(db):
             db.execute(f"DELETE FROM {inputs} WHERE %s=ANY(parents)", (folded(blocked),))
