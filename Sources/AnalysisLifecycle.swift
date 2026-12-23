@@ -161,6 +161,12 @@ struct AnalysisLifecycle {
         let clear = expired.union(excluded).union(replaced).subtracting(allowed)
         try index.remove(frames: clear, missing: missing)
         #if LUMA2
+        // The last permitted face descriptor expires on soft deletion,
+        // including while the original remains recoverable in the bin.
+        let withdrawn = Set(removed.values.joined()).subtracting(allowed).subtracting(clear)
+        if !withdrawn.isEmpty {
+            try index.remove(.face, sources: withdrawn.intersection(index.faceSources(flag: StopFlag())))
+        }
         // Manual read-only copies need not appear in origin. The last indexed
         // copy of a shared frame cannot revoke another copy's local mesh.
         try SAMPhotoCache.remove(in: directory, copies: missing.union(excludedCopies), replaced: origins.replaced)

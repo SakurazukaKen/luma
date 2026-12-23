@@ -171,4 +171,20 @@ func testLocalPeople(in folder: URL) throws {
           restored.rows.first(where: { $0.name == "保留" })?.cover.id == fixed.cover.id
     else { throw fault("重开后已改名的同框人脸仍须参与反向比较") }
     print("PASS · 同框人脸改名后重开不触发另一张脸的误归组")
+
+    let last = try photo("last"), sibling = try photo("last", "duplicate")
+    try detect(last, [face(6)])
+    let lifecycle = AnalysisLifecycle(directory: root)
+    try lifecycle.reconcile([last, sibling], access: access)
+    let bin = root.appendingPathComponent("Recycle")
+    try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+    for shot in [last, sibling] {
+        let record = try BinEntry.deletion([shot], expected: [:])
+        try JSONEncoder().encode(record).write(to: record.manifest(bin))
+        try lifecycle.reconcile([last, sibling], access: access)
+        let checked = try photo("last", "reverified")
+        let remains = try index.faceFrame(on: checked, access: access) != nil
+        guard remains == (shot.id == last.id) else { throw fault("最后一份允许的副本被删除后，旧特征不能自动恢复") }
+    }
+    print("PASS · 逐副本删除，最后一份可用副本消失后清除人脸特征")
 }

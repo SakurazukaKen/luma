@@ -39,6 +39,7 @@ final class LocalPeople: PeopleDirectory {
     }
 
     private struct Choices: Codable {
+        var exchange: FaceExchange?
         var groups = [String: String]()
         var covers = [String: String]()
         var names = [String: String]()
@@ -124,6 +125,15 @@ final class LocalPeople: PeopleDirectory {
     // Only stamped copies can participate in a local scan. A shared inventory
     // digest, stale browse hint or matching filename is not evidence of bytes.
     private func available(_ shot: Shot) -> Bool {
+        if let revision = shot.sharedRevision {
+            guard let frame = shot.frameVersion, let exchange = choices.exchange,
+                  let state = library.checkpoint, state.complete, state.protected == true, state.revoked != true,
+                  state.root == library.root, state.ratingService == exchange.service,
+                  library.access.shared?.service == exchange.service, library.access.allows(shot),
+                  library.corrections.sharedDigest(shot) != nil, shot.sharedDigests != nil,
+                  shot.id.hasPrefix(library.root + "/"), revision > 0 else { return false }
+            return exchange.received.contains(frame)
+        }
         guard shot.unidentified != true, shot.sharedDigests == nil, shot.sharedRevision == nil,
               library.access.allows(shot), let proof = shot.evidence, proof.stamp != nil,
               !shot.paired || shot.jpg.flatMap({ proof.companions?[$0]?.stamp }) != nil else { return false }
@@ -181,7 +191,21 @@ final class LocalPeople: PeopleDirectory {
                 .sorted { $0.box.lexicographicallyPrecedes($1.box) }
             let people = annotated.contains(frame)
                 ? try db.peopleSQL("SELECT payload FROM people_current WHERE frame=? ORDER BY entity", [frame]) : []
-            let located = review.locate(faces, on: shot, frame: frame, people: people, corrections: corrections.regions[frame] ?? [])
+            var regions = corrections.regions[frame] ?? []
+            if let journal = choices.exchange {
+                for face in faces {
+                    let key = hashName(FaceDetection.version + hashName(frame + String(describing: face.box)) + source)
+                    for record in journal.corrections[key] ?? [] where !regions.contains(where: { $0.group == record.id }) {
+                        // Old group operations are already represented by the stable placement.
+                        switch record.action {
+                        case .ignore, .reject:
+                            regions.append(FaceRegion(group: record.id, action: record.action, box: face.box))
+                        default: break
+                        }
+                    }
+                }
+            }
+            let located = review.locate(faces, on: shot, frame: frame, people: people, corrections: regions)
             // Restore both sides of every manual split before matching any new
             // faces, including ones that sort earlier than the original seed.
             var remaining = [FaceMember](), fixed = located.fixed, occupied = Set<Int>()
@@ -282,7 +306,10 @@ final class LocalPeople: PeopleDirectory {
         try check(version, flag)
         let text = q.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.isEmpty || PhotoCollection.validText(text, limit: 48) else { throw fault("请填写 48 字以内的组名") }
-        var matches = text.isEmpty ? order : order.filter { choices.names[$0]?.localizedCaseInsensitiveContains(text) == true }
+        var matches = text.isEmpty ? order : order.filter { id in
+            choices.names[id]?.localizedCaseInsensitiveContains(text) == true ||
+            choices.exchange?.aliases[id]?.contains(where: { $0.localizedCaseInsensitiveContains(text) }) == true
+        }
         if let target {
             guard let kept = groups[target] else { throw PeopleDirectoryError.changed }
             // Use one fixed exemplar, independent of the chosen cover. Even
@@ -412,6 +439,7 @@ final class LocalPeople: PeopleDirectory {
                 saved.groups[member.face.id] = id
             }
         }
+        try saved.exchange?.enqueue(edit, target: target)
         let json = String(decoding: try JSONEncoder().encode(saved), as: UTF8.self)
         try db.peopleSQL("BEGIN IMMEDIATE")
         do {
@@ -430,6 +458,211 @@ final class LocalPeople: PeopleDirectory {
         for (id, group) in changes { groups[id] = group }
         refreshOrder()
         return (self.version, target)
+    }
+}
+
+extension LocalPeople {
+    var pendingReview: Int { choices.exchange?.review.count ?? 0 }
+
+    var paired: Bool {
+        guard let exchange = choices.exchange, exchange.version != nil else { return false }
+        return exchange.service == library.checkpoint?.ratingService
+    }
+
+    private func stored(_ frame: String) throws -> FaceFrame? {
+        try db.payloads(FaceFrame.self,
+            "SELECT CAST(payload AS TEXT) FROM features.face_frame WHERE source=?", [frame]).first
+    }
+
+    private func save(_ value: Choices) throws {
+        let json = String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
+        try db.peopleSQL("INSERT OR REPLACE INTO local_people VALUES (1,?)", [json])
+        epoch = try currentEpoch()
+        choices = value
+    }
+
+    func exchange(device: LibraryDevice, snapshot: SharedSnapshot, flag: StopFlag,
+                  verify: () throws -> Void) throws {
+        guard let token = library.access.token else { throw SharedResultFailure.changed }
+        let profile = "face/" + FaceDetection.version
+        var journal = choices.exchange ?? FaceExchange(service: device.serviceID)
+        guard journal.service == device.serviceID else { throw DeviceFailure.identity }
+        let auth = ["token": token, "inventory": snapshot.state.cursor, "profile": profile]
+        func call(_ operation: String, _ fields: [String: Any]) throws -> [String: Any] {
+            try verify()
+            try check(nil, flag)
+            var input = fields.merging(auth) { _, approved in approved }
+            if operation == "faces.apply" { input.removeValue(forKey: "profile") }
+            let reply = try device.call(operation, input)
+            try verify()
+            try check(nil, flag)
+            return reply
+        }
+        let trash = RecycledCopies(directory: db.directory)
+        var targets = [String: Shot]()
+        for photo in trash.visible(snapshot.photos) {
+            guard let frame = photo.frameVersion, photo.sharedRevision != nil, photo.sharedDigests != nil,
+                  library.access.allows(photo), library.corrections.sharedDigest(photo) != nil else { continue }
+            targets[frame] = photo
+        }
+        let hasEdits = !journal.pending.isEmpty
+        var redirected = [String: String]()
+        for edit in journal.pending {
+            guard var change = try JSONSerialization.jsonObject(with: edit.fields) as? [String:Any] else {
+                throw SharedResultFailure.incompatible
+            }
+            if let group = change["group"] as? String { change["group"] = redirected[group] ?? group }
+            if let groups = change["groups"] as? [String] { change["groups"] = groups.map { redirected[$0] ?? $0 } }
+            let result = try call("faces.apply", ["id":edit.id, "change":change])
+            try SharedResultFailure.requireOK(result)
+            guard let id = result["group"] as? String, UUID(uuidString: id) != nil else {
+                throw SharedResultFailure.incompatible
+            }
+            redirected[edit.result] = id
+        }
+        journal.pending.removeAll()
+        let legacy = try db.faceCorrections().regions
+        var assignments = [String: [[String: Any]]]()
+        for (id, group) in groups {
+            for member in group.members where choices.groups[member.face.id] != nil || choices.names[id] != nil {
+                guard journal.members[member.face.id] == nil,
+                      let photo = member.face.shot, library.corrections.sharedDigest(photo) != nil else { continue }
+                assignments[member.face.frame, default: []].append([
+                    "box": member.face.box, "local": journal.localIDs[id] ?? hashName(id),
+                    "name": choices.names[id] ?? "", "cover": choices.covers[id] == member.face.id
+                ])
+            }
+        }
+        // Migrate explicit group choices before accepting the server projection.
+        // A Mac-only frame has no eligible target, even if its name matches.
+        var sent = Set<String>()
+        for candidates in copies.values {
+            try flag.checkpoint()
+            guard let local = candidates.first(where: { $0.sharedRevision == nil }),
+                  let frame = local.frameVersion, let target = targets[frame], let revision = target.sharedRevision,
+                  library.corrections.sharedDigest(local) != nil, sent.insert(frame).inserted,
+                  let annotation = library.corrections.annotationFrame(local),
+                  let value = try stored(frame), value.model == FaceDetection.version, value.source == frame,
+                  FaceDetection.validFrame(value.detections) else { continue }
+            var records = [[String: Any]]()
+            for correction in legacy[annotation] ?? [] {
+                let matches = value.detections.filter(correction.contains)
+                guard matches.count == 1 else { journal.review.insert(frame); continue }
+                let key = hashName(FaceDetection.version + hashName(annotation + String(describing: matches[0].box)) + frame)
+                guard journal.corrections[key]?.contains(where: { $0.id == correction.group }) != true else { continue }
+                records.append(["id":correction.group.uuidString.lowercased(), "box":matches[0].box,
+                                "action":try JSONSerialization.jsonObject(with: JSONEncoder().encode(correction.action))])
+            }
+            guard !journal.received.contains(frame) || assignments[frame] != nil || !records.isEmpty else { continue }
+            let features = FaceExchange.Features(digest: value.visual.digest, width: value.visual.width,
+                                                 height: value.visual.height, detections: value.detections)
+            let row: [String: Any] = ["frame":frame, "revision":String(revision), "choices":assignments[frame] ?? [],
+                "corrections":records, "faces":try JSONSerialization.jsonObject(with: JSONEncoder().encode(features))]
+            let digest = hashName(String(decoding: try JSONSerialization.data(withJSONObject: row,
+                                                                              options: .sortedKeys), as: UTF8.self))
+            guard journal.published[frame] != digest, available(local),
+                  RecycledCopies(directory: db.directory).visible([local, target]).count == 2 else { continue }
+            let response = try call("faces.publish", ["row":row])
+            if ["held", "stale"].contains(response["state"] as? String ?? "") { continue }
+            try SharedResultFailure.requireOK(response)
+            if (response["review"] as? Int ?? 0) > 0 { journal.review.insert(frame) }
+            else { journal.review.remove(frame) }
+            journal.published[frame] = digest
+        }
+        // Each accepted page commits the cursor, decisions and descriptors
+        // together. A crash can replay the last upload but never skip a page.
+        if !journal.received.isSubset(of: targets.keys) { journal.version = nil; journal.after = nil }
+        repeat {
+            var fields = [String: Any]()
+            fields["version"] = journal.version
+            fields["after"] = journal.after
+            let response = try call("faces.sync", fields)
+            if response["state"] as? String == "stale", journal.after != nil {
+                journal.after = nil
+                journal.version = nil
+                continue
+            }
+            try SharedResultFailure.requireOK(response)
+            let page = try JSONDecoder().decode(FaceExchange.Page.self,
+                from: JSONSerialization.data(withJSONObject: response))
+            guard page.token == token, page.profile == profile, !page.version.isEmpty,
+                  journal.after == nil || journal.version == page.version,
+                  page.complete || !page.rows.isEmpty && page.rows.last?.frame != journal.after else {
+                throw SharedResultFailure.incompatible
+            }
+            if !hasEdits, page.version == journal.version, journal.after == nil, page.rows.isEmpty,
+               choices.exchange?.published == journal.published { break }
+            var saved = choices
+            try db.peopleTransaction {
+                try check(nil, flag)
+                if journal.after == nil, journal.version != page.version {
+                    journal.previous = (journal.previous ?? []).union(journal.received)
+                    journal.received = []
+                }
+                for row in page.rows {
+                    try flag.checkpoint()
+                    guard let photo = targets[row.frame] else { continue }
+                    try accept(row, photo: photo, saved: &saved, journal: &journal)
+                }
+                journal.version = page.version
+                journal.after = page.complete ? nil : page.rows.last?.frame
+                if page.complete {
+                    let local = Set(copies.values.flatMap { $0 }.compactMap { $0.sharedRevision == nil ? $0.frameVersion : nil })
+                    for frame in (journal.previous ?? []).subtracting(journal.received).subtracting(local) {
+                        try db.peopleSQL("DELETE FROM features.face_frame WHERE source=?", [frame])
+                        try db.peopleSQL("DELETE FROM features.face_sample WHERE source=?", [frame])
+                    }
+                    journal.previous = nil
+                }
+                saved.exchange = journal
+                try save(saved)
+            }
+        } while journal.after != nil || journal.version == nil
+    }
+
+    private func accept(_ row: FaceExchange.Frame, photo: Shot, saved: inout Choices,
+                        journal: inout FaceExchange) throws {
+        let input = row.faces
+        if let review = row.review {
+            if review > 0 { journal.review.insert(row.frame) }
+            else if journal.published[row.frame] == nil { journal.review.remove(row.frame) }
+        }
+        guard (1...2560).contains(input.width), (1...2560).contains(input.height),
+              Data(base64Encoded: input.digest)?.count == 32, FaceDetection.validFrame(input.detections),
+              let annotation = library.corrections.annotationFrame(photo),
+              row.members.count <= input.detections.count else { throw SharedResultFailure.incompatible }
+        let existing = try stored(row.frame)
+        if let prior = existing, prior.visual.digest != input.digest {
+            journal.review.insert(row.frame)
+            return
+        }
+        let visual = existing?.visual ?? VisualVersion(source: photo.jpg == nil ? .decoded : .jpeg,
+            preprocessing: "sRGB-2560-v1", digest: input.digest, orientation: 1, width: input.width, height: input.height)
+        let value = FaceFrame(source: row.frame, model: FaceDetection.version, visual: visual, detections: input.detections)
+        let json = String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
+        try db.peopleSQL("INSERT OR REPLACE INTO features.face_frame VALUES (?,CAST(? AS BLOB))", [row.frame, json])
+        try db.peopleSQL("INSERT OR REPLACE INTO features.origin VALUES (?,?)", [photo.id, row.frame])
+        journal.received.insert(row.frame)
+        for member in row.members {
+            guard UUID(uuidString: member.id) != nil, UUID(uuidString: member.group) != nil,
+                  input.detections.filter({ $0.box == member.box }).count == 1 else {
+                journal.review.insert(row.frame)
+                continue
+            }
+            let key = hashName(FaceDetection.version + hashName(annotation + String(describing: member.box)) + row.frame)
+            let group = member.group
+            if let old = saved.groups[key], journal.members[key] == nil, old != group {
+                journal.localIDs[group] = hashName(old)
+                for (id, prior) in saved.groups where prior == old { saved.groups[id] = group }
+            }
+            saved.groups[key] = group
+            saved.names[group] = member.name
+            journal.members[key] = member.id
+            journal.corrections[key] = member.corrections
+            journal.aliases[group] = member.aliases
+            if member.cover { saved.covers[group] = key }
+            if member.previousCover { journal.previousCovers[group, default: []].insert(key) }
+        }
     }
 }
 #endif

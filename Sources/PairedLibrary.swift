@@ -189,6 +189,13 @@ extension Browser {
                 watchPeople = !deferred.contains { $0.hasPrefix("人物标注") }
                 try flag.checkpoint()
                 if !unchanged { try shared.finishRatings(cursor: snapshot.state.cursor, mode: mode) }
+                if mode != .off {
+                    do {
+                        try exchangeFaces(shared, device: connection, snapshot: snapshot, policy: policy, flag: flag)
+                    } catch DeviceFailure.unauthorized { throw DeviceFailure.unauthorized }
+                    catch is CancellationError { throw CancellationError() }
+                    catch { message += (message.isEmpty ? "" : " · ") + "人脸待同步 · " + error.localizedDescription }
+                }
                 let selection = SharedResultSelection(gemma: true, meshes: snapshot.state.resultSelection?.meshes == true)
                 try exchangeResults(shared, device: connection, snapshot: snapshot, selection: selection,
                                     flag: flag, following: true, verifyLegacy: false)

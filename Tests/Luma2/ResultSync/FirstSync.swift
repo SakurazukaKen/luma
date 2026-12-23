@@ -14,6 +14,7 @@ private final class ResultDevice: MacRatingDevice {
     var epoch = 1, cleared = 0
     var cursor = "done"
     var publish: SharedResults.Call?
+    var faces: SharedResults.Call?
     var annotationsUnavailable = false
     var revoked = false
     var disconnected = false
@@ -25,6 +26,7 @@ private final class ResultDevice: MacRatingDevice {
         operations.append(operation)
         if revoked { throw DeviceFailure.unauthorized }
         if disconnected { throw DeviceFailure.connection }
+        if let faces, operation.hasPrefix("faces.") { return try faces(operation, input) }
         if let publish, ["semantic.sync", "semantic.publish", "surface.publish"].contains(operation) {
             return try publish(operation, input)
         }
@@ -76,7 +78,7 @@ private final class ResultDevice: MacRatingDevice {
             guard input["token"] as? String == token, input["capabilities"] as? Bool == true,
                   input.count == 2 else { throw fault("未核对同步授权") }
             return ["current": true, "gemmaPublish": 1, "surfacePublish": 1,
-                    "gemmaApproved": true, "surfaceApproved": true]
+                    "gemmaApproved": true, "surfaceApproved": true, "faceExchange": faces == nil ? 0 : 1]
         case "semantic.sync":
             guard input["token"] as? String == token, input["inventory"] as? String == "done",
                   let profile = input["profile"] as? String, profile == SemanticProfile.gemma560.remoteID,
@@ -379,4 +381,130 @@ func checkAutomaticLibrary(_ directory: URL) throws {
         throw fault("已撤销的设备在重启后不得再次连接或暴露共享清单，保留已有文件和本机记录")
     }
     print("PASS · 撤销后停止共享访问，重启不再重试，保留本机数据")
+}
+
+func checkAutomaticFaces(_ directory: URL) throws {
+    let settings = LibrarySettings()
+    defer { settings.save() }
+    var paired = settings
+    paired.source = directory.appendingPathComponent("offline").path
+    paired.save()
+    let db = try Ratings(directory.appendingPathComponent("ratings.sqlite"))
+    let device = ResultDevice(), flag = StopFlag()
+    let browser = Browser(db)
+    browser.root = paired.source
+    let picture = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 16, pixelsHigh: 16, bitsPerSample: 8,
+        samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    let jpeg = picture.representation(using: .jpeg, properties: [:])!
+    let index = try SemanticIndex(directory: directory)
+    let access = AnalysisAccess(folders: [])
+    func detect(_ label: String, _ axes: [Int]) throws -> Shot {
+        let shot = assemble([["local", label + ".jpg"]], root: directory.path)[0]
+        try fm.createDirectory(at: dir(shot.folder), withIntermediateDirectories: true)
+        try (jpeg + Data(label.utf8)).write(to: file(shot.path(shot.main)))
+        let actual = shot.identified(nil)
+        try index.analyzeFaces(actual, access: access, detect: { _ in
+            axes.map { axis in
+                var vector = [Float](repeating: 0, count: 512)
+                vector[axis] = 1
+                return FaceDetection(box: axis == 1 ? [0.6,0.1,0.8,0.4] : [0.1,0.1,0.3,0.4],
+                                     eyes: [], confidence: 0.95, vector: vector)
+            }
+        }, authorized: { true })
+        return actual
+    }
+    let pair = try detect("pair", [0,1]), solo = try detect("private", [2])
+    let originals = [pair, solo]
+    device.digest = pair.frameVersion!
+    let prior = try db.faceReview([pair], access: access)
+    let rejected = UUID()
+    try db.correctFaces([prior.groups[0].anchor], action: .reject(rejected), access: access)
+    let initial = try LocalPeople(library: PeopleLibrary(url: db.url, root: browser.root, checkpoint: nil,
+        photos: originals, corrections: .init(), access: access, exclusions: []), flag: flag)
+    let page = try initial.list(q: "", offset: 0, limit: 20, version: nil, flag: flag)
+    let first = page.rows.first { $0.cover.frame == pair.frameVersion && $0.cover.box.first == 0.1 }!
+    _ = try initial.change(.rename(group: first.id, name: "本机甲"), version: page.version, flag: flag)
+    let shared = try SharedLibrary(db.url)
+    _ = try shared.receive(device, root: browser.root)
+    _ = try shared.receive(device, root: browser.root)
+    var sent = [String]()
+    var returned = [[String:Any]]()
+    let groupIDs = [UUID().uuidString.lowercased(), UUID().uuidString.lowercased()]
+    let ids = [UUID().uuidString.lowercased(), UUID().uuidString.lowercased()]
+    let frame = try index.faceFrame(on: pair, access: shared.protection()!.access(local: []))!
+    var name = "甲"
+    device.faces = { op, data in
+        guard data["token"] as? String == "approved", data["inventory"] as? String == "done",
+              op == "faces.apply" || data["profile"] as? String == "face/" + FaceDetection.version else { throw fault("需要先核验授权和清单") }
+        if op == "faces.publish" {
+            guard let row = data["row"] as? [String:Any], let key = row["frame"] as? String else { throw fault("缺少人脸画面") }
+            sent.append(key)
+            guard let edits = row["corrections"] as? [[String:Any]], edits.count == 1,
+                  let action = edits.first?["action"] as? [String:Any],
+                  (action["reject"] as? [String:String])?["_0"] == rejected.uuidString else {
+                throw fault("缺少已有的模特否决记录")
+            }
+            returned = edits
+            let records = row["choices"] as? [[String:Any]]
+            guard records?.first?["name"] as? String == "本机甲" else { throw fault("缺少本机纠错") }
+            return ["state":"ok", "review":0]
+        }
+        if op == "faces.apply", let change = data["change"] as? [String:Any],
+           change["action"] as? String == "rename", change["group"] as? String == groupIDs[0],
+           let updated = change["name"] as? String {
+            name = updated
+            return ["state":"ok", "group":groupIDs[0]]
+        }
+        guard op == "faces.sync" else { throw fault("人物不可用") }
+        let detections = try JSONSerialization.jsonObject(with: JSONEncoder().encode(frame.detections.reversed().map { $0 }))
+        let features: [String:Any] = ["digest":frame.visual.digest, "width":16, "height":16, "detections":detections]
+        let members: [[String:Any]] = [1,0].map { i in
+            ["box":frame.detections[i].box, "corrections":i == 0 ? returned : [], "name":i == 0 ? name : "乙", "group":groupIDs[i], "id":ids[i],
+             "cover":true, "managed":true, "aliases":i == 0 ? ["本机甲"] : [], "previousCover":false]
+        }
+        let rows: [[String:Any]] = [["frame":frame.source, "revision":"1", "faces":features, "members":members]]
+        return ["state":"ok", "version":name, "complete":true, "profile":data["profile"]!, "token":"approved",
+                "rows":data["version"] as? String == name ? [] : rows]
+    }
+    browser.mac.photos = originals
+    browser.ratingPeer = { device }
+    func wait(_ ready: () -> Bool) throws {
+        let deadline = Date().addingTimeInterval(5)
+        while !ready() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        guard ready() else { throw fault("等待人物同步超时") }
+    }
+    browser.pollPairedLibrary()
+    try wait { !browser.checkingProtection && browser.scanning == nil && !browser.searching }
+    guard sent == [device.digest] else { throw fault("首次配对只应上传已入库合照和人工记录 " + browser.sharedRatingStatus) }
+    browser.mac.photos = originals
+    let people = PeopleSession(browser)
+    people.start()
+    try wait { !people.busy }
+    guard people.total == 3, people.groups.map(\.count) == [1,1,1],
+          people.groups.first(where: { $0.name == "甲" })?.id == groupIDs[0],
+          people.groups.first(where: { $0.name == "乙" })?.id == groupIDs[1] else {
+        throw fault("首次同步保留两位同框人物和本机独有人脸 " + people.issue)
+    }
+    people.query = "本机甲"
+    try wait { !people.busy }
+    guard people.groups.map(\.id) == [groupIDs[0]] else { throw fault("旧名应能查到原组") }
+    print("PASS · 自动配对交换合照，按画面和人脸对应保留别名，不上传仅 Mac 的照片")
+    device.disconnected = true
+    people.rename(people.groups[0], "离线改名")
+    try wait { !people.busy }
+    let offline = PeopleSession(browser)
+    offline.start()
+    try wait { !offline.busy }
+    guard offline.groups.contains(where: { $0.name == "离线改名" && $0.id == groupIDs[0] }) else {
+        throw fault("离线改名未持久化 " + offline.issue)
+    }
+    device.disconnected = false
+    for _ in 0..<2 {
+        browser.pollPairedLibrary()
+        try wait { !browser.checkingProtection }
+        guard name == "离线改名", sent == [device.digest] else {
+            throw fault("重连后应自动提交人工记录，已确认的检测无需再发 " + browser.sharedRatingStatus)
+        }
+    }
+    print("PASS · 离线改名持久保存，重连后自动补传并保留稳定组身份")
 }
