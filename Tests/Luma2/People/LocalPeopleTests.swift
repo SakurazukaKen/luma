@@ -265,6 +265,22 @@ func testLocalPeople(in folder: URL) throws {
     let ids = Set(denied.map(\.id))
     wall.groups.filter { ids.contains($0.id) }.forEach(wall.toggle)
     precondition(wall.mergeBlock?.contains("否决") == true)
+    wall.clearSelection()
+    let remainingGroups = wall.groups.filter { !ids.contains($0.id) && $0.models.isEmpty }
+    wall.beginMerge(remainingGroups[0])
+    settle(wall)
+    let notSame = wall.mergeDraft!.groups[0]
+    wall.denySuggestion(notSame)
+    settle(wall)
+    guard let candidates = wall.mergeDraft, !candidates.groups.contains(where: { $0.id == notSame.id }) else {
+        throw fault("否决后不应再推荐")
+    }
+    let otherGroup = candidates.groups[0]
+    let expected = remainingGroups[0].count + otherGroup.count
+    wall.mergeSuggestion(otherGroup)
+    settle(wall)
+    precondition(wall.groups.first { $0.id == remainingGroups[0].id }?.count == expected)
+    print("PASS · 推荐中直接否决或快捷合并，保留目标身份")
     browser.closeWorkspace()
     precondition(browser.searchField.stringValue == "晨光" && draft.selection.groups.map(\.id) == [chosen.id])
     print("PASS · 管理页跨页多选、更换保留组、拒绝同框、按别名查找，退出保留选人草稿")
@@ -385,6 +401,122 @@ func testLocalPeople(in folder: URL) throws {
     precondition(found.cacheIDs == Set(detached.compactMap { $0.shot?.cacheID }))
     print("PASS · 继续拆出两张，重开后同向量成员保持分离，新组独立搜索，搜索草稿不变")
 
+
+    let street = try photo("street"), solo = try photo("solo"), arrival = try photo("arrival")
+    try detect(street, [face(310), face(311, right: true)])
+    try detect(solo, [face(310)])
+    photos = [street, solo]
+    browser.library = photos
+    browser.recount()
+    browser.rebuild()
+    browser.showFaceManagement()
+    let management = browser.workspace!.tool as! PeopleSession
+    management.reload()
+    settle(management)
+    let people = management.groups
+    guard let passerby = people.first, passerby.count == 2, people.count == 2 else { throw fault("合成街拍分组") }
+    management.open(passerby)
+    settle(management)
+    let hiddenFace = management.members.first { $0.frame == street.frameVersion }!
+    management.ignore(hiddenFace)
+    settle(management)
+    func matches(_ group: String) throws -> Set<String> {
+        let client = try open()
+        let version = try client.list(q: "", offset: 0, limit: 1, version: nil, flag: flag).version
+        return try client.search(groups: [group], mode: .all, version: version, flag: flag).cacheIDs
+    }
+    guard try matches(passerby.id) == [solo.cacheID], try matches(people[1].id) == [street.cacheID] else {
+        throw fault("单脸忽略只能隐藏所选成员")
+    }
+    management.showIgnored(true)
+    settle(management)
+    guard management.groups.first?.cover.id == hiddenFace.id else { throw fault("应能查看被忽略的单脸") }
+    management.restore(management.groups[0])
+    settle(management)
+    management.showIgnored(false)
+    settle(management)
+    management.ignore(management.groups[0])
+    settle(management)
+    try detect(arrival, [face(310)])
+    photos.append(arrival)
+    browser.library = photos
+    browser.recount()
+    browser.rebuild()
+    management.reload()
+    settle(management)
+    guard management.groups.map(\.id) == [people[1].id], try matches(passerby.id).isEmpty else {
+        throw fault("被忽略组应吸纳高置信新成员且隐藏")
+    }
+    management.showIgnored(true)
+    settle(management)
+    guard management.groups.first?.count == 3 else { throw fault("新成员应随组隐藏") }
+    management.restore(management.groups[0])
+    settle(management)
+    guard try matches(passerby.id) == Set(photos.map(\.cacheID)), try Data(contentsOf: file(street.path(street.main))) == jpeg + Data("street".utf8)
+    else { throw fault("恢复后应保留全部成员和原图") }
+    management.showIgnored(false)
+    settle(management)
+    management.link(management.groups[0], to: .new("街角"))
+    settle(management)
+    guard let model = try db.profiles().first(where: { $0.profile?.cn == "街角" }),
+          management.groups.first?.profile == model.id else { throw fault("应能新建并关联模特档案") }
+    let finalShot = try photo("linked")
+    try detect(finalShot, [face(310)])
+    photos.append(finalShot)
+    let linked = try open()
+    let linkedGroup = try linked.list(q: "", offset: 0, limit: 1, version: nil, flag: flag)
+    let linkedMembers = try linked.members(group: passerby.id, offset: 0, limit: 48, version: linkedGroup.version, flag: flag)
+    let unconfirmed = try db.faceReview([finalShot], access: access)
+    guard linkedMembers.rows.count == 4, linkedMembers.rows.allSatisfy({ $0.candidate == model.id }),
+          try db.people(on: finalShot).isEmpty, unconfirmed.confirmed.isEmpty, unconfirmed.samples.isEmpty else {
+        throw fault("加入关联组的成员只能获得候选身份")
+    }
+    let previous = try db.profiles().first { $0.id != model.id }!
+    try db.confirmFace(unconfirmed.groups[0].anchor, model: previous.id, access: access)
+    let reviewed = try open()
+    let reviewedPage = try reviewed.list(q: "", offset: 0, limit: 48, version: nil, flag: flag)
+    let confirmedMember = reviewedPage.rows.first { $0.models.contains(previous.id) }
+    guard confirmedMember != nil, try db.people(on: finalShot).first?.person?.model == previous.id.uuidString else {
+        throw fault("逐人确认应优先于组关联")
+    }
+    browser.library = photos
+    browser.recount()
+    browser.rebuild()
+    management.reload()
+    settle(management)
+    management.link(management.groups.first { $0.id == passerby.id }!, to: .existing(previous.id))
+    settle(management)
+    guard management.groups.first(where: { $0.id == passerby.id })?.profile == previous.id else { throw fault("关联已有档案") }
+    management.ignore(management.groups.first { $0.id == passerby.id }!)
+    settle(management)
+    try index.remove(.face, sources: [solo.frameVersion!])
+    try detect(solo, [face(412), face(413, right: true)])
+    // One box is an exact match, only a changed location must be withheld.
+    management.reload()
+    settle(management)
+    guard !management.groups.contains(where: { $0.cover.frame == solo.frameVersion && $0.cover.box == face(412).box }) else {
+        throw fault("新模型向量不应改变唯一定位的人工忽略")
+    }
+    try index.remove(.face, sources: [solo.frameVersion!])
+    try detect(solo, [face(412, right: true)])
+    management.reload()
+    settle(management)
+    guard management.notice.contains("待核对"), !management.groups.contains(where: { $0.cover.frame == solo.frameVersion }) else {
+        throw fault("检测框变化无法对应时应提示待核对，不猜测绑定")
+    }
+    try index.remove(.face, sources: [solo.frameVersion!])
+    try detect(solo, [face(413)])
+    management.reload()
+    settle(management)
+    management.showIgnored(true)
+    settle(management)
+    guard management.groups.first?.id == passerby.id, management.groups.first?.profile == previous.id else {
+        throw fault("唯一重新定位后恢复原组与关联")
+    }
+    print("PASS · 特征重算保留人工修改，检测框无法对应时等待核对")
+    print("PASS · 新建或选择已有档案，仅派生候选，逐人标注和样本独立")
+    browser.closeWorkspace()
+    print("PASS · 单脸忽略保留同框人物，整组忽略接纳新成员，恢复后保留原片与身份")
 
     let last = try photo("last"), sibling = try photo("last", "duplicate")
     try detect(last, [face(6)])

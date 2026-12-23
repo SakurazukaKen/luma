@@ -52,6 +52,7 @@
       <input id="face-query" type="search" aria-label="按人物名字查找" placeholder="按人物名字查找" maxlength="48" autocomplete="off" spellcheck="false">
     </label>
     <button id="face-browse">全部人物 <span aria-hidden="true">›</span></button>
+    <button id="face-ignored" hidden>已忽略</button>
     <button id="face-merge-start" class="primary" hidden>合并人脸</button>
     <button id="face-close" aria-label="关闭人物和搜索">×</button>
   </div>
@@ -96,6 +97,7 @@
       <span id="member-tip"></span>
       <button id="member-clear">清空选择</button>
       <button id="face-cover">设为封面</button>
+      <button id="face-ignore-members">忽略所选</button>
       <button id="face-split" class="primary">拆分到新组</button>
     </div>
     <div class="face-actions" id="face-verify" hidden>

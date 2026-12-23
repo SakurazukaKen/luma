@@ -58,6 +58,7 @@ final class NASPeople: PeopleDirectory {
 
     private struct Member: Decodable {
         let id, frame, revision: String
+        let candidate: UUID?
         let box: [Double]
 
         func validate() throws {
@@ -73,6 +74,7 @@ final class NASPeople: PeopleDirectory {
         let count: Int
         let cover: Member
         let sharedFrames: Set<String>?
+        let profile: UUID?
     }
 
     private struct Groups: Decodable {
@@ -93,7 +95,9 @@ final class NASPeople: PeopleDirectory {
         try check(flag)
         switch response["state"] as? String {
         case "changed", "stale", "inventory": throw PeopleDirectoryError.changed
-        case "invalid" where ["merge", "move"].contains(fields["action"] as? String ?? ""): throw PeopleDirectoryError.conflict
+        case "invalid" where ["merge", "move"].contains(fields["action"] as? String ?? ""):
+            if let reason = response["reason"] as? String, let conflict = PeopleConflict(rawValue: reason) { throw conflict }
+            throw PeopleDirectoryError.conflict
         case "invalid": throw fault("人物分组操作无效，请检查选择和组名。")
         case "unavailable": throw fault("NAS 人物分组尚不可用。")
         default: try SharedResultFailure.requireOK(response)
@@ -210,12 +214,16 @@ final class NASPeople: PeopleDirectory {
         var copies = try resolve(Set(members.map(\.frame)), flag: flag).covers
         let missing = members.filter { copies[$0.frame] == nil }
         copies.merge(try previewCopies(missing, flag: flag)) { current, _ in current }
-        return members.map { PeopleFace(id: $0.id, frame: $0.frame, box: $0.box, shot: copies[$0.frame]) }
+        return members.map { PeopleFace(id: $0.id, frame: $0.frame, box: $0.box, candidate: $0.candidate, shot: copies[$0.frame]) }
     }
 
     private func validatePage(_ ids: [String], total: Int, offset: Int, limit: Int) throws {
         guard total >= 0, offset >= 0, (1...80).contains(limit), ids.count == min(limit, max(0, total - offset)),
               !ids.contains(""), Set(ids).count == ids.count else { throw SharedResultFailure.incompatible }
+    }
+
+    func ignored(q: String, offset: Int, limit: Int, version: String?, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup> {
+        try groupPage(target: nil, ignored: true, q: q, offset: offset, limit: limit, version: version, flag: flag)
     }
 
     func list(q: String, offset: Int, limit: Int, version: String?, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup> {
@@ -231,17 +239,18 @@ final class NASPeople: PeopleDirectory {
         try groupPage(target: nil, movingFrom: origin, q: q, offset: offset, limit: limit, version: version, flag: flag)
     }
 
-    private func groupPage(target: String?, movingFrom: String? = nil, q: String, offset: Int, limit: Int, version: String?,
+    private func groupPage(target: String?, ignored: Bool = false, movingFrom: String? = nil, q: String, offset: Int, limit: Int, version: String?,
                            flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup> {
         var fields: [String: Any] = ["action": target == nil ? "list" : "similar", "q": q, "offset": offset, "limit": limit]
         fields["group"] = target
         fields["moveFrom"] = movingFrom
+        if ignored { fields["ignored"] = true }
         let page: Groups = try request(fields, version: version, flag: flag)
         try validatePage(page.groups.map(\.id), total: page.total, offset: offset, limit: limit)
         guard page.groups.allSatisfy({ $0.count > 0 && $0.id != target }) else { throw SharedResultFailure.incompatible }
         let faces = try covers(page.groups.map(\.cover), flag: flag)
         let rows = zip(page.groups, faces).map {
-            PeopleGroup(id: $0.id, name: $0.name, count: $0.count, cover: $1, frames: $0.sharedFrames ?? [])
+            PeopleGroup(id: $0.id, name: $0.name, count: $0.count, cover: $1, frames: $0.sharedFrames ?? [], profile: $0.profile)
         }
         return PeopleDirectoryPage(version: page.version, total: page.total, rows: rows)
     }
@@ -316,6 +325,22 @@ final class NASPeople: PeopleDirectory {
                 fields = ["action": "split", "group": group, "members": members]
                 if !name.isEmpty { fields["name"] = name }
             }
+        case let .link(group, choice):
+            target = group
+            let model: UUID
+            switch choice {
+            case let .existing(id): model = id
+            case let .new(name):
+                try check(flag)
+                let db = try Ratings(library.url)
+                model = try db.saveProfile(ModelProfile(cn: name)).id
+                try db.exchangePeople(device, frames: [], flag: flag)
+            }
+            fields = ["action": "link", "group": group, "model": model.uuidString.lowercased()]
+        case let .visibility(group, members, ignored):
+            target = group
+            fields = ["action": ignored ? "ignore" : "restore", "group": group]
+            fields["members"] = members
         case let .deny(groups):
             guard groups.count == 2, groups[0] != groups[1] else { throw PeopleDirectoryError.changed }
             target = groups.first
