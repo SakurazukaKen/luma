@@ -69,6 +69,7 @@ struct PathConflicts {
         guard var group = item.group, group.photo.validTransferGroup else { throw fault("分组待核对") }
         let photo = group.photo
         let original = file(photo.path(photo.transferName!))
+        if let receipt = item.checkedVideoReceipt { hashes[original] = receipt.sha256[photo.main] }
         let size = try FileStamp.read(original).size
         let key = photo.stem.lowercased()
         let occupied = reserved[key] ?? []
