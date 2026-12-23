@@ -73,7 +73,7 @@ extension Browser {
     }
 
     func showPeopleDirectory() {
-        let draft = inspectorMode == .search ? searchSession?.people : nil
+        let draft = searchPanel != nil ? searchSession?.people : nil
         let session = draft ?? PeopleSession(self)
         openWorkspace("人物", tool: session, PeopleManager(session: session))
         session.start()

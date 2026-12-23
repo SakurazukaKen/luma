@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import JavaScriptCore
 
@@ -158,6 +159,9 @@ struct SearchDraft {
         current.exclude += parsed.search.exclude
         current.any = current.any || parsed.search.any
         self = SearchDraft(current)
+        #if LUMA2
+        if current.include.isEmpty && current.exclude.isEmpty { rows = [] }
+        #endif
         return parsed.query
     }
 
@@ -184,27 +188,56 @@ final class StudioSearchField: NSSearchField, NSSearchFieldDelegate {
         focusRingType = .none
         sendsWholeSearchString = true
         delegate = self
+        #if !LUMA2
         target = self
         action = #selector(submit)
+        #endif
     }
     required init?(coder: NSCoder) { fatalError() }
 
     override func mouseDown(with event: NSEvent) {
+        #if LUMA2
+        if browser?.searchPanel == nil { browser?.search(); return }
+        #else
         if browser?.searchSession == nil { browser?.openInspector(.search) }
+        #endif
         super.mouseDown(with: event)
     }
 
+    #if LUMA2
+    func controlTextDidChange(_ obj: Notification) {
+        browser?.needsDisplay = true
+        browser?.searchPanel?.needsDisplay = true
+    }
+    #endif
+
     func controlTextDidBeginEditing(_ obj: Notification) {
+        #if LUMA2
+        if browser?.searchPanel == nil { browser?.showSearch() }
+        #else
         if browser?.searchSession == nil {
             let value = stringValue
             browser?.openInspector(.search)
             stringValue = value
         }
+        #endif
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        #if LUMA2
+        // NSSearchField also sends its action for the × button. Only Return
+        // or the explicit submit button may commit the entire draft.
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            submit()
+            return true
+        }
+        #endif
         if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            #if LUMA2
+            browser?.exitSearch()
+            #else
             browser?.closeInspector()
+            #endif
             return true
         }
         return false
@@ -219,6 +252,9 @@ final class SearchSession: ObservableObject {
     private weak var browser: Browser?
     #if LUMA2
     let people: PeopleSession
+    private var subscriptions = Set<AnyCancellable>()
+    private var committedKeyword = ""
+    var firstTag = 0
     #endif
     @Published var draft: SearchDraft
     @Published var reference: SemanticQuery?
@@ -248,6 +284,12 @@ final class SearchSession: ObservableObject {
         if browser.photoSearch.include.isEmpty && browser.photoSearch.exclude.isEmpty { draft.rows = [] }
         #endif
         browser.searchField.stringValue = semantic?.text ?? ""
+        #if LUMA2
+        objectWillChange.merge(with: people.objectWillChange).sink { [weak browser] in
+            browser?.needsDisplay = true
+            browser?.searchPanel?.needsDisplay = true
+        }.store(in: &subscriptions)
+        #endif
         updateSummary()
     }
 
@@ -298,10 +340,15 @@ final class SearchSession: ObservableObject {
     func apply(_ search: PhotoSearch, _ semantic: SemanticQuery? = nil, grouped: Bool = false) {
         guard let browser, browser.searchSession === self else { return }
         #if LUMA2
+        let keyword = browser.searchField.stringValue
         people.resolve { [weak self, weak browser] filter in
             guard let self, let browser, browser.searchSession === self else { return }
-            if grouped { browser.window?.makeFirstResponder(browser) }
-            else { browser.closeInspector() }
+            self.committedKeyword = keyword
+            browser.hideSearch()
+            browser.locationFilter = .all
+            browser.filter = .all
+            browser.switchMode(true)
+            browser.folded.removeAll()
             browser.applyPeople(filter, search: search, semantic: semantic, grouped: grouped)
         }
         #else
@@ -311,11 +358,86 @@ final class SearchSession: ObservableObject {
         #endif
     }
 
+    #if LUMA2
+    var minimumStars: Int {
+        get { draft.rows.compactMap(\.minimumStars).first ?? 0 }
+        set {
+            draft.rows.removeAll { $0.minimumStars != nil }
+            if newValue > 0 { draft.rows.append(SearchDraft.Row(.stars(newValue, nil))) }
+        }
+    }
+
+    var tags: [(title: String, remove: () -> Void)] {
+        var items: [(String, () -> Void)] = []
+        if let browser, !browser.searchField.stringValue.isEmpty {
+            items.append(("关键词 " + browser.searchField.stringValue, { [weak browser] in
+                browser?.searchField.stringValue = ""
+                browser?.searchPanel?.needsDisplay = true
+            }))
+        }
+        if let collection = draft.collection {
+            items.append((PhotoCollection.title(collection), { [weak self] in self?.draft.collection = nil }))
+        }
+        for row in draft.rows {
+            let name = row.minimumStars.map { "\($0) 星及以上" } ??
+                (row.field.rawValue + " " + row.lower + (row.upper.isEmpty ? "" : " 至 " + row.upper))
+            items.append(((row.excluded ? "排除 " : "") + name, { [weak self] in
+                self?.draft.rows.removeAll { $0.id == row.id }
+            }))
+        }
+        for group in people.selection.groups {
+            items.append(("人物 " + group.title, { [weak self] in self?.people.removeFromSelection(group.id) }))
+        }
+        if pending { items.append(("未分析", { [weak self] in self?.pending = false })) }
+        if let reference { items.append((reference.title, { [weak self] in self?.reference = nil })) }
+        return items
+    }
+
+    var changed: Bool {
+        guard let browser, var search = try? draft.search() else { return true }
+        let text = browser.searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !enabled && !text.isEmpty { search.include.append(.text(text)) }
+        let semantic: SemanticQuery? = pending ? .pending : reference ?? (!enabled || text.isEmpty ? nil : .similar(text))
+        let saved = browser.peopleFilter?.selection ?? PeopleSelection()
+        return search != browser.photoSearch || semantic != browser.semanticQuery ||
+            saved.groups.map(\.id) != people.selection.groups.map(\.id) || saved.mode != people.selection.mode
+    }
+
+    func exit() { browser?.exitSearch() }
+
+    func discard() {
+        guard let browser else { return }
+        browser.hideSearch()
+        if browser.query.isEmpty { browser.resetSearchEditor() }
+        else {
+            let restored = SearchSession(browser)
+            // Offline keywords compile to a strict rule. Return this rule
+            // to its original input without moving other explicit text rules.
+            if !restored.enabled, !committedKeyword.isEmpty,
+               browser.photoSearch.include.last == .text(committedKeyword) {
+                restored.draft.rows.remove(at: browser.photoSearch.include.count - 1)
+                browser.searchField.stringValue = committedKeyword
+                restored.committedKeyword = committedKeyword
+            }
+            browser.searchSession = restored
+        }
+        browser.needsDisplay = true
+    }
+    #endif
+
     func clear() {
         #if LUMA2
+        browser?.searchField.stringValue = ""
+        draft = SearchDraft(PhotoSearch())
+        draft.rows = []
         people.clearSelection()
-        #endif
+        pending = false
+        reference = nil
+        wholeDescription = false
+        error = ""
+        #else
         apply(PhotoSearch())
+        #endif
     }
 
     func parse(applyNow: Bool = false, conditionsOnly: Bool = false, grouped: Bool = false) {
@@ -331,7 +453,11 @@ final class SearchSession: ObservableObject {
             }
             var search = try draft.search()
             error = ""
+            #if LUMA2
+            if !applyNow && search != previous { return }
+            #else
             if search != previous { error = "已拆分条件，请核对后应用"; return }
+            #endif
             if conditionsOnly { apply(search); return }
             if !enabled && !text.isEmpty { search.include.append(.text(text)) }
             if pending || reference != nil, !text.isEmpty { throw fault("请清空剩余描述或取消参考") }
@@ -413,8 +539,8 @@ struct SearchEditor: View {
     }
 
     #if LUMA2
-    private func add(_ field: SearchDraft.Field) {
-        var row = SearchDraft.Row()
+    private func add(_ field: SearchDraft.Field, excluding: Bool = false) {
+        var row = SearchDraft.Row(excluded: excluding)
         row.field = field
         session.draft.rows.append(row)
         focus = row.id
@@ -431,9 +557,9 @@ struct SearchEditor: View {
             if session.canUseDescription {
                 Toggle("整句作为画面描述", isOn: $session.wholeDescription)
             }
-            Text(session.usesDescription ? "顶栏整句用于画面排序，其他条件照常筛选。"
-                 : session.enabled ? "在顶栏描述画面，如「逆光下的红伞」。"
-                 : "启用后可在顶栏描述画面。当前文字查文件名或路径。")
+            Text(session.usesDescription ? "整句用于画面排序，其他条件照常筛选。"
+                 : session.enabled ? "在搜索框描述画面，如「逆光下的红伞」。"
+                 : "启用后可在搜索框描述画面。当前文字查文件名或路径。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let profile = session.profile {
                 Text(profile.title + " · 本机排序，跳过 AI 排除目录").font(.caption).foregroundStyle(.secondary)
@@ -446,7 +572,7 @@ struct SearchEditor: View {
             HStack {
                 Text("筛选条件").font(.headline)
                 Spacer()
-                Button("拆分顶栏文字") { session.parse() }
+                Button("拆分文字") { session.parse() }
                     .buttonStyle(.borderless).disabled(session.usesDescription)
                     .help("识别四星以上、85mm、背景枫叶等条件")
             }
@@ -458,7 +584,7 @@ struct SearchEditor: View {
             }
             HStack(spacing: 7) {
                 Button("日期") { add(.day) }
-                Button("星级") { add(.stars) }
+                Button("排除") { add(.text, excluding: true) }
                 Button("模特标注") { add(.model) }
                 Menu("更多") {
                     ForEach(SearchDraft.Field.allCases, id: \.self) { field in
@@ -507,7 +633,7 @@ struct SearchEditor: View {
             Divider()
             VStack(alignment: .leading, spacing: 6) {
                 if !session.error.isEmpty { Text(session.error).foregroundStyle(Color(nsColor: gold)) }
-                Text(session.scope).font(.callout).lineLimit(1).truncationMode(.middle)
+                Label("全部文件夹", systemImage: "folder").font(.callout)
                 Text(session.summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 HStack {
                     Button("清空", action: session.clear).buttonStyle(.borderless)
@@ -518,7 +644,8 @@ struct SearchEditor: View {
                             Button("仅查条件，忽略描述") { session.parse(conditionsOnly: true) }
                         }
                     }.fixedSize()
-                    Button("查看照片") { session.parse(applyNow: true) }.buttonStyle(.borderedProminent)
+                    Button("撤销", action: session.discard)
+                    Button("提交搜索") { session.parse(applyNow: true) }.buttonStyle(.borderedProminent)
                 }.padding(.top, 4)
             }.padding(14)
         }
@@ -527,7 +654,7 @@ struct SearchEditor: View {
 
     var body: some View {
         #if LUMA2
-        quickSearch
+        quickSearch.onExitCommand { session.exit() }
         #else
         VStack(alignment: .leading, spacing: 0) {
             ScrollViewReader { proxy in
@@ -648,7 +775,11 @@ extension Browser {
     }
 
     func search() {
+        #if LUMA2
+        showSearch()
+        #else
         if inspectorMode != .search { openInspector(.search) }
+        #endif
         window?.makeFirstResponder(searchField)
         searchField.selectText(nil)
     }

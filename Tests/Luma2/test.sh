@@ -5,6 +5,7 @@ cd "$(dirname "$0")/../.."
 work=$(mktemp -d /private/tmp/luma2-check.XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/home" "$work/tmp"
+cp deploy/web/conditions.js "$work/"
 export HOME="$work/home" CFFIXED_USER_HOME="$work/home" TMPDIR="$work/tmp/"
 export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-$work/cache}"
 export SWIFT_MODULECACHE_PATH="${SWIFT_MODULECACHE_PATH:-$work/cache}"
