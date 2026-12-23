@@ -42,7 +42,7 @@ private final class PeopleDevice: MacRatingDevice {
             }
             return ["online": true, "reset": true, "count": groups.count, "groups": groups, "invalidate": [],
                     "complete": true, "cursor": "snapshot", "excluded": [], "aiExcluded": ["excluded"]]
-        case "faces.groups":
+        case "faces.groups", "faces.sync", "faces.apply":
             guard fields["token"] as? String == "policy", fields["inventory"] as? String == "snapshot"
             else { throw fault("缺少 NAS 当前授权和清单") }
             queries.append(fields)
@@ -180,11 +180,26 @@ func runNASPeopleTests() throws {
 
     try checkSearchRequests(device, url: url, state: state, photos: remote)
 
+    device.response = { [unowned device] fields in
+        guard fields["moveFrom"] as? String == device.first, fields["action"] as? String == "list",
+              fields["q"] as? String == "同场", fields["version"] as? String == "v1"
+        else { throw fault("迁移查找应带原组身份") }
+        var row = device.group(2)
+        row["sharedFrames"] = [device.frame(1)]
+        row["count"] = 2
+        return ["state":"ok", "version":"v1", "total":1, "groups":[row]]
+    }
+    let targets = try nas.targets(from: device.first, q: "同场", offset: 0, limit: 48, version: "v1", flag: flag)
+    precondition(targets.rows.first?.frames == [device.frame(1)])
     let id = device.member(1)["id"] as! String
     let edits: [(PeopleChange, String, [String: Any], String)] = [
         (.rename(group: device.first, name: "  同场  "), "rename", ["group": device.first, "name": "同场"], device.first),
         (.cover(group: device.first, member: id), "cover", ["group": device.first, "member": id], device.first),
         (.split(group: device.first, members: [id]), "split", ["group": device.first, "members": [id]], device.second),
+        (.split(group: device.first, members: [id], destination: .new(name: "晴天")), "split",
+         ["group":device.first, "members":[id], "name":"晴天"], device.second),
+        (.split(group: device.first, members: [id], destination: .existing(device.second)), "move",
+         ["group":device.first, "members":[id], "target":device.second], device.second),
         (.merge(groups: [device.first, device.second]), "merge", ["groups": [device.first, device.second]], device.first)
     ]
     var version = "v1"
@@ -232,6 +247,9 @@ func runNASPeopleTests() throws {
                 "matches": first ? (1...80).map(device.member) : [device.member(81)]]
     }
     try changed { try nas.search(groups: [device.first], mode: .all, version: "v1", flag: flag) }
+    let paired = PeopleLibrary(url: url, root: device.root, checkpoint: state, photos: remote,
+                               corrections: .init(), access: access, exclusions: [])
+    try checkOfflineTransfer(device, library: paired, snapshot: shared.snapshot(root: device.root)!)
     device.response = { [unowned device] _ in
         var policy = try shared.protection()!
         policy.pending = true
@@ -243,6 +261,74 @@ func runNASPeopleTests() throws {
     try changed { try nas.change(edits[0].0, version: "v1", flag: flag) }
     guard device.queries.count == afterRevocation else { throw fault("授权变更后不可发出编辑请求") }
     print("PASS · 分页版本漂移与请求途中授权变化整批失效")
+}
+
+// Reopen the client after the first receipt is lost. Only the authorized
+// NAS handles should appear in the outbox, even after consecutive edits.
+private func checkOfflineTransfer(_ device: PeopleDevice, library: PeopleLibrary, snapshot: SharedSnapshot) throws {
+    let flag = StopFlag()
+    func directory() throws -> LocalPeople { try LocalPeople(library: library, flag: flag) }
+    func exchange() throws {
+        _ = try directory().exchange(device: device, snapshot: snapshot, flag: flag, verify: {})
+    }
+    var group = Array(repeating: device.first, count: 7) + [device.second]
+    var covers = Set([1, 8])
+    var third: String?
+    var receipt: String?
+    func handle(_ i: Int) -> String { device.member(i)["id"] as! String }
+    let detection: [String:Any] = ["box":[0.2,0.1,0.4,0.6], "eyes":[], "confidence":0.95,
+                                   "vector":[1.0] + Array(repeating: 0.0, count: 511)]
+    device.response = { fields in
+        guard let change = fields["change"] as? [String:Any] else {
+            var rows = [[String:Any]]()
+            for i in 1...8 {
+                let name = group[i-1] == device.first ? "原组" : group[i-1] == device.second ? "目标" : "独立"
+                let member: [String:Any] = ["id":handle(i), "box":detection["box"]!, "name":name,
+                    "group":group[i-1], "aliases":[], "cover":covers.contains(i), "previousCover":false]
+                let faces: [String:Any] = ["width":16, "height":16, "digest":device.frame(i), "detections":[detection]]
+                rows.append(["frame":device.frame(i), "revision":String(i), "faces":faces, "members":[member]])
+            }
+            return ["state":"ok", "version":third ?? "before", "complete":true, "profile":fields["profile"]!,
+                    "token":"policy", "rows":rows]
+        }
+        guard let ids = change["members"] as? [String], change["group"] as? String == device.first,
+              let id = fields["id"] as? String else { throw fault("缺少出站身份") }
+        if change["action"] as? String == "move" {
+            precondition(change["target"] as? String == device.second && Set(ids) == Set([1,2,3].map(handle)))
+            for i in 0..<3 { group[i] = device.second }
+            covers = [4,8]
+            precondition(change["replacement"] as? String == handle(4))
+            guard let receipt else { receipt = id; throw DeviceFailure.connection }
+            precondition(id == receipt)
+            return ["state":"ok", "group":device.second]
+        }
+        guard let newID = change["newGroup"] as? String, change["name"] as? String == "独立",
+              Set(ids) == Set([6,7].map(handle)) else { throw fault("新组名称或成员不一致") }
+        third = newID
+        group[5] = newID
+        group[6] = newID
+        covers.insert(6)
+        return ["state":"ok", "group":newID]
+    }
+    defer { device.response = { _ in throw fault("意外的人物请求") } }
+    try exchange()
+    let offline = try directory()
+    let page = try offline.list(q: "", offset: 0, limit: 48, version: nil, flag: flag)
+    let members = try offline.members(group: device.first, offset: 0, limit: 48, version: page.version, flag: flag).rows
+    func selected(_ ids: [Int]) -> [String] {
+        ids.map { i in members.first { $0.frame == device.frame(i) }!.id }
+    }
+    let change = try offline.change(.split(group: device.first, members: selected([1,2,3]),
+                                           destination: .existing(device.second)), version: page.version, flag: flag)
+    let result = try offline.change(.split(group: device.first, members: selected([6,7]),
+                                           destination: .new(name: "独立")), version: change.version, flag: flag)
+    do { try exchange(); preconditionFailure("应模拟首条回执丢失") } catch DeviceFailure.connection {}
+    try exchange()
+    let updated = try directory().list(q: "", offset: 0, limit: 48, version: nil, flag: flag)
+    precondition(updated.rows.map(\.count) == [4,2,2] && result.group == third)
+    precondition(updated.rows.first { $0.id == device.first }?.cover.frame == device.frame(4))
+    precondition(updated.rows.first { $0.id == device.second }?.cover.frame == device.frame(8))
+    print("PASS · 配对图库离线迁移三张再拆两张，丢回执重连后保留成员、封面和新组身份")
 }
 
 private func checkSearchRequests(_ device: PeopleDevice, url: URL, state: LibraryCheckpoint, photos: [Shot]) throws {
