@@ -427,7 +427,8 @@ extension TransferJob {
                         throw ImportConflict(message: "本批次内目标重名，请核对后重试", kind: .review)
                     }
                     let editRating = route == .download && !plan.reuseOnly && automatic != true
-                    try autoreleasepool { try stage.write(editRating: editRating, checkMount: volumes.checkMount) { try meter.update($0, $1) } }
+                    try autoreleasepool { try stage.write(editRating: editRating, checkMount: volumes.checkMount,
+                                                         reserve: volumes.reserveDownload) { try meter.update($0, $1) } }
                     staged.append(stage)
                     meter.written += 1
                 } catch let e as ImportConflict {

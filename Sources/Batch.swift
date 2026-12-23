@@ -299,7 +299,8 @@ final class StagedGroup {
         return path
     }
 
-    func write(editRating: Bool, checkMount: () throws -> Void = {}, traffic: Traffic) throws {
+    func write(editRating: Bool, checkMount: () throws -> Void = {},
+               reserve: ((URL, Int64) throws -> Void)? = nil, traffic: Traffic) throws {
         var written = false
         defer { if !written { rollback() } }
         let s = input.photo
@@ -337,6 +338,13 @@ final class StagedGroup {
             guard reused.count == destinations.count, try TransferReceipt.read(receipt)?.complete != false else {
                 throw ImportConflict(message: "本机副本待核对", kind: .review)
             }
+        }
+        if let reserve {
+            var needed: Int64 = 0
+            for name in s.files where reused[input.destinationName(name)] == nil {
+                needed += try FileStamp.read(file(s.path(name))).size
+            }
+            try reserve(folder, needed)
         }
         if nas {
             // Reuse of a fully present external group does not make it a new transfer.

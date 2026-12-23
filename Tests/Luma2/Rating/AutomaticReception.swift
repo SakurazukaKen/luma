@@ -149,6 +149,24 @@ func testAutomaticReception(_ base: URL) throws {
     change(id, 4)
     sync()
     time.addTimeInterval(11)
+    var capacity: Int64 = 1_000_000_001
+    var checks = 0
+    client.transfers.volumes.available = { _ in capacity }
+    peer.onRatingCheck = {
+        checks += 1
+        capacity = 999_999_999
+    }
+    sync()
+    expect(checks == 0 && !fm.fileExists(atPath: raw.path) && client.localTasks().contains {
+        $0.photo == id && $0.state == .held
+    }, "应在写入前为缺件预留空间")
+    capacity = 1_000_001_000
+    sync()
+    expect(checks == 1 && !fm.fileExists(atPath: raw.path) && client.transfers.jobs.contains {
+        !$0.complete && $0.resumePending == true && ($0.retryCount ?? 0) == 0
+    }, "写入后空间不足应等待，不能计入故障重试")
+    peer.onRatingCheck = nil
+    client.transfers.volumes.available = RatedDownloads.available
     sync()
     let changed = Date().addingTimeInterval(3)
     while !fm.fileExists(atPath: raw.path) && Date() < changed { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }

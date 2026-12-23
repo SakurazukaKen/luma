@@ -102,7 +102,8 @@ extension Browser {
             if !running, job.route == .download, job.automatic == true, !job.complete,
                job.source == root, job.destination == target.path, downloads.cursor != nil,
                let shot = job.items.first?.photo, let photo = shot.evidence?.digest,
-               let request = downloads.requests[photo], request.versions != job.ratingVersions {
+               let request = downloads.requests[photo], request.versions != job.ratingVersions ||
+                   (downloads.spaceRequired != nil && job.resumePending == true) {
                 pendingDownload(photo, request, replacing: job)
                 continue
             }

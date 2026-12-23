@@ -28,8 +28,10 @@ struct TransferVolumes {
     var writableNAS: (String) throws -> URL = requireNAS
     #if LUMA2
     var mount: (String) -> OriginalMount? = OriginalMount.read
+    var available: (URL) -> Int64? = RatedDownloads.available
     #endif
     var checkMount: () throws -> Void = {}
+    var reserveDownload: ((URL, Int64) throws -> Void)?
 }
 
 func checkCard(_ source: String, _ id: String?, _ volumes: TransferVolumes = TransferVolumes()) throws {

@@ -59,7 +59,7 @@ private struct InterruptedConnection: MacRatingDevice {
             guard client.accessibilityLabel()?.contains("原片暂不可用") == true else { throw fault("未标明缺图") }
         } else {
             try wait { client.sharedCheckpoint?.complete == true && client.library.count == 252 && !client.searching }
-            try searchByTime(250)
+            try searchByTime(251)
             client.applySearch(PhotoSearch(include: [.text("first.jpg")]))
             try wait { !client.searching && client.list.count == 1 }
             client.pipe.update(client.list, 0, 1, [], false, false)

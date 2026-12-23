@@ -664,9 +664,9 @@ class Gallery(Browser):
         current = self.folder / "正在浏览"
         current.mkdir()
         photo = current / "last.jpg"
-        Image.new("RGB", (900, 600), "orange").save(photo)
         exif = Image.Exif()
         exif[34665] = {36867: "2026:10:28 09:15:02"}
+        Image.new("RGB", (900, 600), "orange").save(photo, exif=exif)
         for i in range(250):
             # Every member needs a distinct photo identity, even after JPEG quantization.
             Image.new("RGB", (64, 64), ((i % 16) * 16, (i // 16) * 16, 100)).save(current / f"extra{i}.jpg", exif=exif)
@@ -676,11 +676,11 @@ class Gallery(Browser):
             # Simulate the day-only index from the previous release.
             count = db.execute("UPDATE public.nas_groups SET capture=capture-'captured' "
                                "WHERE capture->>'day'='2026-10-28'").rowcount
-            self.assertEqual(count, 250)
+            self.assertEqual(count, 251)
         await self.scan()
         with database() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM public.nas_groups "
-                                        "WHERE capture->>'captured'='2026:10:28 09:15:02'").fetchone()[0], 250)
+                                        "WHERE capture->>'captured'='2026:10:28 09:15:02'").fetchone()[0], 251)
         port, stop = await self.start_devices()
         mac = DeviceClient.pair(self.ip, port, await self.invite(), "Mac")
         policy = mac.call("protection.sync")
