@@ -5335,6 +5335,27 @@ test("early dispatch snapshots a single waiting module or all without resuming p
   assert.match(get("#analysis-rated-status").textContent,/提前执行.*1/);
 });
 
+test("independent Gemma backfill pause leaves the rated and manual queues available", async t => {
+  const {get} = await openGallery(t);
+  const calls = [];
+  global.fetch = async (_, options) => {
+    calls.push(JSON.parse(options.body));
+    return Response.json(ratedStatus({backfillPaused:calls.length === 2,policy:"7."+calls.length}));
+  };
+  get("#analysis").click();
+  await tick();
+  const button = get("#analysis-backfill");
+  assert.equal(button.textContent,"暂停全库语义补齐");
+  button.click();
+  await tick();
+  assert.equal(button.textContent,"继续全库语义补齐");
+  assert.equal(get("#analysis-pause").textContent,"暂停全部");
+  button.click();
+  await tick();
+  assert.deepEqual(calls.slice(1), [{action:"rated",policy:"7.1",backfillPaused:true},
+                                   {action:"rated",policy:"7.2",backfillPaused:false}]);
+});
+
 test("pausing all jobs is one click and continuing uses the confirmed policy without resubmitting work", async t => {
   const {get,window} = await openGallery(t);
   const calls = [], receipt = Promise.withResolvers();

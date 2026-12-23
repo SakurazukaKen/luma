@@ -375,15 +375,15 @@ private func checkMissingOnly(_ transfer: SharedResults, selection: SharedResult
                                 policy: transfer.policy, local: transfer.local, corrections: .init(), exclusions: [])
     let profile = "semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1"
     let token = transfer.policy.page!.token
-    var offline = false, uploaded = false
+    var offline = false, uploaded = false, exchanging = false
     func call(_ op: String, _ input: [String:Any]) throws -> [String:Any] {
         if op == "protection.check" {
-            return ["current":true, "gemmaPublish":1, "gemmaManifest":1, "gemmaApproved":true]
+            return ["current":true, "gemmaPublish":1, "gemmaManifest":1, "gemmaApproved":true, "gemmaPriority":1]
         }
         guard input["token"] as? String == token, input["inventory"] as? String == state.cursor,
               input["profile"] as? String == profile else { throw fault("未核对画面清单和授权") }
         if op == "semantic.publish" {
-            guard !uploaded, let rows = input["rows"] as? [[String:String]],
+            guard exchanging, !uploaded, let rows = input["rows"] as? [[String:String]],
                   rows == [["location":"album/a", "frame":remote.frameVersion!, "vector":localBytes.base64EncodedString()]]
             else { throw fault("不能重复提交或上传 NAS 镜像") }
             uploaded = true
@@ -400,7 +400,14 @@ private func checkMissingOnly(_ transfer: SharedResults, selection: SharedResult
             result["rows"] = [["location":"album/b", "frame":source, "vector":bytes.base64EncodedString()]]
             return result
         }
-        guard input["manifest"] as? Bool == true else { throw fault("不应下载完整镜像") }
+        if input["exchanging"] as? Bool == false {
+            exchanging = false
+            return ["state":"ok"]
+        }
+        guard input["manifest"] as? Bool == true, input["exchanging"] as? Bool == true else {
+            throw fault("已有向量同步期间应先让全库补算等待")
+        }
+        exchanging = true
         let cursor = input["cursor"] as? String
         result["reset"] = cursor == nil
         result["complete"] = cursor != nil
@@ -435,7 +442,7 @@ private func checkMissingOnly(_ transfer: SharedResults, selection: SharedResult
     guard try reopened.reference(second, access: access) == query else { throw fault("已同步结果不可重算") }
     let resumed = try exchange()
     let replay = try exchange()
-    guard resumed.vectors.accepted == 1, resumed.received == 0, replay.vectors.present == 1,
+    guard !exchanging, resumed.vectors.accepted == 1, resumed.received == 0, replay.vectors.present == 1,
           replay.received == 0, try reopened.reference(other, access: access) == query else {
         throw fault("只传缺项，重放不能重复计数")
     }

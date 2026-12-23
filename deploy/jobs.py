@@ -357,6 +357,45 @@ def prioritize_inputs(db, inputs, profile):
     """, (profile, frames))
 
 
+def backfill_paused(db):
+    return db.execute("SELECT backfill_paused FROM luma_ai.rated_queue").fetchone()[0]
+
+
+def backfill_only():
+    # Manual and rated requests can share this frame without inheriting
+    # the lower priority request's pause.
+    import rated_jobs
+    return f"""(j.backfill AND NOT j.early AND NOT j.focus AND j.target IS NULL
+        AND NOT (j.rated AND coalesce({rated_jobs.positive("split_part(j.frame,'.',1)")},false)))"""
+
+
+def backfill_inputs(db, rows):
+    """Only verified, permitted, worker-readable originals can create a Gemma request."""
+    import rated_jobs
+    supported = [row for row in rows if rated_jobs.frame_format(row[2], row[3]) in WORKER_FORMATS]
+    allowed = eligible_inputs(db, supported, exclusions(db))
+    frames = register_inputs(db, sorted(allowed), GEMMA_PROFILE)
+    if frames:
+        db.execute("""
+            INSERT INTO luma_ai.jobs AS j(profile,frame,priority,backfill)
+            SELECT DISTINCT %s,frame,-3,true FROM unnest(%s::text[]) frame ORDER BY frame
+            ON CONFLICT(profile,frame) DO UPDATE SET backfill=true
+            WHERE j.rated AND NOT j.backfill AND j.vector IS NULL
+        """, (GEMMA_PROFILE, frames))
+
+
+def backfill_verified(db, location):
+    # Publication is already durable. A concurrent policy change, replacement
+    # or deletion must be rechecked before registering this copy.
+    if not approved(db) or backfill_paused(db) or scheduler.read(db, GEMMA_PROFILE)["paused"]:
+        return
+    if db.execute("SELECT online FROM public.nas_volume").fetchone() != (True,):
+        return
+    rows = db.execute(changed(GEMMA_PROFILE) + " AND g.location=%s FOR SHARE OF g", (location,)).fetchall()
+    if rows:
+        backfill_inputs(db, rows)
+
+
 def auto_enqueue():
     # A completed scan already pruned invalid inputs. Publish only changes,
     # releasing the policy and inventory locks between batches. Never install
@@ -366,6 +405,8 @@ def auto_enqueue():
         while True:
             if not approved(db):
                 return "uninitialized"
+            if backfill_paused(db):
+                return "manual"
             rule = scheduler.read(db, PROFILE)
             if rule["paused"]:
                 return rule["reason"]
@@ -375,12 +416,7 @@ def auto_enqueue():
             rows = db.execute(changed(PROFILE) + " AND g.revision>%s ORDER BY g.revision LIMIT 1000", (after,)).fetchall()
             if not rows:
                 break
-            frames = register_inputs(db, eligible_inputs(db, rows, exclusions(db)))
-            if frames:
-                db.execute("""
-                    INSERT INTO luma_ai.jobs(profile,frame,priority,backfill)
-                    SELECT %s,unnest(%s::text[]),-3,true ON CONFLICT DO NOTHING
-                """, (PROFILE, frames))
+            backfill_inputs(db, rows)
             if len(rows) < 1000:
                 break
             after = rows[-1][1]
@@ -541,6 +577,9 @@ def candidates(db, profile, device, extensions, reserved, *, probe, skip, limit=
     )""" if profile in POSE_PROFILES[1:] else ""
     if profile == POSE_PROFILE:
         prerequisite = f"AND j.reason IS DISTINCT FROM '{WINDOWS_ONLY}'"
+    if profile == GEMMA_PROFILE and (backfill_paused(db) or db.execute(
+            "SELECT 1 FROM public.mac_cursors WHERE exchanging_until>now() LIMIT 1").fetchone()):
+        prerequisite += " AND NOT " + backfill_only()
     manual = "false" if repair else manual_request(profile)
     if manual_only:
         prerequisite += " AND " + manual

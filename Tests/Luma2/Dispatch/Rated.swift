@@ -8,13 +8,18 @@ final class QueueOwner: MacRatingDevice {
     var policy = "2.1"
     var paused = false
     var writes = [Bool]()
+    var backfillPaused = false
     var responseState: String?
     var beforeResponse: (() -> Void)?
     var processing = 1
 
     func call(_ operation: String, _ fields: [String: Any]) throws -> [String: Any] {
         guard !Thread.isMainThread, operation == "jobs.rated" else { throw fault("Expected only background jobs.rated") }
-        if !fields.isEmpty {
+        if Set(fields.keys) == ["policy", "backfillPaused"], let value = fields["backfillPaused"] as? Bool {
+            guard fields["policy"] as? String == policy else { return ["state": "stale"] }
+            backfillPaused = value
+            policy += ".1"
+        } else if !fields.isEmpty {
             guard Set(fields.keys) == ["policy", "paused"], let value = fields["paused"] as? Bool else {
                 throw fault("Unexpected queue fields")
             }
@@ -39,7 +44,7 @@ final class QueueOwner: MacRatingDevice {
              "completed": 0, "held": 0, "failed": 0, "workers": []],
             ["module": "pose", "enabled": true, "total": 8, "waiting": 2, "active": processing,
              "completed": 3, "held": 1, "failed": 1, "workers": workers]]
-        return ["state": "ok", "paused": paused, "policy": policy, "rated": 7, "modules": modules]
+        return ["state": "ok", "paused": paused, "backfillPaused": backfillPaused, "policy": policy, "rated": 7, "modules": modules]
     }
 }
 
@@ -98,6 +103,13 @@ func checkRated() throws {
         throw fault("Resuming must use the new policy, ignoring stale controls")
     }
     print("PASS · pause and resume with the displayed policy, no duplicate control")
+    guard let report = panel.report else { throw fault("Missing Gemma policy") }
+    panel.toggle(report, backfill: true)
+    try waitUntil { !panel.busy }
+    guard panel.report?.backfillPaused == true, panel.report?.paused == false, owner.writes == [true, false] else {
+        throw fault("Pausing Gemma backfill should not pause other requests")
+    }
+    print("PASS · full-library Gemma backfill paused independently")
     guard let previous = panel.report else { throw fault("Missing running state") }
     owner.policy = "9.17"
     panel.toggle(previous)

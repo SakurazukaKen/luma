@@ -79,6 +79,10 @@ private final class ResultDevice: MacRatingDevice {
             return ["online": true, "reset": first, "count": includePending ? 3 : 2, "groups": groups, "invalidate": [],
                     "complete": !first, "cursor": first ? "next" : cursor, "excluded": [], "aiExcluded": []]
         case "protection.check":
+            if input["early"] as? Bool == true {
+                guard input.count == 2, input["token"] as? String == token else { throw fault("提前执行检查范围错误") }
+                return ["current": true, "early": [String]()]
+            }
             if let prior = input["checkInventory"] as? String {
                 return ["current": input["token"] as? String == token, "inventoryCurrent": prior == cursor]
             }

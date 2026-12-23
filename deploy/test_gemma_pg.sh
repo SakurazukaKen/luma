@@ -2,7 +2,12 @@
 # sh deploy/test_gemma_pg.sh — tiny synthetic PNG fixtures, private PG socket only.
 set -eu
 cd "$(dirname "$0")"
-exec env -i PATH="$PATH" /bin/sh -eu <<'SH'
+case "${1:-}" in
+    "") scenario=gemma_scenario.py ;;
+    backfill) scenario=backfill_scenario.py ;;
+    *) exit 2 ;;
+esac
+exec env -i PATH="$PATH" SCENARIO="$scenario" /bin/sh -eu <<'SH'
 umask 077
 root=$(mktemp -d /private/tmp/luma-gemma.XXXXXXXX)
 export HOME="$root" TMPDIR="$root" CFFIXED_USER_HOME="$root" PGHOST="$root"
@@ -25,5 +30,5 @@ CREATE DATABASE luma;
 GRANT USAGE, CREATE ON SCHEMA public TO luma;
 CREATE SCHEMA luma_ai AUTHORIZATION luma;
 SQL
-python3 -B -s gemma_scenario.py "$root"
+python3 -B -s "$SCENARIO" "$root"
 SH

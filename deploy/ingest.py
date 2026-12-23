@@ -53,6 +53,7 @@ def install(db):
             device uuid, token uuid DEFAULT gen_random_uuid(), revision bigint NOT NULL,
             checked bigint NOT NULL, horizon bigint NOT NULL, total bigint NOT NULL,
             PRIMARY KEY(device, token));
+        ALTER TABLE public.mac_cursors ADD COLUMN IF NOT EXISTS exchanging_until timestamptz;
         CREATE TABLE IF NOT EXISTS public.nas_exclusions(
             folder text, ai boolean, PRIMARY KEY(folder, ai));
     """)
@@ -347,7 +348,7 @@ def verify_members(fd, groups):
                 raise Changed("File changed during scan; retry")
 
 
-def observe_batch(db, fd, folder, found, full, settle, check, markers):
+def observe_batch(db, fd, folder, found, full, settle, check, markers, *, backfill=False):
     previous = {location: ((state, stamps, observed, files), indexed, deleted)
                 for location, state, stamps, observed, files, indexed, deleted in db.execute("""
         SELECT location, state, stamps, observed, files, capture IS NOT NULL,
@@ -362,6 +363,7 @@ def observe_batch(db, fd, folder, found, full, settle, check, markers):
     # Digesting even one batch may take minutes. Leave no transaction open.
     db.commit()
     changes = []
+    published = False
     now = time.time()
     for location, members in found.items():
         prior, indexed, deleted = previous.get(location, ((None, {}, now, []), False, False))
@@ -375,6 +377,23 @@ def observe_batch(db, fd, folder, found, full, settle, check, markers):
             photo = ratings.identity(files)
             info = Jsonb(capture(fd, files, photo)) if photo else None
             changes.append((location, state, members, files, photo, info))
+            if backfill and state == "ready":
+                # Do not hold the first group's receipt hostage to a slow or
+                # interrupted sidecar readback in the next group.
+                published |= publish_groups(db, fd, found, changes, now, check)
+                changes.clear()
+                db.commit()
+                try:
+                    import jobs
+                    jobs.backfill_verified(db, location)
+                    db.commit()
+                except Exception as error:
+                    db.rollback()
+                    print(f"Gemma enrollment deferred ({type(error).__name__})", file=sys.stderr)
+    return publish_groups(db, fd, found, changes, now, check) or published
+
+
+def publish_groups(db, fd, found, changes, now, check):
     # Never publish a digest until all members in its group have been
     # rechecked. The final folder pass also covers previously verified rows.
     verified = [members for _, state, members, *_ in changes if state == "ready"]
@@ -439,7 +458,8 @@ def observe(db, fd, folder, full, settle, automatic, checked, attached):
                 if not stat.S_ISREG(info.st_mode):
                     raise Changed("File replaced during scan; retry")
                 members[name] = stamp(info)
-        published = observe_batch(db, fd, folder, batch, full, settle, check, markers)
+        published = observe_batch(db, fd, folder, batch, full, settle, check, markers,
+                                  backfill=os.getenv("LUMA_GEMMA_AUTO_ENQUEUE") == "experimental")
         checked += len(batch)
         if automatic:
             db.execute("UPDATE public.nas_scan SET checked=%s", (checked,))
