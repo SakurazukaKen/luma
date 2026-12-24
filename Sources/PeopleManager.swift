@@ -440,7 +440,7 @@ struct PeopleSearchSection: View {
             GroupSearch(text: $session.query).disabled(session.locked)
             if !session.groups.isEmpty {
                 quickChoices
-            } else if !session.busy && session.issue.isEmpty {
+            } else if session.hasEmptyDirectory {
                 Text(session.query.isEmpty ? "还没有相似人脸组" : "没有匹配的组名")
                     .foregroundStyle(.secondary)
             }
@@ -738,7 +738,7 @@ struct PeopleManager: View {
                     }
                 }.disabled(session.busy)
             } else if session.groups.isEmpty {
-                if !session.busy { empty }
+                if session.hasEmptyDirectory { empty }
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: session.wallSize + 9), spacing: 8)], spacing: 15) {
                     ForEach(session.groups) { group in

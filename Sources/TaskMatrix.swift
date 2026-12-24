@@ -16,22 +16,29 @@ struct TaskMatrix {
         self.focus = focus
         // Keep library-wide operations separate from each other and from photo identities.
         let groups = Dictionary(grouping: overview.tasks) { $0.photo ?? "task:" + $0.id }
-        var visible = Set<TaskQueue>()
-        if let focus { visible.insert(focus) }
         rows = groups.keys.sorted().compactMap { key in
             guard let tasks = groups[key], focus.map({ queue in tasks.contains { $0.queue == queue } }) ?? true
             else { return nil }
             let items = Dictionary(grouping: tasks, by: \.queue)
-            visible.formUnion(items.keys)
             return Row(id: key, photo: tasks.first?.photo, items: items)
         }
         // Keep the focused queue next to the filename even in a narrow window.
-        columns = (focus.map { [$0] } ?? []) + TaskQueue.allCases.filter { $0 != focus && visible.contains($0) }
+        columns = (focus.map { [$0] } ?? []) + TaskQueue.allCases.filter { $0 != focus }
         photoCount = rows.lazy.filter { $0.photo != nil }.count
     }
 }
 
 extension TaskWorkspace {
+    func stepPhoto(_ direction: Int) {
+        guard let photo = previewPhoto, let rows = matrix?.rows,
+              let index = rows.firstIndex(where: { $0.photo == photo }) else { return }
+        var next = index + direction
+        while rows.indices.contains(next) {
+            if let id = rows[next].photo { previewPhoto = id; return }
+            next += direction
+        }
+    }
+
     func prerequisite(_ task: GalleryTask) -> GalleryTask? {
         guard task.state == .original, let photo = task.photo else { return nil }
         return overview.queues[.upload]?.first { $0.photo == photo && $0.destination == browser?.root }
@@ -152,16 +159,28 @@ struct TaskMatrixView: View {
     private func row(_ row: TaskMatrix.Row, selected: GalleryTask?, columnWidth: CGFloat) -> some View {
         let title = row.photo.map { photo in
             page.browser?.combined.copies(photo).first?.main ??
-                row.items.values.lazy.flatMap { $0 }.compactMap(\.filename).first ?? String(photo.prefix(16))
+                matrix.columns.lazy.compactMap { row.items[$0]?.first?.filename }.first ?? String(photo.prefix(16))
         } ?? "其他任务"
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
-                Text(title).lineLimit(1).truncationMode(.middle).padding(.leading, 12).frame(width: nameWidth, alignment: .leading)
+                Group {
+                    if let photo = row.photo {
+                        Button { page.previewPhoto = photo } label: {
+                            Label(title, systemImage: "photo")
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).foregroundStyle(Color(nsColor: accent))
+                        .accessibilityLabel("查看照片 " + title).help("查看照片 " + title)
+                    } else { Text(title) }
+                }
+                .lineLimit(1).truncationMode(.middle).padding(.horizontal, 12)
+                .frame(width: nameWidth, alignment: .leading)
                 ForEach(matrix.columns, id: \.self) { queue in
                     VStack(spacing: 0) {
                         if let items = row.items[queue] {
                             ForEach(items) { item in cell(item) }
-                        } else { Text("·").foregroundStyle(.secondary) }
+                        } else { Text("·").foregroundStyle(.secondary).accessibilityHidden(true) }
                     }
                     .frame(width: columnWidth).frame(minHeight: 54, maxHeight: .infinity)
                     .background(highlight(queue))

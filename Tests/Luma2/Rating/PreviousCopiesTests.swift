@@ -318,6 +318,18 @@ func checkPreviousCopies(_ parent: URL, jpeg: Data) throws {
     guard let remotePhoto = browser.library.first else { throw TestError("缺少临时来源照片") }
     let digest = try streamHash(local.appendingPathComponent("A.ARW")).base64EncodedString()
     let receipts = PreviousCopies.receipts(directory: db.directory, root: source.path, target: target.path)
+    var migrated = assemble([["2026/2026-01-02"] + names], root: source.path)[0]
+    migrated.evidence = PhotoEvidence(digest: digest, stamp: nil, changeSeconds: -1, changeNanos: -1)
+    migrated.sharedDigests = Dictionary(uniqueKeysWithValues: job.proofs[original.id]!.map {
+        ($0.source.lastPathComponent, $0.digest.base64EncodedString())
+    })
+    let corrections = db.identities.corrections
+    expect(RatedDownloads.previouslyReceived(migrated, local: localPhoto, corrections: corrections),
+           "来源路径改变时按旧整组回执与当前本地文件版本关联")
+    migrated.sharedDigests?["A.JPG"] = digest
+    expect(!RatedDownloads.previouslyReceived(migrated, local: localPhoto, corrections: corrections),
+           "同名配对 JPG 被替换时不可凭旧回执跳过接收")
+    print("PASS · 旧上传回执匹配已迁移的 NAS 目录，保留配对文件变化检测")
     expect(receipts.agreedStars == [digest: 4] &&
            PreviousCopies.receipts(directory: db.directory, root: source.path, target: remote.path).agreedStars.isEmpty,
            "回执独立对账只输出同一来源和接收目录的主片摘要及旧库正星")

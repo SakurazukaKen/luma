@@ -9,6 +9,35 @@ final class RatedDownloads {
         var ready: Date
         var historical: Bool = false
     }
+
+    // LocalIndex only attaches cached evidence when the current file stamps
+    // still match. Compare the indexed group, never open an original here.
+    static func covers(_ remote: Shot, with local: Shot) -> Bool {
+        guard let proof = local.evidence, proof.stamp != nil,
+              let members = remote.sharedDigests, members[remote.main] == proof.digest else { return false }
+        var input = BatchInput(photo: remote, rating: 0)
+        if remote.stem != local.stem { input.outputStem = local.stem }
+        return remote.files.allSatisfy { name in
+            let mapped = input.destinationName(name)
+            guard local.files.contains(mapped), let digest = members[name] else { return false }
+            if mapped == local.main { return proof.digest == digest }
+            return proof.companions?[mapped]?.digest == digest
+        }
+    }
+
+    // A legacy receipt can suppress a redundant download. It never grants
+    // permission to upload, remove a file, or create a new transfer proof.
+    static func previouslyReceived(_ remote: Shot, local: Shot, corrections: PhotoCorrections) -> Bool {
+        guard local.browseID != nil, let digest = corrections.sharedDigest(remote),
+              corrections.previousIdentity(local) == digest,
+              let name = local.photoName, name == remote.photoName,
+              let members = remote.sharedDigests, members[name] == digest,
+              let frame = corrections.previousCopies.frameVersion(local), frame == remote.frameVersion,
+              local.paired == remote.paired, !local.paired || local.jpg == remote.jpg else { return false }
+        // BrowseVersion pins the primary and paired JPEG only. No assumption
+        // about sidecars absent from that snapshot.
+        return remote.files.allSatisfy { $0 == name || (local.paired && $0 == local.jpg) }
+    }
     static func available(_ target: URL) -> Int64? {
         var volume = target
         while volume.path != "/" && !fm.fileExists(atPath: volume.path) { volume.deleteLastPathComponent() }
@@ -32,7 +61,25 @@ final class RatedDownloads {
     }
 
     var history: (cursor: UUID?, versions: Set<UUID>)?
+    // The cursor authorizes work and is deliberately cleared on every pull.
+    // Keep the last complete plan visible until its replacement is ready.
     var requests = [String: Request]()
+    private(set) var alreadyLocal = Set<String>()
+    private var planScope: (root: String, target: String, service: String?)?
+
+    func publish(_ next: [String: Request], state: LibraryCheckpoint, target: String,
+                 alreadyLocal: Set<String> = []) {
+        planScope = (state.root, target, state.ratingService)
+        requests = next
+        self.alreadyLocal = alreadyLocal
+    }
+
+    func showsPlan(_ state: LibraryCheckpoint?, settings: LibrarySettings, root: String, target: String) -> Bool {
+        guard let planScope, let state, state.revoked != true, state.ratingMode == .automatic,
+              state.root == root, state.ratingService == planScope.service,
+              settings.receiveRated, settings.source == root, settings.destination == target else { return false }
+        return planScope.root == root && planScope.target == target
+    }
     var spaceRequired: Int?
     var archives = [String: Set<UUID>]()
     var cursor: String?
@@ -68,12 +115,16 @@ extension Browser {
         let now = transfers.clock()
         var earliest: Date?
         var next = [String: RatedDownloads.Request]()
+        var alreadyLocal = Set<String>()
         var candidate: BatchInput?
         var historical = true
         // A completed receipt covers the exact shared group at the time of
         // transfer. A later NAS companion or a replaced local primary must
         // go back through transfer planning and readback.
         let copies = Dictionary(uniqueKeysWithValues: mac.managedPhotos.map { ($0.id, $0) })
+        let pendingSizes = copyCheck == nil ? Set<Int64>() : Set(copies.values.compactMap {
+            $0.browseID == nil ? nil : $0.transferSize
+        })
         var complete = [String: [String: String]]()
         var interrupted = [String: TransferJob]()
         // A manual batch may already have delivered some (but not all)
@@ -92,10 +143,24 @@ extension Browser {
             }
         }
         let ratings = RatingSnapshot(db)
+        let exclusions = effectiveExclusions
         for shot in library {
-            guard exclusion(shot.folder) == nil, let id = db.identities.corrections.sharedDigest(shot), shot.sharedDigests != nil,
+            guard let id = ratings.corrections.sharedDigest(shot), shot.sharedDigests != nil,
                   let versions = db.identities.version[id], let stars = ratings.knownStars(shot), stars > 0,
-                  queue.archives[id] != versions, complete[id] != shot.sharedDigests, next[id] == nil else { continue }
+                  queue.archives[id] != versions, complete[id] != shot.sharedDigests, next[id] == nil,
+                  !exclusions.excludesAutomatic(shot, into: settings.destination) else { continue }
+            if let local = combined.local.copies(id).lazy.compactMap({ copies[$0.id] }).first(where: {
+                (ratings.corrections.sharedDigest($0) == id && RatedDownloads.covers(shot, with: $0)) ||
+                RatedDownloads.previouslyReceived(shot, local: $0, corrections: ratings.corrections)
+            }) {
+                // A location link is not a transfer or a deletion receipt.
+                alreadyLocal.insert(id)
+                if db.locations[shot.id] != local.id && exclusion(local.folder) == nil {
+                    do { try db.link(shot.id, local.id) }
+                    catch { transfers.status = "本地原片关联失败 · " + error.localizedDescription }
+                }
+                continue
+            }
             let request = queue.requests[id].flatMap { $0.versions == versions ? $0 : nil }
                 ?? RatedDownloads.Request(versions: versions, ready:
                     versions.compactMap { transfers.ratingDeadlines[$0] }.max() ?? now.addingTimeInterval(10),
@@ -107,13 +172,17 @@ extension Browser {
             if holds.holds(request.historical ? .historical : .download, id: "download:" + id) { continue }
             if request.ready > now {
                 earliest = min(earliest ?? request.ready, request.ready)
+            } else if !pendingSizes.isEmpty && (shot.transferSize.map(pendingSizes.contains) ?? true) {
+                // Let the current local identity scan finish before reading
+                // those same files again in a transfer.
+                earliest = min(earliest ?? .distantFuture, now.addingTimeInterval(2))
             } else if candidate == nil || (historical && !request.historical) {
                 historical = request.historical
                 candidate = BatchInput(photo: shot, rating: stars)
             }
         }
         transfers.ratingDeadlines = transfers.ratingDeadlines.filter { $0.value > now }
-        queue.requests = next
+        queue.publish(next, state: state, target: settings.destination, alreadyLocal: alreadyLocal)
         queue.spaceRequired = nil
         queue.wakeup?.cancel()
         if let earliest {

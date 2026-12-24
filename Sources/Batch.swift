@@ -285,10 +285,11 @@ final class StagedGroup {
         stage = path.appendingPathComponent(".transfer-" + UUID().uuidString, isDirectory: true)
     }
 
-    static func directory(_ input: BatchInput, base: URL) throws -> URL {
+    static func directory(_ input: BatchInput, base: URL, checkFolder: ((URL) throws -> Void)? = nil) throws -> URL {
         let s = input.photo
         let day = try captureDay(input)
         let components = [String(day.prefix(4)), day] + (s.isVideo ? ["video"] : [])
+        try checkFolder?(components.reduce(base) { $0.appendingPathComponent($1, isDirectory: true) })
         var path = base
         for component in components {
             path = path.appendingPathComponent(component, isDirectory: true)

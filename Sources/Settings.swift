@@ -163,7 +163,11 @@ private struct SettingsView: View {
                     Spacer()
                 }.padding().modifier(SettingsPage(selected: tab == 2))
                 VStack(alignment: .leading, spacing: 12) {
+                    #if LUMA2
+                    Text("包含子目录。跳过自动和搜索批量传输，保留所有本机副本。仍可手动迁移文件夹、备份和同步评分。")
+                    #else
                     Text("包含子目录。仍参与 NAS 备份和补同步，批量回收时保留 Mac 副本。")
+                    #endif
                     List(draft.exclusions, id: \.self) { path in
                         HStack {
                             Text(path).lineLimit(1).truncationMode(.middle).help(path)
@@ -179,7 +183,11 @@ private struct SettingsView: View {
                 }.padding().modifier(SettingsPage(selected: tab == 3))
                 #endif
                 VStack(alignment: .leading, spacing: 10) {
+                    #if LUMA2
+                    Text("配对图库的同名日期目录和子目录在本机与 NAS 一起排除。浏览、评分和备份照常。")
+                    #else
                     Text("按副本所在目录及子目录排除 AI。浏览、评分和备份照常。")
+                    #endif
                     List {
                         ForEach(draft.aiExclusions, id: \.self) { path in
                             HStack {
@@ -204,8 +212,13 @@ private struct SettingsView: View {
                         Button("从已排除文件夹复制") { draft.includeExistingExclusions() }
                             .disabled(draft.exclusions.allSatisfy(draft.aiExclusions.contains))
                     }
+                    #if LUMA2
+                    Text("右键侧栏文件夹可取消共享排除或发起分析。独立本机目录仅影响本机。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    #else
                     Text("复制后独立管理。恢复默认设置会保留 AI 排除。共享规则由 Server 管理。")
                         .font(.caption).foregroundStyle(.secondary)
+                    #endif
                 }.padding().modifier(SettingsPage(selected: tab == 5))
                 if canShowDevices {
                     DeviceSettings(database: database).modifier(SettingsPage(selected: tab == 4))
@@ -403,10 +416,16 @@ extension Browser {
         #else
         let welcome = root.isEmpty
         #endif
+        var sharedFolders = sharedAIExcluded.sorted()
+        #if LUMA2
+        if let rules = folderRules, let state = sharedCheckpoint {
+            sharedFolders = state.aiExcluded + rules.pending.sorted().map { $0 + " · 待同步" }
+        }
+        #endif
         panel.contentView = NSHostingView(
             rootView: SettingsView(
                 draft: LibrarySettings(), tab: tab, welcome: welcome, database: db.url,
-                sharedAI: sharedAIExcluded.sorted(), pick: folderPanel))
+                sharedAI: sharedFolders, pick: folderPanel))
         panel.center()
         let result = NSApp.runModal(for: panel)
         panel.orderOut(nil)
@@ -417,6 +436,9 @@ extension Browser {
             settings()
             #endif
         } else if result == .OK {
+            #if LUMA2
+            mergeAddedAIRules()
+            #endif
             applySettings()
         }
     }

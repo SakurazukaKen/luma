@@ -81,6 +81,12 @@ struct TaskOverview {
     let photos, running, issues, completed, paused: Int
     var waiting: Int { tasks.count - running - issues - completed - paused }
 
+    func cards(in group: TaskCategory, issuesOnly: Bool) -> [TaskQueue] {
+        TaskQueue.allCases.filter { queue in
+            queue.category == group && (!issuesOnly || queues[queue]?.contains { $0.state.issue } == true)
+        }
+    }
+
     init(_ tasks: [GalleryTask]) {
         self.tasks = tasks
         queues = Dictionary(grouping: tasks, by: \.queue)

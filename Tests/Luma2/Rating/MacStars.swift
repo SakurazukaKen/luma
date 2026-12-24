@@ -352,6 +352,17 @@ func testRatedUpload(_ parent: URL, image: CGImage, early: Bool = false, matrix:
     }
     var now = Date()
     client.transfers.clock = { now }
+    let archiveDay = nas.appendingPathComponent("2025/2025-11-01")
+    let automaticJob = TransferJob(route: .backup, source: local.path, destination: nas.path,
+                                   items: [BatchInput(photo: shot, rating: 4)], automatic: true)
+    var manualJob = automaticJob
+    manualJob.automatic = nil
+    client.excluded.insert(local.path)
+    client.runEarly([shot], module: .gemma)
+    expect(client.notice.contains("排除自动传输") && peer.earlyFrames.isEmpty &&
+           !client.canStart(automaticJob) && client.canStart(manualJob),
+           "排除本机目录后，提前执行与已排队的自动上传必须跳过，手动传输仍可用 · " + client.notice + " · " + shot.folder + " · " + local.path)
+    client.excluded.remove(local.path)
     if early {
         client.transfers.volumes.writableNAS = { dir($0) }
         if matrix {
@@ -445,6 +456,12 @@ func testRatedUpload(_ parent: URL, image: CGImage, early: Bool = false, matrix:
     guard uploads().count == 1, let interrupted = uploads().first, interrupted.resumePending == true,
           interrupted.proofs.isEmpty else { throw TestError("SMB 断线后未保留一次待重试上传 " + client.transfers.status) }
     client.transfers.volumes.writableNAS = { dir($0) }
+    client.excluded.insert(archiveDay.path)
+    sync()
+    expect(uploads().first?.ratingWithdrawn == true && uploads().first?.resumePending == false &&
+           client.transfers.uploadHeads[digest] == nil && !fm.fileExists(atPath: archiveDay.path) && fm.fileExists(atPath: raw.path),
+           "排除 NAS 目标日期后应停止已在重试的自动上传并保留本机原片")
+    client.excluded.remove(archiveDay.path)
     _ = try client.db.set(shot, 0)
     sync()
     expect(uploads().first?.resumePending == false && uploads().first?.proofs.isEmpty == true,

@@ -298,17 +298,31 @@ final class SearchSession: ObservableObject {
     @Published var scope = ""
     @Published var summary = ""
     @Published private(set) var profile: SemanticProfile?
-    @Published var wholeDescription = false
     var enabled: Bool { profile != nil }
     var canSearchIndex: Bool { enabled || browser?.sharedCheckpoint?.protected == true }
     #if LUMA2
-    @Published var ordinaryText = false
-    var semanticText: Bool { !ordinaryText && canSearchIndex }
+    // Only inspect the in-memory filenames on submit, never while typing.
+    static func isFilename(_ text: String, in browser: Browser) -> Bool {
+        guard !text.isEmpty else { return false }
+        let suffix = ext(text)
+        if rawTypes.contains(suffix) || otherTypes.contains(suffix) || ["xmp", "acr"].contains(suffix) ||
+            text.contains("/") || text.contains("\\") { return true }
+        if text.range(of: #"(?i)^_?(?:dsc[a-z]?|img|dji|gopr|pict|pxl|sam|mov|vid|rimg)[_-]?\d+[\w.-]*$"#,
+                      options: .regularExpression) != nil { return true }
+        let key = text.lowercased()
+        let prefix = key.utf8.count >= 3 && key.utf8.allSatisfy { (97...122).contains($0) }
+        func matches(_ shot: Shot) -> Bool {
+            let stem = shot.stem.lowercased()
+            return stem == key || (prefix && stem.hasPrefix(key) && stem.dropFirst(key.count).first?.isNumber == true)
+        }
+        return browser.library.contains(where: matches) || browser.mac.photos.contains(where: matches)
+    }
     #else
+    @Published var wholeDescription = false
     var semanticText: Bool { enabled }
-    #endif
     var canUseDescription: Bool { semanticText && !pending && reference == nil }
     var usesDescription: Bool { canUseDescription && wholeDescription }
+    #endif
 
     init(_ browser: Browser) {
         self.browser = browser
@@ -321,9 +335,10 @@ final class SearchSession: ObservableObject {
         profile = browser.semantic.settings?.profile
         pending = semantic == .pending
         reference = semantic?.text == nil && !pending ? semantic : nil
-        wholeDescription = semantic?.text != nil
         #if LUMA2
         if browser.photoSearch.include.isEmpty && browser.photoSearch.exclude.isEmpty { draft.rows = [] }
+        #else
+        wholeDescription = semantic?.text != nil
         #endif
         browser.searchField.stringValue = semantic?.text ?? ""
         #if LUMA2
@@ -448,6 +463,7 @@ final class SearchSession: ObservableObject {
     var changed: Bool {
         guard let browser, var search = try? draft.search() else { return true }
         let text = browser.searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let semanticText = !(text == committedKeyword && browser.semanticQuery == nil)
         if !semanticText && !text.isEmpty { search.include.append(.text(text)) }
         let semantic: SemanticQuery? = pending ? .pending : reference ?? (!semanticText || text.isEmpty ? nil : .similar(text))
         let saved = browser.peopleFilter?.selection ?? PeopleSelection()
@@ -471,7 +487,6 @@ final class SearchSession: ObservableObject {
                 restored.draft.rows.remove(at: browser.photoSearch.include.count - 1)
                 browser.searchField.stringValue = committedKeyword
                 restored.committedKeyword = committedKeyword
-                restored.ordinaryText = true
             }
             browser.searchSession = restored
         }
@@ -488,8 +503,6 @@ final class SearchSession: ObservableObject {
         order = .timeDescending
         pending = false
         reference = nil
-        wholeDescription = false
-        ordinaryText = false
         error = ""
         #else
         apply(PhotoSearch())
@@ -503,7 +516,10 @@ final class SearchSession: ObservableObject {
             let previous = try draft.search()
             if !text.isEmpty && !conditionsOnly {
                 #if LUMA2
-                let whole = usesDescription || ordinaryText
+                // Explicit field syntax still works. Otherwise only the
+                // separate split command should turn prose into conditions.
+                let whole = applyNow && text.range(of: #"^(?:排除)?(?:文件名|文件夹|路径|关键词)\s*[:：]"#,
+                                                    options: .regularExpression) == nil
                 #else
                 let whole = usesDescription
                 #endif
@@ -519,6 +535,9 @@ final class SearchSession: ObservableObject {
             if search != previous { error = "已拆分条件，请核对后应用"; return }
             #endif
             if conditionsOnly { apply(search); return }
+            #if LUMA2
+            let semanticText = canSearchIndex && !Self.isFilename(text, in: browser)
+            #endif
             if !semanticText && !text.isEmpty { search.include.append(.text(text)) }
             if pending || reference != nil, !text.isEmpty { throw fault("请清空剩余描述或取消参考") }
             if reference == .personCandidates, !search.usesPeople || !draft.candidates {
@@ -606,37 +625,13 @@ struct SearchEditor: View {
         focus = row.id
     }
 
-    private var descriptionOptions: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Label("AI 画面描述", systemImage: "sparkles").font(.headline)
-                Spacer()
-                Button(session.enabled ? "设置" : "启用", action: session.openSemanticSettings)
-                    .buttonStyle(.borderless)
-            }
-            if session.canSearchIndex && session.reference == nil && !session.pending {
-                Toggle("普通文字", isOn: $session.ordinaryText)
-            }
-            if session.canUseDescription {
-                Toggle("整句作为画面描述", isOn: $session.wholeDescription)
-            }
-            Text(session.usesDescription ? "整句用于画面排序，其他条件照常筛选。"
-                 : session.semanticText ? "本机无法编码时，将本次描述交给兼容的配对 NAS。"
-                 : "当前文字查文件名或路径。")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if let profile = session.profile {
-                Text(profile.title + " · 优先本机编码，跳过 AI 排除目录").font(.caption).foregroundStyle(.secondary)
-            }
-        }
-    }
-
     private var addConditions: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Text("筛选条件").font(.headline)
                 Spacer()
                 Button("拆分文字") { session.parse() }
-                    .buttonStyle(.borderless).disabled(session.usesDescription)
+                    .buttonStyle(.borderless)
                     .help("识别四星以上、85mm、背景枫叶等条件")
             }
             if let field = session.draft.collection {
@@ -703,8 +698,6 @@ struct SearchEditor: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         PeopleSearchSection(session: session.people)
-                        Divider()
-                        descriptionOptions
                         Divider()
                         addConditions
                         SortPicker(order: $session.order)

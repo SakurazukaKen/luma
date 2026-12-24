@@ -2,6 +2,7 @@
 import json
 import re
 
+import ai_paths
 from job_results import validate_faces
 import jobs
 import protection
@@ -62,6 +63,86 @@ def mac_request(db, device, payload, *, write):
     if error := mac_authorization(db, device, payload):
         return error
     return selected(db, payload, write=write)
+
+
+def valid_folder(payload):
+    fields = {"token", "inventory", "folder", "action"}
+    action = payload.get("action")
+    if action == "analyze":
+        fields.add("modules")
+        modules = payload.get("modules")
+        if (not isinstance(modules, list) or not 1 <= len(modules) <= len(PROFILES)
+                or not all(isinstance(m, str) and m in PROFILES for m in modules)
+                or len(set(modules)) != len(modules)):
+            return False
+    elif action not in ("exclude", "include"):
+        return False
+    if payload.keys() != fields or any(not isinstance(payload[key], str)
+                                       for key in ("folder", "token", "inventory")):
+        return False
+    folder = payload["folder"]
+    return (0 < len(payload["token"]) <= 256 and len(payload["inventory"]) <= 256
+            and "\0" not in payload["token"] + payload["inventory"]
+            and folder.isprintable() and len(folder.encode()) <= 4096
+            and "\\" not in folder and ":" not in folder
+            and all(p and not p.startswith(".") and len(p.encode()) <= 255 for p in folder.split("/")))
+
+
+def mac_folder(db, device, payload):
+    """A shared directory rule outlives inventory changes. Dispatch uses a pinned inventory."""
+    if not valid_folder(payload):
+        return dict(state="invalid")
+    protection.head(db, writing=True)
+    if not protection.check(db, device, payload)["current"]:
+        return dict(state="changed")
+    action, folder = payload["action"], payload["folder"]
+    if action == "exclude":
+        # Persist the exact requested rule even if a parent was excluded
+        # while this Mac was offline. Removing that parent must not undo it.
+        protection.exclude(db, folder, False)
+        return dict(state="ok")
+    rules = [f for f, in db.execute("SELECT folder FROM public.nas_exclusions WHERE ai")]
+    blocked = {ai_paths.folded(f) for f in rules}
+    if not blocked.isdisjoint(ai_paths.parents(folder)):
+        return dict(state="parent")
+    direct = [f for f in rules if ai_paths.folded(f) == ai_paths.folded(folder)]
+    if action == "include":
+        # Never widen an include to an ancestor or remove an independent child rule.
+        for rule in direct:
+            protection.exclude(db, rule, True)
+        return dict(state="ok")
+    if direct:
+        return dict(state="excluded")
+    if not protection.current_inventory(db, device, payload["inventory"]):
+        return dict(state="inventory")
+    if db.execute("SELECT online FROM public.nas_volume FOR SHARE").fetchone() != (True,):
+        return dict(state="offline")
+
+    import rated_jobs
+    approved = rated_jobs.profiles(jobs.approvals(db))
+    disabled = [m for m in payload["modules"] if m not in approved]
+    if len(disabled) == len(payload["modules"]):
+        return dict(state="disabled", disabled=disabled)
+
+    # Read only the same verified metadata as automatic enrollment. Workers
+    # revalidate source files on claim. Never open a client-supplied path.
+    inputs = []
+    with db.cursor(name="folder_inputs") as cursor:
+        cursor.execute("""
+            SELECT location,revision,photo,files FROM public.nas_groups
+            WHERE state='ready' AND starts_with(location,%s) ORDER BY location
+        """, (folder + "/",))
+        while rows := cursor.fetchmany(1000):
+            supported = [r for r in rows if rated_jobs.frame_format(r[2], r[3]) in jobs.WORKER_FORMATS]
+            inputs.extend(jobs.eligible_inputs(db, supported, blocked))
+    counts = {}
+    for module in payload["modules"]:
+        if module in approved:
+            profile = approved[module]
+            local = published(db, profile, [item[2] for item in inputs])
+            pending = [item for item in inputs if item[2] not in local]
+            counts[module] = schedule(db, profile, pending, None, folder=True) if pending else 0
+    return dict(state="ok", counts=counts, disabled=disabled)
 
 
 def selection(db, data):
@@ -143,7 +224,7 @@ def selected(db, data, *, write):
             return dict(state="unsupported")
         if not available(db, profile, data["target"], extensions):
             return dict(state="unavailable")
-        if pending and not schedule(db, profile, pending, data["target"]):
+        if pending and schedule(db, profile, pending, data["target"]) is None:
             return dict(state="stale")
     return dict(state="ok", profile=profile, policy=str(epoch),
                 schedule=scheduler.read(db, jobs.policy_profile(profile)), **report(db, profile, ordered))
@@ -160,25 +241,30 @@ def available(db, profile, target, extensions):
 def published(db, profile, revisions):
     if profile != jobs.POSE_V4 or not revisions or not jobs.surface_store.installed(db):
         return {}
-    placeholders = ",".join(["%s"] * len(revisions))
-    return dict(db.execute(f"""
+    return dict(db.execute("""
         SELECT revision,frame FROM luma_ai.surface_views
-        WHERE profile=%s AND origin='mac' AND revision IN ({placeholders})
-    """, (profile, *revisions)))
+        WHERE profile=%s AND origin='mac' AND revision=ANY(%s::bigint[])
+    """, (profile, list(revisions))))
 
 
-def schedule(db, profile, inputs, target):
-    """Retarget waiting work only. An existing result or lease always wins."""
+def schedule(db, profile, inputs, target, *, folder=False):
+    """Return changed jobs, or None for a stale selection. Folder actions preserve explicit routing."""
     frames = sorted({item[3] for item in inputs})
     if profile == jobs.POSE_V4:
         # A detached variant cannot supply its own consent. Protect local
         # RGBA-only results from enrollment through an unreviewed duplicate.
-        if db.execute("""
-            SELECT 1 FROM luma_ai.jobs j WHERE j.profile=ANY(%s::text[]) AND j.frame=ANY(%s::text[])
+        blocked = {frame for frame, in db.execute("""
+            SELECT j.frame FROM luma_ai.jobs j WHERE j.profile=ANY(%s::text[]) AND j.frame=ANY(%s::text[])
               AND (j.held OR NOT EXISTS (
                   SELECT 1 FROM luma_ai.jobs base WHERE base.profile=%s AND base.frame=j.frame))
-        """, (list(jobs.POSE_PROFILES), frames, jobs.POSE_PROFILE)).fetchone():
-            return False
+        """, (list(jobs.POSE_PROFILES), frames, jobs.POSE_PROFILE))}
+        if blocked:
+            if not folder:
+                return None
+            frames = [frame for frame in frames if frame not in blocked]
+            inputs = [item for item in inputs if item[3] not in blocked]
+            if not frames:
+                return 0
         # Only separately approved worker copies can open a shared job.
         # The independent Mac publication remains scoped to its revision.
         by_frame = {item[3]: item[2] for item in inputs}
@@ -191,15 +277,15 @@ def schedule(db, profile, inputs, target):
             SELECT %s,unnest(%s::text[]),%s ON CONFLICT(profile,frame) DO NOTHING
         """, (jobs.POSE_PROFILE, frames, jobs.WINDOWS_ONLY))
     jobs.register_inputs(db, inputs, profile)
-    db.execute(f"""
+    return db.execute(f"""
         INSERT INTO luma_ai.jobs AS j(profile,frame,priority,focus,target)
         SELECT %s,unnest(%s::text[]),2,true,%s::uuid
         ON CONFLICT(profile,frame) DO UPDATE SET focus=true,rated=false,target=excluded.target,lease=NULL,expires=NULL
         WHERE j.{jobs.RESULT[profile]} IS NULL AND NOT j.held AND j.attempts<{jobs.MAX_ATTEMPTS}
           AND (j.expires IS NULL OR j.expires<=now())
+          AND (NOT %s OR j.target IS NULL)
           AND (j.rated OR NOT j.focus OR j.target IS DISTINCT FROM excluded.target)
-    """, (profile, frames, target))
-    return True
+    """, (profile, frames, target, folder)).rowcount
 
 
 def report(db, profile, inputs):

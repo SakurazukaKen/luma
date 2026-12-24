@@ -224,6 +224,7 @@ struct SearchScope {
     var sharedRoot: String?
     #if LUMA2
     private var faceCopies: Set<String>?
+    private var fallbackText: PhotoRule?
     var gemma: GemmaSearch?
     #endif
     var people: PersonIndex?
@@ -288,7 +289,7 @@ struct SearchScope {
         // queries, physical folder and transfer views keep every copy.
         let portable = filter.supportsSavedView
         #if LUMA2
-        let filtered = !search.isEmpty || faceCopies != nil
+        let filtered = !search.isEmpty || faceCopies != nil || fallbackText != nil
         let sorting = order ?? (filtered ? .timeDescending : nil)
         let sortByTime = sorted && (sorting == .timeDescending || sorting == .timeAscending)
         var captureTimes = [Int: String]()
@@ -346,6 +347,10 @@ struct SearchScope {
             let stars = needsStars ? ratings.knownStars(shot) : nil
             guard colorMatch?(shot, stars) ?? accepts(shot, stars, capture) else { continue }
             #if LUMA2
+            // The description must match the same copy, independently of
+            // any alternatives already present in the structured query.
+            if let fallbackText, fallbackText.matches(shot, stars: stars, sharedRoot: sharedRoot ?? access?.shared?.root,
+                                                       scene: nil, capture: capture) != true { continue }
             if sortByTime {
                 let metadata = needsCapture ? capture : shot.searchCapture
                 captureTimes[index] = metadata?.localTime
@@ -444,6 +449,38 @@ struct SearchScope {
 }
 
 extension SearchScope {
+    #if LUMA2
+    fileprivate func submittedResults(_ source: [Shot], query: SemanticQuery, submission: SubmittedGemma,
+                                      access: AnalysisAccess, index: SemanticIndex, keep: String?, resume: String?,
+                                      flag: StopFlag, encode: () throws -> SemanticVector?) throws -> Results {
+        let encoded: (vector: SemanticVector?, byNAS: Bool)
+        do {
+            encoded = try submission.resolve(query, remote: gemma, local: encode)
+        } catch {
+            try flag.checkpoint()
+            guard let text = query.text, !text.isEmpty else { throw error }
+            switch error {
+            case SharedResultFailure.changed, SharedResultFailure.inventory,
+                 DeviceFailure.unauthorized, DeviceFailure.forbidden, DeviceFailure.identity, DeviceFailure.credential,
+                 is PeopleDirectoryError, is CancellationError:
+                throw error
+            default: break
+            }
+            guard try index.policyToken() == access.token else { throw SharedResultFailure.changed }
+            var scope = self
+            scope.fallbackText = .text(text)
+            guard var result = scope.run(source, keep: keep, flag: flag, resume: resume, access: access) else {
+                throw fault("检索已取消")
+            }
+            result.counts.encoding = "已改用普通文字"
+            return result
+        }
+        var result = try semanticResults(source, access: access, index: index, vector: encoded.vector, keep: keep, flag: flag)
+        if encoded.byNAS { result.counts.encoding = "由 NAS 编码" }
+        return result
+    }
+    #endif
+
     func semanticResults(_ source: [Shot], access: AnalysisAccess, index: SemanticIndex,
                          vector: SemanticVector?, keep: String?, flag: StopFlag) throws -> Results {
         guard try index.policyToken() == access.token else { throw fault("语义索引的授权已过期，请同步共享图库") }
@@ -758,7 +795,8 @@ extension Browser {
                         let index = try service.settings == nil ? SemanticIndex(directory: service.directory) : service.activeIndex()
                         #if LUMA2
                         local.gemma = GemmaSearch(state: checkpoint, peer: peer, root: path, access: access, flag: flag)
-                        let (vector, nasEncoded) = try submission.resolve(query, remote: local.gemma) {
+                        result = try local.submittedResults(source, query: query, submission: submission,
+                            access: access, index: index, keep: keep, resume: resume, flag: flag) {
                             func encode() throws -> SemanticVector? {
                                 try flag.checkpoint()
                                 return try query.vector(in: photos, service: service, access: access, index: index)
@@ -767,11 +805,8 @@ extension Browser {
                         }
                         #else
                         let vector = try query.vector(in: photos, service: service, access: access, index: index)
-                        #endif
                         result = try local.semanticResults(source, access: access,
                             index: index, vector: vector, keep: keep, flag: flag)
-                        #if LUMA2
-                        if nasEncoded { result.counts.encoding = "由 NAS 编码" }
                         #endif
                     }
                     DispatchQueue.main.async { [self] in

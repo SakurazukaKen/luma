@@ -1,11 +1,47 @@
 #if LUMA2
 import Foundation
 
+extension Set where Element == String {
+    // The local scanner canonicalizes /tmp and /var/folders, while settings
+    // and receipts may retain the original macOS spelling.
+    func excludesAutomaticFolder(_ path: String) -> Bool {
+        if excludingFolder(path) != nil { return true }
+        let pinned = safeParentPath(path)
+        if pinned != path { return excludingFolder(pinned) != nil }
+        if path.hasPrefix("/private/tmp/") || path.hasPrefix("/private/var/folders/") {
+            return excludingFolder(String(path.dropFirst("/private".count))) != nil
+        }
+        return false
+    }
+
+    // Automatic transfers must respect both ends. Planning only uses known
+    // metadata. The worker checks the resolved directory again before writing.
+    func excludesAutomatic(_ shot: Shot, into base: String, catalogDate: String? = nil) -> Bool {
+        guard !isEmpty else { return false }
+        if excludesAutomaticFolder(shot.folder) || excludesAutomaticFolder(base) { return true }
+        guard let day = shot.indexedCaptureDay ?? catalogDate.flatMap(canonicalDate) else { return false }
+        return excludesAutomaticFolder(base + "/" + String(day.prefix(4)) + "/" + day)
+    }
+
+    func excludesAutomatic(_ job: TransferJob) -> Bool {
+        job.automatic == true && job.items.contains {
+            excludesAutomatic($0.photo, into: job.destination, catalogDate: $0.catalogDate)
+        }
+    }
+}
+
 extension Browser {
+    func stopExcludedAutomaticTransfer() {
+        guard let active = transfers.active,
+              let current = transfers.jobs.first(where: { $0.id == active }),
+              effectiveExclusions.excludesAutomatic(current) else { return }
+        copying?.stop()
+    }
+
     // Only user-managed roots participate. A prior-version receipt,
     // catalog path or detached identity never authorizes a new upload.
     func localRatingPhotos(excluding remote: Set<String>, flag: StopFlag, early: Set<String> = []) throws -> [String: Shot] {
-        let (local, snapshot) = db.owner { (mac, RatingSnapshot(db)) }
+        let (local, snapshot, exclusions, destination) = db.owner { (mac, RatingSnapshot(db), effectiveExclusions, root) }
         let roots = Set(LibrarySettings().localRoots.filter { !$0.isEmpty && $0 != "/" }.map(BrowseDirectory.pinnedPath))
         var result = [String: Shot]()
         for var shot in local.managedPhotos {
@@ -15,7 +51,8 @@ extension Browser {
                   roots.excludingFolder(BrowseDirectory.pinnedPath(shot.folder)) != nil,
                   shot.browseVersion?.primary.matches(proof) == true || shot.evidence == proof else { continue }
             shot.evidence = proof
-            guard let digest = snapshot.corrections.sharedDigest(shot),
+            guard !exclusions.excludesAutomatic(shot, into: destination, catalogDate: local.catalogData[shot.id]?.main(shot)?.date),
+                  let digest = snapshot.corrections.sharedDigest(shot),
                   snapshot.current[digest] != nil || early.contains(shot.frameVersion ?? "") else { continue }
             result[digest] = shot
         }
@@ -43,6 +80,7 @@ extension Browser {
 
     func canUpload(_ item: BatchInput, destination: String, policy: AnalysisAccess? = nil) -> Bool {
         guard !singlePhoto, root == destination,
+              !effectiveExclusions.excludesAutomatic(item.photo, into: destination, catalogDate: item.catalogDate),
               sharedCheckpoint?.revoked != true, let digest = db.identities.corrections.sharedDigest(item.photo)
         else { return false }
         if isEarlyUpload(item.photo, policy: policy) { return true }
@@ -58,9 +96,11 @@ extension Browser {
         let manager = transfers
         manager.uploadWakeup?.cancel()
         let now = manager.clock()
+        let exclusions = effectiveExclusions
         for var job in manager.jobs where job.automatic == true && job.resumePending == true &&
                 manager.active != job.id && (job.route == .backup ? job.destination : job.source) == root {
-            guard let item = job.items.first, db.knownStars(item.photo) == 0, !isEarlyUpload(item.photo, policy: policy) else { continue }
+            guard let item = job.items.first, exclusions.excludesAutomatic(job) ||
+                (db.knownStars(item.photo) == 0 && !isEarlyUpload(item.photo, policy: policy)) else { continue }
             job.resumePending = false
             job.ratingWithdrawn = true
             do {
@@ -74,6 +114,7 @@ extension Browser {
         var earliest: Date?
         var candidates = [(BatchInput, Int)]()
         for (photo, shot) in photos {
+            guard !exclusions.excludesAutomatic(shot, into: root, catalogDate: mac.catalogData[shot.id]?.main(shot)?.date) else { continue }
             if isEarlyUpload(shot, policy: policy) {
                 candidates.append((BatchInput(photo: shot, rating: db.knownStars(shot) ?? 0,
                                               catalogDate: mac.catalogData[shot.id]?.main(shot)?.date), 0))

@@ -92,7 +92,6 @@ func testGemmaSearch(_ parent: URL, jpeg: Data) throws {
     browser.search()
     let editor = browser.searchSession!
     editor.clear()
-    editor.wholeDescription = true
     editor.draft.rows = [SearchDraft.Row(.filename("图3"), excluded: true)]
     browser.searchField.stringValue = "逆光下穿白裙的女孩"
     expect(peer.sent.isEmpty, "编辑描述和排除项时不查询")
@@ -107,7 +106,6 @@ func testGemmaSearch(_ parent: URL, jpeg: Data) throws {
 
     func submit(_ text: String) {
         browser.search()
-        editor.wholeDescription = true
         browser.searchField.stringValue = text
         editor.parse(applyNow: true)
     }
@@ -132,10 +130,10 @@ func testGemmaSearch(_ parent: URL, jpeg: Data) throws {
     expect(browser.list.map(\.stem) == ["图2", "图1"] && browser.searchSummary.contains("由 NAS 编码") &&
            peer.sent.compactMap { $0["text"] as? String } == ["雨夜"], "本机无法编码时，兼容性核对后只回退当前文本")
     peer.canEncode = false
-    submit("不能编码")
+    submit("图")
     waitForPhotos(browser)
-    expect(browser.searchSummary.contains("语义搜索暂不可用") && !browser.searchSummary.contains("命中 0") &&
-           peer.sent.compactMap { $0["text"] as? String } == ["雨夜"], "NAS 不兼容时不发文本，不将语义条件解释为零命中")
+    expect(browser.searchSummary.contains("已改用普通文字") && Set(browser.list.map(\.stem)) == ["图1", "图2"] &&
+           peer.sent.compactMap { $0["text"] as? String } == ["雨夜"], "模型不可用自动按文字查找，保留排除条件")
     browser.search()
     editor.reference = .temporary(temporary)
     browser.searchField.stringValue = ""
@@ -209,12 +207,21 @@ func testGemmaSearch(_ parent: URL, jpeg: Data) throws {
     print("PASS · 断线覆盖、重连合并、原文保留与查看位置")
 
     browser.search()
-    editor.ordinaryText = true
     browser.searchField.stringValue = "图1.jpg"
     let sentBeforeKeyword = peer.sent.count
     editor.parse(applyNow: true)
     waitForPhotos(browser)
     expect(browser.list.map(\.stem) == ["图1"] && peer.sent.count == sentBeforeKeyword,
            "普通文字叠加已有排除条件，原文不交给编码服务")
-    print("PASS · 普通文字不借用 NAS 编码")
+    submit("图1")
+    waitForPhotos(browser)
+    expect(browser.list.map(\.stem) == ["图1"] && peer.sent.count == sentBeforeKeyword &&
+           SearchSession.isFilename("dsc08023", in: browser) &&
+           SearchSession.isFilename("IMG_0172.HEIC", in: browser) &&
+           !SearchSession.isFilename("85mm 逆光人像", in: browser), "文件名、相机编号与自然语言应自动区分")
+    submit("85mm 逆光人像")
+    waitForPhotos(browser)
+    expect(browser.semanticQuery?.text == "85mm 逆光人像" && editor.draft.rows.count == 1,
+           "默认整句描述搜索，不自动拆出焦距")
+    print("PASS · 默认描述检索，文件名直查，编码失败自动退回文字匹配")
 }

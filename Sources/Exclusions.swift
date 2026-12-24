@@ -54,13 +54,29 @@ extension Browser {
             return menu
         }
         let paths = folderTree.locations.directories(row.path)
-        guard !paths.isEmpty else { return nil }
         #else
         let date = row.path
         var paths = Set((scopeDays[date] ?? []).map(\.folder))
         if !unified && !onMac && date != "根目录" { paths.insert(root + "/" + date) }
         #endif
         let menu = NSMenu()
+        #if LUMA2
+        addFolderAIItems(to: menu, key: row.path)
+        if !paths.isEmpty { menu.addItem(.separator()) }
+        if let scope = folderTree.locations.aiScope(row.path), let key = scope.nas {
+            let direct = scope.paths.filter { folderTree.locations.aiKey(for: $0) == key }
+            let inherited = effectiveExclusions.subtracting(direct).union(sharedExcluded)
+            let locked = direct.contains { inherited.excludingFolder($0) != nil }
+            let keep = !direct.isSubset(of: excluded)
+            let title = locked ? "已由上级或共享规则保留本机副本" :
+                keep ? "保留本机副本，跳过自动和搜索批量传输" : "取消保留本机副本"
+            let entry = menu.addItem(withTitle: title, action: locked ? nil : #selector(toggleFolderRetention(_:)), keyEquivalent: "")
+            entry.target = self
+            entry.representedObject = (key, direct, keep)
+            entry.image = NSImage(systemSymbolName: "externaldrive.badge.checkmark", accessibilityDescription: nil)
+            return menu
+        }
+        #endif
         for path in Set(paths.map { exclusion($0) ?? $0 }).sorted() {
             let title = (excluded.contains(path) ? "取消排除" : "排除此文件夹") + " · " + path
             let item = menu.addItem(withTitle: title, action: #selector(toggleFolder(_:)), keyEquivalent: "")
@@ -69,6 +85,23 @@ extension Browser {
         }
         return menu
     }
+
+    #if LUMA2
+    @objc private func toggleFolderRetention(_ item: NSMenuItem) {
+        guard let (key, direct, keep) = item.representedObject as? (String, Set<String>, Bool),
+              let scope = folderTree.locations.aiScope(key), scope.nas == key,
+              direct == scope.paths.filter({ folderTree.locations.aiKey(for: $0) == key }) else {
+            toast("目录已变化，请重新选择"); return
+        }
+        if !keep && !confirm("取消保留本机副本？", key + " 将恢复自动和搜索批量传输。符合条件的未评分照片也可在释放空间时回收。", "取消保留") { return }
+        let result = keep ? excluded.union(direct) : excluded.subtracting(direct)
+        var settings = LibrarySettings()
+        settings.exclusions = result.sorted()
+        settings.saveExclusions()
+        applyExclusions(result)
+        toast(keep ? "已保留本机副本 · 仍可手动迁移文件夹" : "已取消保留本机副本")
+    }
+    #endif
 
     @objc func toggleFolder(_ item: NSMenuItem) {
         guard let path = item.representedObject as? String else { return }
@@ -89,6 +122,9 @@ extension Browser {
     func applyExclusions(_ paths: Set<String>) {
         guard paths != excluded else { return }
         excluded = paths
+        #if LUMA2
+        stopExcludedAutomaticTransfer()
+        #endif
         recount()
         rebuild(current?.id, at: index)
     }

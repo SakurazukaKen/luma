@@ -84,8 +84,69 @@ func testVisibleThumbnails(in temporary: URL, jpeg: Data) throws {
     view.showSource(SourceSelection(folder: full, page: nil), visible: full.photos, receipts: [:], preserving: true)
     expect(view.index == 8 && view.visibleThumbnail(view.list[8]) === selected,
            "完整目录补齐保留选中位置和已有画面")
+    try checkThumbnailScrollbars(view, window: window, bitmap: bitmap)
     window.contentView = nil
     print("PASS · 更新目录时优先显示当前网格和胶片带，预览不扩大操作范围")
+}
+
+private func checkThumbnailScrollbars(_ view: Browser, window: NSWindow, bitmap: NSBitmapImageRep) throws {
+    func mouse(_ type: NSEvent.EventType, _ point: NSPoint, clicks: Int = 1) {
+        let event = NSEvent.mouseEvent(with: type, location: view.convert(point, to: nil), modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+            clickCount: clicks, pressure: 1)!
+        switch type {
+        case .leftMouseDown: view.mouseDown(with: event)
+        case .leftMouseDragged: view.mouseDragged(with: event)
+        case .leftMouseUp: view.mouseUp(with: event)
+        default: preconditionFailure()
+        }
+    }
+    let index = view.index, checked = Set([view.list[index].cacheID])
+    view.checkedPhotos = checked
+    for horizontal in [false, true] {
+        view.switchMode(!horizontal)
+        view.gridY = 0
+        view.stripX = 0
+        view.layoutSubtreeIfNeeded()
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        if horizontal { view.zoom = true; view.offset = NSPoint(x: 17, y: 23) }
+        let pan = view.offset
+        guard let bar = view.thumbnailScrollbar, bar.horizontal == horizontal, bar.maxOffset > 0 else {
+            throw TestError(horizontal ? "胶片带缺少横向滚动条" : "网格缺少纵向滚动条")
+        }
+        var offset: CGFloat { horizontal ? view.stripX : view.gridY }
+        let thumb = bar.thumb, hit = bar.hitRect
+        // Grab a quarter of the way along the thumb to catch jumps to its centre.
+        let point = horizontal ? NSPoint(x: thumb.minX + thumb.width / 4, y: thumb.midY)
+                               : NSPoint(x: thumb.midX, y: thumb.minY + thumb.height / 4)
+        let middle = horizontal ? NSPoint(x: hit.midX - thumb.width / 4, y: point.y)
+                                : NSPoint(x: point.x, y: hit.midY - thumb.height / 4)
+        let end = NSPoint(x: hit.maxX + 100, y: hit.maxY + 100)
+        let start = NSPoint(x: hit.minX - 100, y: hit.minY - 100)
+        mouse(.leftMouseDown, point, clicks: 2)
+        expect(view.grid == !horizontal && offset == 0, "双击滚动柄不切换模式或跳转")
+        mouse(.leftMouseUp, point)
+        mouse(.leftMouseDown, point)
+        mouse(.leftMouseDragged, middle)
+        expect(abs(offset - bar.maxOffset / 2) < 0.01, "拖到中点保留抓取位置")
+        mouse(.leftMouseDragged, end)
+        expect(offset == bar.maxOffset, "拖出末端停在最后一屏")
+        mouse(.leftMouseDragged, start)
+        expect(offset == 0, "反向拖出起点回到第一屏")
+        mouse(.leftMouseUp, start)
+        expect(view.index == index && view.checkedPhotos == checked && view.offset == pan &&
+               view.zoom == horizontal, "滚动缩略图保留选片、勾选和放大位置")
+        mouse(.leftMouseDragged, end)
+        expect(offset == 0, "松开后拖动不再驱动滚动条")
+    }
+    view.list = [view.list[index]]
+    view.index = 0
+    for grid in [false, true] {
+        view.switchMode(grid)
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        expect((view.thumbnailScrollbar?.maxOffset ?? 0) == 0, "内容不足一屏时没有可拖动的滚动条")
+    }
+    print("PASS · 网格与胶片带滚动条支持拖动，保留选片和放大位置")
 }
 
 func testFolderPreviewRefresh(in temporary: URL, jpeg: Data) throws {

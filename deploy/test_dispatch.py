@@ -7,6 +7,22 @@ import jobs
 
 
 class Dispatch(unittest.TestCase):
+    def test_folder_actions_are_mac_only_and_cannot_expand_to_root(self):
+        self.assertNotIn("folder.ai", devices.handlers["worker"])
+        act = devices.handlers["mac"]["folder.ai"]
+        valid = dict(token="policy", inventory="cursor", folder="2025/2025-06-14",
+                     action="analyze", modules=["gemma", "face", "pose"])
+        invalid = [dict(folder=f) for f in ("", ".", "..", "/a", "a/", "a/..", "a//b", ".hidden",
+                                            "x/.private", "C:\\x", "a\nb", "\0", "a"*256, None, [])]
+        invalid += [dict(modules=m) for m in (None, "gemma", [], ["all"], ["gemma", "gemma"], [{}])]
+        invalid += [dict(token=""), dict(inventory=None), dict(action="clear"), dict(action="include"),
+                    dict(action="exclude"), dict(profile="custom"), dict(target="auto")]
+        for change in invalid:
+            with self.subTest(change=change):
+                self.assertEqual(act(None, None, dict(valid, **change)), dict(state="invalid"))
+        for key in valid:
+            self.assertEqual(act(None, None, {k:v for k,v in valid.items() if k != key}), dict(state="invalid"))
+
     def test_demand_accepts_neither_vision_nor_an_ambiguous_capability_report(self):
         self.assertNotIn("jobs.demand", devices.handlers["mac"])
         demand = devices.handlers["worker"]["jobs.demand"]

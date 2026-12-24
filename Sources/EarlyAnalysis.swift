@@ -20,6 +20,11 @@ extension Browser {
         }
         let path = root, peer = ratingPeer, read = analysisAccessReader(), snapshot = RatingSnapshot(db)
         let managed = Set(mac.managedPhotos.map(\.id))
+        let exclusions = effectiveExclusions
+        if !cancel && photos.contains(where: { $0.sharedRevision == nil && exclusions.excludesAutomatic($0, into: path) }) {
+            toast("所选照片已排除自动传输，不能提前上传原片")
+            return
+        }
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             do {
                 let access = try read()
@@ -39,6 +44,10 @@ extension Browser {
                         let latest = try currentAnalysisAccess()
                         guard latest.token == token else { throw SharedResultFailure.changed }
                         let frames = try selected.map { photo -> String in
+                            if !cancel && photo.sharedRevision == nil &&
+                                effectiveExclusions.excludesAutomatic(photo, into: path, catalogDate: mac.catalogData[photo.id]?.main(photo)?.date) {
+                                throw fault("所选照片已排除自动传输，不能提前上传原片")
+                            }
                             guard latest.allows(photo), db.identities.corrections.sharedDigest(photo) != nil,
                                   let frame = photo.frameVersion else { throw SharedResultFailure.inventory }
                             return frame

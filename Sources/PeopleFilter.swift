@@ -131,7 +131,7 @@ extension PeopleSelection {
 extension Browser {
     func refreshPeople(_ filter: PeopleFilter, flag: StopFlag, then: @escaping () -> Void) {
         let load = peopleLibrary(), make = PeopleSession.directory(ratingPeer)
-        let path = root, exclusions = localAIExcluded, revision = db.identities.corrections.events.count
+        let path = root, generation = peopleAccessGeneration, revision = db.identities.corrections.events.count
         let cache = peopleCache ?? PeopleCache()
         peopleCache = cache
         cache.clear()
@@ -146,7 +146,7 @@ extension Browser {
             }
             DispatchQueue.main.async {
                 guard let self, self.pendingSearch === flag else { return }
-                if case .success(let updated) = result, self.root == path, self.localAIExcluded == exclusions,
+                if case .success(let updated) = result, self.root == path, self.peopleAccessGeneration == generation,
                    self.db.identities.corrections.events.count == revision,
                    self.sharedSync == nil, !self.clearingAnalysis {
                     self.peopleFilter = updated
@@ -174,13 +174,20 @@ extension Browser {
     }
 
     func peopleAccessChanged(except inventory: StopFlag? = nil) {
+        peopleAccessGeneration = UUID()
         peopleCache?.clear()
         let active = workspace?.tool as? PeopleSession
-        if let active, inventory == nil || active.inventory !== inventory { active.invalidate() }
+        if let active, inventory == nil || active.inventory !== inventory { active.accessChanged() }
         if let draft = searchSession?.people, draft !== active, inventory == nil || draft.inventory !== inventory {
-            draft.invalidate()
+            draft.accessChanged()
         }
         invalidatePeople()
+    }
+
+    func resumePeopleAfterSync() {
+        let active = workspace?.tool as? PeopleSession
+        active?.resumeAfterSync()
+        if let draft = searchSession?.people, draft !== active { draft.resumeAfterSync() }
     }
 
     func refreshFaceResults() {

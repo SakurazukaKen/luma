@@ -331,6 +331,61 @@ assert mac("gemma", "raw")["tasks"][0]["state"] == "missing"
 assert dispatch("gemma", "pair", "page", target=None)["state"] == "ok"
 assert call("apple", "jobs.claim", profile="semantic/Siglip2-787800c8-sRGB2560-v1", backend="mac")["state"] == "incompatible"
 print("PASS unpaired RAW rejected, Gemma paired JPEG/TIFF retained")
+
+# Folder actions use the protection token, never a list of untrusted paths.
+day = "2025/2025-06-28"
+assert devices.dispatch(dict(token="win", op="folder.ai", payload={})) == {"error":"forbidden"}
+
+
+def folder(action, path=day, **extra):
+    return call("owner", "folder.ai", **dict(auth, action=action, folder=path, **extra))
+
+
+auth, rev = inventory()
+assert folder("exclude", day + "/private", inventory="") == dict(state="ok")
+assert folder("include", day + "/private") == dict(state="changed")
+auth, rev = inventory()
+assert folder("exclude", day + "/private") == dict(state="ok")
+assert folder("include", day + "/private/nested") == dict(state="parent")
+assert folder("exclude", day + "/private/nested") == dict(state="ok")
+auth, rev = inventory()
+assert day + "/private/nested" in call("owner", "protection.sync")["folders"]
+assert folder("analyze", day + "/private", modules=["face"]) == dict(state="excluded")
+(root / day / "private").mkdir(parents=True)
+(root / day / "more").mkdir()
+(root / (day + "-other")).mkdir()
+for n in range(101):
+    (root / day / f"{n}.png").write_bytes(pixel(130 + n))
+(root / day / "more" / "copy.png").write_bytes(pixel(130))
+(root / day / "more" / "included.png").write_bytes(pixel(231))
+(root / day / "private" / "excluded.png").write_bytes(pixel(232))
+(root / day / "unsupported.nef").write_bytes(b"unpaired raw")
+(root / (day + "-other") / "outside.png").write_bytes(pixel(233))
+assert ingest.scan(root) and ingest.scan(root, settle=0)
+modules = ["gemma", "pose", "face"]
+assert folder("analyze", modules=modules) == dict(state="inventory")
+auth, rev = inventory()
+assert folder("analyze", modules=modules) == dict(state="ok", counts=dict.fromkeys(modules, 102), disabled=[])
+assert folder("analyze", modules=modules) == dict(state="ok", counts=dict.fromkeys(modules, 0), disabled=[])
+with database() as db:
+    for profile in (GEMMA, SAM, jobs.FACE_PROFILE):
+        copies = db.execute(f"""
+            SELECT count(*), count(DISTINCT frame) FROM {jobs.INPUTS[profile]} WHERE starts_with(location,'2025/')
+        """).fetchone()
+        assert copies == (103, 102), copies
+assert folder("exclude") == dict(state="ok")
+auth, rev = inventory()
+assert folder("analyze", modules=modules) == dict(state="excluded")
+with database() as db:
+    for profile in (GEMMA, SAM, jobs.FACE_PROFILE):
+        assert not db.execute(f"SELECT 1 FROM {jobs.INPUTS[profile]} WHERE starts_with(location,'2025/')").fetchone()
+assert folder("include") == dict(state="ok")
+auth, rev = inventory()
+assert folder("include") == dict(state="ok")
+assert folder("analyze", day + "/private", modules=["gemma"]) == dict(state="excluded")
+assert folder("analyze", modules=["gemma"])["counts"] == {"gemma":102}
+print("PASS folder rules and unrated analysis across 100+ frames, nested exclusions, duplicates and stale snapshots")
+
 with database() as db:
     protection.exclude(db, ".", False)
 assert mac("pose", "b") == dict(state="changed")

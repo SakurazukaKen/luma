@@ -380,7 +380,8 @@ extension TransferJob {
                     try meter.update()
                     let size = try FileStamp.read(file(item.photo.path(item.photo.main))).size
                     let local = (candidates[size] ?? []) + (candidates[nil] ?? [])
-                    do { planned.append(try TransferDestination.plan(item, base: base, local: local)) }
+                    do { planned.append(try TransferDestination.plan(item, base: base, local: local,
+                                                                     checkFolder: volumes.checkAutomaticFolder)) }
                     catch is TransferDestination.NeedsComparison { compare.append((item, local)) }
                 } catch let error as ImportConflict {
                     failed(item.photo.id, error, meter)
@@ -400,6 +401,7 @@ extension TransferJob {
                     try meter.update()
                     do {
                         try volumes.checkMount()
+                        try volumes.checkAutomaticFolder?(plan.folder)
                         try validate(item)
                         let stage = try autoreleasepool {
                             try StagedGroup(item, base: base, nas: nas, direct: nas, plan: plan,
@@ -476,7 +478,8 @@ extension TransferJob {
                     meter.name = item.photo.main
                     do {
                         try volumes.checkMount()
-                        planned.append(try TransferDestination.plan(item, base: base, local: local) {
+                        planned.append(try TransferDestination.plan(item, base: base, local: local,
+                                                                   checkFolder: volumes.checkAutomaticFolder) {
                             try meter.update($0, $1)
                         })
                     } catch let error as ImportConflict {

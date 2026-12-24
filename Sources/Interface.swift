@@ -135,7 +135,59 @@ struct RatingStars {
     }
 }
 
+// Both thumbnail views use the same geometry for drawing, track clicks
+// and dragging. The entire gutter is interactive, including the padding.
+struct ThumbnailScrollbar {
+    static let gutter: CGFloat = 20
+    let horizontal: Bool
+    let hitRect, track, thumb: R
+    let maxOffset: CGFloat
+
+    init?(viewport: R, horizontal: Bool, offset: CGFloat, maxOffset: CGFloat) {
+        let length = horizontal ? viewport.width : viewport.height
+        guard length > 60, min(viewport.width, viewport.height) >= Self.gutter else { return nil }
+        self.horizontal = horizontal
+        self.maxOffset = maxOffset
+        hitRect = horizontal
+            ? R(x: viewport.minX, y: viewport.maxY - Self.gutter, width: length, height: Self.gutter)
+            : R(x: viewport.maxX - Self.gutter, y: viewport.minY, width: Self.gutter, height: length)
+        let inset = (Self.gutter - 8) / 2
+        track = hitRect.insetBy(dx: horizontal ? 12 : inset, dy: horizontal ? inset : 12)
+        let span = horizontal ? track.width : track.height
+        let size = max(36, span * length / (length + maxOffset))
+        let start = maxOffset > 0 ? (span - size) * min(1, max(0, offset / maxOffset)) : 0
+        thumb = horizontal
+            ? R(x: track.minX + start, y: track.minY, width: size, height: track.height)
+            : R(x: track.minX, y: track.minY + start, width: track.width, height: size)
+    }
+
+    func grabOffset(at point: NSPoint) -> CGFloat {
+        let grab = horizontal ? point.x - thumb.minX : point.y - thumb.minY
+        let size = horizontal ? thumb.width : thumb.height
+        return (0...size).contains(grab) ? grab : size / 2
+    }
+
+    func offset(at point: NSPoint, grabOffset: CGFloat) -> CGFloat {
+        let travel = horizontal ? track.width - thumb.width : track.height - thumb.height
+        guard travel > 0 else { return 0 }
+        let position = horizontal ? point.x - track.minX : point.y - track.minY
+        return min(1, max(0, (position - grabOffset) / travel)) * maxOffset
+    }
+
+    func draw(hover: NSPoint) {
+        box(track, line, 4)
+        let color = maxOffset > 0 ? (hitRect.contains(hover) ? accent : dim) : dim.withAlphaComponent(0.25)
+        box(thumb, color, 4)
+    }
+}
+
 extension Browser: NSViewToolTipOwner {
+    var thumbnailScrollbar: ThumbnailScrollbar? {
+        guard workspace == nil, current != nil, grid || strip else { return nil }
+        return ThumbnailScrollbar(viewport: grid ? media : rail, horizontal: !grid,
+                                  offset: grid ? gridY : stripX, maxOffset: grid ? gridMax : stripMax)
+    }
+
     var photoPoseButton: NSRect { R(x: bounds.width - 140, y: 13, width: 124, height: 32) }
 
     func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
@@ -178,7 +230,7 @@ extension Browser: NSViewToolTipOwner {
         let w = bounds.width
         let h = bounds.height
         let x = sidebar
-        let railHeight: CGFloat = strip && !grid ? 104 : 0
+        let railHeight: CGFloat = strip && !grid ? 92 + ThumbnailScrollbar.gutter : 0
         let bottom = h - 32 - railHeight - 56
         media = R(x: x, y: 58, width: width, height: bottom - 58)
         rail = R(x: x, y: bottom + 56, width: width, height: railHeight)
@@ -208,6 +260,7 @@ extension Browser: NSViewToolTipOwner {
         if let s = current {
             if grid { drawGrid(visible) } else { drawPhoto(s) }
             if !grid && strip { drawFilm(visible) }
+            thumbnailScrollbar?.draw(hover: hover)
             drawControls(s, bottom)
         } else if welcomesSelection || awaitsConnection {
             drawWelcome()
@@ -732,12 +785,12 @@ extension Browser {
     }
     private func thumbnailFrame(_ i: Int) -> R {
         if grid {
-            return R(x: sidebar + 18 + CGFloat(i % columns) * cell,
+            return R(x: sidebar + 12 + CGFloat(i % columns) * cell,
                      y: media.minY + 16 + CGFloat(i / columns) * gridStep - gridY,
                      width: cell - 12, height: gridStep - 34)
         }
         let start = max(16, round((width - CGFloat(list.count) * 112) * 0.5) + 5)
-        return R(x: sidebar + start + CGFloat(i) * 112 - stripX, y: rail.minY + 13, width: 102, height: 76)
+        return R(x: sidebar + start + CGFloat(i) * 112 - stripX, y: rail.minY + 8, width: 102, height: 76)
     }
     func drawFilm(_ visible: [Int]) {
         box(rail, bar)
@@ -777,12 +830,6 @@ extension Browser {
                 if media.contains(check) { drawCheck(s, in: check) }
                 #endif
             }
-        }
-        if gridMax > 0 {
-            let h = max(28, media.height * media.height / (media.height + gridMax))
-            box(
-                R(x: media.maxX - 7, y: media.minY + (media.height - h) * gridY / gridMax, width: 4, height: h),
-                dim.withAlphaComponent(0.5), 2)
         }
     }
     func copyStatus(_ shot: Shot) -> String? {

@@ -67,7 +67,8 @@ extension TransferJob {
 
 extension Browser {
     func canStart(_ job: TransferJob) -> Bool {
-        !holds.holds(job.taskQueue) && job.items.contains {
+        guard !effectiveExclusions.excludesAutomatic(job) else { return false }
+        return !holds.holds(job.taskQueue) && job.items.contains {
             job.requestedGroups?.contains($0.photo.id) != false &&
                 !holds.holds(job.taskQueue, id: job.groupKey($0.photo.id))
         }

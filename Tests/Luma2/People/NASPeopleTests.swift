@@ -464,6 +464,83 @@ private func checkOfflineTransfer(_ device: PeopleDevice, local: Shot, library: 
         throw fault("重连应新增一个人物命中且不扩大已有勾选 · " + viewer.searchSummary)
     }
     print("PASS · 配对人物检索按同画面切换可用副本，重连增加命中且保留勾选与位置")
+    try checkLiveDirectory(device, library: library, state: snapshot.state)
+}
+
+private func checkLiveDirectory(_ device: PeopleDevice, library: PeopleLibrary, state: LibraryCheckpoint) throws {
+    let view = Browser(try Ratings(library.url))
+    view.root = state.root
+    view.ratingPeer = { device }
+    view.library = library.photos
+    view.unified = true
+    view.recount()
+    view.rebuild()
+    let window = NSWindow(contentRect: view.bounds, styleMask: [.titled], backing: .buffered, defer: false)
+    window.contentView = view
+    var version = "online1", reject = false, listings = 0
+    let submitted = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+    var searches = 0
+    device.response = { [unowned device] fields in
+        switch fields["action"] as? String {
+        case "list":
+            listings += 1
+            if listings == 1 { return ["state":"inventory"] }
+            return ["state":"ok", "version":version, "total":1, "groups":[device.group(1)]]
+        case "references":
+            return ["state":"ok", "version":version, "groups":[["id":device.first, "name":"同场"]]]
+        case "search":
+            searches += 1
+            if searches == 1 {
+                submitted.signal()
+                guard release.wait(timeout: .now() + 4) == .success else { throw fault("等待清单更新超时") }
+            }
+            if reject { return ["state":"changed"] }
+            if fields["version"] as? String != version { return ["state":"stale"] }
+            return ["state":"ok", "version":version, "total":1, "matches":[device.member(1)]]
+        default: throw fault("只读人物检索不应发出其他操作")
+        }
+    }
+    view.sharedSync = StopFlag()
+    view.search()
+    let draft = view.searchSession!.people
+    draft.start()
+    view.sharedCheckpoint = state
+    view.sharedSync = nil
+    settle(draft)
+    guard listings == 2, draft.source == .nas, draft.groups.map(\.name) == ["同场"] else {
+        throw fault("启动时应等待配对完成，优先显示 NAS 当前分组 · " + draft.issue)
+    }
+    view.peopleAccessChanged()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    settle(draft)
+    guard listings == 3, draft.groups.count == 1, draft.issue.isEmpty else {
+        throw fault("首次打开后发布共享清单应重新读取空选择的人物列表")
+    }
+    draft.toggle(draft.groups[0])
+    var results = [PeopleFilter]()
+    func submit() { draft.resolve { if let filter = $0 { results.append(filter) } } }
+    submit()
+    guard submitted.wait(timeout: .now() + 3) == .success else { throw fault("未提交 NAS 人物查询") }
+    view.sharedSync = StopFlag()
+    release.signal()
+    view.sharedSync = nil
+    settle(draft)
+    guard results.count == 1, results.first?.matches?.represented == 1, searches == 2 else {
+        throw fault("轮询期间应丢弃旧结果，重新核对后完成同一次提交 · " + draft.issue)
+    }
+    version = "online2"
+    submit()
+    settle(draft)
+    guard results.count == 2, results.last?.version == version, searches == 4 else {
+        throw fault("分组更新后仅重试一次只读检索 · " + draft.issue)
+    }
+    reject = true
+    submit()
+    settle(draft)
+    guard results.count == 2, searches == 5, !draft.issue.isEmpty, draft.blocked else {
+        throw fault("权限失效不得重试或显示本机替代结果")
+    }
+    print("PASS · 已有离线索引优先查在线人物，轮询后重验提交，目录过期仅重试读，授权变化拒绝")
 }
 
 private func checkSearchRequests(_ device: PeopleDevice, url: URL, state: LibraryCheckpoint, photos: [Shot]) throws {
@@ -491,9 +568,26 @@ private func checkSearchRequests(_ device: PeopleDevice, url: URL, state: Librar
     view.search()
     let draft = view.searchSession!
     draft.people.start()
+    view.sharedCheckpoint?.revoked = true
+    guard !draft.people.issue.isEmpty, draft.people.groups.isEmpty, !draft.people.busy else {
+        throw fault("清单游标不变时，撤销授权也应中止人物请求")
+    }
+    view.sharedCheckpoint = state
+    draft.people.reload()
+    view.stopSemanticAnalysis(preservingPhotoPose: true)
     settle(draft.people)
     guard let group = draft.people.groups.first else { throw fault(draft.people.issue) }
     draft.people.toggle(group)
+    var ongoing: PeopleFilter?
+    draft.people.resolve { ongoing = $0 }
+    guard received.wait(timeout: .now() + 3) == .success else { throw fault("未提交人物查询") }
+    view.stopSemanticAnalysis(preservingPhotoPose: true)
+    release.signal()
+    settle(draft.people)
+    guard ongoing?.matches?.represented == 1, draft.people.issue.isEmpty, !draft.people.blocked else {
+        throw fault("历史补齐引发的分析重排不应使人物分组和查询失效")
+    }
+    print("PASS · 人物列表和查询可跨越后台原片接收触发的语义分析重排")
     view.searchField.stringValue = "未提交"
     draft.minimumStars = 3
     RunLoop.main.run(until: Date().addingTimeInterval(0.4))

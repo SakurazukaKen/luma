@@ -124,11 +124,15 @@ extension Browser {
                     if refresh { sharedSync = nil }
                     guard root == path else { return }
                     if denied {
+                        transfers.rated.requests.removeAll()
                         online = false
                         stopSemanticAnalysis()
                         peopleAccessChanged()
                     }
                     if !eventsOnly && !retry && !denied && !flag.value {
+                        if transfers.rated.pairing != paired?.pairingID {
+                            transfers.rated.requests.removeAll()
+                        }
                         transfers.rated.cursor = reconciled
                         transfers.rated.pairing = paired?.pairingID
                         transfers.rated.archives = archives
@@ -202,6 +206,13 @@ extension Browser {
                     else { throw CancellationError() }
                 }
                 let mode: SharedRatingMode = (state?.ratingMode ?? grant?.mode) == .off ? .off : .automatic
+                let folderAI = FolderAIRules(root: path, service: device.serviceID)
+                var published: String?
+                if !eventsOnly, let state, let saved, !folderAI.pending.isEmpty {
+                    do { published = try folderAI.publishNext(connection, state: state, saved: saved) }
+                    catch DeviceFailure.forbidden { published = "unsupported" }
+                    catch DeviceFailure.incompatible { published = "unsupported" }
+                }
                 var unchanged = false, supportsThumbnails = false
                 if !eventsOnly, let state, state.complete, state.ratingMode == mode,
                    mode == .off || state.ratingsReconciled == true,
@@ -255,6 +266,20 @@ extension Browser {
                 }
                 guard let snapshot = try shared.snapshot(root: path), let policy = try shared.protection(),
                       !policy.pending, let page = policy.page else { throw SharedResultFailure.changed }
+                if !eventsOnly && !folderAI.pending.isEmpty {
+                    db.owner {
+                        guard root == path, !flag.value else { return }
+                        let before = folderAI.pending
+                        folderAI.acknowledge(page.folders)
+                        if before != folderAI.pending {
+                            acknowledgeFolderRules(before.subtracting(folderAI.pending))
+                            toast(folderAI.pending.isEmpty ? "AI 排除已同步到 NAS" : "正在同步其余 AI 排除")
+                            if !folderAI.pending.isEmpty { pendingRatingCheck = true }
+                        } else if published == "changed" { message = "共享规则已变化，等待同步" }
+                        else if published == "parent" { toast("NAS 上级目录已排除，子目录规则待同步") }
+                        else if published != nil { toast("AI 排除待同步，请检查 NAS 服务版本") }
+                    }
+                }
                 let deferred = try syncRatings(connection, snapshot: snapshot, flag: flag, mode: mode,
                                                protection: page, incremental: unchanged)
                 if !deferred.isEmpty { message = deferred.joined(separator: " · ") }

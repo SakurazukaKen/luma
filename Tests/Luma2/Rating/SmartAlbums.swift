@@ -148,8 +148,10 @@ func checkSmartAlbums(in parent: URL, image: CGImage) throws {
 
     client.applyExclusions([root.resolvingSymlinksInPath().appendingPathComponent("1999-04-01").path])
     waitForPhotos(client)
-    expect(client.list.count == 5 && client.migratableCount == 0 && client.candidates(.all, backup: true).photos.count == 4,
-           "排除目录仍可浏览、备份和补同步，全部排除项不计可迁移数")
+    let excluded = client.candidates(.all, backup: true, checkedOnly: true)
+    expect(client.list.count == 5 && client.migratableCount == 0 && excluded.photos.isEmpty && excluded.skipped == 4 &&
+           client.candidates(.current, backup: true).photos.count == 1,
+           "排除目录仍可浏览和单张同步，搜索勾选批量传输跳过全部排除项")
     client.search()
     client.searchSession!.minimumStars = 4
     client.searchSession!.parse(applyNow: true)
@@ -158,7 +160,7 @@ func checkSmartAlbums(in parent: URL, image: CGImage) throws {
     client.applyExclusions([])
     waitForPhotos(client)
     expect(client.list.count == 4, "取消排除后恢复严格评分命中")
-    print("PASS · 评分及批量迁移遵守普通排除，备份仍可包含勾选的排除项")
+    print("PASS · 评分筛选与搜索勾选批量传输遵守普通排除，单张同步仍可用")
 
     client.search()
     let mixed = client.searchSession!

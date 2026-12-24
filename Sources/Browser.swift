@@ -121,6 +121,7 @@ final class Browser: NSView {
             guidedPreview?.recheckPresentation()
             #if LUMA2
             if let sharedSync { peopleAccessChanged(except: sharedSync) }
+            else { resumePeopleAfterSync() }
             #endif
         }
     }
@@ -150,6 +151,7 @@ final class Browser: NSView {
     var dispatchSession: NASDispatchSession?
     var peopleFilter: PeopleFilter?
     var peopleCache: PeopleCache?
+    var peopleAccessGeneration = UUID()
     #endif
     var sharedRatingMessage = "" { didSet { needsDisplay = true } }
     var ratingExchange: StopFlag? { didSet { needsDisplay = true } }
@@ -163,8 +165,14 @@ final class Browser: NSView {
                 sharedRatingMessage = ""
             }
             sharedExcluded = sharedCheckpoint.map { $0.folders($0.excluded) } ?? []
-            sharedAIExcluded = sharedCheckpoint.map { $0.folders($0.aiExcluded) } ?? []
             #if LUMA2
+            let previousAI = sharedAIExcluded
+            if let rules = folderRules, let state = sharedCheckpoint {
+                sharedAIExcluded = rules.projected(Set(state.aiExcluded), target: target.standardizedFileURL.path)
+            } else {
+                sharedAIExcluded = sharedCheckpoint.map { $0.folders($0.aiExcluded) } ?? []
+            }
+            if oldValue?.excluded != sharedCheckpoint?.excluded { stopExcludedAutomaticTransfer() }
             if sharedCheckpoint == nil || sharedCheckpoint?.revoked == true {
                 offlineThumbnails.cancel()
                 localThumbnails?.stop()
@@ -173,9 +181,13 @@ final class Browser: NSView {
             }
             if oldValue?.cursor != sharedCheckpoint?.cursor ||
                 oldValue?.ratingService != sharedCheckpoint?.ratingService ||
-                oldValue?.aiExcluded != sharedCheckpoint?.aiExcluded {
+                oldValue?.revoked != sharedCheckpoint?.revoked ||
+                oldValue?.protected != sharedCheckpoint?.protected ||
+                previousAI != sharedAIExcluded {
                 peopleAccessChanged()
             }
+            #else
+            sharedAIExcluded = sharedCheckpoint.map { $0.folders($0.aiExcluded) } ?? []
             #endif
         }
     }
@@ -209,6 +221,7 @@ final class Browser: NSView {
     var analysisExpiry: Timer?
     var scannedSource: String?
     #if LUMA2
+    var folderLocalAI: FolderLocalAnalysis?
     var submission = SubmittedGemma()
     var semanticQuery: SemanticQuery? {
         didSet { submission = SubmittedGemma() }
@@ -302,6 +315,7 @@ final class Browser: NSView {
     var lastSwitch: TimeInterval = 0
     var offset = NSPoint.zero, pan = NSPoint.zero
     var sideY: CGFloat = 0, gridY: CGFloat = 0, stripX: CGFloat = 0, maxSide: CGFloat = 0
+    private var scrollbarDrag: (horizontal: Bool, grab: CGFloat)?
     var folded = Set<String>()
     var hits = [(NSRect, () -> Void)](), hover = NSPoint(x: -10, y: -10)
     var media = NSRect.zero, rail = NSRect.zero
@@ -1234,7 +1248,9 @@ final class Browser: NSView {
     }
     override func mouseMoved(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        if hits.last(where: { $0.0.contains(p) })?.0 != hits.last(where: { $0.0.contains(hover) })?.0 {
+        let gutter = thumbnailScrollbar?.hitRect
+        if gutter?.contains(p) != gutter?.contains(hover) ||
+           hits.last(where: { $0.0.contains(p) })?.0 != hits.last(where: { $0.0.contains(hover) })?.0 {
             needsDisplay = true
         }
         hover = p
@@ -1243,9 +1259,27 @@ final class Browser: NSView {
         hover = NSPoint(x: -1, y: -1)
         needsDisplay = true
     }
+    private func scrollThumbnails(to point: NSPoint) {
+        guard let drag = scrollbarDrag, let bar = thumbnailScrollbar,
+              bar.horizontal == drag.horizontal, bar.maxOffset > 0 else { return }
+        let value = bar.offset(at: point, grabOffset: drag.grab)
+        if bar.horizontal { stripX = value } else { gridY = value }
+        needsDisplay = true
+    }
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         let p = convert(event.locationInWindow, from: nil)
+        scrollbarDrag = nil
+        if let bar = thumbnailScrollbar, bar.hitRect.contains(p) {
+            scrollbarDrag = (bar.horizontal, bar.grabOffset(at: p))
+            guard bar.maxOffset > 0 else { return }
+            stopSlide()
+            selectingPhotos()
+            hover = p
+            if !bar.thumb.contains(p) { scrollThumbnails(to: p) }
+            needsDisplay = true
+            return
+        }
         if grid && media.contains(p) && event.clickCount == 2 {
             switchMode(false)
             return
@@ -1269,8 +1303,20 @@ final class Browser: NSView {
             pan = NSPoint(x: p.x - offset.x, y: p.y - offset.y)
         }
     }
-    override func mouseUp(with event: NSEvent) { peopleEditor?.endBox() }
+    override func mouseUp(with event: NSEvent) {
+        if scrollbarDrag != nil {
+            scrollbarDrag = nil
+            hover = convert(event.locationInWindow, from: nil)
+            needsDisplay = true
+            return
+        }
+        peopleEditor?.endBox()
+    }
     override func mouseDragged(with event: NSEvent) {
+        if scrollbarDrag != nil {
+            scrollThumbnails(to: convert(event.locationInWindow, from: nil))
+            return
+        }
         if !grid && !zoom { peopleEditor?.dragBox(to: convert(event.locationInWindow, from: nil)) }
         if zoom {
             selectingPhotos()
@@ -1280,7 +1326,7 @@ final class Browser: NSView {
         }
     }
     override func scrollWheel(with event: NSEvent) {
-        guard workspace == nil else { return }
+        guard workspace == nil, scrollbarDrag == nil else { return }
         let p = convert(event.locationInWindow, from: nil)
         let dy = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1 : 24)
         let dx = event.scrollingDeltaX * (event.hasPreciseScrollingDeltas ? 1 : 24)

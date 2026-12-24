@@ -16,14 +16,14 @@ final class NASPeople: PeopleDirectory {
         if let service = try store.checkpoint()?.ratingService, service != device.serviceID { throw DeviceFailure.identity }
         if let saved = try store.protection(), saved.service != device.serviceID { throw DeviceFailure.identity }
         if let checkpoint = library.checkpoint {
-            guard checkpoint.root == library.root, checkpoint.ratingService == device.serviceID,
+            guard checkpoint.root == library.root, checkpoint.ratingService == device.serviceID, checkpoint.revoked != true,
                   checkpoint.complete, checkpoint.protected == true else { throw SharedResultFailure.inventory }
         } else if refresh {
             // Only the explicit NAS refresh can sync the results-only inventory.
             // Never enumerate the mount, enable shared browsing or exchange ratings.
             _ = try store.resultInventory(device, root: library.root, flag: flag, locations: []) { _ in }
         }
-        guard let state = try store.checkpoint(), state.root == library.root, state.ratingService == device.serviceID,
+        guard let state = try store.checkpoint(), state.revoked != true, state.root == library.root, state.ratingService == device.serviceID,
               state.complete, state.protected == true, !state.cursor.isEmpty,
               library.checkpoint.map({ $0.cursor == state.cursor }) ?? true,
               let saved = try store.protection(), saved.root == library.root, saved.service == device.serviceID,
@@ -49,7 +49,7 @@ final class NASPeople: PeopleDirectory {
 
     private func check(_ flag: StopFlag) throws {
         try flag.checkpoint()
-        guard let state = try store.checkpoint(), state.complete, state.cursor == cursor, state.protected == true,
+        guard let state = try store.checkpoint(), state.revoked != true, state.complete, state.cursor == cursor, state.protected == true,
               state.root == library.root, state.ratingService == device.serviceID,
               let policy = try store.protection(), policy.service == device.serviceID, policy.root == library.root,
               !policy.pending, policy.quarantineToken == nil, policy.page?.token == token,
@@ -94,6 +94,7 @@ final class NASPeople: PeopleDirectory {
         catch DeviceFailure.unauthorized { throw PeopleDirectoryError.changed }
         try check(flag)
         switch response["state"] as? String {
+        case "stale" where !writing && version != nil: throw PeopleDirectoryError.stale
         case "changed", "stale", "inventory": throw PeopleDirectoryError.changed
         case "invalid" where ["merge", "move"].contains(fields["action"] as? String ?? ""):
             if let reason = response["reason"] as? String, let conflict = PeopleConflict(rawValue: reason) { throw conflict }

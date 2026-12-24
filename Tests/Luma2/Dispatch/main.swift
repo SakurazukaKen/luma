@@ -30,6 +30,7 @@ final class DispatchDevice: MacRatingDevice {
         }
         requests.append((operation, fields))
         switch operation {
+        case "folder.ai": return ["state": "ok"]
         case "protection.sync":
             return ["epoch": 9, "token": "approved", "folders": ["private"], "history": [:],
                     "cleared": 0, "deletions": []]
@@ -321,6 +322,11 @@ func checkBrowsing(_ directory: URL) throws {
     guard let page = browser.workspace?.tool as? TaskWorkspace else { throw fault("找不到任务总览") }
     try waitUntil { page.overview.tasks.count == 3 }
     let summary = page.overview
+    for overview in [TaskOverview([]), summary] {
+        guard TaskCategory.allCases.flatMap({ overview.cards(in: $0, issuesOnly: false) }) == TaskQueue.allCases
+        else { throw fault("总览须常驻所有队列并保留分类顺序") }
+    }
+    guard summary.cards(in: .analysis, issuesOnly: true) == [.face] else { throw fault("待处理仍须独立筛选") }
     guard summary.photos == 1, summary.running == 1, summary.issues == 1, summary.completed == 1,
           summary.queues[.gemma]?.count == 1, summary.queues[.face]?.count == 1,
           summary.queues[.pose]?.count == 1, summary.queues[.semanticSync] == nil,
@@ -350,6 +356,18 @@ func checkBrowsing(_ directory: URL) throws {
         throw fault("从 Gemma 卡片进入照片明细时应高亮该列、保留同一组白模和人脸状态")
     }
     page.inspect(face)
+    guard matrix.columns == [.gemma] + TaskQueue.allCases.filter({ $0 != .gemma }) else {
+        throw fault("明细列不应随队列忙闲增减")
+    }
+    page.previewPhoto = row.photo
+    let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+        windowNumber: 0, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+        isARepeat: false, keyCode: 53)!
+    guard page.previewPhoto != nil, page.handle(escape), page.previewPhoto == nil,
+          page.matrix?.focus == .gemma, page.inspected?.id == face.id else {
+        throw fault("退出预览应保留原明细、聚焦列和展开项")
+    }
+    print("PASS · 空闲队列常驻、聚焦列固定，关闭照片预览返回原行")
     guard page.inspected?.state == .failed, page.inspected?.detail == "无法解码原片" else {
         throw fault("展开人脸检测应出现该项失败原因")
     }
@@ -541,4 +559,6 @@ do {
     try checkInspector(fm.temporaryDirectory.appendingPathComponent(UUID().uuidString))
     try checkManualTIFF(fm.temporaryDirectory.appendingPathComponent(UUID().uuidString))
     try checkDispatch(fm.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+    try checkFolderAI(fm.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+    try checkLocalFolderAnalysis()
 } catch { print(error.localizedDescription); exit(1) }

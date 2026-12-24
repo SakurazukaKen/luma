@@ -83,7 +83,12 @@ struct SharedProtection: Codable {
         if let since {
             for (folder, epoch) in page.history where epoch > since { rules.insert(folder) }
         }
+        #if LUMA2
+        let settings = LibrarySettings()
+        folders.formUnion(FolderAIRules(root: root, service: service).projected(rules, target: settings.destination))
+        #else
         for folder in rules { folders.insert(folder == "." ? root : root + "/" + folder) }
+        #endif
         var policy = AnalysisAccess(folders: folders, token: quarantineToken ?? page.token, shared: shared, device: device)
         for record in page.deletions {
             let path = root + "/" + record.location

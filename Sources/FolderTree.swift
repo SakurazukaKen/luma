@@ -1,6 +1,11 @@
 #if LUMA2
 import AppKit
 
+struct FolderAIScope: Equatable {
+    let nas: String?
+    let paths: Set<String>
+}
+
 // The paired archive and the Mac receiving directory share a relative
 // outline. Other libraries keep their absolute keys. Never use a display
 // path for file operations or for evaluating a physical path predicate.
@@ -8,36 +13,45 @@ struct FolderLocations {
     private var relative = [String: String]()
     private var copies = [String: [String]]()
     private var physical = [String: Set<String>]()
+    private var source = "", target = ""
+    private var aliases = [String: Set<String>]()
+    private var redirected = [String: String]()
+    private var ambiguous = Set<String>()
 
     init() {}
 
     init(source: String, target: String, library: UnifiedLibrary, folders: inout Set<String>) {
+        self.source = source
+        self.target = target
         var imports = Set<String>()
         for folder in folders {
             if folder == source || folder.hasPrefix(source + "/") {
                 relative[folder] = String(folder.dropFirst(source.count + 1))
             } else if !target.isEmpty && (folder == target || folder.hasPrefix(target + "/")) {
                 imports.insert(folder)
-                var name = String(folder.dropFirst(target.count + 1))
-                if let first = name.split(separator: "/").first, first.count == 6,
-                   let day = canonicalDate(String(first)) {
-                    name = String(day.prefix(4)) + "/" + day + String(name.dropFirst(first.count))
-                }
-                relative[folder] = name
+                relative[folder] = Self.importKey(String(folder.dropFirst(target.count + 1)))
             }
         }
         // The same original can still be in an old Mac directory after a
         // NAS rename. Follow confirmed identities, including manual splits.
         var visible = Set<String>()
+        var projected = [String: Set<String>]()
         if !imports.isEmpty {
             for id in library.local.first.keys {
                 let archive = Set(library.source.copies(id).compactMap { relative[$0.folder] })
                 for shot in library.local.copies(id) where imports.contains(shot.folder) {
                     if archive.isEmpty || relative[shot.folder].map(archive.contains) == true { visible.insert(shot.folder) }
-                    if !archive.isEmpty { copies[shot.id] = Array(archive) }
+                    if !archive.isEmpty {
+                        copies[shot.id] = Array(archive)
+                        projected[shot.folder, default: []].formUnion(archive)
+                    }
                 }
             }
         }
+        for folder in visible {
+            if let name = relative[folder] { projected[folder, default: []].insert(name) }
+        }
+        indexAliases(projected)
         folders = Set(folders.compactMap { folder in
             guard let name = relative[folder] else { return folder }
             let local = imports.contains(folder)
@@ -51,6 +65,107 @@ struct FolderLocations {
             }
             return name
         })
+    }
+
+    private static func importKey(_ name: String) -> String {
+        guard let first = name.split(separator: "/").first, first.count == 6,
+              let day = canonicalDate(String(first)) else { return name }
+        return String(day.prefix(4)) + "/" + day + String(name.dropFirst(first.count))
+    }
+
+    private static func valid(_ key: String) -> Bool {
+        // Match dispatch_jobs.mac_folder, including Python's isprintable().
+        guard !key.isEmpty, key.utf8.count <= 4096,
+              key.utf8.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: false).allSatisfy({
+                  !$0.isEmpty && $0.first != UInt8(ascii: ".") && $0.count <= 255
+              }) else { return false }
+        return key.unicodeScalars.allSatisfy { scalar in
+            if scalar == "\\" || scalar == ":" { return false }
+            switch scalar.properties.generalCategory {
+            case .spaceSeparator: return scalar == " "
+            case .control, .format, .privateUse, .surrogate, .unassigned, .lineSeparator, .paragraphSeparator:
+                return false
+            default: return true
+            }
+        }
+    }
+
+    // One physical folder can contain shots projected into several archive
+    // branches. A folder rule must never silently include those other branches.
+    // Index this once per inventory, independently of the current search.
+    private mutating func indexAliases(_ projected: [String: Set<String>]) {
+        var members = [String: Set<String>]()
+        for (folder, keys) in projected {
+            var path = folder
+            while path.hasPrefix(target + "/") {
+                members[path, default: []].formUnion(keys)
+                path = (path as NSString).deletingLastPathComponent
+            }
+            for key in keys where Self.valid(key) {
+                var branch = key, alias = folder
+                while !branch.isEmpty {
+                    let mirror = target + "/" + branch
+                    if folder == mirror || folder.hasPrefix(mirror + "/") { break }
+                    aliases[branch, default: []].insert(alias)
+                    // 260308/night follows 2026/2026-03-08/night. For an
+                    // identity-only redirect never assume its parent matches.
+                    let parent = (alias as NSString).deletingLastPathComponent
+                    if relative[folder] == key && parent != target { alias = parent }
+                    branch = (branch as NSString).deletingLastPathComponent
+                }
+            }
+        }
+        func within(_ path: String, _ key: String) -> Bool {
+            members[path]?.allSatisfy { $0 == key || $0.hasPrefix(key + "/") } == true
+        }
+        for (path, keys) in members {
+            let actual = String(path.dropFirst(target.count + 1))
+            let key = Self.importKey(actual)
+            if key != actual && !within(path, actual) { ambiguous.insert(actual) }
+            if !within(path, key) {
+                ambiguous.insert(key)
+                if keys.count == 1, let only = keys.first, only == actual || aliases[only]?.contains(path) == true {
+                    redirected[path] = only
+                }
+            }
+        }
+        for (key, paths) in aliases {
+            if !paths.allSatisfy({ within($0, key) && Self.valid(String($0.dropFirst())) }) {
+                ambiguous.insert(key)
+            }
+        }
+    }
+
+    func aiScope(_ key: String) -> FolderAIScope? {
+        if key.hasPrefix("/") {
+            guard Self.valid(String(key.dropFirst())), ![source, target].contains(where: {
+                !$0.isEmpty && (key == $0 || key.hasPrefix($0 + "/") || $0.hasPrefix(key + "/"))
+            }) else { return nil }
+            return FolderAIScope(nas: nil, paths: [key])
+        }
+        guard Self.valid(key), !ambiguous.contains(key), source.hasPrefix("/"), source != "/",
+              target.hasPrefix("/"), target != "/", source != target,
+              !source.hasPrefix(target + "/"), !target.hasPrefix(source + "/") else { return nil }
+        var paths = aliases[key] ?? []
+        paths.insert(source + "/" + key)
+        paths.insert(target + "/" + key)
+        return FolderAIScope(nas: key, paths: paths)
+    }
+
+    func aiKey(for path: String) -> String? {
+        guard !source.isEmpty, !target.isEmpty else { return nil }
+        let key: String
+        if path.hasPrefix(source + "/") { key = String(path.dropFirst(source.count + 1)) }
+        else if path.hasPrefix(target + "/") {
+            let actual = String(path.dropFirst(target.count + 1))
+            guard Self.valid(actual) else { return nil }
+            key = redirected[path] ?? Self.importKey(actual)
+        } else { return nil }
+        return aiScope(key)?.nas
+    }
+
+    func aiAliases() -> [String: [String]] {
+        aliases.filter { !ambiguous.contains($0.key) }.mapValues { $0.sorted() }
     }
 
     func paths(_ shot: Shot) -> [String] {
@@ -257,6 +372,10 @@ extension Browser {
             roots.remove(destination)
             locations = FolderLocations(source: root, target: destination, library: combined, folders: &paths)
         }
+        if let rules = folderRules, !macLoading, !mac.incomplete, sharedCheckpoint?.complete == true {
+            rules.remember(locations.aiAliases(), target: target.standardizedFileURL.path)
+            refreshFolderRules()
+        }
         folderTree = FolderTree(roots: roots, folders: paths, locations: locations)
         let ratings = RatingSnapshot(db)
         for index in [combined.local, combined.source] {
@@ -371,7 +490,8 @@ extension Browser {
                     }
                 }
                 let symbol = path.isEmpty ? "square.grid.2x2" : branch && !fold ? "folder.fill" : "folder"
-                icon(symbol, R(x: x + 16, y: y, width: 20, height: height), 12,
+                let blocked = folderAIBlocked(path)
+                icon(blocked ? "lock.fill" : symbol, R(x: x + 16, y: y, width: 20, height: height), 12,
                      folderTree.locations.directories(path).contains(where: { exclusion($0) != nil }) ? gold : selected ? accent : sub)
                 let progress = folderLabel(path)
                 let width = ceil((progress as NSString).size(withAttributes: [

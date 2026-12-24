@@ -56,6 +56,10 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     private var version: String?
     private var started = false
     private var resetting = false
+    private var waitingForInventory = false
+    private var retriedInitialList = false
+    private var automaticSource = true
+    private var pendingSubmission: ((PeopleFilter?) -> Void)?
 
     @Published private(set) var source: PeopleSource
     @Published private(set) var groups = [PeopleGroup]()
@@ -97,6 +101,9 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         set { selection.mode = newValue }
     }
     var busy: Bool { active != nil }
+    var hasEmptyDirectory: Bool {
+        loaded != nil && version != nil && !busy && progress.isEmpty && issue.isEmpty && groups.isEmpty
+    }
     private(set) var listing = false
     var locked: Bool { busy && !listing }
 
@@ -279,12 +286,16 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             switch source {
             case .local: return try LocalPeople(library: library, flag: flag)
             case .nas:
+                // A face exchange persists its version after each page. It
+                // cannot tell us that the offline projection is complete.
+                if let device = try paired() {
+                    return try NASPeople(library: library, device: device, flag: flag, refresh: refresh)
+                }
                 if library.checkpoint != nil {
                     let directory = try LocalPeople(library: library, flag: flag)
                     if directory.paired { return directory }
                 }
-                guard let device = try paired() else { throw fault("请在设备设置中配对这台 Mac。") }
-                return try NASPeople(library: library, device: device, flag: flag, refresh: refresh)
+                throw fault("请在设备设置中配对这台 Mac。")
             }
         }
     }
@@ -301,6 +312,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     func start() {
         guard !started else { return }
         started = true
+        if automaticSource, browser?.sharedCheckpoint != nil, selection.groups.isEmpty { source = .nas }
         list()
     }
 
@@ -358,6 +370,9 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             browser.sharedSync = flag
             browser.stopSemanticAnalysis()
         }
+        // Each received original restarts semantic indexing. That invalidates
+        // the local cache, but not a directory query under the same grant.
+        let access = browser.peopleAccessGeneration, singlePhoto = browser.singlePhoto
         let generation = browser.analysisGeneration, correction = browser.db.identities.corrections.events.count
         let current = loaded ?? (source == .local && !refresh ? cache.cached(generation) : nil)
         active = flag
@@ -380,7 +395,8 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             }
             DispatchQueue.main.async { [weak self, weak browser] in
                 guard let browser else { return }
-                let unchanged = browser.analysisGeneration == generation && browser.root == root &&
+                let unchanged = browser.peopleAccessGeneration == access && browser.root == root &&
+                    browser.singlePhoto == singlePhoto && !browser.clearingAnalysis &&
                     browser.db.identities.corrections.events.count == correction
                 if sync, browser.sharedSync === flag {
                     browser.sharedSync = nil
@@ -391,6 +407,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                 self.active = nil
                 self.progress = ""
                 guard unchanged else {
+                    if listing, self.retryInitialDirectory() { return }
                     self.invalidate()
                     return
                 }
@@ -404,9 +421,16 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                 case .failure(PeopleDirectoryError.conflict) where self.mergeDraft != nil || self.managing:
                     self.issue = PeopleDirectoryError.conflict.localizedDescription
                 case .failure(let error):
+                    if listing, case PeopleDirectoryError.changed = error, self.retryInitialDirectory() { return }
                     // Falling back is safe for a new listing only. Never reinterpret
                     // an existing NAS selection or replay a write against local groups.
-                    if self.source == .nas, listing, self.version == nil,
+                    let offline: Bool
+                    switch error {
+                    case DeviceFailure.connection, DeviceFailure.localNetworkDenied, SharedResultFailure.offline:
+                        offline = true
+                    default: offline = false
+                    }
+                    if offline, self.source == .nas, listing, self.version == nil,
                        self.selection.groups.isEmpty, browser.peopleFilter == nil {
                         self.source = .local
                         self.notice = "人物服务暂不可用，显示本机人脸"
@@ -417,7 +441,23 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         }
     }
 
+    // Startup can publish a new inventory between capturing the browser
+    // snapshot and opening the directory. Discard that snapshot and build
+    // one new, independently authorized first page. Never replay a selection.
+    private func retryInitialDirectory() -> Bool {
+        guard !retriedInitialList, fromSearch, source == .nas, query.isEmpty,
+              version == nil, selection.groups.isEmpty, pendingSubmission == nil,
+              let browser, browser.peopleFilter == nil, !browser.clearingAnalysis,
+              browser.sharedCheckpoint?.protected == true, browser.sharedCheckpoint?.revoked != true else { return false }
+        retriedInitialList = true
+        reset()
+        list(delay: 0.4)
+        return true
+    }
+
     private func reset() {
+        pendingSubmission = nil
+        waitingForInventory = false
         cancel()
         version = nil
         history = nil
@@ -444,6 +484,36 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         if browser?.peopleFilter?.source == source { browser?.invalidatePeople() }
     }
 
+    func accessChanged() {
+        guard let browser, started, !browser.clearingAnalysis, browser.sharedCheckpoint?.revoked != true,
+              detail == nil, mergeDraft == nil, !locked || active === resolving,
+              browser.sharedSync != nil || (automaticSource && (source == .local || fromSearch) &&
+                  browser.sharedCheckpoint?.protected == true && selection.groups.isEmpty) else {
+            invalidate()
+            return
+        }
+        // Suspend only catalogue reads. No edits or previous results survive
+        // the change. A draft must revalidate its references before submission.
+        let submission = pendingSubmission
+        reset()
+        if fromSearch { pendingSubmission = submission }
+        waitingForInventory = true
+        issue = ""
+        progress = "正在核对共享图库…"
+        if browser.sharedSync == nil {
+            // showSharedInventory publishes the checkpoint before the photos.
+            DispatchQueue.main.async { [weak self] in self?.resumeAfterSync() }
+        }
+    }
+
+    func resumeAfterSync() {
+        guard waitingForInventory, let browser, browser.sharedSync == nil else { return }
+        waitingForInventory = false
+        guard browser.sharedCheckpoint?.revoked != true else { invalidate(); return }
+        if automaticSource, browser.sharedCheckpoint != nil, selection.groups.isEmpty { source = .nas }
+        list()
+    }
+
     func reload() {
         reset()
         if browser?.sharedCheckpoint != nil && browser?.peopleFilter == nil { source = .nas }
@@ -452,6 +522,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
 
     func choose(_ value: PeopleSource) {
         guard source != value else { return }
+        automaticSource = false
         reset()
         selection = PeopleSelection()
         source = value
@@ -462,17 +533,31 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     }
 
     private func list(offset: Int = 0, delay: TimeInterval = 0, refresh: Bool = false) {
+        if browser?.sharedSync != nil { accessChanged(); return }
         if offset == 0 { groups = []; total = 0 }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let message = source == .nas ? "正在读取 NAS 人物…" : "正在整理本机人脸…"
-        request(message, listing: true, delay: delay, refresh: refresh) { [version, showingIgnored] directory, flag in
+        let recheck = blocked && fromSearch && source == .nas && !selection.groups.isEmpty
+        request(message, listing: true, delay: delay, refresh: refresh) { [version, showingIgnored, selection] directory, flag in
+            let page: PeopleDirectoryPage<PeopleGroup>
             if showingIgnored {
-                return try directory.ignored(q: q, offset: offset, limit: 48, version: version, flag: flag)
+                page = try directory.ignored(q: q, offset: offset, limit: 48, version: version, flag: flag)
+            } else {
+                page = try directory.list(q: q, offset: offset, limit: 48, version: recheck ? nil : version, flag: flag)
             }
-            return try directory.list(q: q, offset: offset, limit: 48, version: version, flag: flag)
-        } then: { state, page in
-            guard state.version == nil || state.version == page.version else { state.invalidate(); return }
-            if state.blocked, let saved = state.browser?.peopleFilter, saved.source == state.source,
+            let references = recheck ? try (directory as? NASPeople)?.currentGroups(selection.groups, version: page.version, flag: flag) : nil
+            return (page, references)
+        } then: { state, result in
+            let (page, references) = result
+            if let references {
+                if references.map(\.id) == state.selection.groups.map(\.id) {
+                    state.selection.groups = references
+                    state.blocked = false
+                } else { state.issue = "所选人物已合并，请重新选择。" }
+            } else if let version = state.version, version != page.version {
+                state.invalidate()
+                return
+            } else if state.blocked, let saved = state.browser?.peopleFilter, saved.source == state.source,
                saved.matches != nil, saved.version == page.version {
                 state.selection = saved.selection
                 state.blocked = false
@@ -484,11 +569,16 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                 state.issue = issue
             }
             state.version = page.version
+            state.retriedInitialList = false
             state.total = page.total
             state.groups += page.rows.enumerated().map { index, item in
                 var row = item
                 row.number = offset + index + 1
                 return row
+            }
+            if let done = state.pendingSubmission {
+                state.pendingSubmission = nil
+                if !state.blocked { state.resolve(done) }
             }
         }
     }
@@ -599,6 +689,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     }
 
     func clearSelection() {
+        cancelSearch()
         keeperID = nil
         selection = PeopleSelection()
         blocked = false
@@ -718,19 +809,39 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     }
 
     func cancelSearch() {
+        pendingSubmission = nil
         if let resolving, active === resolving { cancel() }
     }
 
     func resolve(_ done: @escaping (PeopleFilter?) -> Void) {
         cancelSearch()
+        if fromSearch, !selection.groups.isEmpty, waitingForInventory || (busy && listing) {
+            pendingSubmission = done
+            return
+        }
         guard !blocked else { issue = "请重新选择人物或清除人物筛选。"; return }
         if selection.groups.isEmpty { done(nil); return }
         guard let version, !busy else { return }
         let selection = selection, source = source
         let photos = selection.included.isEmpty ? browser?.combined.photos ?? [] : []
         request("正在查找照片…") { directory, flag in
-            try selection.resolve(in: directory, version: version, source: source, photos: photos, flag: flag)
+            do {
+                return try selection.resolve(in: directory, version: version, source: source, photos: photos, flag: flag)
+            } catch PeopleDirectoryError.stale where directory is NASPeople {
+                // A group review can advance the directory while the search
+                // editor is open. Revalidate every reference under one new
+                // version, discarding all partial results from the first read.
+                let page = try directory.list(q: "", offset: 0, limit: 1, version: nil, flag: flag)
+                return try selection.resolve(in: directory, version: page.version, source: source,
+                                             photos: photos, flag: flag, refreshing: true)
+            }
         } then: { state, filter in
+            state.pendingSubmission = nil
+            if state.version != filter.version {
+                state.version = filter.version
+                state.groups = []
+                state.started = false
+            }
             state.selection = filter.selection
             if let issue = filter.issue {
                 state.issue = issue
@@ -744,6 +855,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             done(filter)
         }
         resolving = active
+        if fromSearch, active != nil { pendingSubmission = done }
     }
 
     func check(_ face: PeopleFace, extending: Bool = false) {

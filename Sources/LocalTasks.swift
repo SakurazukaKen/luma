@@ -18,6 +18,7 @@ extension Browser {
             add(.thumbnail, offlineThumbnails.progress, offlineThumbnails.running ? .active : .waiting)
         }
         if semanticTask != nil && semantic.computing { add(.gemma, "本机语义分析") }
+        if let folderLocalAI { tasks += folderLocalAI.tasks }
         if convertingPose { add(.pose, current?.main ?? "", photo: current.map(db.identities.corrections.identity)) }
         if clearingAnalysis || clearingPoseCache { add(.rebuild, "清理本机缓存") }
         if copyCheck != nil || backupTask != nil { add(.verify, "核对副本") }
@@ -40,14 +41,14 @@ extension Browser {
         for photo in combined.sharedConflicts {
             tasks.append(GalleryTask(id: "review:" + photo, queue: .ratings, state: .review, photo: photo, detail: "评分冲突"))
         }
-        if sharedRatingMode != .off, ratingExchange == nil, syncingRatings == nil {
+        if sharedRatingMode != .off {
             for photo in db.identities.pendingLocal.keys where !combined.sharedConflicts.contains(photo) {
                 tasks.append(GalleryTask(id: "rating:" + photo, queue: .ratings,
                                          state: pairedRetry == nil ? .waiting : .network, photo: photo,
                                          detail: "等待同步评分与人工修改"))
             }
         }
-        if faceSync == nil, let exchange = faceExchange, exchange.root == root, sharedCheckpoint?.revoked != true {
+        if let exchange = faceExchange, exchange.root == root, sharedCheckpoint?.revoked != true {
             for frame in exchange.frames.union(exchange.review) {
                 let review = exchange.review.contains(frame)
                 tasks.append(GalleryTask(id: "people:" + frame, queue: .people, state: review ? .review : .completed,
@@ -55,7 +56,7 @@ extension Browser {
                                          detail: review ? "人脸归属待核对" : "人脸数据已同步"))
             }
         }
-        if indexSync == nil, let exchange = indexExchange, exchange.root == root, sharedCheckpoint?.revoked != true {
+        if let exchange = indexExchange, exchange.root == root, sharedCheckpoint?.revoked != true {
             for frame in exchange.report.exchanged.union(exchange.report.unconfirmed) {
                 let review = exchange.report.unconfirmed.contains(frame)
                 tasks.append(GalleryTask(id: "index:" + frame, queue: .semanticSync, state: review ? .review : .completed,
@@ -81,6 +82,8 @@ extension Browser {
         let manager = transfers
         let queued = Set(manager.waiting.map(\.id))
         let downloads = manager.rated
+        let showDownloads = !singlePhoto && downloads.showsPlan(sharedCheckpoint, settings: LibrarySettings(),
+                                                              root: root, target: target.path)
         let now = manager.clock()
         var result = [GalleryTask]()
         func pendingDownload(_ photo: String, _ request: RatedDownloads.Request, replacing job: TransferJob? = nil) {
@@ -96,11 +99,16 @@ extension Browser {
         for job in manager.jobs where job.ratingWithdrawn != true && !job.cleared {
             let queue = job.taskQueue
             let running = manager.active == job.id
+            if showDownloads, !running, job.route == .download, job.automatic == true,
+               job.source == root, job.destination == target.path, job.items.count == 1,
+               !job.complete, job.proofs.isEmpty, job.resumePending == true,
+               let digest = job.items.first?.photo.evidence?.digest,
+               downloads.alreadyLocal.contains(digest) { continue }
             // A paused historical transfer can be re-rated. Surface the new
             // request immediately, keeping the same group and transfer ID
             // while the replacement rating stabilizes.
             if !running, job.route == .download, job.automatic == true, !job.complete,
-               job.source == root, job.destination == target.path, downloads.cursor != nil,
+               job.source == root, job.destination == target.path, showDownloads,
                let shot = job.items.first?.photo, let photo = shot.evidence?.digest,
                let request = downloads.requests[photo], request.versions != job.ratingVersions ||
                    (downloads.spaceRequired != nil && job.resumePending == true) {
@@ -150,7 +158,7 @@ extension Browser {
             result.append(GalleryTask(id: "upload:" + photo, queue: .upload, state: online ? .waiting : .network,
                                       photo: photo, detail: request.ready > now ? "等待评分稳定" : "等待上传", destination: root))
         }
-        if downloads.cursor != nil, sharedCheckpoint?.revoked != true {
+        if showDownloads {
             let known = Set(result.lazy.filter { $0.queue == .download || $0.queue == .historical }.compactMap(\.photo))
             for (photo, request) in downloads.requests where !known.contains(photo) {
                 pendingDownload(photo, request)

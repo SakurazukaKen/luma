@@ -147,7 +147,7 @@ extension Browser {
     }
 
 
-    private func installIdentities(_ verified: [String: Shot]) throws {
+    func installIdentities(_ verified: [String: Shot]) throws {
         try db.index(Array(verified.values), receipts: photoReceipts(transfers.jobs))
         func resolved(_ shot: Shot) -> Shot { verified[shot.cacheID] ?? shot }
         library = library.map(resolved)

@@ -31,6 +31,7 @@ struct TransferVolumes {
     var available: (URL) -> Int64? = RatedDownloads.available
     #endif
     var checkMount: () throws -> Void = {}
+    var checkAutomaticFolder: ((URL) throws -> Void)?
     var reserveDownload: ((URL, Int64) throws -> Void)?
 }
 

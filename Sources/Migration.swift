@@ -2,6 +2,9 @@ import AppKit
 
 enum MigrationScope: Equatable {
     case current, ratedBackup, stars(Int), catalogZero, unmanagedZero, unrated, all
+    #if LUMA2
+    case selectedFolder(String)
+    #endif
 
     var requiresZero: Bool { [.catalogZero, .unmanagedZero, .unrated].contains(self) }
 
@@ -14,6 +17,9 @@ enum MigrationScope: Equatable {
         case .unmanagedZero: return db.knownStars(s) == 0 && db.catalogStars[s.id] == nil
         case .unrated: return db.knownStars(s) == 0
         case .all: return true
+        #if LUMA2
+        case .selectedFolder: return true
+        #endif
         }
     }
 }
@@ -45,14 +51,25 @@ extension Browser {
         var result = Candidates()
         var seen = Set<String>()
         #if LUMA2
-        // Inventory counts still describe the whole loaded page. Export
-        // and backup commands request the explicit selection even there.
-        let source = checkedOnly || !query.isEmpty || !checkedPhotos.isEmpty ? batchSelection : list
+        // A folder selected inside a search still represents search results.
+        // Never turn those results into an exception to the exclusion rules.
+        let searching = !query.isEmpty
+        let source: [Shot]
+        let includeExcluded: Bool
+        if case .selectedFolder(let key) = scope {
+            guard !searching, !key.isEmpty, key == folderPath else { return Candidates() }
+            source = batchSelection.filter { folderTree.locations.contains($0, in: key) }
+            includeExcluded = true
+        } else {
+            source = checkedOnly || searching || !checkedPhotos.isEmpty ? batchSelection : list
+            includeExcluded = backup && !searching
+        }
         #else
         let source = list
+        let includeExcluded = backup
         #endif
         for s in source where matchingSide(s) && scope.includes(s, db) && seen.insert(s.id).inserted {
-            if !backup && exclusion(s.folder) != nil { result.skipped += 1; continue }
+            if !includeExcluded && exclusion(s.folder) != nil { result.skipped += 1; continue }
             if skipCopied && db.onDisk(s) && (db.copies[s.id] == nil || db.copies[s.id] == db.value(s)) {
                 continue
             }
@@ -83,6 +100,12 @@ final class ExportOptions: NSView {
             #endif
             popup.lastItem?.representedObject = MigrationScope.stars(n)
         }
+        #if LUMA2
+        if browser.query.isEmpty && !browser.folderPath.isEmpty {
+            popup.addItem(withTitle: "本文件夹已勾选 · 含未评分和排除项")
+            popup.lastItem?.representedObject = MigrationScope.selectedFolder(browser.folderPath)
+        }
+        #endif
         popup.addItem(withTitle: "当前照片 · " + selected.main)
         popup.lastItem?.representedObject = MigrationScope.current
         skip.state = .on

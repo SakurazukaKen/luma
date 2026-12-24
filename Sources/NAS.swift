@@ -63,8 +63,10 @@ extension Browser {
         }
         #if LUMA2
         let selectedTitle = "已勾选的照片"
+        let excludedHint = "搜索结果批量同步跳过排除目录。全量备份、补同步和手动文件夹同步保留排除项及本机原片。"
         #else
         let selectedTitle = "当前筛选的全部照片"
+        let excludedHint = "包含已排除文件夹。"
         #endif
         let choices: [(String, MigrationScope)] = [
             ("全量备份 · 接收目录（另含视频）", .all), ("补同步 · 全部已评分照片", .ratedBackup),
@@ -76,7 +78,7 @@ extension Browser {
         groups[1] = Candidates(photos: managed.filter { max(db.value($0), db.catalogStars[$0.id] ?? 0) > 0 })
         let a = NSAlert()
         a.messageText = "同步到 NAS"
-        a.informativeText = "按拍摄日期分文件夹，整组复制并校验。同内容复用，同名异片为整组追加后缀，归属不明时待核对。包含已排除文件夹。同步后可单独回收未评分的本机副本。补同步覆盖全部本机扫描目录。全量备份另扫描接收目录中的视频，优先沿用已核验的归档日。"
+        a.informativeText = "按拍摄日期分文件夹，整组复制并校验。同内容复用，同名异片为整组追加后缀，归属不明时待核对。\(excludedHint)同步后可单独回收未评分的本机副本。补同步覆盖全部本机扫描目录。全量备份另扫描接收目录中的视频，优先沿用已核验的归档日。"
         let view = NSView(frame: R(x: 0, y: 0, width: 550, height: 119))
         let title = NSTextField(labelWithString: "同步范围")
         title.frame = R(x: 0, y: 91, width: 90, height: 22)

@@ -27,6 +27,51 @@ func checkFolderTree(_ parent: URL, jpeg: Data) throws {
         expect(locations.directories(day) == [mac + "/260308", mac + "/" + day, nas + "/" + day] &&
                locations.directories("2026") == [mac + "/2026", nas + "/2026"], "排除菜单只接收实际目录")
         print("PASS · NAS 和 ImportPhotos 共用年份日期，保留同名异图与物理目录边界")
+
+        let extra: Set<String> = [mac + "/260308", mac + "/legacy"]
+        expect(locations.aiScope(day) == FolderAIScope(nas: day, paths: extra.union([nas + "/" + day, mac + "/" + day])) &&
+               locations.aiScope("2026")?.paths == extra.union([nas + "/2026", mac + "/2026"]),
+               "日期和年份的 AI 规则同时覆盖本机、归档、旧日期和已确认改名的副本")
+        expect(locations.aiAliases()[day] == extra.sorted() &&
+               extra.union([nas + "/" + day, mac + "/" + day]).allSatisfy { locations.aiKey(for: $0) == day },
+               "双端同步按逻辑日期识别每个物理目录，附加映射只保存非标准位置")
+        let other = "2026/2026-03-08 补拍"
+        expect(locations.aiScope(other)?.paths == [nas + "/" + other, mac + "/" + other],
+               "同名前缀互不影响，未接收的副本也受对应目录规则保护")
+        let unpaired = FolderLocations()
+        expect(unpaired.aiScope(day) == nil && unpaired.aiScope(nas + "/" + day) == FolderAIScope(nas: nil, paths: [nas + "/" + day]) &&
+               locations.aiScope("/Other/2026") == FolderAIScope(nas: nil, paths: ["/Other/2026"]) &&
+               locations.aiKey(for: mac + "-other/" + day) == nil, "独立图库不得联动 NAS")
+        expect(["", "/", ".", "../x", "a/../b", "a//b", "a/", nas, mac, nas + "/" + day, mac + "/260308"]
+            .allSatisfy { locations.aiScope($0) == nil }, "不允许整个图库、越界路径或绝对路径绕过联动")
+        let maxName = String(repeating: "相", count: 85)
+        let maxPath = String(repeating: maxName + "/", count: 15) + maxName
+        expect(locations.aiScope(maxPath)?.nas == maxPath &&
+               ["260308", "a/.hidden", "a:b", "a\\b", "a\nb", "a\u{200B}b", maxName + "x", maxPath + "/x"]
+            .allSatisfy { locations.aiScope($0) == nil },
+            "与 NAS 使用相同的可打印目录名和 UTF-8 长度限制，旧六位目录不得覆盖另一分支")
+
+        // One unrelated shot in a child directory prevents a folder-wide rule
+        // on the redirected parent, even when that child is filtered out.
+        let unrelated = assemble([["legacy/另一场", "photo.jpg"]], root: mac)[0]
+        library.local.first["d"] = library.local.photos.count
+        library.local.photos.append(unrelated)
+        folders = Set((library.local.photos + library.source.photos).map(\.folder))
+        let mixed = FolderLocations(source: nas, target: mac, library: library, folders: &folders)
+        expect(mixed.aiScope(day) == nil && mixed.aiScope("2026") == nil &&
+               mixed.aiKey(for: mac + "/legacy") == nil && mixed.aiAliases()[day] == nil &&
+               mixed.aiScope("legacy/另一场")?.paths == [nas + "/legacy/另一场", mac + "/legacy/另一场"],
+               "混合旧目录不得连带排除无关照片，明确的子目录仍可独立操作")
+        var imports = UnifiedLibrary()
+        imports.local.photos = assemble([["260308/夜场", "A.jpg"]], root: mac)
+        imports.local.first = ["a": 0]
+        folders = Set(imports.local.photos.map(\.folder))
+        let nested = FolderLocations(source: nas, target: mac, library: imports, folders: &folders)
+        expect(nested.aiScope(day + "/夜场")?.paths == [nas + "/" + day + "/夜场", mac + "/" + day + "/夜场", mac + "/260308/夜场"] &&
+               nested.aiScope("2026")?.paths == [nas + "/2026", mac + "/2026", mac + "/260308"] &&
+               nested.aiKey(for: mac + "/260308/夜场") == day + "/夜场",
+               "仅本机存在旧日期子目录时年份规则不扩大到接收根，子目录独立联动")
+        print("PASS · 联合目录 AI 规则按完整路径和原片身份映射，拒绝跨分支扩大范围")
     }
     try fm.createDirectory(at: parent.appendingPathComponent("路径浏览"), withIntermediateDirectories: true)
     let root = parent.appendingPathComponent("路径浏览").standardizedFileURL.resolvingSymlinksInPath()
@@ -82,7 +127,20 @@ func checkFolderTree(_ parent: URL, jpeg: Data) throws {
                     windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
             }
             let menu = view.menu(for: event(.rightMouseDown))
-            guard menu?.items.contains(where: { $0.title.hasSuffix(" · " + (folder?.path ?? "全部")) }) == true else { continue }
+            guard let menu, let row = view.folderRows.first(where: { $0.0.contains(NSPoint(x: 93, y: y)) })?.1,
+                  folder.map({ view.folderTree.locations.directories(row.path).contains($0.path) }) ?? row.path.isEmpty
+            else { continue }
+            if !row.path.isEmpty && !row.path.hasPrefix("/") && view.target == root {
+                // B副本 shares a physical folder with unrelated C.
+                expect(menu.items.contains { $0.title.contains("目录对应多个日期") } &&
+                       !menu.items.contains { $0.title == "提取语义索引" },
+                       "同一物理目录混合多个归档分支，不能误排除其他照片 · " + row.path + " " + menu.items.map(\.title).joined())
+            } else if !row.path.isEmpty && !row.path.hasPrefix("/") {
+                expect(menu.items.filter { $0.title == "排除 AI 分析 · 本机与 NAS" }.count == 1 &&
+                       menu.items.contains { $0.title == "提取语义索引" } &&
+                       menu.items.contains { $0.title.hasPrefix("保留本机副本") },
+                       "同一个日期显示一组联合 AI 和本机副本操作 · " + row.path + " " + menu.items.map(\.title).joined())
+            }
             view.mouseDown(with: event(.leftMouseDown))
             waitForPhotos(view)
             return

@@ -65,9 +65,10 @@ struct TransferDestination {
 
     struct NeedsComparison: Error {}
 
-    static func plan(_ item: BatchInput, base: URL, local: [Shot], traffic: Traffic? = nil) throws -> Self {
+    static func plan(_ item: BatchInput, base: URL, local: [Shot], checkFolder: ((URL) throws -> Void)? = nil,
+                     traffic: Traffic? = nil) throws -> Self {
         let source = item.photo
-        let standard = try StagedGroup.directory(item, base: base)
+        let standard = try StagedGroup.directory(item, base: base, checkFolder: checkFolder)
         let planned = try item.planned(in: standard, traffic: traffic)
         let result = Self(item: planned, folder: standard)
         guard !local.isEmpty else { return result }

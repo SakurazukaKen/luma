@@ -51,6 +51,13 @@ func canonicalDate(_ value: String) -> String? {
     return String(format: "%04d-%02d-%02d", y, m, d)
 }
 
+extension Shot {
+    var indexedCaptureDay: String? {
+        capture?.day.flatMap(canonicalDate)
+            ?? capture?.captured.flatMap { canonicalDate(String($0.prefix(10))) }
+    }
+}
+
 func captureDay(_ input: BatchInput) throws -> String {
     let shot = input.photo
     if shot.isVideo {
@@ -63,8 +70,7 @@ func captureDay(_ input: BatchInput) throws -> String {
     }
     // Shot.date is a browsing label and can come from a folder. Only use
     // capture metadata bound to this photo or its matched catalog master.
-    if let date = input.catalogDate.flatMap(canonicalDate) ?? shot.capture?.day.flatMap(canonicalDate)
-        ?? shot.capture?.captured.flatMap({ canonicalDate(String($0.prefix(10))) }) { return date }
+    if let date = input.catalogDate.flatMap(canonicalDate) ?? shot.indexedCaptureDay { return date }
     throw ImportConflict(message: "拍摄日期待核对 · " + shot.main, kind: .review)
 }
 

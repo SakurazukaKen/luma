@@ -303,6 +303,11 @@ extension Browser {
         var volumes = m.volumes
         #if LUMA2
         if task.automatic == true {
+            volumes.checkAutomaticFolder = { [self] folder in
+                guard db.owner({ !effectiveExclusions.excludesAutomatic(task) && !effectiveExclusions.excludesAutomaticFolder(folder.path) }) else {
+                    throw ImportConflict(message: "已排除自动传输", kind: .review)
+                }
+            }
             if task.route == .download {
                 let available = volumes.available
                 volumes.reserveDownload = { try RatedDownloads.reserve($1, on: $0, available: available) }
@@ -342,6 +347,7 @@ extension Browser {
                     }
                 }, beforePublish: { item, folder in
                     #if LUMA2
+                    try verifiedVolumes.checkAutomaticFolder?(folder)
                     if task.route == .download && task.automatic == true { try confirmRatedDownload(task, item: item, folder: folder, available: verifiedVolumes.available) }
                     #endif
                 }, validate: { item in
@@ -403,8 +409,10 @@ extension Browser {
                 run.retryCount = (task.retryCount ?? 0) + 1
                 run.lastProblem = problem
             } else if run.finished { run.retryCount = nil }
-            if task.automatic == true, flag.value,
-               let item = task.items.first, DispatchQueue.main.sync(execute: { self.db.knownStars(item.photo) == 0 && !self.isEarlyUpload(item.photo) }) {
+            if task.automatic == true, let item = task.items.first, DispatchQueue.main.sync(execute: {
+                self.effectiveExclusions.excludesAutomatic(task) ||
+                    (flag.value && self.db.knownStars(item.photo) == 0 && !self.isEarlyUpload(item.photo))
+            }), !run.complete {
                 run.ratingWithdrawn = true
                 run.resumePending = false
             }

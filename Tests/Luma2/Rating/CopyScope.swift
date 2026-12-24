@@ -215,6 +215,24 @@ func checkCopyScope(_ parent: URL, jpeg: Data) throws {
            "打开其他已存相册会清除上一次的位置限制，包含全库搜索时加载的晚场")
     print("PASS · 旧拷贝筛选兼容与已存相册切换")
 
+    browser.selectFolder(evening.path)
+    waitForPhotos(browser)
+    browser.selectAll(nil)
+    let manual = MigrationScope.selectedFolder(evening.path)
+    expect(browser.candidates(.all).photos.isEmpty &&
+           browser.candidates(manual, checkedOnly: true).photos.map(\.id) == [night.id] &&
+           browser.candidates(.selectedFolder(folder.path)).photos.isEmpty,
+           "允许只拷贝本文件夹内手动勾选的未评分排除项，不扩大到父目录")
+    browser.applySearch(PhotoSearch(include: [.filename("E.jpg")]))
+    waitForPhotos(browser)
+    browser.selectFolder(evening.path)
+    waitForPhotos(browser)
+    browser.selectAll(nil)
+    expect(browser.batchSelection.map(\.id) == [night.id] && browser.candidates(.all).skipped == 1 &&
+           browser.candidates(manual).photos.isEmpty && browser.candidates(.current).photos.map(\.id) == [night.id],
+           "搜索后切到文件夹仍跳过已排除目录，保留单张传输")
+    print("PASS · 手动文件夹传输仅作用于已勾选的范围，搜索批量传输无法绕过排除")
+
     let unavailable = Browser(try Ratings(db.url))
     unavailable.root = root.appendingPathComponent("离线来源").path
     unavailable.load(checkShared: false)

@@ -43,11 +43,18 @@ func testAutomaticReception(_ base: URL) throws {
     client.startLibrary()
     waitForPhotos(client)
     func sync() {
-        client.resumePairedLibrary()
-        let end = Date().addingTimeInterval(5)
-        while (client.checkingProtection || client.scanning != nil || client.macLoading || client.copying != nil) && Date() < end {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        // A busy poll coalesces requests. Finish the previous poll before
+        // requesting the refresh that sees this test's rating change.
+        func drain() {
+            let end = Date().addingTimeInterval(5)
+            while (client.checkingProtection || client.scanning != nil || client.macLoading ||
+                   client.copying != nil || client.copyCheck != nil) && Date() < end {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            }
         }
+        drain()
+        client.resumePairedLibrary()
+        drain()
         expect(client.sharedCheckpoint?.ratingsReconciled == true, "评分未合并 " + client.sharedRatingStatus)
     }
     sync()
@@ -56,6 +63,18 @@ func testAutomaticReception(_ base: URL) throws {
     peer.put(conflict, stars: 2)
     peer.put(cleared, stars: 3)
     peer.put(id, stars: 1)
+    let year = local.appendingPathComponent("2025").path
+    client.excluded.insert(year)
+    sync()
+    expect(client.transfers.rated.requests.isEmpty && !fm.fileExists(atPath: year),
+           "本机目标的上级目录已排除时不得排队或创建目录")
+    guard let download = client.library.first(where: { $0.evidence?.digest == id }) else { throw TestError("缺少下载测试照片") }
+    var queued = TransferJob(route: .download, source: source.path, destination: local.path,
+                             items: [BatchInput(photo: download, rating: 1)], automatic: true)
+    expect(!client.canStart(queued), "自动下载已排队也必须复核本机日期排除")
+    queued.automatic = nil
+    expect(client.canStart(queued), "保留按文件夹手动传输的能力")
+    client.excluded.remove(year)
     sync()
     let raw = local.appendingPathComponent("2025/2025-05-01/A.ARW")
     expect(client.library.contains { client.db.value($0) == 1 } && !fm.fileExists(atPath: raw.path),
@@ -106,6 +125,9 @@ func testAutomaticReception(_ base: URL) throws {
     let reopened = client.workspace!.tool as! TaskWorkspace
     expect(reopened.overview.queues[.download]?.contains(where: { $0.photo == id && $0.state == .held }) == true &&
            !fm.fileExists(atPath: raw.path), "单独暂停接收应在全局恢复和重启后保留")
+    // The first paired poll may finish after the simulated clock advances.
+    // Resume after the actual request's stability deadline.
+    if let ready = client.transfers.rated.requests[id]?.ready { time = max(time, ready) }
     reopened.perform(.resume, queue: .download)
     client.toggleTasks()
     sync()
@@ -274,6 +296,30 @@ func testAutomaticReception(_ base: URL) throws {
            "重新启用接收后已有手动整组回执不得重复入队")
     print("PASS · 启用接收跳过已有手动整组回执")
 
+    // Simulate a local import that predates the transfer journal.
+    let priorJobs = client.transfers.jobs
+    client.transfers.jobs = []
+    let existingShot = client.mac.photos[0].identified(nil, checkGroup: true)
+    try client.db.index([existingShot], receipts: [:])
+    client.mac.photos = [existingShot]
+    client.combine()
+    client.db.locations[image.id] = nil
+    _ = client.readyDownload()
+    expect(client.transfers.rated.requests[id] == nil && client.db.locations[image.id] == existingShot.id &&
+           client.transfers.jobs.isEmpty, "已确认的本地整组直接关联，无需传输回执")
+    var incomplete = existingShot
+    incomplete.evidence?.companions?["A.xmp"] = nil
+    client.mac.photos = [incomplete]
+    _ = client.readyDownload()
+    expect(client.transfers.rated.requests[id] != nil, "缺件不能仅按主文件或旧路径关联")
+    var changedSidecar = image
+    changedSidecar.sharedDigests?["A.xmp"] = cleared
+    expect(!RatedDownloads.covers(changedSidecar, with: existingShot),
+           "同名配套文件内容不同不能认作已接收")
+    client.mac.photos = [existingShot]
+    client.transfers.jobs = priorJobs
+    print("PASS · 排除目录入队前跳过，已有整组直接关联，缺件仍可接收")
+
     let third = root.appendingPathComponent("Mac C")
     let fresh = try seed("ZNew")
     let promote = try seed("Old1")
@@ -340,7 +386,6 @@ func testAutomaticReception(_ base: URL) throws {
     for text in ["Old", "Current"] {
         client.search()
         client.searchField.stringValue = text
-        client.searchSession?.ordinaryText = true
         client.searchSession?.parse(applyNow: true)
         waitForPhotos(client)
         expect(client.list.map(\.stem).sorted() == (text == "Old" ? ["Old1", "Old2"] : ["Current"]),
@@ -412,6 +457,24 @@ func testAutomaticReception(_ base: URL) throws {
     expect(resumedPage.paused(.historical) &&
            resumedPage.overview.queues[.historical]?.contains { $0.photo == partial && $0.state == .held } == true &&
            !fm.fileExists(atPath: missing.path), "重启保留历史队列的显式暂停")
+    let downloads = client.transfers.rated
+    let cursor = downloads.cursor
+    resumedPage.showPhotos(.historical)
+    let previousRows = resumedPage.matrix?.rows.map(\.id)
+    let previousCount = resumedPage.overview.queues[.historical]?.count
+    downloads.cursor = nil
+    resumedPage.update(force: true)
+    expect(previousRows?.contains(partial) == true && resumedPage.matrix?.rows.map(\.id) == previousRows &&
+           resumedPage.overview.queues[.historical]?.count == previousCount && client.readyDownload() == nil,
+           "刷新期间保留待接收行和总数，但不可用旧计划启动传输")
+    var revoked = client.sharedCheckpoint
+    revoked?.revoked = true
+    expect(!downloads.showsPlan(revoked, settings: settings, root: client.root, target: client.target.path) &&
+           !downloads.showsPlan(client.sharedCheckpoint, settings: settings, root: client.root, target: second.path),
+           "撤权和切换目录不可沿用待接收清单")
+    downloads.cursor = cursor
+    resumedPage.showOverview()
+    print("PASS · 历史补齐的队列和照片明细在轮询期间保持一致")
     resumedPage.perform(.resume, queue: .historical)
     client.toggleTasks()
     sync()

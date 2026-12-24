@@ -8,6 +8,7 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
     @Published private(set) var overview = TaskOverview([])
     @Published private(set) var connection = ""
     @Published private(set) var matrix: TaskMatrix?
+    @Published var previewPhoto: String?
     @Published private(set) var showingNodes = false
 
     func showNodes() {
@@ -27,6 +28,7 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
     }
 
     func showPhotos(_ queue: TaskQueue? = nil) {
+        previewPhoto = nil
         expanded = nil
         matrix = TaskMatrix(overview, focus: queue)
     }
@@ -34,12 +36,22 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
     func inspect(_ item: GalleryTask) { expanded = expanded == item.id ? nil : item.id }
 
     func showOverview() {
+        previewPhoto = nil
         showingNodes = false
         expanded = nil
         matrix = nil
     }
 
     func handle(_ event: NSEvent) -> Bool {
+        if previewPhoto != nil {
+            switch event.keyCode {
+            case 53: previewPhoto = nil
+            case 123: stepPhoto(-1)
+            case 124: stepPhoto(1)
+            default: return false
+            }
+            return true
+        }
         guard event.keyCode == 53, matrix != nil || showingNodes else { return false }
         if expanded != nil { expanded = nil }
         else { showOverview() }
@@ -49,7 +61,8 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
     @Published var feedback = ""
     @Published var sending = false
     var shared: NASOverview.Snapshot?
-    private var remote: [GalleryTask] { shared?.tasks ?? [] }
+    private var lastRemote = [GalleryTask]()
+    private var remote: [GalleryTask] { shared?.tasks ?? lastRemote }
     private var local = [GalleryTask]()
     private var flag: StopFlag?
     private var timer: Timer?
@@ -75,7 +88,10 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
             next.append(GalleryTask(id: "local:paths", queue: .paths, state: state,
                                     node: "Mac", detail: paths.progress?.summary ?? "扫描预览"))
         }
-        guard force || browser.transfers.active != nil || next != local else { return }
+        guard force || next != local else {
+            if browser.transfers.active != nil && matrix == nil { objectWillChange.send() }
+            return
+        }
         local = next
         // Another Mac may own the only original. Mirror the NAS dependency
         // once until a matching local transfer can supply its progress.
@@ -85,6 +101,10 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
             guard let photo = item.photo, uploads.insert(photo).inserted else { continue }
             tasks.append(GalleryTask(id: "upload:" + photo, queue: .upload, state: .waiting, photo: photo,
                                      detail: "等待持有原片的 Mac 上传并整组核验", destination: browser.root))
+        }
+        guard overview.tasks != tasks else {
+            if force { objectWillChange.send() }
+            return
         }
         overview = TaskOverview(tasks)
         if let matrix { self.matrix = TaskMatrix(overview, focus: matrix.focus) }
@@ -113,11 +133,17 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
                 self.flag = nil
                 switch result {
                 case .success(let tasks):
+                    self.lastRemote = []
                     self.shared = tasks
                     let status = TaskOverview(self.remote)
                     self.browser?.remoteBadge = (status.running, status.issues > 0)
                     self.connection = tasks == nil ? "未配对" : "NAS 已连接"
+                case .failure(DeviceFailure.connection) where !self.remote.isEmpty && self.browser?.sharedCheckpoint?.revoked != true:
+                    self.lastRemote = self.remote
+                    self.shared = nil
+                    self.connection = "NAS 暂时离线 · 显示上次结果"
                 case .failure(let error):
+                    self.lastRemote = []
                     self.connection = error.localizedDescription
                     self.shared = nil
                 }
@@ -144,13 +170,9 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
 struct TaskPage: View {
     @ObservedObject var page: TaskWorkspace
     @State private var category: TaskCategory?
-    @State private var showIdle = false
     @State private var issues = false
     @State private var showPaths = false
     private var overview: TaskOverview { page.overview }
-    private var scope: [TaskQueue] {
-        TaskQueue.allCases.filter { category == nil || $0.category == category }
-    }
 
     private func destination(_ text: String, _ icon: String, count: Int? = nil, selected: Bool = false,
                              action: @escaping () -> Void) -> some View {
@@ -219,14 +241,9 @@ struct TaskPage: View {
     }
 
     private func cards(_ group: TaskCategory) -> some View {
-        let visible = scope.filter { queue in
-            guard queue.category == group else { return false }
-            let work = overview.queues[queue] ?? []
-            if issues { return work.contains { $0.state.issue } }
-            return showIdle || category != nil || !work.isEmpty || page.paused(queue)
-        }
+        let visible = overview.cards(in: group, issuesOnly: issues)
         return Group {
-            if !visible.isEmpty {
+            if (category == nil || category == group) && !visible.isEmpty {
                 Text(group.rawValue).font(.title3.bold()).padding(.top, 6)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 318), spacing: 14)], spacing: 14) {
                     ForEach(visible, id: \.self) { queue in
@@ -249,19 +266,11 @@ struct TaskPage: View {
                     Button { page.showPhotos() } label: { Label("照片明细", systemImage: "photo.stack") }
                     Button { page.refresh() } label: { Label("刷新", systemImage: "arrow.clockwise") }
                 }
-                if !page.message.isEmpty { Text(page.message).font(.callout).foregroundStyle(.secondary) }
+                Text(page.message).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                    .frame(height: 16).help(page.message)
                 summary
                 ForEach(TaskCategory.allCases, id: \.self) { group in cards(group) }
                 if issues && overview.issues == 0 { Text("暂无待处理的任务").foregroundStyle(.secondary) }
-                if !issues && category == nil {
-                    let idle = scope.filter { overview.queues[$0] == nil }.count
-                    if idle > 0 {
-                        Button { showIdle.toggle() } label: {
-                            Label((showIdle ? "收起" : "显示") + "空闲队列 · \(idle)",
-                                  systemImage: showIdle ? "chevron.down" : "chevron.right")
-                        }.buttonStyle(.plain).foregroundStyle(.secondary).padding(.vertical, 8)
-                    }
-                }
             }.padding(24)
         }.background(Color(nsColor: bg))
     }
@@ -280,7 +289,16 @@ struct TaskPage: View {
                 .accessibilityHidden(page.matrix != nil || page.showingNodes)
                 .overlay {
                     if page.showingNodes { ComputeNodes(page: page) }
-                    else if let matrix = page.matrix { TaskMatrixView(page: page, matrix: matrix) }
+                    else if let matrix = page.matrix {
+                        TaskMatrixView(page: page, matrix: matrix)
+                            .allowsHitTesting(page.previewPhoto == nil)
+                            .accessibilityHidden(page.previewPhoto != nil)
+                            .overlay {
+                                if let photo = page.previewPhoto {
+                                    TaskPhotoView(page: page, photo: photo).id(photo)
+                                }
+                            }
+                    }
                 }
         }
     }
@@ -350,7 +368,8 @@ private struct QueueCard: View {
                         Capsule().fill(color).frame(width: area.size.width * percent)
                     }
             }.frame(height: 6).accessibilityLabel("完成进度").accessibilityValue("\(Int(percent * 100))%")
-            Text(detail).font(.callout).foregroundStyle(.secondary).lineLimit(4).help(detail)
+            Text(detail).font(.callout).foregroundStyle(.secondary)
+                .lineLimit(queue.category == .files ? 4 : 2).help(detail)
             Spacer(minLength: 0)
             HStack {
                 Text("\(tally.running) 运行　\(tally.waiting) 等待")
@@ -363,8 +382,9 @@ private struct QueueCard: View {
                     .accessibilityLabel("查看" + queue.title + "照片明细")
             }.font(.callout).controlSize(.small)
         }
-        .monospacedDigit().padding(16)
-        .frame(maxWidth: .infinity, minHeight: queue.category == .files ? 218 : 166, alignment: .topLeading)
+        .monospacedDigit().lineLimit(1).padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: queue.category == .files ? 218 : 184, alignment: .topLeading)
         .background(Color(nsColor: panelColor), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(tally.issues > 0 ? .red.opacity(0.6) : Color(nsColor: line)))
         .contentShape(Rectangle())
