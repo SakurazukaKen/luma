@@ -572,6 +572,7 @@ class NodeManager:
     def _poll(self, client, capabilities, runtime):
         encoder = session = None
         idle_deadline = 0
+        originals = windows_worker.OriginalCache()
 
         def unload():
             nonlocal encoder, session
@@ -656,10 +657,24 @@ class NodeManager:
                     return "rescan"
             if session.retained and monotonic() >= session.retained.expires:
                 session.forget()
+            def refill():
+                if self._stop.is_set() or windows_worker.gaming():
+                    return
+                hint = windows_worker.demand(client, capabilities)
+                if (hint.get("profile") != profile or hint.get("surface")
+                        or self._stop.is_set() or windows_worker.gaming()):
+                    return
+                more = windows_worker.claim_next(client, profile, device="cuda", playing=False,
+                                                 surface=item.get("surface", False), stopped=self._stop.is_set,
+                                                 extensions=item["extensions"], automatic=True, refill=True)
+                if more["state"] == "leased":
+                    return more
+
             state = windows_worker.perform_claim(client, session, encoder, job, busy=windows_worker.gaming,
                                                  notify=self._report, sleep=self._stop.wait,
                                                  stopped=self._stop.is_set, cancelled=self._closed.is_set,
-                                                 extensions=item["extensions"], automatic=True)
+                                                 extensions=item["extensions"], automatic=True,
+                                                 cache=originals, refill=refill)
             return "yield" if state == "game" else state
 
         while not self._stop.is_set():
@@ -675,6 +690,8 @@ class NodeManager:
             except Exception:
                 unload()
                 raise
+            if state not in ("accepted", "retry", "failed", "stale"):
+                originals.clear()
             if state == "yield":
                 # A game started after the probe. Withdraw all profiles immediately.
                 unload()

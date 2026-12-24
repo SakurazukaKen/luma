@@ -2,20 +2,62 @@
 import CryptoKit
 import Foundation
 
-// Each operation belongs to one lease. Only file I/O and hashing cross to
-// this serial queue. Device calls and the Python process stay on the owner.
+// Scoped to a paired session. The server independently grants every model a
+// fresh lease and identifies the authorized copy before we consult this cache.
+final class MacOriginalCache {
+    struct Key: Equatable {
+        let root, path, frame, copy: String
+        let size: Int
+    }
+    private let lock = NSLock()
+    private var entries = [(key: Key, bytes: Data, expiry: DispatchTime)]()
+    private var size = 0
+
+    func clear() { lock.withLock { entries.removeAll(); size = 0 } }
+
+    func lookup(_ key: Key) -> Data? {
+        lock.withLock {
+            while let first = entries.first, first.expiry <= .now() { size -= entries.removeFirst().bytes.count }
+            return entries.first { $0.key == key }?.bytes
+        }
+    }
+
+    func store(_ data: Data, for key: Key) {
+        guard data.count == key.size, data.count <= 32 << 20 else { return }
+        lock.withLock {
+            while entries.count >= 64 || size + data.count > 256 << 20 { size -= entries.removeFirst().bytes.count }
+            entries.append((key, data, .now() + 90))
+            size += data.count
+        }
+    }
+}
+
+// Each operation owns one lease. Only the session owner runs the model.
 final class MacWorkerOriginal {
     enum Input {
-        case verified(Data, String)
+        case verified(Data, String?)
+        case stale
+        case failure(Error)
         case unmounted
         case waiting
         case blocked
         case changed
     }
 
+    private static let readers: OperationQueue = {
+        let queue = OperationQueue()
+        queue.qualityOfService = .utility
+        queue.maxConcurrentOperationCount = 3
+        return queue
+    }()
+    private let cache: MacOriginalCache?
+    private let key: MacOriginalCache.Key?
+    private let download: MacWorkerSession.Call?
+    private let request: [String: String]
+    private let extensions: [String]
     private static let io = DispatchQueue(label: "Luma2.idleWorker.original", qos: .utility)
     // Network volume consent can block open even with O_NONBLOCK. Share the
-    // gate with the serial I/O queue, including across pause and re-enable.
+    // gate across readers, including across pause and re-enable.
     private static let opening = DispatchGroup()
     static var waitingForOpen: Bool { opening.wait(timeout: .now()) == .timedOut }
     private var openDeadline = DispatchTime.distantFuture
@@ -28,7 +70,8 @@ final class MacWorkerOriginal {
     private var started = false
     private var result = Input.blocked
 
-    init?(_ job: MacWorkerSession.Packet, extensions: [String], pressure: @escaping () -> String) {
+    init?(_ job: MacWorkerSession.Packet, extensions: [String], pressure: @escaping () -> String,
+          cache: MacOriginalCache? = nil, download: MacWorkerSession.Call? = nil) {
         guard let direct = job["direct"] as? MacWorkerSession.Packet,
               let path = direct["path"] as? String, Self.valid(path),
               let dot = path.lastIndex(of: "."), extensions.contains(path[path.index(after: dot)...].lowercased()),
@@ -42,6 +85,13 @@ final class MacWorkerOriginal {
         self.digest = digest
         self.size = number.intValue
         self.pressure = pressure
+        self.cache = cache
+        self.download = download
+        self.extensions = extensions
+        self.request = ["profile": job["profile"] as? String ?? "", "lease": job["lease"] as? String ?? ""]
+        if let copy = job["copyKey"] as? String, !copy.isEmpty, size <= 32 << 20 {
+            key = .init(root: root, path: path, frame: frame, copy: copy, size: size)
+        } else { key = nil }
     }
 
     private static func valid(_ path: String) -> Bool {
@@ -73,7 +123,7 @@ final class MacWorkerOriginal {
     func start() {
         guard !started else { return }
         started = true
-        guard !root.isEmpty else {
+        guard !root.isEmpty || download != nil else {
             result = .unmounted
             ready.signal()
             return
@@ -82,10 +132,47 @@ final class MacWorkerOriginal {
         #if LUMA_TESTING
         if prefs.object(forKey: "testShareOpen") != nil { openDeadline = .now() + .milliseconds(100) }
         #endif
-        Self.io.async { [self] in
-            result = autoreleasepool { read() }
-            ready.signal()
+        if download != nil {
+            Self.readers.addOperation { [self] in
+                result = autoreleasepool { load() }
+                ready.signal()
+            }
+        } else {
+            Self.io.async { [self] in
+                result = autoreleasepool { read() }
+                ready.signal()
+            }
         }
+    }
+
+    private func load() -> Input {
+        guard !stopped, allowed else { return .blocked }
+        if let key, let bytes = cache?.lookup(key) { return .verified(bytes, digest) }
+        var input: Input = root.isEmpty ? .unmounted : read()
+        if case .unmounted = input, let download {
+            var bytes = Data(), ext: String?
+            do {
+                while bytes.count < size {
+                    guard !stopped, allowed else { return .blocked }
+                    var fields: MacWorkerSession.Packet = request
+                    fields["offset"] = bytes.count
+                    let part = try download("jobs.input", fields)
+                    if part["state"] as? String == "stale" { return .stale }
+                    guard part["state"] as? String == "ok", part["size"] as? Int == size,
+                          part["digest"] as? String == digest, let type = part["extension"] as? String,
+                          extensions.contains(type), (ext ?? type) == type, let encoded = part["data"] as? String,
+                          let chunk = Data(base64Encoded: encoded), !chunk.isEmpty, bytes.count + chunk.count <= size
+                    else { return .changed }
+                    ext = type
+                    bytes.append(chunk)
+                }
+            } catch { return .failure(error) }
+            guard Data(SHA256.hash(data: bytes)).base64EncodedString() == digest else { return .changed }
+            input = .verified(bytes, nil) // This lease used TLS, so never attach an SMB receipt.
+        }
+        guard !stopped, allowed else { return .blocked }
+        if case let .verified(bytes, _) = input, let key { cache?.store(bytes, for: key) }
+        return input
     }
 
     func take() -> Input {

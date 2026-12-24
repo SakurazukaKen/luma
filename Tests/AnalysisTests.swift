@@ -110,16 +110,20 @@ func checkAnalysis(_ base: URL, image: CGImage) throws {
     arw.append(contentsOf: [0,0,0,0])
     arw.append(embedded)
     try arw.write(to: raw)
+    try Data("broken".utf8).write(to: jpg)
+    precondition((try? policy.input(shot)) == nil, "配对 JPG 损坏时不解码 RAW")
     try fm.removeItem(at: jpg)
-    let preview = try policy.input(shot)
+    precondition((try? policy.input(shot)) == nil, "配对 JPG 离线时不切换画面")
+    let rawOnly = assemble([["", "A.ARW"]], root: allowed.path)[0]
+    let preview = try policy.input(rawOnly)
     precondition(preview.version.source == .embedded && preview.image.width == 900 && preview.image.height == 1400)
-    var sharedShot = shot
+    var sharedShot = rawOnly
     sharedShot.sharedDigests = ["A.ARW": try streamHash(raw).base64EncodedString()]
     let sharedPreview = try policy.input(sharedShot)
     precondition(sharedPreview.version == preview.version)
     try portrait.write(to: raw)
     precondition((try? policy.input(sharedShot)) == nil)
-    let fallback = try policy.input(shot)
+    let fallback = try policy.input(rawOnly)
     precondition(fallback.version.source == .decoded && fallback.image.width == 100 && fallback.image.height == 200)
     try portrait.write(to: jpg)
     let paired = try policy.input(shot)

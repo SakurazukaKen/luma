@@ -10,6 +10,7 @@ from job_results import (SEMANTIC_REVISIONS, POSE_PROFILE, POSE_V4, POSE_FORMATS
 # Only authenticated capability reports or attempts to work count.
 WORKER_TTL = int(os.getenv("LUMA_WORKER_TTL", "45"))
 IO_LIMIT = 20
+SINGLE_SHOT = 4  # Automatic age/rating scores run through 3.
 AUTOMATIC = (POSE_V4, *SEMANTIC_REVISIONS, FACE_PROFILE)
 STOP = ("battery", "editing", "game", "manual", "unavailable")
 
@@ -394,6 +395,8 @@ def admit(db, device, payload, profile, *, probe=False):
         size = payload["batch"]
         if (not pressure and backend in ("cuda", "mac") and profile in AUTOMATIC
                 and rule["mode"] in ("balanced", "full")):
+            if payload.get("pipeline") == 16:
+                size = decision["pipeline"] = 16 if rule["mode"] == "full" else 4
             decision["batch"] = min(size, rule["sample"] or size)
         else:
             decision["batch"] = 1
@@ -431,7 +434,7 @@ def prioritize(db, profile):
                   AND jsonb_path_exists(r.edit->'after'->'choices', '$.* ? (@ > 0)')
               ) THEN 1 ELSE 0 END AS score
             FROM luma_ai.jobs j JOIN luma_ai.schedules s USING(profile)
-            WHERE j.profile=%s AND j.{RESULT[profile]} IS NULL
+            WHERE j.profile=%s AND j.{RESULT[profile]} IS NULL AND NOT j.focus
         )
         UPDATE luma_ai.jobs j SET priority=r.score FROM ranked r
         WHERE j.profile=%s AND j.frame=r.frame AND j.priority<>r.score

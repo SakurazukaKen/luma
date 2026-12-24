@@ -10,7 +10,7 @@ extension Browser {
             locations.autoenablesItems = false
             for shot in choices {
                 let allowed = access.allows(shot)
-                locations.addItem(withTitle: (allowed ? "" : "AI 已排除 · ") + shot.path(shot.main))
+                locations.addItem(withTitle: (allowed ? "" : "AI 已排除 · ") + shot.path(shot.jpg ?? shot.main))
                 locations.lastItem?.isEnabled = allowed
                 locations.lastItem?.toolTip = shot.folder
             }
@@ -22,7 +22,7 @@ extension Browser {
             locations.selectItem(at: start ?? first)
             let panel = NSAlert()
             panel.messageText = "选择分析输入所在目录"
-            panel.informativeText = "仅读取所选副本。优先使用 JPG，其次是 RAW 内嵌预览，预览过小时解码原片。"
+            panel.informativeText = "仅读取所选副本。有配对 JPG 时只分析 JPG。单独的 RAW 优先使用内嵌预览，预览过小时解码原片。"
             panel.accessoryView = locations
             panel.addButton(withTitle: "预览")
             panel.addButton(withTitle: "取消")

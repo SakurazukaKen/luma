@@ -103,6 +103,7 @@ final class MacWorkerSession {
     }
 
     private let call: Call
+    let cache = MacOriginalCache()
     private struct Pending {
         let operation, profile, lease: String
         var pressure = ""
@@ -158,10 +159,14 @@ final class MacWorkerSession {
 
     func poll(_ capabilities: [MacWorkerCapability], pressure: @escaping () -> String, accepted: () -> Void = {},
               warmup: (MacWorkerCapability) throws -> Encode) throws -> Outcome {
-        var keep = false
-        defer { if !keep { retained = nil } }
+        var keep = false, keepCache = false
+        defer {
+            if !keep { retained = nil }
+            if !keepCache { cache.clear() }
+        }
         let result = try request(capabilities, pressure: { [self] in interruption(pressure()) },
                                  accepted: accepted, warmup: warmup)
+        keepCache = result.state == "accepted" && pressure().isEmpty
         keep = selecting && pressure().isEmpty && ["waiting", "accepted"].contains(result.state)
         return result
     }
@@ -206,13 +211,20 @@ final class MacWorkerSession {
         if !requested {
             var claim = request
             claim["batch"] = 4
+            claim["pipeline"] = 16
             claim["direct"] = "smb-v1"
             if !skipped.isEmpty { claim["skip"] = Array(skipped.keys) }
             let job = try call("jobs.claim", claim)
             let status = try state(job, "waiting", "paused", "disabled", "stale", "retry", "failed", "leased")
             if status == "leased" {
                 return try run(job, capability: capability, surface: false, pressure: pressure,
-                               accepted: accepted, warmup: warmup)
+                               accepted: accepted, warmup: warmup) { [call, claim, offered = reports(capabilities)] in
+                    guard pressure().isEmpty else { return [:] }
+                    let hint = try call("jobs.demand", ["capabilities": offered, "pressure": ""])
+                    guard hint["state"] as? String == "ready", hint["profile"] as? String == capability.profile,
+                          hint["surface"] as? Bool == false, pressure().isEmpty else { return [:] }
+                    return try call("jobs.claim", claim)
+                }
             }
             guard status == "waiting", capability.surface, job["surface"] as? Bool == true
             else { return Outcome(state: status) }
@@ -227,35 +239,71 @@ final class MacWorkerSession {
                        accepted: accepted, warmup: warmup)
     }
 
-    private func run(_ first: Packet, capability: MacWorkerCapability, surface: Bool, pressure: @escaping () -> String,
-                     accepted: () -> Void, warmup: (MacWorkerCapability) throws -> Encode) throws -> Outcome {
-        let batch = !surface && first["batch"] != nil
-        let extra = first["batch"] as? [Any] ?? []
-        let jobs = [first] + extra.prefix(3).compactMap { $0 as? Packet }
-        defer {
-            if !pending.isEmpty {
-                let reason = pressure()
-                try? release(pressure: reason.isEmpty ? "manual" : reason)
+    // Requests own their response until the serial session consumes it.
+    private final class Exchange {
+        private let done = DispatchGroup()
+        private var result: Result<Packet, Error>!
+        init(on queue: DispatchQueue, _ operation: @escaping () throws -> Packet) {
+            done.enter()
+            queue.async { [self] in
+                result = Result { try operation() }
+                done.leave()
             }
         }
-        var seen = Set<UUID>()
-        for job in jobs {
-            guard let lease = job["lease"] as? String, let id = UUID(uuidString: lease),
-                  seen.insert(id).inserted else { continue }
-            pending.append(Pending(operation: surface ? "surface.fail" : "jobs.fail",
-                                   profile: capability.profile, lease: lease))
+        var ready: Bool { done.wait(timeout: .now()) == .success }
+        func value() throws -> Packet { done.wait(); return try result.get() }
+    }
+
+    private final class Outbox {
+        let queue = DispatchQueue(label: "Luma2.worker.submit", qos: .utility)
+        let pressure: () -> String
+        init(pressure: @escaping () -> String) { self.pressure = pressure }
+        var stopped = false // confined to queue
+        var requests = [(String, Exchange)]() // confined to session owner
+
+        func send(_ lease: String, fields: Packet, original: MacWorkerOriginal?, call: @escaping Call) {
+            requests.append((lease, Exchange(on: queue) { [self] in
+                guard !stopped, pressure().isEmpty, original?.allowed != false else {
+                    stopped = true
+                    return ["state": "paused"]
+                }
+                do {
+                    let reply = try call("jobs.submit", fields)
+                    if reply["paused"] as? Bool == true { stopped = true }
+                    return reply
+                } catch { stopped = true; throw error }
+            }))
         }
-        guard pending.count == jobs.count, jobs.count == extra.count + 1,
-              first["batch"] == nil || (batch && first["batch"] is [Any]),
-              jobs.dropFirst().allSatisfy({ $0["state"] as? String == "leased" && $0["batch"] == nil }),
-              jobs.allSatisfy({ job in
-                  guard let delay = job["delay"] as? Double, delay.isFinite, delay >= 0 else { return false }
-                  return job["profile"] as? String == capability.profile
-              }) else {
-            throw DeviceFailure.incompatible
+    }
+
+    private func drain(_ outbox: Outbox, all: Bool, accepted: () -> Void) throws -> Bool {
+        var paused = false
+        while let (lease, request) = outbox.requests.first,
+              all || outbox.requests.count > 4 || request.ready {
+            outbox.requests.removeFirst()
+            let reply = try request.value()
+            let value = try state(reply, "accepted", "stale", "paused", "invalid")
+            if value == "accepted" || value == "stale" {
+                pending.removeAll { $0.lease == lease }
+                if value == "accepted" { accepted() }
+            } else if value == "invalid" {
+                guard let entry = pending.first(where: { $0.lease == lease }) else { throw DeviceFailure.incompatible }
+                _ = try state(call("jobs.fail", ["profile": entry.profile, "lease": lease, "reason": "encode"]),
+                              "retry", "failed", "stale")
+                pending.removeAll { $0.lease == lease }
+            }
+            paused = paused || value == "paused" || reply["paused"] as? Bool == true
         }
-        leaseLock.withLock { manual = jobs.count == 1 && first["manual"] as? Bool == true }
-        defer { leaseLock.withLock { manual = false } }
+        return paused
+    }
+
+    private func run(_ first: Packet, capability: MacWorkerCapability, surface: Bool, pressure: @escaping () -> String,
+                     accepted: () -> Void, warmup: (MacWorkerCapability) throws -> Encode,
+                     refill: (() throws -> Packet)? = nil) throws -> Outcome {
+        let extensions = capability.extensions(allowTIFF: allowTIFF)
+        let outbox = Outbox(pressure: pressure)
+        var loading: Exchange?
+        var standby: ([Packet], Inputs)?
         var encoder: Encode?
         func prepare() throws -> Encode {
             if let encoder { return encoder }
@@ -263,22 +311,87 @@ final class MacWorkerSession {
             encoder = loaded
             return loaded
         }
-        let extensions = capability.extensions(allowTIFF: allowTIFF)
-        let originals = jobs.map { surface ? nil : MacWorkerOriginal($0, extensions: extensions, pressure: pressure) }
-        defer { originals.forEach { $0?.cancel() } }
-        let gemma = batch && capability.profile == SemanticProfile.gemma560.remoteID
-        var inputs = Inputs(originals: originals, gemma: gemma)
-        var result = Outcome(state: "waiting")
-        for (index, job) in jobs.enumerated() {
-            result = try autoreleasepool {
-                try process(job, capability: capability, surface: surface, batch: batch, pressure: pressure,
-                            accepted: accepted, prepare: prepare, inputs: &inputs, index: index)
+        func register(_ lead: Packet) throws -> ([Packet], Inputs) {
+            let batch = !surface && lead["batch"] != nil
+            let window = lead["pipeline"] as? Int
+            let extra = lead["batch"] as? [Any] ?? []
+            let jobs = [lead] + extra.prefix(15).compactMap { $0 as? Packet }
+            var seen = Set(pending.compactMap { UUID(uuidString: $0.lease) })
+            let prior = pending.count
+            for job in jobs {
+                guard let lease = job["lease"] as? String, let id = UUID(uuidString: lease),
+                      seen.insert(id).inserted else { continue }
+                pending.append(Pending(operation: surface ? "surface.fail" : "jobs.fail",
+                                       profile: capability.profile, lease: lease))
             }
-            if result.state == "restricted" && !pending.isEmpty { continue }
-            if gemma && ["retry", "failed", "stale"].contains(result.state) { continue }
-            guard result.state == "accepted" else { break }
+            guard pending.count == prior + jobs.count, pending.count <= 32, jobs.count == extra.count + 1,
+                  lead["pipeline"] == nil || (batch && (window == 4 || window == 16)),
+                  jobs.count <= (window ?? 4),
+                  lead["batch"] == nil || (batch && lead["batch"] is [Any]),
+                  jobs.dropFirst().allSatisfy({ $0["state"] as? String == "leased" && $0["batch"] == nil && $0["pipeline"] == nil }),
+                  jobs.allSatisfy({ job in
+                      guard let delay = job["delay"] as? Double, delay.isFinite, delay >= 0 else { return false }
+                      return job["profile"] as? String == capability.profile
+                  }) else { throw DeviceFailure.incompatible }
+            let originals = jobs.map {
+                surface ? nil : MacWorkerOriginal($0, extensions: extensions, pressure: pressure,
+                                                  cache: window == nil ? nil : cache, download: window == nil ? nil : call)
+            }
+            let inputs = Inputs(originals: originals, gemma: batch && capability.profile == SemanticProfile.gemma560.remoteID,
+                                depth: window == 16 ? 8 : window == 4 ? 2 : 0,
+                                outbox: window != nil && capability.profile != RTMPose.guidedModel ? outbox : nil)
+            return (jobs, inputs)
         }
-        result.delay = first["delay"] as? Double ?? 0
+        func collect() throws {
+            guard let request = loading else { return }
+            loading = nil
+            let reply = try request.value()
+            if reply["state"] as? String == "leased" { standby = try register(reply) }
+        }
+        defer {
+            try? collect()
+            standby?.1.cancel()
+            _ = try? drain(outbox, all: true, accepted: accepted)
+            if !pending.isEmpty {
+                let reason = pressure()
+                try? release(pressure: reason.isEmpty ? "manual" : reason)
+            }
+            leaseLock.withLock { manual = false }
+        }
+        standby = try register(first)
+        var result = Outcome(state: "waiting")
+        while let (jobs, initial) = standby {
+            standby = nil
+            var inputs = initial
+            defer { inputs.cancel() }
+            leaseLock.withLock { manual = jobs.count == 1 && jobs[0]["manual"] as? Bool == true }
+            let lead = jobs[0]
+            let batch = !surface && lead["batch"] != nil
+            for (index, job) in jobs.enumerated() {
+                if try drain(outbox, all: false, accepted: accepted) {
+                    return Outcome(state: pressure().isEmpty ? "paused" : pressure())
+                }
+                if jobs.count == 16, index == 8, let refill, pressure().isEmpty, skipped.isEmpty {
+                    loading = Exchange(on: .global(qos: .utility), refill)
+                }
+                if loading?.ready == true {
+                    try collect()
+                    standby?.1.prefetch(0, limit: 4)
+                }
+                result = try autoreleasepool {
+                    try process(job, capability: capability, surface: surface, batch: batch, pressure: pressure,
+                                accepted: accepted, prepare: prepare, inputs: &inputs, index: index)
+                }
+                if result.state == "restricted" && !pending.isEmpty { continue }
+                if (inputs.gemma || inputs.depth > 0) && ["retry", "failed", "stale"].contains(result.state) { continue }
+                guard result.state == "accepted" else { return result }
+            }
+            try collect()
+            if standby == nil, try drain(outbox, all: true, accepted: accepted) {
+                return Outcome(state: pressure().isEmpty ? "paused" : pressure())
+            }
+            result.delay = lead["delay"] as? Double ?? 0
+        }
         return result
     }
 
@@ -287,8 +400,20 @@ final class MacWorkerSession {
     private struct Inputs {
         let originals: [MacWorkerOriginal?]
         let gemma: Bool
+        let depth: Int
+        let outbox: Outbox?
+
+        func cancel() { originals.forEach { $0?.cancel() } }
+
+        func prefetch(_ index: Int, limit: Int? = nil) {
+            guard depth > 0 else { return }
+            for item in originals.dropFirst(index).prefix(limit ?? depth) {
+                guard let item, item.size <= 32 << 20 else { break }
+                item.start()
+            }
+        }
         var staged = [Int: MacWorkerOriginal.Input]()
-        var results = [Int: (receipt: Packet, output: Packet)]()
+        var results = [Int: (receipt: Packet?, output: Packet)]()
 
         mutating func take(_ index: Int) -> MacWorkerOriginal.Input? {
             staged.removeValue(forKey: index) ?? originals[index]?.take()
@@ -297,7 +422,7 @@ final class MacWorkerSession {
         mutating func embed(_ bytes: Data, at index: Int, pressure: () -> String, encode: Encode) throws -> Packet? {
             let limit = 32 << 20
             guard bytes.count <= limit else { return try encode(bytes, [:]) }
-            let later = originals.indices.dropFirst(index + 1)
+            let later = originals.indices.dropFirst(index + 1).prefix(3)
             for slot in later {
                 guard pressure().isEmpty, originals[index]?.allowed == true else { return [:] }
                 guard let original = originals[slot], original.size <= limit,
@@ -321,7 +446,7 @@ final class MacWorkerSession {
             for (slot, row) in zip(slots.dropFirst(), rows.dropFirst()) {
                 guard case let .verified(frame, digest) = staged.removeValue(forKey: slot)
                 else { throw MacWorkerProcess.Failure.engine }
-                results[slot] = (["digest": digest, "size": frame.count], row)
+                results[slot] = (digest.map { ["digest": $0, "size": frame.count] }, row)
             }
             return rows[0]
         }
@@ -368,7 +493,7 @@ final class MacWorkerSession {
             guard !reason.isEmpty || original?.allowed == false else { return nil }
             if reason.isEmpty && original?.sourceChanged == false { return try restricted() }
             next?.cancel()
-            try release(pressure: reason.isEmpty ? "manual" : reason)
+            if inputs.outbox == nil { try release(pressure: reason.isEmpty ? "manual" : reason) }
             return Outcome(state: reason.isEmpty ? "restricted" : reason)
         }
         if let stopped = try interrupted() { return stopped }
@@ -415,19 +540,26 @@ final class MacWorkerSession {
             }
         }
         retained = nil
+        inputs.prefetch(index)
         let cached = inputs.results.removeValue(forKey: index)
         var bytes = Data(), direct = cached?.receipt
         switch cached == nil ? inputs.take(index) : nil {
         case .verified(let data, let actual):
-            guard actual == digest else { return try fail("digest") }
+            if let actual {
+                guard actual == digest else { return try fail("digest") }
+                direct = ["digest": actual, "size": data.count]
+            }
             bytes = data
-            direct = ["digest": actual, "size": bytes.count]
+        case .failure(let error): throw error
+        case .stale:
+            pending.removeAll { $0.lease == lease }
+            return Outcome(state: "stale")
         case .changed: return try fail("digest")
         case .waiting: return Outcome(state: "volume")
         case .blocked: return try interrupted() ?? restricted()
         case .unmounted, nil: break
         }
-        if direct == nil {
+        if direct == nil && bytes.isEmpty && cached == nil {
             var total: Int?, ext: String?
             repeat {
                 if let stopped = try interrupted() { return stopped }
@@ -450,12 +582,12 @@ final class MacWorkerSession {
         do {
             if let cached {
                 output = cached.output
-            } else if inputs.gemma && direct != nil {
+            } else if inputs.gemma && (direct != nil || (inputs.depth > 0 && original != nil)) {
                 guard let vectors = try inputs.embed(bytes, at: index, pressure: pressure, encode: encode)
                 else { return Outcome(state: "volume") }
                 output = vectors
             } else {
-                next?.start()
+                if inputs.depth == 0 { next?.start() }
                 output = try encode(bytes, options)
             }
         }
@@ -494,6 +626,11 @@ final class MacWorkerSession {
         }
         var submission = output
         submission["direct"] = direct
+        if let outbox = inputs.outbox {
+            submission["batch"] = true
+            outbox.send(lease, fields: submission.merging(payload) { _, fixed in fixed }, original: original, call: call)
+            return Outcome(state: "accepted", delay: delay)
+        }
         let result = try message("submit", submission)
         // A repair with a different projection is a frame-level rejection.
         // Return this still-active lease without disabling other modules.
@@ -512,7 +649,6 @@ final class MacWorkerSession {
         if paused {
             // Returning the tail marks this module paused, which would
             // invalidate the current frame's authorized mesh submissions.
-            try? release(pressure: "manual")
             return Outcome(state: "paused")
         }
         return Outcome(state: status, delay: delay)

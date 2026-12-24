@@ -94,6 +94,52 @@ def copy(number, complete=False):
 # Interrupt the second group in the same folder, after its image but before
 # the sidecar has passed readback. Earlier groups must already be eligible.
 os.environ["LUMA_GEMMA_AUTO_ENQUEUE"] = "experimental"
+if os.getenv("MODE") == "pipeline":
+    frames = {copy(n, True) for n in range(40)}
+    assert ingest.scan(root, automatic=True)
+    with database() as db:
+        db.execute("UPDATE luma_ai.schedules SET mode='full' WHERE profile=%s", (GEMMA,))
+    request = dict(profile=GEMMA, backend="cuda", extensions=["png"], direct="smb-v1", batch=4, pipeline=16)
+    seen = set()
+    for count in (16, 16, 8):
+        lead = call("win", "jobs.claim", **request)
+        assert lead.get("pipeline") == 16 and len(lead["batch"]) == count - 1, lead
+        for item in [lead, *lead["batch"]]:
+            assert item["frame"] in frames - seen and item["copyKey"]
+            seen.add(item["frame"])
+            receipt = dict(size=item["direct"]["size"], digest=item["frame"])
+            reply = call("win", "jobs.submit", profile=GEMMA, lease=item["lease"], batch=True,
+                         vector=base64.b64encode(FIRST).decode(), direct=receipt)
+            assert reply["state"] == "accepted", reply
+    assert seen == frames and call("win", "jobs.claim", **request)["state"] == "waiting"
+    print("PASS full-speed Gemma backfill, 40 individual results in three claims")
+    import dispatch_jobs
+    with database() as db:
+        jobs.install(db, jobs.FACE_PROFILE)
+        inputs = jobs.eligible_inputs(db, db.execute(jobs.changed(jobs.FACE_PROFILE)).fetchall(), set())
+        target, = db.execute("SELECT id FROM public.devices WHERE name='win'").fetchone()
+        assert dispatch_jobs.schedule(db, jobs.FACE_PROFILE, inputs[:10], target) == 10
+        assert dispatch_jobs.schedule(db, jobs.FACE_PROFILE, inputs[10:11], target) == 1
+        jobs.prioritize_inputs(db, inputs[20:21], jobs.FACE_PROFILE)
+        jobs.scheduler.prioritize(db, jobs.FACE_PROFILE)
+        assert db.execute("SELECT count(*) FROM luma_ai.jobs WHERE focus AND priority=%s",
+                          (jobs.scheduler.SINGLE_SHOT,)).fetchone()[0] == 2
+    with database() as db:
+        assert dispatch_jobs.schedule(db, jobs.FACE_PROFILE, inputs[11:20], None, folder=True) == 9
+    request["profile"] = jobs.FACE_PROFILE
+    web = call("apple", "jobs.claim", **dict(request, backend="mac"))
+    assert web["frame"] == inputs[20][3] and web["batch"] == []
+    single = call("win", "jobs.claim", **request)
+    assert single["frame"] == inputs[10][3] and single["batch"] == []
+    manual = call("win", "jobs.claim", **request)
+    assert manual["pipeline"] == 4 and len(manual["batch"]) == 3, manual
+    assert all(j["manual"] and j["frame"] in {row[3] for row in inputs[:10]} for j in [manual, *manual["batch"]])
+    folder = call("apple", "jobs.claim", **dict(request, backend="mac"))
+    assert len(folder["batch"]) == 3
+    assert all(j["frame"] in {row[3] for row in inputs[11:20]} for j in [folder, *folder["batch"]])
+    print("PASS focused single shot ahead of assigned work and independent folder batches")
+    sys.exit(0)
+
 if os.getenv("MODE") == "nodes":
     apple, win = [call(who, "status")["id"] for who in ("apple", "win")]
     with database() as db:

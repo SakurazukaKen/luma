@@ -458,7 +458,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 return dict(state="ready", profile=profile, surface=False)
             if op == "jobs.claim":
                 self.assertEqual(body, dict(next(item for item in reports[-1] if item["profile"] == profile),
-                                            pressure="", batch=4, direct="smb-v1"))
+                                            pressure="", batch=4, pipeline=16, direct="smb-v1"))
                 if profile == FACE:
                     return dict(self.lease(str(len(submitted))), profile=FACE, frame=digest)
                 return self.lease()
@@ -946,7 +946,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     def test_mhr25_failed_warmup_withdraws_mesh_and_can_finish_regular_pose_on_legacy_v4(self):
         children = self.pose_runtime("bad-mhr", mhr=True)
         status, claims = self.first_pose()
-        plain = dict(profile=POSE, extensions=AUTO_FORMATS, backend="cuda", pressure="", batch=4, direct="smb-v1")
+        plain = dict(profile=POSE, extensions=AUTO_FORMATS, backend="cuda", pressure="", batch=4, pipeline=16, direct="smb-v1")
         self.assertEqual(claims, [dict(plain, surface=True), plain])
         self.assertTrue(status["surfaceInstalled"])
         self.assertFalse(status["surfaceAvailable"])
@@ -966,7 +966,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                                    surface=True), body["capabilities"])
                 return dict(state="ready", profile=POSE, surface=len(submitted) == 1)
             if op == "jobs.claim":
-                self.assertEqual(body, dict(claim, surface=True, batch=4, direct="smb-v1"))
+                self.assertEqual(body, dict(claim, surface=True, batch=4, pipeline=16, direct="smb-v1"))
                 if len(submitted) == 1:
                     return dict(state="waiting", surface=True)
                 if len(submitted) == 3:
@@ -1307,7 +1307,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(submissions[0], dict(profile="semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1", lease="1",
                                              vector=base64.b64encode(VECTOR).decode()))
         self.assertEqual(claims[0], dict(profile="semantic/EmbeddingGemma2-f9972ac2-v560-sRGB2560-v1", extensions=AUTO_FORMATS,
-                                        backend="cuda", pressure="", batch=4, direct="smb-v1"))
+                                        backend="cuda", pressure="", batch=4, pipeline=16, direct="smb-v1"))
         for action in ("check", "start", "pair"):
             with self.assertRaises(ValueError):
                 self.manager.action(action, {})
@@ -1412,7 +1412,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(reports[1][-1]["profile"], FACE)
         self.assertTrue(all(item["extensions"] == ["jpg", "jpeg", "png"] for item in reports[1]))
         self.assertEqual(claims, [dict(profile=POSE, extensions=["jpg", "jpeg", "png"],
-                                       backend="cuda", surface=True, pressure="", batch=4, direct="smb-v1")])
+                                       backend="cuda", surface=True, pressure="", batch=4, pipeline=16, direct="smb-v1")])
         self.assertEqual(status["completed"], 1)
         self.assertIn("TIFF", status["warning"])
         self.assertIn("人脸", status["warning"])
@@ -1519,7 +1519,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         status = self.wait_for("waiting")
         plain = dict(profile=POSE, backend="cuda", extensions=AUTO_FORMATS)
         self.assertEqual(demands, [dict(plain, surface=True), plain])
-        self.assertEqual(claims, [dict(entry, pressure="", batch=4, direct="smb-v1") for entry in demands])
+        self.assertEqual(claims, [dict(entry, pressure="", batch=4, pipeline=16, direct="smb-v1") for entry in demands])
         self.assertEqual(failures, [dict(profile=POSE, lease="mesh", reason="interrupted", pressure="unavailable")])
         self.assertEqual(len(children), 2)
         self.assertTrue(status["poseAvailable"] and status["surfaceInstalled"])

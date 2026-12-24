@@ -233,27 +233,22 @@ struct AnalysisAccess: Equatable {
         guard allows(shot) else { throw fault("该副本已删除或排除") }
         try checkFolder(shot.folder)
         try verifyTransfer(dir(shot.folder), stem: shot.stem) { $0.isSubset(of: shot.files) }
-        var names = [String]()
-        if let jpg = shot.jpg { names.append(jpg) }
-        if let main = shot.photoName, main != shot.jpg { names.append(main) }
-        for name in names {
-            guard validMember(name, stem: shot.stem), shot.files.contains(name) else { throw fault("无效照片组") }
-            guard let handle = try openOriginal(file(shot.path(name))) else { continue }
-            defer { try? handle.close() }
-            // Shared originals must match the snapshot before any decoding.
-            // Local RAW files normally need only a prefix for their preview.
-            var verified: Data?
-            if shot.sharedDigests != nil {
-                guard let data = try handle.readToEnd() else { continue }
-                try shot.validateShared(name, digest: Data(SHA256.hash(data: data)))
-                verified = data
-            }
-            if let input = try Self.decodeInput(name: name, verified: verified, handle: handle,
-                                                raw: name == shot.raw, jpeg: name == shot.jpg, forPhotoPose: forPhotoPose) {
-                return input
-            }
+        guard let name = shot.jpg ?? shot.photoName, validMember(name, stem: shot.stem),
+              shot.files.contains(name) else { throw fault("无效照片组") }
+        // A failed pair must never silently change the frame used for analysis.
+        let unavailable = shot.paired ? "配对 JPG 离线或无法解码，已跳过该张" : "原片离线或无法解码，分析不使用浏览缓存"
+        guard let handle = try openOriginal(file(shot.path(name))) else { throw fault(unavailable) }
+        defer { try? handle.close() }
+        var verified: Data?
+        if shot.sharedDigests != nil {
+            guard let data = try handle.readToEnd() else { throw fault(unavailable) }
+            try shot.validateShared(name, digest: Data(SHA256.hash(data: data)))
+            verified = data
         }
-        throw fault("原片离线或无法解码，分析不使用浏览缓存")
+        guard let input = try Self.decodeInput(name: name, verified: verified, handle: handle,
+                                              raw: name == shot.raw, jpeg: name == shot.jpg, forPhotoPose: forPhotoPose)
+        else { throw fault(unavailable) }
+        return input
     }
 
     static func decodeInput(name: String, verified: Data?, handle: FileHandle? = nil,

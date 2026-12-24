@@ -1,6 +1,7 @@
 """Windows CUDA worker. Read each authenticated lease via verified SMB or the device channel."""
 import argparse
 import base64
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass
@@ -427,7 +428,7 @@ def _read_direct(client, job, extensions, interrupted):
         return None
 
 
-def _original(job, read, extensions, surface, interruption, read_direct):
+def _original(job, read, extensions, surface, interruption, read_direct, expected_size=None):
     """Return verified bytes and an optional receipt, or a terminal state / input error."""
     if not isinstance(job.get("frame"), str):
         return "digest"
@@ -451,6 +452,8 @@ def _original(job, read, extensions, surface, interruption, read_direct):
             return part["state"]
         if type(part.get("size")) is not int or not 0 < part["size"] <= LIMIT:
             return "size"
+        if expected_size is not None and part["size"] != expected_size:
+            return "digest"
         if size is None:
             size = part["size"]
             extension = part.get("extension")
@@ -605,7 +608,7 @@ def _cache_meshes(client, session, encode, fields, requested, interrupted):
 
 def process(client, encode, job, busy, *, cancelled=lambda: False, stopped=lambda: False,
             profile=PROFILE, surface=False, session=None, extensions=EXTENSIONS, read_direct=None,
-            pause_batch=None, prepared=None):
+            pause_batch=None, prepared=None, loaded=None):
     if (job.get("profile") != profile or (surface and profile != SAM_PROFILE)
             or not isinstance(profile, str) or (profile.startswith("semantic/") and profile != GEMMA_PROFILE)
             or (profile.startswith("face/") and profile != FACE_PROFILE)
@@ -701,7 +704,7 @@ def process(client, encode, job, busy, *, cancelled=lambda: False, stopped=lambd
                 and session.retained.frame == job["frame"]):
             if result := interruption() or submit(None, job["reuse"]):
                 return result
-    original = prepared
+    original = loaded if loaded is not None else prepared
     if original is None:
         original = _original(job, lambda **fields: call("input", **fields), extensions, surface,
                              interruption, read_direct)
@@ -746,15 +749,15 @@ def demand(client, capabilities, pressure=""):
     return reply
 
 
-def claim_next(client, profile, *, device, playing, surface, stopped, extensions=EXTENSIONS, automatic=False):
+def claim_next(client, profile, *, device, playing, surface, stopped, extensions=EXTENSIONS, automatic=False, refill=False):
     """A hint does not reserve work. The relay can also lose its offer before surface.claim."""
     claim = dict(profile=profile, extensions=extensions, backend=device, pressure="game" if playing else "")
     request = dict(claim, surface=True) if surface else dict(claim)
     if automatic:
-        request.update(direct="smb-v1", batch=BATCH_LIMIT)
+        request.update(direct="smb-v1", batch=BATCH_LIMIT, pipeline=16)
     job = client.call("jobs.claim", request)
     state = state_of(job, "leased", "waiting", "paused", "disabled", "stale", "failed", "retry")
-    if state == "waiting" and surface and job.get("surface") is True and not playing and not stopped():
+    if not refill and state == "waiting" and surface and job.get("surface") is True and not playing and not stopped():
         job = _surface_call(client, "claim", claim)
         state = state_of(job, "job", "waiting", "paused", "disabled", "stale", "failed", "retry")
     if state in ("leased", "job"):
@@ -762,14 +765,17 @@ def claim_next(client, profile, *, device, playing, surface, stopped, extensions
             raise DeviceError("incompatible job")
         if "batch" in job:
             more = job["batch"]
+            window = job.get("pipeline", BATCH_LIMIT)
+            valid_window = type(window) is int and window in (4, 16)
             owned = {job["lease"]: job}
             if isinstance(more, list):
-                for item in more[:BATCH_LIMIT - 1]:
+                for item in more[:15]:
                     if (isinstance(item, dict) and item.get("state") == "leased" and item.get("profile") == profile
                             and isinstance(item.get("lease"), str) and item["lease"]):
                         owned.setdefault(item["lease"], item)
             if (not automatic or state != "leased" or not isinstance(more, list)
-                    or len(owned) != len(more) + 1 or any("batch" in item for item in more)):
+                    or not valid_window or len(more) >= window or len(owned) != len(more) + 1
+                    or any("batch" in item or "pipeline" in item for item in more)):
                 with suppress(OSError, DeviceError):
                     defer_claim(client, WorkerSession(profile), dict(job, batch=list(owned.values())[1:]), "manual")
                 raise DeviceError("incompatible batch")
@@ -788,8 +794,223 @@ def defer_claim(client, session, job, pressure):
         session.release(client)
 
 
+class OriginalCache:
+    """One pairing, no disk. Keys include the current independently authorized copy."""
+    def __init__(self):
+        self.lock = Lock()
+        self.items = OrderedDict()
+        self.size = 0
+
+    def clear(self):
+        with self.lock:
+            self.items.clear()
+            self.size = 0
+
+    def access(self, key, data=None):
+        now = time.monotonic()
+        with self.lock:
+            while self.items and (next(iter(self.items.values()))[0] <= now or
+                                  (data is not None and (self.size + len(data) > 256 << 20 or len(self.items) >= 64))):
+                self.size -= len(self.items.popitem(last=False)[1][1])
+            if key in self.items:
+                return self.items[key][1]
+            if data is not None:
+                self.items[key] = (now + 90, bytes(data))
+                self.size += len(data)
+
+
+def _stream(client, session, encoder, head, busy, notify, sleep, stopped, cancelled, extensions, refill, cache):
+    """Only the owner runs inference and manages leases. I/O workers return immutable outcomes."""
+    pending = deque([head, *head["batch"]])
+    full = head["pipeline"] == 16
+    depth = 8 if full else BATCH_LIMIT if session.profile in VECTORS else 2
+    prepared = {}
+    writes = deque()
+    paused, game = Event(), Event()
+    pressure = "manual"
+    profile = session.profile
+    more = None
+    can_refill = full and len(pending) == 16 and refill is not None
+    last = None
+    delay = head.get("delay", 0)
+
+    def halt():
+        if paused.is_set() or stopped() or cancelled() or game.is_set():
+            return True
+        if busy():
+            game.set()
+            return True
+        return False
+
+    def load(job):
+        direct = job.get("direct") or {}
+        if not isinstance(direct, dict):
+            return "digest"
+        size = direct.get("size")
+        key = None
+        if (cache is not None and isinstance(job.get("copyKey"), str) and isinstance(job.get("frame"), str)
+                and isinstance(direct.get("path"), str) and type(size) is int and 0 < size <= PREFETCH_LIMIT
+                and direct["path"].rpartition(".")[2].lower() in extensions):
+            key = (job["copyKey"], job["frame"], direct["path"], size)
+            data = cache.access(key)
+            if data is not None:
+                return data, dict(size=size, digest=job["frame"].rsplit(".", 1)[-1])
+
+        def read(**fields):
+            return client.call("jobs.input", dict(profile=profile, lease=job["lease"], **fields))
+
+        result = _original(job, read, extensions, False, lambda: "stopping" if halt() else None,
+                           lambda item: _read_direct(client, item, extensions, halt), expected_size=size)
+        if key and not isinstance(result, str) and not halt():
+            cache.access(key, result[0])
+        return result
+
+    def report(state):
+        nonlocal last
+        if last and notify:
+            notify(last)
+        last = state
+
+    def publish(item, result):
+        if halt():
+            return None
+        try:
+            return process(client, encoder, item, busy, profile=profile, prepared=result, pause_batch=paused.set)
+        except (OSError, DeviceError):
+            paused.set()
+            raise
+
+    def drain():
+        item, future = writes[0]
+        result = future.result()
+        writes.popleft()
+        if result is None:
+            pending.appendleft(item)
+        else:
+            report(result)
+
+    def collect():
+        nonlocal more, can_refill, delay
+        future, more = more, None
+        group = future.result()
+        if group:
+            pending.extend([group, *group.get("batch", [])])
+            delay = group.get("delay", 0)
+            can_refill = group.get("pipeline") == 16 and len(group["batch"]) == 15
+
+    def prefetch():
+        for i, job in enumerate(pending):
+            if i >= depth or halt():
+                break
+            direct = job.get("direct")
+            size = direct.get("size") if isinstance(direct, dict) else None
+            if type(size) is not int or not 0 < size <= PREFETCH_LIMIT:
+                break
+            if job["lease"] not in prepared:
+                prepared[job["lease"]] = reads.submit(load, job)
+
+    with (ThreadPoolExecutor(max_workers=3 if full else 1) as reads,
+          ThreadPoolExecutor(max_workers=1) as writer, ThreadPoolExecutor(max_workers=1) as claims):
+        try:
+            while pending or more:
+                while writes and (writes[0][1].done() or len(writes) > 4):
+                    drain()
+                if halt():
+                    break
+                if more and (not pending or more.done()):
+                    collect()
+                if not pending:
+                    break
+                if can_refill and len(pending) <= 8:
+                    more = claims.submit(refill)
+                    can_refill = False
+                prefetch()
+                if notify:
+                    notify("working")
+                session.forget()
+                batch = profile in VECTORS and callable(getattr(encoder, "batch", None))
+                count = min(BATCH_LIMIT, len(pending)) if batch else 1
+                group, inputs = [], []
+                for i in range(count):
+                    item = pending[i]
+                    future = prepared.pop(item["lease"], None)
+                    if i and future is None:
+                        break
+                    original = future.result() if future else load(item)
+                    if halt() or original == "stopping":
+                        break
+                    group.append(item)
+                    inputs.append(original)
+                if not group or halt():
+                    break
+                if profile == SAM_PROFILE:
+                    item = pending.popleft()
+                    prefetch()
+                    session.interrupted = (client, item["lease"], "")
+                    result = process(client, encoder, item, busy, cancelled=cancelled, stopped=stopped,
+                                     profile=profile, session=session, loaded=inputs[0], pause_batch=paused.set)
+                    session.interrupted = None
+                    report(result)
+                    continue
+                try:
+                    valid = [row[0] for row in inputs if not isinstance(row, str)]
+                    if batch and len(valid) > 1:
+                        rows = encoder.batch(iter(valid))
+                        if len(rows) != len(valid):
+                            raise ValueError("wrong vector count")
+                        fields = [_vector_fields(row, profile) for row in rows]
+                    else:
+                        fields = [_submission(encoder, data, profile, None) for data in valid]
+                except Exception:
+                    if cancelled():
+                        break
+                    raise EncoderStopped() from None
+                outputs = iter(fields)
+                for item, row in zip(group, inputs):
+                    if halt():
+                        break
+                    result = row if isinstance(row, str) else (next(outputs), row[1])
+                    pending.popleft()
+                    writes.append((item, writer.submit(publish, item, result)))
+                del inputs, valid, original
+            while writes:
+                drain()
+            if game.is_set():
+                pressure = "game"
+            if halt():
+                if last and notify:
+                    notify(last)
+                return "game" if game.is_set() else "paused" if paused.is_set() else "stopping"
+            if delay:
+                sleep(delay)
+            return last or "waiting"
+        finally:
+            paused.set()
+            if more:
+                with suppress(OSError, DeviceError):
+                    collect()
+            for item, future in writes:
+                try:
+                    result = future.result()
+                except (OSError, DeviceError):
+                    result = None
+                if result is None:
+                    pending.append(item)
+                elif notify:
+                    notify(result)
+            for future in prepared.values():
+                future.cancel()
+            reads.shutdown(wait=True)
+            if pending:
+                with suppress(OSError, DeviceError):
+                    session.return_unused(client, list(pending), pressure)
+
+
 def perform_claim(client, session, encoder, job, *, busy, notify, sleep, stopped, cancelled, extensions=EXTENSIONS,
-                  automatic=False):
+                  automatic=False, refill=None, cache=None):
+    if automatic and job.get("pipeline") in (4, 16) and job["state"] == "leased":
+        return _stream(client, session, encoder, job, busy, notify, sleep, stopped, cancelled,
+                       extensions, refill, cache)
     if job["state"] == "job":
         return _surface_task(client, job, encoder, busy, lambda: stopped() or cancelled(), notify, sleep,
                              session, extensions)

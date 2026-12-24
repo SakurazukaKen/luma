@@ -214,6 +214,75 @@ class AutomaticNode(unittest.TestCase):
                                                   for i in range(1, 4)])
                 self.assertIsNone(self.session.interrupted)
 
+    def stream(self, items, encoder, **kwargs):
+        return worker.perform_claim(self, worker.WorkerSession(items[0]["profile"]), encoder,
+                                    dict(items[0], pipeline=16, batch=items[1:]), automatic=True,
+                                    busy=self.gaming.is_set, stopped=self.stopped.is_set,
+                                    cancelled=self.closed.is_set, notify=self.reported.append,
+                                    sleep=lambda _: None, **kwargs)
+
+    def test_stream_overlaps_read_encode_write_and_refills_before_drain(self):
+        profile = worker.GEMMA_PROFILE
+        items = [dict(self.items[i % 4], profile=profile, lease=str(i)) for i in range(20)]
+        refilled, writing, computing = Event(), Event(), Event()
+        writes, groups = [], []
+        vector = worker.GEMMA_VECTOR.pack(1, *([0] * 767))
+
+        def refill():
+            refilled.set()
+            return dict(items[16], batch=items[17:], pipeline=16)
+
+        def batch(originals):
+            groups.append([bytes(b) for b in originals])
+            if len(groups) == 2:
+                self.assertTrue(writing.wait(2))
+                computing.set()
+            if len(groups) == 3:
+                self.assertTrue(refilled.wait(2))
+            return [vector] * 4
+
+        def submit(op, fields):
+            self.assertEqual(op, "jobs.submit")
+            writes.append(fields["lease"])
+            if len(writes) == 1:
+                writing.set()
+                self.assertTrue(computing.wait(2))
+            return dict(state="accepted")
+
+        with patch.object(self, "call", submit):
+            self.assertEqual(self.stream(items[:16], SimpleNamespace(batch=batch), refill=refill), "accepted")
+        self.assertEqual(writes, [str(i) for i in range(20)])
+        self.assertEqual(groups, [[b"\1", b"\2", b"\3", b"\4"]] * 5)
+        self.assertEqual(self.reported.count("accepted"), 19)  # caller reports final state
+
+    def test_stream_reuses_tls_bytes_only_for_a_fresh_matching_grant(self):
+        cache = worker.OriginalCache()
+        def faces(data):
+            return dict(width=1, height=1, digest=digest(data), detections=[])
+        for profile, epoch, reads in [(worker.SAM_PROFILE, 1, 4), (worker.FACE_PROFILE, 1, 0),
+                                      (worker.FACE_PROFILE, 2, 4)]:
+            self.calls.clear()
+            items = [dict(item, profile=profile, copyKey=f"{epoch}/{i}") for i, item in enumerate(self.items)]
+            with patch.object(worker, "_read_direct", return_value=None):
+                self.assertEqual(self.stream(items, self.encode if profile == worker.SAM_PROFILE else faces,
+                                             cache=cache), "accepted")
+            self.assertEqual(sum(op == "jobs.input" for op, _ in self.calls), reads)
+            submissions = [fields for op, fields in self.calls if op == "jobs.submit"]
+            self.assertEqual(len(submissions), 4)
+            self.assertTrue(all(("direct" in fields) == (not reads) for fields in submissions))
+
+    def test_stream_pause_releases_the_tail_without_submitting_it(self):
+        items = [dict(item, profile=worker.FACE_PROFILE) for item in self.items]
+        def faces(data):
+            return dict(width=1, height=1, digest=digest(data), detections=[])
+        call = self.call
+        def pause(op, fields):
+            return dict(call(op, fields), paused=True)
+        with patch.object(self, "call", pause):
+            self.assertEqual(self.stream(items, faces), "paused")
+        self.assertEqual([op for op, _ in self.calls], ["jobs.submit"] + ["jobs.fail"] * 3)
+        self.assertCountEqual([fields["lease"] for _, fields in self.calls], ["0", "1", "2", "3"])
+
     def test_malformed_vector_batch_never_publishes_a_partial_result(self):
         self.session = worker.WorkerSession(worker.GEMMA_PROFILE)
         group = [dict(job, profile=self.session.profile) for job in self.items]

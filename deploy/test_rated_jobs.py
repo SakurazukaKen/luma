@@ -134,6 +134,8 @@ class WorkerChoice(unittest.TestCase):
         self.assertEqual(choose(automatic, jobs.GEMMA_PROFILE), jobs.PROFILE)
         automatic[jobs.POSE_V4] = (True, 2, 6, False)
         self.assertEqual(choose(automatic, jobs.PROFILE), jobs.POSE_V4)
+        automatic[jobs.FACE_PROFILE] = (True, jobs.scheduler.SINGLE_SHOT, 7, False)
+        self.assertEqual(choose(automatic, jobs.POSE_V4), jobs.FACE_PROFILE)
 
 
 class TiffInputs(unittest.TestCase):

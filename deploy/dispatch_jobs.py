@@ -277,14 +277,17 @@ def schedule(db, profile, inputs, target, *, folder=False):
             SELECT %s,unnest(%s::text[]),%s ON CONFLICT(profile,frame) DO NOTHING
         """, (jobs.POSE_PROFILE, frames, jobs.WINDOWS_ONLY))
     jobs.register_inputs(db, inputs, profile)
+    # A single interactive request goes ahead of a previously queued folder.
+    priority = scheduler.SINGLE_SHOT if not folder and len(frames) == 1 else 2
     return db.execute(f"""
         INSERT INTO luma_ai.jobs AS j(profile,frame,priority,focus,target)
-        SELECT %s,unnest(%s::text[]),2,true,%s::uuid
-        ON CONFLICT(profile,frame) DO UPDATE SET focus=true,rated=false,target=excluded.target,lease=NULL,expires=NULL
+        SELECT %s,unnest(%s::text[]),{priority},true,%s::uuid
+        ON CONFLICT(profile,frame) DO UPDATE SET focus=true,rated=false,target=excluded.target,lease=NULL,expires=NULL,
+            priority=greatest(j.priority,excluded.priority)
         WHERE j.{jobs.RESULT[profile]} IS NULL AND NOT j.held AND j.attempts<{jobs.MAX_ATTEMPTS}
           AND (j.expires IS NULL OR j.expires<=now())
           AND (NOT %s OR j.target IS NULL)
-          AND (j.rated OR NOT j.focus OR j.target IS DISTINCT FROM excluded.target)
+          AND (j.rated OR NOT j.focus OR j.target IS DISTINCT FROM excluded.target OR j.priority<excluded.priority)
     """, (profile, frames, target, folder)).rowcount
 
 

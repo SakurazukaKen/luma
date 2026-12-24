@@ -14,7 +14,7 @@ extension MacWorkerCapability {
 }
 
 // The application owns one optional worker. Only the event gate and the UI
-// snapshot cross queues. Pairing, model discovery, pipes and TLS are serial.
+// snapshot cross queues. The session owns model pipes and coordinates background I/O.
 final class MacWorkerController: ObservableObject {
     static let shared = MacWorkerController()
 
@@ -146,6 +146,7 @@ final class MacWorkerController: ObservableObject {
         power = nil
         engine?.stop()
         engine = nil
+        session?.cache.clear()
         if let session, (try? MacDevice.saved(role: .worker)) == device {
             try? session.release(pressure: "manual")
             let reports = exiting ? [] : session.reports(installed())

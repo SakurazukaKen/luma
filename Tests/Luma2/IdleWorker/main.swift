@@ -113,6 +113,7 @@ final class DeviceFixture {
     var digest: String { Data(SHA256.hash(data: image)).base64EncodedString() }
     var selected: MacWorkerCapability
     var state = "ready", pressure = ""
+    private let lock = NSRecursiveLock()
     var captured = [(String, [String: Any])]()
     var onCall: ((String, [String: Any]) throws -> Void)?
     var claim = [String: Any]()
@@ -125,6 +126,8 @@ final class DeviceFixture {
     init(_ selected: MacWorkerCapability) { self.selected = selected }
 
     func call(_ operation: String, _ payload: [String: Any]) throws -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
         captured.append((operation, payload))
         try onCall?(operation, payload)
         switch operation {
@@ -302,6 +305,68 @@ try check("网络卷打开停滞时只退未提交的租约，只报到不领单
             }
             precondition(resumed == "accepted" && server.operations.suffix(4).allSatisfy { $0 == "jobs.submit" })
         }
+    }
+}
+
+try check("全速补领和异步提交，TLS 原片按四张推理，跨模型复用只限同一已授权副本") {
+    typealias Packet = MacWorkerSession.Packet
+    let server = DeviceFixture(gemma)
+    let node = MacWorkerSession(call: server.call)
+    var round = 0
+    func group(_ profile: String, _ count: Int, start: Int, epoch: Int = 1) -> Packet {
+        let items: [Packet] = (start..<(start + count)).map { i in
+            ["state": "leased", "profile": profile, "frame": server.digest, "delay": 0.0,
+             "copyKey": "\(epoch)/\(i)", "lease": UUID().uuidString,
+             "direct": ["path": "shots/\(i).png", "size": server.image.count]]
+        }
+        return items[0].merging(["batch": Array(items.dropFirst()), "pipeline": 16]) { _, new in new }
+    }
+    server.onCall = { op, payload in
+        if op == "jobs.claim" {
+            precondition(payload["pipeline"] as? Int == 16)
+            round += 1
+            if round == 1 { server.claim = group(gemma.profile, 16, start: 0) }
+            if round == 2 { server.claim = group(gemma.profile, 4, start: 16) }
+        }
+    }
+    var completed = 0, batches = 0
+    let result = try node.poll([gemma, face], pressure: { "" }, accepted: { completed += 1 }) { _ in
+        { data, options in
+            precondition(options["sizes"] as? [Int] == Array(repeating: server.image.count, count: 4))
+            batches += 1
+            return ["results": gemmaVectors.map { ["vector": $0] }]
+        }
+    }
+    precondition(result.state == "accepted" && completed == 20 && batches == 5 && round == 2)
+    let submits = server.captured.filter { $0.0 == "jobs.submit" }
+    precondition(Set(submits.compactMap { $0.1["lease"] as? String }).count == 20)
+    precondition(submits.allSatisfy { $0.1["direct"] == nil })
+    server.selected = face
+    for epoch in [1, 2] {
+        server.captured.removeAll()
+        server.claim = group(face.profile, 4, start: 0, epoch: epoch)
+        let result = try node.poll([gemma, face], pressure: { "" }) { _ in
+            { data, _ in
+                precondition(data == server.image)
+                return ["faces": ["width": 1, "height": 1, "digest": server.digest, "detections": []] as Packet]
+            }
+        }
+        precondition(result.state == "accepted" && server.operations.contains("jobs.input") == (epoch == 2))
+        precondition(server.captured.filter { $0.0 == "jobs.submit" && $0.1["direct"] != nil }.count == (epoch == 1 ? 4 : 0))
+    }
+}
+
+try check("新版 NAS 的暂停回执阻止后续回传，未提交租约只归还一次") {
+    try withWorkerShare(gemma) { server, leases, _ in
+        server.claim["pipeline"] = 4
+        server.submission["paused"] = true
+        var accepted = 0
+        let result = try MacWorkerSession(call: server.call).poll([gemma], pressure: { "" }, accepted: { accepted += 1 }) { _ in
+            { _, _ in ["results": gemmaVectors.map { ["vector": $0] }] }
+        }
+        precondition(result.state == "paused" && accepted == 1)
+        precondition(server.captured.compactMap { $0.1["lease"] as? String } == leases)
+        precondition(server.operations.suffix(3).allSatisfy { $0 == "jobs.fail" })
     }
 }
 

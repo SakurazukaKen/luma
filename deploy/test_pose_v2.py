@@ -24,6 +24,7 @@ def load(name, **deps):
 class Queue(unittest.TestCase):
     def execute(self, sql, params=()):
         sql = sql.replace("extract(epoch FROM clock_timestamp()-started)", "0").replace(" FOR UPDATE\n", "\n")
+        sql = sql.replace("ARRAY[]::text[]", "'[]'")
         return self.db.execute(sql.replace("%s", "?").replace(" FOR SHARE OF j,i,g", "")
                                .replace(" FOR UPDATE OF j", ""), params)
 
@@ -44,7 +45,7 @@ class Queue(unittest.TestCase):
             CREATE TABLE luma_ai.pose_inputs(location, revision, frame);
             CREATE TABLE luma_ai.jobs(profile,frame,rerun DEFAULT false,archived DEFAULT false, pose, held DEFAULT false, rated DEFAULT false, backfill DEFAULT false, early DEFAULT false, attempts DEFAULT 0,
                 lease, expires, device, started, seconds, location, revision, epoch, transferred,
-                input_bytes, reason, focus, PRIMARY KEY(profile,frame));
+                input_bytes, reason, focus, priority DEFAULT 0, early_by, PRIMARY KEY(profile,frame));
             INSERT INTO public.nas_groups VALUES ('a',7,'ready'),('b',8,'ready');
             INSERT INTO luma_ai.pose_inputs VALUES ('a',7,'one'),('b',8,'two');
         """)

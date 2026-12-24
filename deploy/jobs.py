@@ -350,10 +350,12 @@ def register_inputs(db, allowed, profile=PROFILE):
 def prioritize_inputs(db, inputs, profile):
     """Enroll only the reviewed inputs, preserving all prior job state."""
     frames = register_inputs(db, inputs, profile)
-    db.execute("""
+    priority = scheduler.SINGLE_SHOT if len(frames) == 1 else 2
+    db.execute(f"""
         INSERT INTO luma_ai.jobs AS j(profile,frame,priority,focus)
-        SELECT DISTINCT %s,frame,2,true FROM unnest(%s::text[]) frame ORDER BY frame
-        ON CONFLICT (profile,frame) DO UPDATE SET focus=true,rated=false WHERE NOT j.focus OR j.rated
+        SELECT DISTINCT %s,frame,{priority},true FROM unnest(%s::text[]) frame ORDER BY frame
+        ON CONFLICT (profile,frame) DO UPDATE SET focus=true,rated=false,priority=greatest(j.priority,excluded.priority)
+        WHERE NOT j.focus OR j.rated OR j.priority<excluded.priority
     """, (profile, frames))
 
 
@@ -620,7 +622,7 @@ def manual_request(profile):
     return "(j.early OR j.rerun OR NOT j.rated)"
 
 
-def candidates(db, profile, device, extensions, reserved, *, probe, skip, limit=1, surface=False, repair=False):
+def candidates(db, profile, device, extensions, reserved, *, probe, skip, limit=1, surface=False, repair=False, pipeline=False):
     """One ordered pass, one eligible copy per frame. Only a claim locks rows."""
     # Check both demand and the final claim. A worker may have loaded its
     # model while another client resumed browsing.
@@ -655,6 +657,8 @@ def candidates(db, profile, device, extensions, reserved, *, probe, skip, limit=
     copy_check += f" AND (NOT j.rated OR j.backfill OR j.early OR j.rerun OR {rated_jobs.positive('g.photo')})"
     fields = (f"j.focus,j.priority,j.added,NOT {manual}" if probe else
               f"j.frame,chosen.location,chosen.revision,(j.rated AND NOT j.early AND NOT j.focus AND j.target IS NULL),({manual})")
+    if pipeline:
+        fields += ",j.focus,j.early,j.rerun,j.priority,j.target"
     lock = "" if probe else " FOR UPDATE OF j SKIP LOCKED"
     pending = f"(j.{RESULT[profile]} IS NULL OR j.rerun) AND j.attempts<{MAX_ATTEMPTS}"
     cameras = ""
@@ -700,7 +704,7 @@ def candidates(db, profile, device, extensions, reserved, *, probe, skip, limit=
     """ + lock, (skip, extensions, reserved, extensions, extensions, reserved, reserved,
                  device, reserved, reserved, limit)).fetchall()
     if not rows and surface and has_surfaces:
-        return candidates(db, profile, device, extensions, reserved, probe=probe, skip=skip, repair=True)
+        return candidates(db, profile, device, extensions, reserved, probe=probe, skip=skip, repair=True, pipeline=pipeline)
     return rows
 
 
@@ -709,6 +713,8 @@ def claim(db, device, payload, *, offer=None):
     requested = payload.get("profile")
     skip = skipped_revisions(payload)
     if (skip is None or (skip and (payload.get("backend") != "mac" or payload.get("direct") != "smb-v1"))
+            or ("pipeline" in payload and (batch != 4 or type(payload["pipeline"]) is not int
+                                          or payload["pipeline"] != 16))
             or ("batch" in payload and (type(batch) != int or not 2 <= batch <= 4))
             or ("direct" in payload and payload["direct"] != "smb-v1")
             or (("batch" in payload or "direct" in payload) and requested not in scheduler.AUTOMATIC)):
@@ -729,26 +735,40 @@ def claim(db, device, payload, *, offer=None):
     if surface_offer(profile, payload, reserved, offer):
         return dict(state="waiting", surface=True)
     limit = decision.pop("batch", 1)
+    window = decision.pop("pipeline", None)
     surface = payload.get("surface") is True and profile == POSE_V4
-    rows = candidates(db, profile, device, extensions, reserved, probe=False, skip=skip, limit=limit, surface=surface)
+    rows = candidates(db, profile, device, extensions, reserved, probe=False, skip=skip, limit=limit,
+                      surface=surface, pipeline=bool(window))
     if not rows:
         return dict(state="waiting")
     epoch = protection.epoch(db)
     capture = surface and surface_store.installed(db)
     direct = payload.get("direct") == "smb-v1"
     leases = []
-    for frame, location, revision, automatic, manual in rows:
-        # Never prefetch a focused or explicitly assigned frame. A broken
-        # copy still consumes its own attempt, not a sample or a peer lease.
-        if leases and not automatic:
+    for row in rows:
+        frame, location, revision, automatic, manual = row[:5]
+        # Never merge priority classes, manual/automatic work, or destinations.
+        # Early requests, explicit single shots and reruns get a turn of their own.
+        if window:
+            if row[4:] != rows[0][4:]:
+                break
+            focus, early, rerun, priority, _ = row[5:]
+            single = early or rerun or (focus and priority == scheduler.SINGLE_SHOT)
+        else:
+            single = not automatic
+        if leases and single:
             break
         reply = issue(db, device, profile, frame, location, revision, epoch, direct=direct, capture=capture)
         if reply["state"] == "leased":
+            if window and "direct" in reply:
+                # An independently granted lease can reuse previously verified
+                # bytes only for this policy generation and inventory revision.
+                reply["copyKey"] = f"{epoch}/{revision}"
             if manual:
                 reply["manual"] = True
             reply["delay"] = 0 if leases else decision["delay"]
             leases.append(reply)
-        if not automatic or len(leases) == limit:
+        if single or len(leases) == limit:
             break
     if not leases:
         return reply
@@ -758,6 +778,8 @@ def claim(db, device, payload, *, offer=None):
                (device, profile))
     if batch is not None:
         leases[0]["batch"] = leases[1:]
+        if window:
+            leases[0]["pipeline"] = window
     return leases[0]
 
 
@@ -1061,9 +1083,9 @@ def start_sam3d(db, inputs):
     except (OSError, ValueError):
         return None
     register_inputs(db, inputs, POSE_PROFILE)
-    inserted = db.execute("""
+    inserted = db.execute(f"""
         INSERT INTO luma_ai.jobs(profile,frame,reason,priority,focus)
-        VALUES (%s,%s,%s,0,false), (%s,%s,NULL,2,true)
+        VALUES (%s,%s,%s,0,false), (%s,%s,NULL,{scheduler.SINGLE_SHOT},true)
         ON CONFLICT(profile,frame) DO NOTHING RETURNING profile
     """, (POSE_PROFILE, frame, WINDOWS_ONLY, POSE_V4, frame))
     return (POSE_V4,) in inserted.fetchall() or queue_after_mac(db, revision, frame)
@@ -1089,15 +1111,15 @@ def enqueue_variant(db, revision, profile):
         return False
     key = (profile, base["frame"])
     if db.execute("""
-        INSERT INTO luma_ai.jobs(profile,frame) VALUES(%s,%s)
+        INSERT INTO luma_ai.jobs(profile,frame,focus,priority) VALUES(%s,%s,true,%s)
         ON CONFLICT(profile,frame) DO NOTHING
-    """, key).rowcount:
+    """, (*key, scheduler.SINGLE_SHOT)).rowcount:
         return True
     if profile == POSE_V4 and queue_after_mac(db, revision, base["frame"]):
         return True
     return bool(db.execute("""
-        UPDATE luma_ai.jobs SET attempts=0,reason=NULL,lease=NULL,expires=NULL,rated=false,focus=true
-        WHERE profile=%s AND frame=%s AND NOT held AND """ + retryable(profile), key).rowcount)
+        UPDATE luma_ai.jobs SET attempts=0,reason=NULL,lease=NULL,expires=NULL,rated=false,focus=true,priority=%s
+        WHERE profile=%s AND frame=%s AND NOT held AND """ + retryable(profile), (scheduler.SINGLE_SHOT, *key)).rowcount)
 
 
 def same_pixels(a, b):

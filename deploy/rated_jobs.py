@@ -529,6 +529,8 @@ def choose(offers, loaded):
     """Keep interactive SAM priority; drain one automatic model before warming the next."""
     def rank(profile):
         focused, priority, added, rated = offers[profile]
+        if focused and priority == scheduler.SINGLE_SHOT:
+            return (-1, profile != jobs.POSE_V4, added, profile)
         if rated and not focused:
             return (2, -priority, profile != loaded, scheduler.AUTOMATIC.index(profile))
         return (0 if focused else 1, profile != jobs.POSE_V4, -priority, added, profile)

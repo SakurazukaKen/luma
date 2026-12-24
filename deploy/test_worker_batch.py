@@ -10,6 +10,7 @@ class ClaimContract(unittest.TestCase):
         claim = devices.handlers["worker"]["jobs.claim"]
         request = dict(profile=jobs.POSE_V4, backend="cuda", extensions=["png"])
         invalid = [dict(batch=n) for n in (None, False, 1, 2., "3", 5, [])]
+        invalid.extend(dict(batch=4, pipeline=n) for n in (0, True, 4, 16.0, "16", 17))
         invalid.extend(dict(direct=d) for d in (True, "smb", None, {"path": "input.jpg"}))
         invalid.extend((dict(direct="smb-v1", skip=[7]), dict(backend="mac", skip=[7])))
         invalid.extend(dict(profile=p, batch=2) for p in (*jobs.POSE_PROFILES[:-1], "face/retired"))
@@ -43,12 +44,12 @@ class SmbSubmission(unittest.TestCase):
         self.db.executescript("""
             ATTACH ':memory:' AS luma_ai;
             CREATE TABLE luma_ai.jobs(profile,frame,rerun DEFAULT false,archived DEFAULT false,location,revision,epoch,device,lease,smb_lease,
-                                      expires,input_bytes,transferred,pose,started,seconds,rated,backfill,early);
+                                      expires,input_bytes,transferred,pose,started,seconds,rated,backfill,early,early_by);
         """)
         self.digest = base64.b64encode(b"a"*32).decode()
         self.lease = "00b2587e-a111-413c-ad44-8bd4a0ecfddb"
         self.db.execute("""INSERT INTO luma_ai.jobs VALUES
-            (?,?, false,false,'album/raw',7,3,'node',?,?,100,123,0,NULL,1,NULL,false,false,false)""",
+            (?,?, false,false,'album/raw',7,3,'node',?,?,100,123,0,NULL,1,NULL,false,false,false,NULL)""",
             (jobs.POSE_V4, "primary." + self.digest, self.lease, self.lease))
         self.report = dict(profile=jobs.POSE_V4, lease=self.lease,
                            pose=dict(width=2, height=1, digest=base64.b64encode(bytes(32)).decode(), bodies=[]))
@@ -60,6 +61,7 @@ class SmbSubmission(unittest.TestCase):
     def execute(self, sql, params=()):
         import uuid
         sql = sql.replace("extract(epoch FROM clock_timestamp()-started)", "0").replace(" FOR UPDATE", "")
+        sql = sql.replace("ARRAY[]::text[]", "'[]'")
         sql = sql.replace("least(", "min(").replace(" * interval '1 second'", "")
         return self.db.execute(sql.replace("%s", "?"), tuple(str(p) if isinstance(p, uuid.UUID) else p for p in params))
 
@@ -144,6 +146,12 @@ class BatchPolicy(unittest.TestCase):
             self.assertEqual(admit("full", pressure="foreground"), dict(delay=3, batch=1))
             for stop in (admit("paused"), admit("balanced", 0), admit("full", pressure="game")):
                 self.assertEqual(stop, dict(state="paused"))
+            item["pipeline"] = 16
+            self.assertEqual(admit("full"), dict(delay=0, pipeline=16, batch=16))
+            self.assertEqual(admit("full", 2), dict(delay=0, pipeline=16, batch=2))
+            self.assertEqual(admit("balanced"), dict(delay=.25, pipeline=4, batch=4))
+            self.assertEqual(admit("eco"), dict(delay=2, batch=1))
+            del item["pipeline"]
             del item["batch"]
             self.assertEqual(admit("balanced"), dict(delay=.25))
 
@@ -213,6 +221,16 @@ class ClaimReply(unittest.TestCase):
         lead = self.claim(batch=4)
         self.assertEqual((lead["frame"], lead["batch"]), ("a", []))
         self.assertNotIn("direct", lead)
+
+    def test_pipeline_groups_by_assignment_and_keeps_single_shot_priority(self):
+        self.rows = [(*row[:3], False, True, True, False, False, 2, "node") for row in self.rows]
+        self.rows[-1] = (*self.rows[-1][:-1], None)
+        lead = self.claim(batch=4, pipeline=16, direct="smb-v1")
+        self.assertEqual(lead["pipeline"], 4)
+        self.assertEqual([lead["copyKey"], lead["batch"][0]["copyKey"]], ["3/10", "3/20"])
+        self.assertEqual(len(lead["batch"]), 1)
+        self.rows = [(*row[:-2], jobs.scheduler.SINGLE_SHOT, "node") for row in self.rows]
+        self.assertEqual(self.claim(batch=4, pipeline=16)["batch"], [])
 
     def test_pending_surface_is_offered_alone_and_has_no_input_path(self):
         reply = jobs.claim(self.db, "node", dict(profile=jobs.POSE_V4, backend="cuda", extensions=["jpg"],
