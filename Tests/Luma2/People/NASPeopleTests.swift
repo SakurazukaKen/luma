@@ -326,6 +326,7 @@ private func checkChangingDirectory(_ device: PeopleDevice, library: PeopleLibra
         row["name"] = "同场 \(index)"
         return row
     }
+    var duringList: (() -> Void)?
     var hits = Array(1...32)
     groups[0]["membership"] = "a"
     groups[0]["count"] = hits.count
@@ -342,6 +343,7 @@ private func checkChangingDirectory(_ device: PeopleDevice, library: PeopleLibra
         }
         guard fields["action"] as? String == "list", let offset = fields["offset"] as? Int,
               let limit = fields["limit"] as? Int else { throw fault("草稿不应自动提交") }
+        duringList?()
         return ["state":"ok", "version":device.peopleVersion!, "total":groups.count,
                 "groups":Array(groups.dropFirst(offset).prefix(limit))]
     }
@@ -528,6 +530,24 @@ private func checkChangingDirectory(_ device: PeopleDevice, library: PeopleLibra
         throw fault("展开人脸墙应保留第一可见行的相对位置 · \(top) → \(tiles.documentVisibleRect.minY)")
     }
     print("PASS · SwiftUI 人脸墙在前排移除后保留非首屏偏移")
+
+    groups[0]["name"] = "同场 夜云"
+    device.peopleVersion = "v11"
+    duringList = {
+        DispatchQueue.main.sync { view.sharedSync = StopFlag() }
+    }
+    poll { view.sharedSync != nil }
+    render()
+    guard view.sharedSync != nil, draft.groups.first?.name == "同场 晚云" else {
+        throw fault("正在核对清单时不应发布旧授权的回包")
+    }
+    duringList = nil
+    view.sharedSync = nil
+    poll { view.query.contains("夜云") }
+    guard view.query.contains("夜云"), draft.groups.first?.name == "同场 夜云" else {
+        throw fault("目录回包遇到清单核对后，后续相同的版本通知仍应生效")
+    }
+    print("PASS · 目录回包与下一次清单核对重叠时不会漏掉实际改名")
 }
 
 private func checkQuietDirectory(_ device: PeopleDevice, library: PeopleLibrary, state: LibraryCheckpoint) throws {

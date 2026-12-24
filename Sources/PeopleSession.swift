@@ -909,10 +909,14 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                 }
             }
             DispatchQueue.main.async {
-                guard let self, self.updating === flag, let browser = self.browser,
-                      browser.peopleAccessGeneration == access, !browser.checkingPeopleInventory,
-                      browser.sharedCheckpoint?.cursor == cursor, self.version == version else { return }
+                guard let self, self.updating === flag else { return }
                 self.updating = nil
+                guard let browser = self.browser, browser.peopleAccessGeneration == access,
+                      self.version == version, !browser.clearingAnalysis else { return }
+                if browser.checkingPeopleInventory || browser.sharedCheckpoint?.cursor != cursor {
+                    self.updateDirectory(remote: remote)
+                    return
+                }
                 guard case let .success((directory, page, current, filter)) = result else { return }
                 self.version = page.version
                 self.loaded?.directory = directory
