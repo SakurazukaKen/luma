@@ -86,9 +86,14 @@ final class SemanticWorkspace: ObservableObject, WorkspaceTool {
 }
 
 extension Browser {
-    func stopSemanticAnalysis(preservingPhotoPose: Bool = false) {
+    func stopSemanticAnalysis() {
+        photoPoseGeneration = UUID()
+        stopBackgroundAnalysis()
+    }
+
+    // Rebuilding the index (including expiry) does not revoke manual reads.
+    func stopBackgroundAnalysis() {
         analysisGeneration = UUID()
-        if !preservingPhotoPose { photoPoseGeneration = UUID() }
         faceErrors.removeAll()
         NotificationCenter.default.post(name: .cosHistoryInvalidated, object: nil)
         inspection = nil
@@ -127,9 +132,9 @@ extension Browser {
         }
     }
 
-    func scheduleSemanticAnalysis(prioritize: Bool = false, preservingPhotoPose: Bool = false) {
+    func scheduleSemanticAnalysis(prioritize: Bool = false) {
         #if !LUMA_PREVIEW
-        stopSemanticAnalysis(preservingPhotoPose: preservingPhotoPose)
+        stopBackgroundAnalysis()
         guard !clearingAnalysis, sharedSync == nil, !transfers.busy else { return }
         var scanned = mac.scannedRoots
         if scannedSource == root { scanned.insert(root) }

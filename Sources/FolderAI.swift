@@ -87,7 +87,7 @@ extension Browser {
                 catch { DispatchQueue.main.async { self?.toast(error.localizedDescription) } }
             }
         }
-        scheduleSemanticAnalysis(preservingPhotoPose: true)
+        scheduleSemanticAnalysis()
         if semanticQuery != nil { rebuild(current?.id) }
         needsDisplay = true
     }

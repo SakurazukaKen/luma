@@ -283,7 +283,7 @@ extension Browser {
             filter = .all
             history = []
         }
-        stopSemanticAnalysis(preservingPhotoPose: sameFolder)
+        if sameFolder { stopBackgroundAnalysis() } else { stopSemanticAnalysis() }
         if !source.firstScreen || !visible.isEmpty { online = true }
         library = visible
         byDate = Dictionary(grouping: visible, by: \.date)
@@ -320,7 +320,7 @@ extension Browser {
         }
         if source.firstScreen {
             job = "正在更新文件夹 · 可继续选片"
-        } else if semantic.settings != nil { scheduleSemanticAnalysis(preservingPhotoPose: sameFolder) }
+        } else if semantic.settings != nil { scheduleSemanticAnalysis() }
         needsDisplay = true
     }
 }

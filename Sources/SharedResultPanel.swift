@@ -78,7 +78,7 @@ extension Browser {
                               sharedInventory == nil else { throw SharedResultFailure.inventory }
                         sharedSync = flag
                         resultProgress = "核对 NAS 授权与 AI 排除"
-                        stopSemanticAnalysis(preservingPhotoPose: true)
+                        stopBackgroundAnalysis()
                     }
                     snapshot = try library.resultInventory(device, root: path, flag: flag) { page in
                         DispatchQueue.main.async { [self] in
@@ -102,7 +102,7 @@ extension Browser {
                 resultSync = nil
                 if sharedSync === flag {
                     sharedSync = nil
-                    if root == path && resumeAnalysis { scheduleSemanticAnalysis(preservingPhotoPose: true) }
+                    if root == path && resumeAnalysis { scheduleSemanticAnalysis() }
                 }
                 guard root == path else { return }
                 switch task {

@@ -1075,14 +1075,14 @@ private func checkSearchRequests(_ device: PeopleDevice, url: URL, state: Librar
     }
     view.sharedCheckpoint = state
     draft.people.reload()
-    view.stopSemanticAnalysis(preservingPhotoPose: true)
+    view.stopBackgroundAnalysis()
     settle(draft.people)
     guard let group = draft.people.groups.first else { throw fault(draft.people.issue) }
     draft.people.toggle(group)
     var ongoing: PeopleFilter?
     draft.people.resolve { ongoing = $0 }
     guard received.wait(timeout: .now() + 3) == .success else { throw fault("未提交人物查询") }
-    view.stopSemanticAnalysis(preservingPhotoPose: true)
+    view.stopBackgroundAnalysis()
     release.signal()
     settle(draft.people)
     guard ongoing?.matches?.represented == 1, draft.people.issue.isEmpty, !draft.people.blocked else {

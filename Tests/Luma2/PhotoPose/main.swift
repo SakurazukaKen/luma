@@ -159,6 +159,8 @@ expect(bridge?.handlerName == "posePhotoSAM", "能打开当前画面的对照，
 installProjection { expect(false, "原片和当前选择未变，不应停止展示") }
 expect(photoVisible() && browser.current?.cacheID == shot.cacheID && !SemanticIndex.exists(in: db.directory),
        "临时对照仍可显示，不改变浏览版本，也不启动分析索引")
+browser.scheduleSemanticAnalysis()
+expect(photoVisible(), "后台到期清理无关分析时，同一张照片的白模仍可查看")
 bridge?.stop()
 print("PASS · 后台核验直接接入白模对照，保持浏览和展示授权")
 
@@ -189,7 +191,10 @@ func finishLoading() {
 }
 bridge = nil
 browser.showPhotoPose(detect: { image in
-    DispatchQueue.main.sync { finishLoading() }
+    DispatchQueue.main.sync {
+        finishLoading()
+        browser.scheduleSemanticAnalysis()
+    }
     return person(image)
 }, present: { bridge = $0 })
 wait { !browser.convertingPose }
@@ -209,7 +214,10 @@ browser.showSource(SourceSelection(folder: first, page: nil, firstScreen: true),
 expect(browser.current?.unidentified == true && browser.current?.browseID == nil, "首屏只显示同目录缓存名称")
 bridge = nil
 browser.showPhotoPose(detect: { image in
-    DispatchQueue.main.sync { finishLoading() }
+    DispatchQueue.main.sync {
+        finishLoading()
+        browser.scheduleSemanticAnalysis()
+    }
     return person(image)
 }, present: { bridge = $0 })
 wait { !browser.convertingPose }

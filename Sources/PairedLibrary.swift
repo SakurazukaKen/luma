@@ -252,7 +252,7 @@ extension Browser {
                         guard root == path, !singlePhoto, sharedSync == nil, resultSync == nil,
                               scanning == nil, copying == nil else { throw CancellationError() }
                         sharedSync = flag
-                        stopSemanticAnalysis(preservingPhotoPose: true)
+                        stopBackgroundAnalysis()
                     }
                     var nextUpdate = Date.distantPast
                     while true {

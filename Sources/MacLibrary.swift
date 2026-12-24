@@ -358,7 +358,7 @@ extension Browser {
                 macDates = groups.keys.sorted(by: >)
                 db.present = Set(mac.photos.map(\.id))
                 recount()
-                scheduleSemanticAnalysis(preservingPhotoPose: true)
+                scheduleSemanticAnalysis()
                 refreshBackupStates()
                 countCopied = mac.photos.count
                 if onMac || combinesCopies {

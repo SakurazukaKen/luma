@@ -439,7 +439,7 @@ final class Browser: NSView {
         guard sharedCheckpoint?.revoked != true else { return }
         #endif
         online = true
-        scheduleSemanticAnalysis(preservingPhotoPose: true)
+        scheduleSemanticAnalysis()
         status = "来源已连接"
         #if LUMA2
         resumeTransfers()
@@ -461,7 +461,7 @@ final class Browser: NSView {
         dates = groups.keys.sorted(by: >)
         refreshBackupStates()
         recount()
-        if sharedSync == nil { scheduleSemanticAnalysis(preservingPhotoPose: true) }
+        if sharedSync == nil { scheduleSemanticAnalysis() }
         let restoring = firstOpen
         let last = restoring ? prefs.string(forKey: lastKey) : current?.id
         if firstOpen && !onMac { day = prefs.string(forKey: dayKey) }
