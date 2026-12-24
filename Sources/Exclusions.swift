@@ -18,11 +18,11 @@ extension Browser {
 
     // Capture only values on the UI thread. People browsing can resolve the
     // stored policy on the same background queue as its inventory.
-    func analysisAccessReader() -> () throws -> AnalysisAccess {
+    func analysisAccessReader(duringPhotoPose: Bool = false) -> () throws -> AnalysisAccess {
         let url = db.url, root = root, previous = mac.previousOnly, syncing = sharedSync != nil
         let local = localAIExcluded, shared = sharedAIExcluded
         return {
-            guard !syncing else { throw fault("请等待共享保护记录核对完成") }
+            guard !syncing || duringPhotoPose else { throw fault("请等待共享保护记录核对完成") }
             let library = try SharedLibrary(url)
             if let protection = try library.protection() {
                 var access = protection.access(local: local, currentRoot: root)
@@ -132,9 +132,14 @@ extension Browser {
     func recount(reusingLocal: Bool = false) {
         let reuse = reusingLocal && combined.ratingRevision == db.identities.ratingRevision &&
             combined.exclusions == effectiveExclusions && combined.local.photos.count == mac.photos.count
+        #if LUMA2
+        let previous = combined
+        #endif
         combine(reusingLocal: reuse)
         #if LUMA2
-        peopleFilter?.needsRefresh = true
+        if let filter = peopleFilter, filter.matches == nil || !combined.samePeopleCopies(as: previous) {
+            peopleFilter?.needsRefresh = true
+        }
         updateDateProgress(reusingLocal: reuse)
         updateFolderTree()
         #endif

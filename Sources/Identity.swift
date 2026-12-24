@@ -573,6 +573,8 @@ struct UnifiedLibrary {
 
     #if LUMA2
     var folderPhotos = [Shot]()
+    var peopleCorrections = 0
+    var browseOnly = Set<String>()
     #endif
     var local = Index(), source = Index()
     var ratingRevision: UInt64 = 0
@@ -648,6 +650,8 @@ extension Browser {
         var result = UnifiedLibrary(ratingRevision: db.identities.ratingRevision, exclusions: effectiveExclusions)
         let ratings = RatingSnapshot(db)
         #if LUMA2
+        result.peopleCorrections = db.identities.corrections.events.count
+        result.browseOnly = mac.previousOnly
         let folderDay = loadedSource?.folder.cullingDay
         let datePath = loadedSource?.datePath
         let previous = ratings.corrections.previousCopies

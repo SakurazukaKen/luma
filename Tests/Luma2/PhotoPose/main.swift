@@ -65,11 +65,15 @@ func clickPhotoPose() {
     browser.mouseDown(with: event(.leftMouseDown))
     browser.mouseUp(with: event(.leftMouseUp))
 }
+browser.notice = ""
+browser.sharedSync = StopFlag()
 clickPhotoPose()
 expect(browser.convertingPose, "点击工具栏应立即启动转换，实际提示「\(browser.notice)」")
 clickPhotoPose()
 expect(!browser.convertingPose && !PoseWindow.shared.isPresenting, "再次点击同一位置应立即停止识别")
-print("PASS · 真实工具栏点击启动和停止照片转白模")
+browser.sharedSync = nil
+expect(browser.notice.isEmpty, "后台核对期间启动和停止不应提示重试")
+print("PASS · 后台核对期间真实工具栏点击启动和停止照片转白模")
 
 func wait(_ finished: () -> Bool) {
     let deadline = Date().addingTimeInterval(10)
@@ -213,6 +217,24 @@ expect(browser.current?.browseID == shot.browseID && bridge != nil,
        "仅有名称时应先核对所选原片，刷新为同图浏览版本后完成识别。实际提示「\(browser.notice)」")
 bridge?.stop()
 print("PASS · 首屏当前名称核实后可升级为同一照片的浏览版本")
+
+let staleOrder = SourceOrder(names: [pending], written: timespec(tv_sec: 0, tv_nsec: 0))
+let cachedNames = SourceFolder(root: folder.path, relative: "", first: [], order: staleOrder)
+browser.scanning = StopFlag()
+browser.showSource(SourceSelection(folder: cachedNames, page: nil, firstScreen: true),
+                   visible: [], receipts: [:], preserving: true)
+browser.notice = ""
+bridge = nil
+browser.showPhotoPose(detect: person, present: { bridge = $0 })
+RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+expect(browser.convertingPose && bridge == nil && browser.notice.isEmpty,
+       "首屏只有过期名称，等待当前目录补全时不应提示重试「\(browser.notice)」")
+browser.scanning = nil
+finishLoading()
+wait { !browser.convertingPose }
+expect(bridge != nil && browser.notice.isEmpty, "目录补全后自动核验并打开同一副本「\(browser.notice)」")
+bridge?.stop()
+print("PASS · 首屏名称不足以核实时，等实际目录补全后仅识别当前副本")
 
 // The local inventory can arrive while the first NAS photo is being analyzed.
 let loaded = DispatchSemaphore(value: 0)
@@ -456,7 +478,18 @@ browser.onMac = true
 browser.list = browser.mac.photos
 browser.localAIExcluded = []
 bridge = nil
-browser.showPhotoPose(detect: person, present: { bridge = $0 })
+browser.showPhotoPose(detect: { image in
+    try DispatchQueue.main.sync {
+        browser.sharedSync = StopFlag()
+        let updated = ProtectionPage(epoch: 2, token: "offline-2", folders: ["other"], history: [:], cleared: 0, deletions: [])
+        let newPolicy = SharedProtection(root: root.path, service: "offline-test", page: updated, pending: false)
+        try JSONEncoder().encode(newPolicy).write(to: SharedLibrary(db.url).policyURL, options: .atomic)
+        try policyIndex.commitPolicy(updated.token, epoch: updated.epoch)
+        try policyIndex.remove(.semantic, sources: ["other-frame"])
+        browser.sharedSync = nil
+    }
+    return person(image)
+}, present: { bridge = $0 })
 wait { !browser.convertingPose }
 expect(bridge != nil, "本地日期无需连接共享服务，实际提示「\(browser.notice)」")
 installProjection {}
