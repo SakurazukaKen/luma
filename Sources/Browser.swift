@@ -120,6 +120,10 @@ final class Browser: NSView {
         didSet {
             guidedPreview?.recheckPresentation()
             #if LUMA2
+            if sharedSync == nil {
+                photoPoseSync?.leave()
+                photoPoseSync = nil
+            }
             if let sharedSync { peopleAccessChanged(except: sharedSync) }
             else { resumePeopleAfterSync() }
             #endif
@@ -289,6 +293,10 @@ final class Browser: NSView {
     var keepBothSidebars = false
     var infoScroll: CGFloat = 0, infoLimit: CGFloat = 0
     var moreInfo = false
+    #if LUMA2
+    var photoPoseSync: DispatchGroup?
+    var photoPoseScan: DispatchGroup?
+    #endif
     var photoPoseTask: StopFlag? { didSet { needsDisplay = true } }
     #if LUMA2
     var clearingPoseCache = false
@@ -323,7 +331,11 @@ final class Browser: NSView {
     var scanning: StopFlag? {
         didSet {
             #if LUMA2
-            if scanning !== oldValue { visibleThumbnails.cancel() }
+            if scanning !== oldValue {
+                visibleThumbnails.cancel()
+                photoPoseScan?.leave()
+                photoPoseScan = nil
+            }
             if scanning != nil {
                 folderProgress.cancel()
                 copyCheck?.stop()
@@ -413,7 +425,7 @@ final class Browser: NSView {
         guard sharedCheckpoint?.revoked != true else { return }
         #endif
         online = true
-        scheduleSemanticAnalysis()
+        scheduleSemanticAnalysis(preservingPhotoPose: true)
         status = "来源已连接"
         #if LUMA2
         resumeTransfers()
@@ -435,7 +447,7 @@ final class Browser: NSView {
         dates = groups.keys.sorted(by: >)
         refreshBackupStates()
         recount()
-        if sharedSync == nil { scheduleSemanticAnalysis() }
+        if sharedSync == nil { scheduleSemanticAnalysis(preservingPhotoPose: true) }
         let restoring = firstOpen
         let last = restoring ? prefs.string(forKey: lastKey) : current?.id
         if firstOpen && !onMac { day = prefs.string(forKey: dayKey) }

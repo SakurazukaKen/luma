@@ -350,7 +350,7 @@ final class PosePhotoBridge: NSObject, WKScriptMessageHandlerWithReply {
             visual = pose.visual
         }
         super.init()
-        guard valid else { throw fault("授权或人物已变化，请重新核对") }
+        guard try validate() != nil else { throw fault("授权或人物已变化，请重新核对") }
     }
 
     private func confirmedCharacter(_ id: UUID) -> String? {
@@ -368,17 +368,21 @@ final class PosePhotoBridge: NSObject, WKScriptMessageHandlerWithReply {
         return browser.current?.id == shot.id && browser.current?.frameVersion == shot.frameVersion
     }
 
-    private var authorized: Bool {
-        if let selection { return (try? selection.stillAllowed(in: browser)) == true }
-        return (try? browser.currentAnalysisAccess()) == access
+    private func validate() throws -> AnalysisAccess? {
+        guard demo != nil || currentFrame,
+              (selection == nil ? browser.analysisGeneration : browser.photoPoseGeneration) == generation,
+              !browser.clearingAnalysis, !browser.transfers.busy, browser.copying == nil,
+              access.allows(shot), try browser.db.people(on: shot) == subjects else { return nil }
+        if let selection { return try selection.checkedAccess(in: browser, verified: shot) }
+        return try browser.currentAnalysisAccess() == access ? access : nil
     }
 
+    // A pending check keeps the session alive, but cannot authorize a read
+    // or deliver a result. Those boundaries require validate() to succeed.
     private var valid: Bool {
-        (demo != nil || currentFrame) &&
-        (selection == nil ? browser.analysisGeneration : browser.photoPoseGeneration) == generation &&
-        !browser.clearingAnalysis && !browser.transfers.busy &&
-        browser.copying == nil && access.allows(shot) && authorized &&
-        (try? browser.db.people(on: shot)) == subjects
+        do { return try validate() != nil }
+        catch is PhotoPoseWait { return true }
+        catch { return false }
     }
 
     func install(page: URL, onRevoked: @escaping () -> Void) {
@@ -419,8 +423,20 @@ final class PosePhotoBridge: NSObject, WKScriptMessageHandlerWithReply {
 
     private func check(output: Bool = false, offerSurface: Bool = false, chosenGuide: [String: [Double]]? = nil,
                        _ done: @escaping (Bool, SurfaceSource?) -> Void) {
-        guard page != nil, valid else { return done(false, nil) }
+        guard page != nil else { return done(false, nil) }
+        let access: AnalysisAccess
+        do {
+            guard let approved = try validate() else { return done(false, nil) }
+            access = approved
+        } catch let pending as PhotoPoseWait {
+            pending.group.notify(queue: .main) { [weak self] in
+                guard let self else { return done(false, nil) }
+                check(output: output, offerSurface: offerSurface, chosenGuide: chosenGuide, done)
+            }
+            return
+        } catch { return done(false, nil) }
         // All choices belong to this one frame. Release also drops its lens value.
+        let manual = isPhotoSAM
         let checkPhoto = temporaryEpoch != nil && !choices.isEmpty
         let focal35 = choices.first?.message.focal35
         let directory = browser.db.directory
@@ -430,7 +446,7 @@ final class PosePhotoBridge: NSObject, WKScriptMessageHandlerWithReply {
         DispatchQueue.global(qos: .userInitiated).async { [access, shot, visual, expected, temporaryEpoch] in
             let approved = try? { () throws -> Bool in
                 if let temporaryEpoch {
-                    guard try SemanticIndex.temporaryPoseEpoch(on: shot, in: directory, access: access) == temporaryEpoch
+                    guard try SemanticIndex.temporaryPoseEpoch(on: shot, in: directory, access: access) == temporaryEpoch || manual
                     else { return false }
                     if output {
                         guard try access.poseStamps(shot) == expected else { return false }
@@ -445,12 +461,16 @@ final class PosePhotoBridge: NSObject, WKScriptMessageHandlerWithReply {
             let source: SurfaceSource? = {
                 guard approved == true, offerSurface else { return nil }
                 #if LUMA2
-                if let chosenGuide, cache?.surface(guide: chosenGuide) != nil { return .cache }
+                if let chosenGuide, cache?.rechecked(access)?.surface(guide: chosenGuide) != nil { return .cache }
                 #endif
                 return RTMPose.surfaceRuntime(access: access).map(SurfaceSource.model)
             }()
             DispatchQueue.main.async { [weak self] in
-                done(approved == true && self?.page != nil && self?.valid == true, source)
+                guard let self, page != nil, approved == true else { return done(false, nil) }
+                do { done(try validate() != nil, source) }
+                catch is PhotoPoseWait {
+                    check(output: output, offerSurface: offerSurface, chosenGuide: chosenGuide, done)
+                } catch { done(false, nil) }
             }
         }
     }
@@ -506,20 +526,23 @@ final class PosePhotoBridge: NSObject, WKScriptMessageHandlerWithReply {
         #else
         let pinnedLocal = false
         #endif
-        DispatchQueue.global(qos: .userInitiated).async { [weak self, access, shot, visual, expected] in
-            func authorized() -> Bool {
-                guard !task.value, (try? access.stillShows(shot, stamps: expected)) == true else { return false }
-                return DispatchQueue.main.sync { [weak self] in
-                    self?.surfaceTask === task && self?.valid == true
+        let photoSAM = isPhotoSAM
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, shot, visual, expected] in
+            func currentAccess() throws -> AnalysisAccess {
+                let access = try PhotoPoseWait.check(task) { [weak self] in
+                    guard let self, surfaceTask === task, let policy = try validate() else { throw fault("已停止") }
+                    return policy
                 }
+                guard !task.value, try access.stillShows(shot, stamps: expected) else { throw fault("画面已变化") }
+                return access
             }
 
             // The initial read verified both the digest and lens. On a local
             // volume stillShows also checks ctime for both frame members.
             // Decode again only to send a new PNG or without that evidence.
             func verify(needsImage: Bool) throws -> CGImage? {
-                guard !task.value,
-                      try SemanticIndex.temporaryPoseEpoch(on: shot, in: directory, access: access) == temporaryEpoch
+                let access = try currentAccess()
+                guard try SemanticIndex.temporaryPoseEpoch(on: shot, in: directory, access: access) == temporaryEpoch || photoSAM
                 else { throw fault("授权或画面已变化") }
                 if case .model(let runtime) = offer.source, RTMPose.surfaceRuntime(access: access) != runtime {
                     throw fault("网格资源已变化")
@@ -531,17 +554,19 @@ final class PosePhotoBridge: NSObject, WKScriptMessageHandlerWithReply {
                     guard input.matchesPhotoPose(shot, visual: visual, focal35: focal35) else { throw fault("画面已变化") }
                     image = input.image
                 }
-                guard authorized() else { throw fault("授权或画面已变化") }
                 return image
             }
 
             let result = try? { () throws -> [String: Any]? in
                 let mesh: [String: Any]?
+                #if LUMA2
+                let cache = try manual?.cache?.rechecked(currentAccess())
+                #endif
                 switch offer.source {
                 #if LUMA2
                 case .cache:
                     _ = try verify(needsImage: false)
-                    mesh = manual?.cache?.surface(guide: guide)
+                    mesh = cache?.surface(guide: guide)
                 case .model where session?.canSelect(guide) == true:
                     _ = try verify(needsImage: false)
                     mesh = try session?.surface(guide: guide, stop: task, selectable: selectable)
@@ -554,24 +579,39 @@ final class PosePhotoBridge: NSObject, WKScriptMessageHandlerWithReply {
                 _ = try verify(needsImage: false)
                 #if LUMA2
                 if case .model = offer.source, let manual {
-                    manual.cache?.store(detections: manual.detections, guide: guide, surface: mesh,
-                                        stop: task, authorized: authorized)
+                    cache?.store(detections: manual.detections, guide: guide, surface: mesh,
+                                        stop: task, authorized: { (try? currentAccess()) != nil })
                 }
                 #endif
                 return mesh
             }()
             DispatchQueue.main.async { [weak self] in
                 guard let self, surfaceTask === task else { return }
-                guard let result, valid else { return cancelSurface(discardPending: true) }
-                #if LUMA2
-                // Only a worker waiting for another selection belongs to the open preview.
-                if manualSAM?.pending?.available == false { manualSAM?.pending = nil }
-                #endif
-                let deliver = surfaceReply
-                surfaceReply = nil
-                deliver?(result, nil)
+                guard let result else { return cancelSurface(discardPending: true) }
+                finishSurface(result, task: task)
             }
         }
+    }
+
+    private func finishSurface(_ result: [String: Any], task: StopFlag) {
+        guard surfaceTask === task else { return }
+        do {
+            guard try validate() != nil else { return cancelSurface(discardPending: true) }
+        } catch is PhotoPoseWait {
+            check { [weak self] allowed, _ in
+                guard let self, surfaceTask === task else { return }
+                if allowed { finishSurface(result, task: task) }
+                else { cancelSurface(discardPending: true) }
+            }
+            return
+        } catch { return cancelSurface(discardPending: true) }
+        #if LUMA2
+        // Only a worker waiting for another selection belongs to the open preview.
+        if manualSAM?.pending?.available == false { manualSAM?.pending = nil }
+        #endif
+        let deliver = surfaceReply
+        surfaceReply = nil
+        deliver?(result, nil)
     }
 
     func userContentController(_ userContentController: WKUserContentController,

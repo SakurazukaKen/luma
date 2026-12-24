@@ -368,7 +368,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             }
             inventory = flag
             browser.sharedSync = flag
-            browser.stopSemanticAnalysis()
+            browser.stopSemanticAnalysis(preservingPhotoPose: true)
         }
         // Each received original restarts semantic indexing. That invalidates
         // the local cache, but not a directory query under the same grant.
@@ -401,7 +401,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                 if sync, browser.sharedSync === flag {
                     browser.sharedSync = nil
                     self?.inventory = nil
-                    if resume, browser.root == root { browser.scheduleSemanticAnalysis() }
+                    if resume, browser.root == root { browser.scheduleSemanticAnalysis(preservingPhotoPose: true) }
                 }
                 guard let self, self.active === flag else { return }
                 self.active = nil

@@ -171,6 +171,16 @@ struct SAMPhotoCache {
         }
     }
 
+    // A new person request uses the latest checked policy. Pin it before
+    // starting the worker so a clear during generation still fences writes.
+    func rechecked(_ policy: AnalysisAccess) -> SAMPhotoCache? {
+        guard policy.canCachePhotoPose(shot),
+              let current = try? SemanticIndex.temporaryPoseEpoch(on: shot, in: directory, access: policy)
+        else { return nil }
+        return SAMPhotoCache(directory: directory, shot: shot, visual: visual, focal35: focal35,
+                             epoch: current, access: policy)
+    }
+
     func surface(guide: [String: [Double]]) -> [String: Any]? {
         Self.io.lock()
         defer { Self.io.unlock() }
