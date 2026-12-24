@@ -29,6 +29,13 @@ struct PeopleGroup: Identifiable {
     var rejected = Set<UUID>()
     var denied = Set<String>()
     var profile: UUID?
+    var membership: String?
+
+    static func sameOption(_ a: Self, _ b: Self) -> Bool {
+        a.id == b.id && a.name == b.name && a.count == b.count && a.number == b.number &&
+        a.cover.id == b.cover.id && a.cover.frame == b.cover.frame && a.cover.box == b.cover.box &&
+        a.cover.shot?.cacheID == b.cover.shot?.cacheID && a.profile == b.profile && a.frames == b.frames && a.membership == b.membership
+    }
 
     func mergeBlock(with other: PeopleGroup) -> String? {
         if cover.frame == other.cover.frame || !frames.isDisjoint(with: other.frames) {

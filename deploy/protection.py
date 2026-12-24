@@ -260,6 +260,14 @@ def check(db, device, payload):
         # selections and task submissions.
         reply["thumbnails"] = 1
         reply["inventoryCurrent"] = current_inventory(db, device, payload["checkInventory"])
+        if reply["inventoryCurrent"] and payload.get("checkPeople") is True:
+            # Only a paired Mac with a live people search needs the current
+            # horizon. No names, membership or pixels leave this check.
+            import face_groups
+            try:
+                reply["peopleVersion"], _ = face_groups.snapshot(db)
+            except face_groups.Refused:
+                pass
     if reply["current"] and payload.get("capabilities") is True:
         import jobs
         import surface_store

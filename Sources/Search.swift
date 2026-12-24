@@ -681,6 +681,8 @@ extension Browser {
                 }
                 checkedPhotos.formIntersection(result.photos.lazy.map(\.cacheID))
             }
+            let prior = preserveView && peopleFilter != nil && suspended == nil ? list : []
+            let oldIndex = index, oldGrid = gridY, oldStrip = stripX
             #else
             let active = preserveView ? current ?? anchor : nil
             #endif
@@ -695,6 +697,15 @@ extension Browser {
                 let id = db.identity(photo)
                 return list.firstIndex { $0.frameVersion == frame && db.identity($0) == id }
             }
+            #if LUMA2
+            let positions = prior.isEmpty || list.isEmpty || prior.elementsEqual(list, by: { $0.id == $1.id })
+                ? nil : PeoplePositions(prior.map(\.cacheID), list.map(\.cacheID))
+            func restoreScroll() {
+                guard let positions else { return }
+                gridY = min(gridMax, positions.offset(oldGrid, step: gridStep, columns: columns))
+                stripX = min(stripMax, positions.offset(oldStrip, step: 112))
+            }
+            #endif
             if let active, let selected = position(of: active) {
                 // Navigation during the refresh wins over the original anchor.
                 index = selected
@@ -704,7 +715,7 @@ extension Browser {
                     offset = suspended.offset
                     gridY = suspended.gridY
                     stripX = suspended.stripX
-                }
+                } else { restoreScroll() }
                 #endif
                 updateInspector()
                 needsDisplay = true
@@ -714,7 +725,12 @@ extension Browser {
             gridY = 0
             stripX = 0
             direction = 1
+            #if LUMA2
+            select(positions?.nearest(to: oldIndex) ?? result.selected ?? fallback, reset: true)
+            restoreScroll()
+            #else
             select(result.selected ?? fallback, reset: true)
+            #endif
             afterSelection?()
             if let requester, requester === searchSession, workspace == nil, !list.isEmpty {
                 showPhotoSets()

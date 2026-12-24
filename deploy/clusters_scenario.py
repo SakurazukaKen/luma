@@ -159,7 +159,11 @@ print("PASS authorized face exchange returns distinct stable groups with descrip
 assert mac(version=first["version"]) == first
 # Metadata edits keep both the existing page boundary and its matching frames.
 renamed = mac("rename", version=first["version"], group=A, name="初选")
+assert call("owner", "protection.check", token=auth["token"], checkInventory=auth["inventory"],
+            checkPeople=True)["peopleVersion"] == mac()["version"]
 assert mac(version=renamed["version"], offset=1)["groups"] == []
+assert mac(version=renamed["version"])["groups"][0]["membership"] == group["membership"]
+assert mac()["groups"][0]["membership"] != group["membership"]
 covered = mac("cover", version=renamed["version"], group=A, member=group["cover"]["id"])
 assert web("search", version=covered["version"], groups=[A])["total"] == 1
 page = web(limit=1)
@@ -227,7 +231,8 @@ for alias in ("小蓝", "蓝衣"):
     assert web(q=alias)["groups"] == [dict(keeper, count=3)]
 assert mac("search", groups=[C], version=merged["version"])["total"] == 3
 refs = mac("references", groups=[C, A], version=merged["version"])
-assert refs.get("groups") == [{"id": A, "name": "跨年"}] * 2, refs
+stamp = mac(q="跨年")["groups"][0]["membership"]
+assert refs.get("groups") == [{"id": A, "name": "跨年", "membership": stamp}] * 2, refs
 assert web("references", groups=[C, A], version=merged["version"]) == dict(state="invalid")
 assert mac("search", groups=[C, A], version=merged["version"]) == dict(state="stale")
 members = [m for row in sync()["rows"] for m in row["members"] if m["group"] == A]

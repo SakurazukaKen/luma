@@ -212,6 +212,9 @@ private struct FacePanel: View {
                     return try (Ratings(url).faceReview(scope, access: access, flag: stop, gallery: gallery), failures, skipped)
                 }
                 DispatchQueue.main.async {
+                    #if LUMA2
+                    if runtime != nil { browser.localFacesChanged() }
+                    #endif
                     guard !stop.value else { return }
                     busy = false
                     do {
@@ -235,9 +238,6 @@ private struct FacePanel: View {
             guard !browser.transfers.busy, !browser.clearingAnalysis else { throw fault("请等待传输或清理结束") }
             let access = try browser.currentAnalysisAccess()
             try FaceEncoder.checkRuntime(FaceEncoder.installation, access: access)
-            #if LUMA2
-            browser.localFacesChanged()
-            #endif
             modelReady = true
             refresh(runtime: FaceEncoder.installation)
         } catch { discover(); message = error.localizedDescription }

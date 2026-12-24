@@ -53,6 +53,10 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     private var active: StopFlag?
     private weak var resolving: StopFlag?
     private var version: String?
+    private var updating: StopFlag?
+    private var updatingVersion: String?
+    private var directoryPending = false
+    var hasDirectory: Bool { started && version != nil }
     private var started = false
     private var resetting = false
     private var waitingForInventory = false
@@ -90,6 +94,18 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     @Published private(set) var notice = ""
     @Published private(set) var progress = ""
     @Published private(set) var blocked = false
+    private var unresolved = Set<String>()
+
+    private func checkSelection() {
+        unresolved.formIntersection(selection.groups.map(\.id))
+        if let lost = selection.groups.first(where: { unresolved.contains($0.id) }) {
+            blocked = true
+            issue = "请核对「\(lost.title)」的归属，移除该条件后可重新选择。"
+        } else {
+            blocked = false
+            issue = ""
+        }
+    }
     @Published var query = "" {
         didSet {
             guard query != oldValue, !resetting else { return }
@@ -339,6 +355,8 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     }
 
     private func cancel() {
+        updating?.stop()
+        updating = nil
         afterInventory = nil
         active?.stop()
         active = nil
@@ -537,6 +555,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             return
         }
         guard waitingForInventory else {
+            if directoryPending { updateDirectory() }
             if !busy, let done = pendingSubmission { resolve(done) }
             return
         }
@@ -703,8 +722,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         cancelSearch()
         if let position = selection.groups.firstIndex(where: { $0.id == group.id }) {
             if fromSearch && selection.excluded.insert(group.id).inserted {
-                issue = ""
-                blocked = false
+                checkSelection()
                 return
             }
             selection.excluded.remove(group.id)
@@ -715,8 +733,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             guard selection.groups.count < 12 else { issue = "一次最多选择 12 组人脸。"; return }
             selection.groups.append(group)
         }
-        issue = ""
-        blocked = false
+        checkSelection()
     }
 
     func removeFromSelection(_ id: String) {
@@ -724,8 +741,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         if keeperID == id { keeperID = nil }
         selection.excluded.remove(id)
         selection.groups.removeAll { $0.id == id }
-        blocked = false
-        issue = ""
+        checkSelection()
         if selection.groups.isEmpty { clearSelection() }
     }
 
@@ -733,6 +749,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         cancelSearch()
         keeperID = nil
         selection = PeopleSelection()
+        unresolved.removeAll()
         blocked = false
         if !groups.isEmpty { issue = "" }
     }
@@ -833,20 +850,112 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         return nil
     }
 
+    // Fetch a consistent prefix off the main thread. A background read must
+    // not disable the search field, announce loading, or publish partial pages.
+    func updateDirectory(remote: String? = nil) {
+        guard let browser, !managing, started, let version, remote != version,
+              remote == nil || source == .nas, !browser.clearingAnalysis else { return }
+        if browser.checkingPeopleInventory { directoryPending = true; return }
+        directoryPending = false
+        guard !busy, updating == nil || remote == nil || updatingVersion != remote else { return }
+        let flag = StopFlag(), load = browser.peopleLibrary(), access = browser.peopleAccessGeneration
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let count = max(48, groups.count), cursor = browser.sharedCheckpoint?.cursor
+        updating?.stop()
+        updating = flag
+        updatingVersion = remote
+        let submitted = browser.peopleFilter.flatMap { $0.source == source && $0.matches != nil ? $0 : nil }
+        cache.queue.async { [weak self, make, source, selection] in
+            let result = Result { () throws -> (PeopleDirectory, PeopleDirectoryPage<PeopleGroup>, [String: PeopleGroup], PeopleFilter?) in
+                try flag.checkpoint()
+                let library = try load()
+                let directory = try make(source, library, flag, false)
+                var rows = [PeopleGroup]()
+                var current: String?
+                while true {
+                    let page = try directory.list(q: q, offset: rows.count, limit: 48, version: current, flag: flag)
+                    current = page.version
+                    for var group in page.rows {
+                        group.number = rows.count + 1
+                        rows.append(group)
+                    }
+                    if rows.count >= min(page.total, count) || page.rows.isEmpty {
+                        guard Set(rows.map(\.id)).count == rows.count else { throw PeopleDirectoryError.changed }
+                        var current = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+                        var seen = Set(current.keys)
+                        let missing = (selection.groups + (submitted?.selection.groups ?? [])).filter { seen.insert($0.id).inserted }
+                        if let local = directory as? LocalPeople {
+                            for prior in missing {
+                                do { current[prior.id] = try local.currentGroup(prior) }
+                                catch PeopleDirectoryError.changed { continue }
+                            }
+                        }
+                        if !missing.isEmpty, let nas = directory as? NASPeople {
+                            for prior in missing {
+                                do {
+                                    let target = try nas.currentGroups([prior], version: page.version, flag: flag)[0]
+                                    current[prior.id] = current[target.id] ?? target
+                                } catch PeopleDirectoryError.stale {
+                                    // A missing reference and a concurrent edit both return
+                                    // stale. Only publish the former under this same horizon.
+                                    _ = try nas.list(q: q, offset: 0, limit: 1, version: page.version, flag: flag)
+                                }
+                            }
+                        }
+                        let filter = submitted?.version == page.version ? nil :
+                            try submitted?.updating(current, in: directory, version: page.version, photos: library.photos, flag: flag)
+                        return (directory, PeopleDirectoryPage(version: page.version, total: page.total, rows: rows), current, filter)
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self, self.updating === flag, let browser = self.browser,
+                      browser.peopleAccessGeneration == access, !browser.checkingPeopleInventory,
+                      browser.sharedCheckpoint?.cursor == cursor, self.version == version else { return }
+                self.updating = nil
+                guard case let .success((directory, page, current, filter)) = result else { return }
+                self.version = page.version
+                self.loaded?.directory = directory
+                self.unresolved = Set(self.selection.groups.map(\.id)).subtracting(current.keys)
+                let next = self.selection.following(self.selection.groups.map { current[$0.id] ?? $0 })
+                if let issue = next.issue {
+                    self.blocked = true
+                    self.issue = issue
+                } else {
+                    if !self.selection.groups.elementsEqual(next.selection.groups, by: PeopleGroup.sameOption) {
+                        self.selection = next.selection
+                    }
+                    if !self.unresolved.isEmpty || self.blocked { self.checkSelection() }
+                }
+                if let submitted, let filter, let old = browser.peopleFilter,
+                   old.version == submitted.version, old.source == submitted.source, old.matches != nil,
+                   old.selection.mode == submitted.selection.mode, old.selection.excluded == submitted.selection.excluded,
+                   old.selection.groups.map(\.id) == submitted.selection.groups.map(\.id) {
+                    browser.peopleFilter = filter
+                    if filter.matches?.cacheIDs != old.matches?.cacheIDs {
+                        browser.rebuild(browser.current?.id, at: browser.index, preserveView: true)
+                    } else if old.title != filter.title || old.detail != filter.detail {
+                        browser.updateInspector()
+                        browser.needsDisplay = true
+                    }
+                }
+                if page.total != self.total { self.total = page.total }
+                if !self.groups.elementsEqual(page.rows, by: PeopleGroup.sameOption) { self.groups = page.rows }
+            }
+        }
+    }
+
     func followUpdate(from old: PeopleFilter, to updated: PeopleFilter) {
         guard fromSearch, source == old.source, !locked else { return }
-        if listing { cancel() }
         if selection.groups.map(\.id) == old.selection.groups.map(\.id),
            selection.excluded == old.selection.excluded, selection.mode == old.selection.mode {
             selection = updated.selection
             issue = updated.issue ?? ""
             blocked = updated.issue != nil
         }
-        loaded = nil
-        version = updated.version
-        groups = []
-        started = false
-        if browser?.searchPanel != nil { start() }
+        if started, version != nil {
+            if version != updated.version { updateDirectory() }
+        } else { version = updated.version }
     }
 
     func cancelSearch() {
@@ -860,7 +969,10 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             pendingSubmission = done
             return
         }
-        guard !blocked else { issue = "请重新选择人物或清除人物筛选。"; return }
+        guard !blocked else {
+            if issue.isEmpty { issue = "请重新选择人物或清除人物筛选。" }
+            return
+        }
         if selection.groups.isEmpty { done(nil); return }
         guard let version, !busy else { return }
         let selection = selection, source = source
@@ -880,8 +992,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             state.pendingSubmission = nil
             if state.version != filter.version {
                 state.version = filter.version
-                state.groups = []
-                state.started = false
+                state.updateDirectory()
             }
             state.selection = filter.selection
             if let issue = filter.issue {
@@ -951,15 +1062,18 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             state.checked = []
             state.notice = message
             if state.managing, state.browser?.sharedCheckpoint != nil { state.browser?.scheduleRatingCheck() }
-            if state.managing, let draft = state.browser?.searchSession?.people,
-               draft.source == state.source, draft.version == version {
-                // Refresh the available choices without altering the draft or submitting it.
-                draft.loaded = state.loaded
-                draft.version = update.version
-                draft.list()
-            }
             saved(state, update.group)
-            if state.managing { state.browser?.refreshFaceResults() }
+            if state.managing, let browser = state.browser {
+                // A label or cover was already applied by replace(). Other
+                // management edits can also change the committed matches.
+                if let draft = browser.searchSession?.people, draft.source == state.source {
+                    draft.updateDirectory()
+                }
+                switch change {
+                case .rename, .cover: break
+                default: browser.refreshFaceResults()
+                }
+            }
         }
     }
 

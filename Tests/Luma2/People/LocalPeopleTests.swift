@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 #if !LUMA_TESTING
 #error("Use Tests/build-isolated.sh with isolated preferences and credentials")
@@ -161,6 +162,63 @@ func testLocalPeople(in folder: URL) throws {
     name(a, "云")
     name(b, "风")
     name(c, "雨")
+    do {
+        viewer.closeWorkspace()
+        viewer.search()
+        let picker = viewer.searchSession!.people
+        picker.start()
+        settle(picker)
+        picker.toggle(picker.groups.first { $0.name == "云" }!)
+        var counts = [Int]()
+        let rows = picker.$groups.dropFirst().sink { counts.append($0.count) }
+        defer { rows.cancel() }
+        manage = manageFaces()
+        name(a, "青云")
+        let limit = Date().addingTimeInterval(3)
+        while picker.selection.groups.first?.name != "青云" && Date() < limit {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        guard counts == [3], picker.selection.groups.first?.name == "青云", viewer.peopleFilter == nil else {
+            throw fault("人脸管理改名不应清空另一个找人草稿或保留原名 · \(counts)")
+        }
+        picker.clearSelection()
+        name(a, "云")
+        while !picker.groups.contains(where: { $0.name == "云" }) && Date() < limit {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        print("PASS · 人脸管理改名原地更新找人草稿")
+    }
+    do {
+        let searching = try client()
+        searching.search()
+        let draft = searching.searchSession!.people
+        draft.start()
+        settle(draft)
+        draft.toggle(draft.groups.first { $0.name == "风" }!)
+        searching.searchSession!.parse(applyNow: true)
+        settle(draft)
+        searching.search()
+        draft.toggle(draft.groups.first { $0.name == "雨" }!)
+        draft.mode = .any
+        var changes = [Int]()
+        let rows = draft.$groups.dropFirst().sink { changes.append($0.count) }
+        defer { rows.cancel() }
+        name(b, "东风")
+        searching.localFacesChanged()
+        func waitFor(_ condition: () -> Bool) {
+            let limit = Date().addingTimeInterval(3)
+            while !condition() && Date() < limit { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        }
+        waitFor { searching.query.contains("东风") }
+        guard searching.query.contains("东风"), changes == [3], draft.selection.groups.map(\.name) == ["东风", "雨"],
+              draft.mode == .any, searching.list.count == 3 else {
+            throw fault("离线索引更新应保留命中和未提交人物 · \(changes) · " + draft.issue)
+        }
+        name(b, "风")
+        searching.localFacesChanged()
+        waitFor { draft.selection.groups.first?.name == "风" }
+        print("PASS · 本机改名保留未提交条件，已提交命中与名称同步更新")
+    }
     viewer.closeWorkspace()
     viewer.search()
     let selection = viewer.searchSession!.people
@@ -435,7 +493,14 @@ func testLocalPeople(in folder: URL) throws {
     precondition(wall.groups.first { $0.id == remainingGroups[0].id }?.count == expected)
     print("PASS · 推荐中直接否决或快捷合并，保留目标身份")
     browser.closeWorkspace()
-    precondition(browser.searchField.stringValue == "晨光" && draft.selection.groups.map(\.id) == [chosen.id])
+    // The first choice can itself have been absorbed in either manual merge.
+    let afterFirst = chosen.id == old.id ? keptGroup.id : chosen.id
+    let owner = afterFirst == otherGroup.id ? remainingGroups[0].id : afterFirst
+    let deadline = Date().addingTimeInterval(4)
+    while draft.selection.groups.first?.id != owner && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    precondition(browser.searchField.stringValue == "晨光" && draft.selection.groups.map(\.id) == [owner])
     print("PASS · 管理页跨页多选、更换保留组、拒绝同框、按别名查找，退出保留选人草稿")
 
     photos = [pair, other]
@@ -546,7 +611,7 @@ func testLocalPeople(in folder: URL) throws {
     }
     print("PASS · 可不命名直接拆出已加载的全部人脸，原组下一页首张显示为封面")
     browser.closeWorkspace()
-    precondition(browser.searchField.stringValue == "晨光" && draft.selection.groups.map(\.id) == [chosen.id])
+    precondition(browser.searchField.stringValue == "晨光" && draft.selection.groups.map(\.id) == [owner])
     let recomputed = try open()
     let refreshed = try recomputed.list(q: "Ava", offset: 0, limit: 1, version: nil, flag: flag)
     precondition(refreshed.rows.first?.id == original.id && refreshed.rows.first?.count == 235 - visiblePage.count)

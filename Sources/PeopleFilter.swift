@@ -11,6 +11,33 @@ extension PeopleGroup {
     }
 }
 
+// Prefer the following item in a tie. The photo being inspected and the
+// first item visible in each scroll view may be three different anchors.
+struct PeoplePositions {
+    let before: [String]
+    private let indices: [String: Int]
+
+    init(_ before: [String], _ after: [String]) {
+        self.before = before
+        indices = Dictionary(after.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    func nearest(to first: Int) -> Int? {
+        guard before.indices.contains(first) else { return nil }
+        for distance in 0..<max(first + 1, before.count - first) {
+            if first + distance < before.count, let found = indices[before[first + distance]] { return found }
+            if distance > 0, first >= distance, let found = indices[before[first - distance]] { return found }
+        }
+        return nil
+    }
+
+    func offset(_ offset: CGFloat, step: CGFloat, columns: Int = 1) -> CGFloat {
+        let first = min(before.count - 1, max(0, Int(offset / step)) * columns)
+        guard let index = nearest(to: first) else { return offset }
+        return max(0, offset + CGFloat(index / columns - first / columns) * step)
+    }
+}
+
 struct PeopleSelection {
     var groups = [PeopleGroup]()
     var mode = PeopleMode.all
@@ -71,6 +98,27 @@ struct PeopleFilter {
     var needsRefresh = false
     var issue: String?
 
+    // A new name or cover changes a label but does not change a search.
+    // Compare membership, including exclusions, even when counts are equal.
+    func updating(_ current: [String: PeopleGroup], in directory: PeopleDirectory, version: String,
+                  photos: [Shot], flag: StopFlag) throws -> PeopleFilter {
+        if let missing = selection.groups.first(where: { current[$0.id] == nil }) {
+            return PeopleFilter(source: source, version: version, selection: selection, matches: nil,
+                                issue: "请核对「\(missing.title)」的归属并修正人物条件")
+        }
+        let next = selection.following(selection.groups.compactMap { current[$0.id] })
+        if let issue = next.issue {
+            return PeopleFilter(source: source, version: version, selection: selection, matches: nil, issue: issue)
+        }
+        if let matches, selection.groups.allSatisfy({ group in
+            guard let updated = current[group.id], let stamp = group.membership else { return false }
+            return stamp == updated.membership && group.id == updated.id
+        }) {
+            return PeopleFilter(source: source, version: version, selection: next.selection, matches: matches)
+        }
+        return try next.selection.resolve(in: directory, version: version, source: source, photos: photos, flag: flag)
+    }
+
     var title: String {
         if let issue { return issue }
         guard matches != nil else { return needsRefresh ? "正在核对人物…" : "人物筛选已失效" }
@@ -88,6 +136,23 @@ struct PeopleFilter {
 }
 
 extension PeopleSelection {
+    func following(_ updated: [PeopleGroup]) -> (selection: Self, issue: String?) {
+        var current = PeopleSelection(mode: mode)
+        var seen = Set<String>(), required = Set<String>()
+        for (old, item) in zip(groups, updated) {
+            if excluded.contains(old.id) { current.excluded.insert(item.id) }
+            else { required.insert(item.id) }
+            if seen.insert(item.id).inserted { current.groups.append(item) }
+        }
+        if !required.isDisjoint(with: current.excluded) {
+            return (self, "包含与排除的人物已合并，请修正人物条件")
+        }
+        if mode == .all && current.included.count < included.count {
+            return (self, "同框人物已合并，请修正人物条件")
+        }
+        return (current, nil)
+    }
+
     func resolve(in directory: PeopleDirectory, version: String, source: PeopleSource,
                  photos: [Shot], flag: StopFlag, refreshing: Bool = false) throws -> PeopleFilter {
         var current = self
@@ -98,22 +163,11 @@ extension PeopleSelection {
             updated = try nas.currentGroups(groups, version: version, flag: flag)
         } else { updated = nil }
         if let updated {
-            var seen = Set<String>()
-            current.groups = []
-            current.excluded = []
-            for (old, item) in zip(groups, updated) {
-                if excluded.contains(old.id) { current.excluded.insert(item.id) }
-                if seen.insert(item.id).inserted { current.groups.append(item) }
+            let next = following(updated)
+            if let issue = next.issue {
+                return PeopleFilter(source: source, version: version, selection: self, matches: nil, issue: issue)
             }
-            let required = Set(zip(groups, updated).compactMap { excluded.contains($0.0.id) ? nil : $0.1.id })
-            if !required.isDisjoint(with: current.excluded) {
-                return PeopleFilter(source: source, version: version, selection: self, matches: nil,
-                                    issue: "包含与排除的人物已合并，请修正人物条件")
-            }
-            if mode == .all && current.included.count < included.count {
-                return PeopleFilter(source: source, version: version, selection: self, matches: nil,
-                                    issue: "同框人物已合并，请修正人物条件")
-            }
+            current = next.selection
         }
         let ids = current.included.map(\.id)
         var result = try ids.isEmpty
@@ -202,6 +256,21 @@ extension Browser {
         if let draft = searchSession?.people, draft !== active { draft.resumeAfterSync() }
     }
 
+    var peopleSearch: PeopleSession? {
+        if let tool = workspace?.tool as? PeopleSession, !tool.managing { return tool }
+        return searchSession?.people
+    }
+
+    func remoteFacesChanged(_ version: String) {
+        if let draft = peopleSearch, draft.source == .nas, draft.hasDirectory, !checkingPeopleInventory {
+            draft.updateDirectory(remote: version)
+        } else if let filter = peopleFilter, filter.source == .nas, filter.version != version {
+            refreshFaceResults()
+        } else if checkingPeopleInventory, peopleSearch?.source == .nas {
+            peopleSearch?.updateDirectory(remote: version)
+        }
+    }
+
     func refreshFaceResults() {
         peopleCache?.clear()
         guard peopleFilter != nil, !clearingAnalysis else { return }
@@ -212,8 +281,9 @@ extension Browser {
 
     func localFacesChanged() {
         peopleCache?.clear()
-        if let draft = searchSession?.people, draft.source == .local { draft.invalidate() }
-        if peopleFilter?.source == .local { invalidatePeople() }
+        if let draft = peopleSearch, draft.source == .local {
+            draft.updateDirectory()
+        } else if peopleFilter?.source == .local { refreshFaceResults() }
     }
 
     func showFaceManagement() {

@@ -225,9 +225,15 @@ extension Browser {
                    db.owner({ sharedCheckpoint?.cursor == state.cursor }) {
                     var check = page.stamp
                     check["checkInventory"] = state.cursor
+                    if db.owner({ peopleSearch?.source == .nas || peopleFilter?.source == .nas }) {
+                        check["checkPeople"] = true
+                    }
                     let response = try connection.call("protection.check", check)
                     supportsThumbnails = response["thumbnails"] as? Int == 1
                     unchanged = response["current"] as? Bool == true && response["inventoryCurrent"] as? Bool == true
+                    if unchanged, let version = response["peopleVersion"] as? String, (1...256).contains(version.utf8.count) {
+                        db.owner { if pairedSync === flag { remoteFacesChanged(version) } }
+                    }
                 }
                 if eventsOnly {
                     // The transfer owns its inventory cursor through publication.
