@@ -214,7 +214,12 @@ private final class DeviceExchange {
 
 extension MacDevice {
     #if LUMA_TESTING
-    static func saved(role: Role = .mac) throws -> MacDevice? { nil }
+    // Only the isolated loopback scenario has a pairing. No test reads credentials from disk.
+    static var loopbackPairing: MacDevice?
+    static func saved(role: Role = .mac) throws -> MacDevice? {
+        guard role == .mac, loopbackPairing?.host == "127.0.0.1" else { return nil }
+        return loopbackPairing
+    }
     func save(role: Role = .mac) throws { throw DeviceFailure.credential }
     static func forget(role: Role = .mac) throws { throw DeviceFailure.credential }
     #elseif LUMA2 && !LUMA_PACKAGED_WORKER
