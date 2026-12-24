@@ -72,12 +72,168 @@ test("a downward glance keeps the trailing iris behind the upper lid", {skip:!pa
   for (const face of ["maid","girl"]) {
     const mesh = raw.style("none",face);
     const frame = {...closeup,yaw:.31,pitch:-.2};
-    const baseline = mesh.render(frame), following = mesh.render({...frame,followGaze:true});
-    for (let y=65; y<=75; y++) for (let x=58; x<=78; x++) {
+    const following = mesh.render({...frame,followGaze:true});
+    // The lid moves with the head. Check the upper, outer strip above
+    // the visible left pupil for a dark iris edge cutting through it.
+    const [cx,cy] = pupils(following)[0].map(Math.round);
+    for (let y=cy-31; y<=cy-26; y++) for (let x=cx-34; x<=cx-12; x++) {
       const i = 4*(y*frame.width+x);
-      if (baseline[i]>140) assert.ok(following[i]>100,face+" eyelid at "+x+","+y);
+      assert.ok(following[i]>100,face+" eyelid at "+x+","+y);
     }
   }
+  raw.clear();
+});
+
+// The same synthetic face viewed at 400 mm. At this distance the pupil
+// midpoint and the visible span of both pupils tell a glance from a turn.
+const portrait = {width:600,height:360,zoom:5,photo:{left:60,top:-140,width:480,height:640},
+  focal35:400,panY:968/360};
+function gazeOnScreen(image) {
+  let left = Infinity, right = -Infinity, count = 0, total = 0;
+  for (let j=0; j<image.length; j+=4) {
+    if (!image[j+3] || image[j]>=50) continue;
+    const x = j/4%portrait.width;
+    left = Math.min(left,x);
+    right = Math.max(right,x);
+    total += Math.floor(j/4/portrait.width);
+    count++;
+  }
+  assert.ok(count>60,"pupils visible");
+  return {x:(left+right)/2,y:total/count,span:right-left};
+}
+
+test("a three-quarter orbit brings both eyes into view without moving the body", {skip:!pack},()=>{
+  const {data,projection} = stylePair();
+  const raw = preview.prepareSurface(data,projection);
+  const mesh = raw.style("none");
+  for (const sign of [-1,1]) {
+    const yaw = sign*55*Math.PI/180;
+    const frame = {...portrait,yaw};
+    const initial = gazeOnScreen(mesh.render(frame));
+    const turned = gazeOnScreen(mesh.render({...frame,followGaze:true}));
+    assert.ok(turned.span>145,"both pupils face the camera at 55°");
+    assert.ok((turned.x-initial.x)*sign>55,"head follows the eyes");
+    const full = {...view,whole:true,yaw};
+    const before = mesh.render(full), after = mesh.render({...full,followGaze:true});
+    assert.deepEqual(after.subarray(4*view.width*235),before.subarray(4*view.width*235));
+  }
+  raw.clear();
+});
+
+test("high and low angles bring the face up and down with the pupils", {skip:!pack},()=>{
+  const {data,projection} = stylePair();
+  const raw = preview.prepareSurface(data,projection);
+  const mesh = raw.style("none");
+  for (const sign of [-1,1]) {
+    const frame = {...portrait,pitch:sign*30*Math.PI/180,panY:850/360};
+    const start = gazeOnScreen(mesh.render(frame));
+    const turned = gazeOnScreen(mesh.render({...frame,followGaze:true}));
+    const travel = sign*(start.y-turned.y);
+    assert.ok(travel>30 && travel<65,"a limited nod at 30°, moved "+travel);
+  }
+  raw.clear();
+});
+
+test("a continuous SAM orbit releases on both sides and retraces the same frames across the back", {skip:!pack},()=>{
+  const {data,projection} = stylePair();
+  const raw = preview.prepareSurface(data,projection);
+  const mesh = raw.style("none");
+  const frame = {...portrait,width:300,height:180,zoom:2.5,dragging:true,
+    photo:{left:-90,top:-230,width:480,height:640}};
+  const path = [0,30,50,55,60,65,70,75,80,85,90,95,100,105,110,115,120,125,130,150,175,
+    -175,-130,-100,-75,-55,-30,0];
+  const frames = new Map();
+  function difference(a,b) {
+    let sum = 0;
+    for (let i=0; i<a.length; i+=4) sum += Math.abs(a[i]-b[i]);
+    return sum/(frame.width*frame.height);
+  }
+  let last;
+  for (const angle of [...path,...path.slice().reverse()]) {
+    const camera = {...frame,yaw:angle*Math.PI/180};
+    const following = mesh.render({...camera,followGaze:true});
+    if (frames.has(angle)) {
+      assert.deepEqual(following,frames.get(angle),"no drift at "+angle);
+      continue;
+    }
+    if (Math.abs(angle)>=130) {
+      assert.ok(difference(following,mesh.render(camera))===0,"relaxed at "+angle);
+    }
+    if (angle>=55 && angle<=130) {
+      const change = difference(following,last);
+      assert.ok(change<11,"no jump in a five-degree step to "+angle+" ("+change+")");
+    }
+    frames.set(angle,following);
+    last = following;
+  }
+  raw.clear();
+});
+
+test("the fringe stays on the turning forehead and clear of both eyes", {skip:!pack},()=>{
+  const {data,projection} = stylePair();
+  const raw = preview.prepareSurface(data,projection);
+  const mesh = raw.style("short");
+  for (const yaw of [-.96,.96]) {
+    const eyes = gazeOnScreen(mesh.render({...portrait,yaw,followGaze:true}));
+    assert.ok(eyes.span>145,"both pupils remain visible through the fringe");
+  }
+  raw.clear();
+});
+
+test("a diagonal nod keeps the base of the neck seated at the original collar", {skip:!pack},()=>{
+  const {data,projection} = stylePair();
+  // Expose the neck opening by omitting the fixture's torso and limbs.
+  const triangles = Buffer.from(data.faces,"base64");
+  for (let i=0; i<triangles.length; i+=6) {
+    if (triangles.readUInt16LE(i)>=5900) triangles.copy(triangles,i,0,6);
+  }
+  const raw = preview.prepareSurface({...data,faces:triangles.toString("base64")},projection);
+  const mesh = raw.style("none");
+  const frame = {...portrait,width:300,height:180,zoom:2.5,panY:735/360,
+    photo:{left:-90,top:-230,width:480,height:640},yaw:.96,pitch:-.4,dragging:true};
+  const base = mesh.render(frame), following = mesh.render({...frame,followGaze:true});
+  for (let y=130; y<140; y++) {
+    const edge = p=>p.subarray(y*1200,(y+1)*1200).findLastIndex(v=>v>0)/4;
+    assert.ok(Math.abs(edge(base)-edge(following))<5,"collar at row "+y);
+  }
+  raw.clear();
+});
+
+// Rotate just the original cranium around its ear midpoint and update
+// the corresponding photo landmark before opening the single SAM preview.
+function preturned(degrees) {
+  const {data,projection} = stylePair();
+  const xyz = Buffer.from(data.vertices,"base64");
+  const c = Math.cos(degrees*Math.PI/180), s = Math.sin(degrees*Math.PI/180);
+  for (let i=0; i<5681; i++) {
+    const x = xyz.readFloatLE(i*12), z = 1-xyz.readFloatLE(i*12+8);
+    xyz.writeFloatLE(c*x+s*z,i*12);
+    xyz.writeFloatLE(1+s*x-c*z,i*12+8);
+  }
+  const depth = xyz.readFloatLE(2768*12+8);
+  projection.guide.nose = [.5+xyz.readFloatLE(2768*12)*800/480/depth,.5-.235*800/640/depth,depth];
+  return preview.prepareSurface({...data,vertices:xyz.toString("base64")},projection);
+}
+
+test("an already turned SAM head can look back but cannot twist past its shoulder", {skip:!pack},()=>{
+  const raw = preturned(60);
+  const mesh = raw.style("none");
+  const ahead = gazeOnScreen(mesh.render({...portrait,followGaze:true}));
+  assert.ok(ahead.span>145 && Math.abs(ahead.x-300)<35,"looks back towards the front");
+  const rear = {...portrait,yaw:115*Math.PI/180};
+  const away = gazeOnScreen(mesh.render({...rear,followGaze:true}));
+  assert.ok(away.span<135 && away.x<265,"stays in three-quarter view beyond the shoulder");
+  assert.deepEqual(mesh.render({...portrait,yaw:-Math.PI/2,followGaze:true}),
+    mesh.render({...portrait,yaw:-Math.PI/2}),"released behind the generated head");
+  raw.clear();
+});
+
+test("a contradictory head and torso direction preserves the original styled pose", {skip:!pack},()=>{
+  const raw = preturned(165);
+  const mesh = raw.style("short");
+  const frame = {...portrait,yaw:2.2};
+  const base = mesh.render(frame);
+  assert.ok(mesh.render({...frame,followGaze:true}).every((v,i)=>v===base[i]));
   raw.clear();
 });
 
