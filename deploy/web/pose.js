@@ -1733,11 +1733,19 @@ const PoseViewer = (() => {
   };
   bindFrame();
   function bindFrame() {
-    get("pair").onclick = () => layout("pair",framed || whole);
-    get("overlay").onclick = () => layout("overlay",framed || whole);
+    for (const mode of ["pair","overlay"]) get(mode).onclick = () => {
+      if (samPhoto && whole && mode === "overlay") fullFrame(false);
+      layout(mode,framed || (!samPhoto && whole));
+    };
+    // Cropping the captured mesh changes only the aperture. The editor
+    // still needs its fitted camera when returning to a photo.
+    function photoCrop() {
+      if (samPhoto) fullFrame(false);
+      framePhoto(!samPhoto || framed);
+    }
     focusSubject.onclick = () => {
       setFocus(!focused);
-      framePhoto(true);
+      photoCrop();
     };
     get("estimated").onclick = () => {
       if (samPhoto && !surface?.mesh) return;
@@ -1747,7 +1755,7 @@ const PoseViewer = (() => {
     };
     wholeBody.onclick = () => {
       if (samPhoto && !surface?.mesh) return;
-      if (whole) return framePhoto(true);
+      if (whole) return photoCrop();
       if (canvas.hidden) visibility(false);
       fullFrame(true);
       layout("pair",false);
