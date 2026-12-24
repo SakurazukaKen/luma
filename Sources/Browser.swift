@@ -124,8 +124,7 @@ final class Browser: NSView {
                 photoPoseSync?.leave()
                 photoPoseSync = nil
             }
-            if let sharedSync { peopleAccessChanged(except: sharedSync) }
-            else { resumePeopleAfterSync() }
+            if !checkingPeopleInventory { resumePeopleAfterSync() }
             #endif
         }
     }
@@ -156,6 +155,8 @@ final class Browser: NSView {
     var peopleFilter: PeopleFilter?
     var peopleCache: PeopleCache?
     var peopleAccessGeneration = UUID()
+    var publishingPeopleInventory = false
+    var checkingPeopleInventory: Bool { sharedSync != nil || publishingPeopleInventory }
     #endif
     var sharedRatingMessage = "" { didSet { needsDisplay = true } }
     var ratingExchange: StopFlag? { didSet { needsDisplay = true } }
@@ -183,7 +184,9 @@ final class Browser: NSView {
                 localThumbnails = nil
                 thumbnailGeneration = nil
             }
-            if oldValue?.cursor != sharedCheckpoint?.cursor ||
+            // A new page cursor can publish the same authorized copies.
+            if oldValue?.root != sharedCheckpoint?.root ||
+                oldValue?.complete != sharedCheckpoint?.complete ||
                 oldValue?.ratingService != sharedCheckpoint?.ratingService ||
                 oldValue?.revoked != sharedCheckpoint?.revoked ||
                 oldValue?.protected != sharedCheckpoint?.protected ||
@@ -335,6 +338,14 @@ final class Browser: NSView {
                 visibleThumbnails.cancel()
                 photoPoseScan?.leave()
                 photoPoseScan = nil
+            }
+            if scanning == nil, publishingPeopleInventory {
+                // The load callback publishes photos just after releasing its scan.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.scanning == nil, self.publishingPeopleInventory else { return }
+                    self.publishingPeopleInventory = false
+                    self.resumePeopleAfterSync()
+                }
             }
             if scanning != nil {
                 folderProgress.cancel()

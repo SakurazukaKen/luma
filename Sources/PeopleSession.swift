@@ -50,13 +50,13 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     private let make: Factory
     private let cache: PeopleCache
     private var loaded: PeopleCache.Entry?
-    private(set) var inventory: StopFlag?
     private var active: StopFlag?
     private weak var resolving: StopFlag?
     private var version: String?
     private var started = false
     private var resetting = false
     private var waitingForInventory = false
+    private var afterInventory: (() -> Void)?
     private var retriedInitialList = false
     private var automaticSource = true
     private var pendingSubmission: ((PeopleFilter?) -> Void)?
@@ -98,7 +98,11 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     }
     var mode: PeopleMode {
         get { selection.mode }
-        set { selection.mode = newValue }
+        set {
+            guard newValue != selection.mode else { return }
+            cancelSearch()
+            selection.mode = newValue
+        }
     }
     var busy: Bool { active != nil }
     var hasEmptyDirectory: Bool {
@@ -335,6 +339,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     }
 
     private func cancel() {
+        afterInventory = nil
         active?.stop()
         active = nil
         progress = ""
@@ -366,15 +371,21 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                 issue = "请等待图库更新或传输完成，再刷新 NAS 人物。"
                 return
             }
-            inventory = flag
             browser.sharedSync = flag
             browser.stopSemanticAnalysis(preservingPhotoPose: true)
         }
         // Each received original restarts semantic indexing. That invalidates
         // the local cache, but not a directory query under the same grant.
         let access = browser.peopleAccessGeneration, singlePhoto = browser.singlePhoto
+        let cursor = browser.sharedCheckpoint?.cursor
         let generation = browser.analysisGeneration, correction = browser.db.identities.corrections.events.count
-        let current = loaded ?? (source == .local && !refresh ? cache.cached(generation) : nil)
+        // Keep the visible pages, but never send an old inventory grant.
+        let current: PeopleCache.Entry?
+        if let remote = loaded?.directory as? NASPeople, !remote.usesInventory(browser.sharedCheckpoint) {
+            current = nil
+        } else {
+            current = loaded ?? (source == .local && !refresh ? cache.cached(generation) : nil)
+        }
         active = flag
         self.listing = listing && !sync
         progress = sync ? "正在核对 NAS 清单和授权…" : message
@@ -393,22 +404,28 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                 try flag.checkpoint()
                 return try (service, portraits, work(service, flag))
             }
-            DispatchQueue.main.async { [weak self, weak browser] in
+            let finish = { [weak self, weak browser] in
                 guard let browser else { return }
                 let unchanged = browser.peopleAccessGeneration == access && browser.root == root &&
                     browser.singlePhoto == singlePhoto && !browser.clearingAnalysis &&
                     browser.db.identities.corrections.events.count == correction
                 if sync, browser.sharedSync === flag {
                     browser.sharedSync = nil
-                    self?.inventory = nil
                     if resume, browser.root == root { browser.scheduleSemanticAnalysis(preservingPhotoPose: true) }
                 }
                 guard let self, self.active === flag else { return }
+                let search = self.resolving === flag
                 self.active = nil
                 self.progress = ""
                 guard unchanged else {
                     if listing, self.retryInitialDirectory() { return }
                     self.invalidate()
+                    return
+                }
+                if cursor != browser.sharedCheckpoint?.cursor, !sync, listing || search {
+                    // The read used the old grant. Never replay a write.
+                    self.request(message, listing: listing, work: work, then: then)
+                    if search { self.resolving = self.active }
                     return
                 }
                 switch result {
@@ -437,6 +454,12 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                         self.list()
                     } else { self.invalidate(error.localizedDescription) }
                 }
+            }
+            DispatchQueue.main.async { [weak self, weak browser] in
+                if !sync, browser?.checkingPeopleInventory == true, let self, self.active === flag {
+                    // Do not publish (or repeat) a read until the check completes.
+                    self.afterInventory = finish
+                } else { finish() }
             }
         }
     }
@@ -507,7 +530,16 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     }
 
     func resumeAfterSync() {
-        guard waitingForInventory, let browser, browser.sharedSync == nil else { return }
+        guard let browser, !browser.checkingPeopleInventory else { return }
+        if let action = afterInventory {
+            afterInventory = nil
+            action()
+            return
+        }
+        guard waitingForInventory else {
+            if !busy, let done = pendingSubmission { resolve(done) }
+            return
+        }
         waitingForInventory = false
         guard browser.sharedCheckpoint?.revoked != true else { invalidate(); return }
         if automaticSource, browser.sharedCheckpoint != nil, selection.groups.isEmpty { source = .nas }
@@ -533,7 +565,14 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     }
 
     private func list(offset: Int = 0, delay: TimeInterval = 0, refresh: Bool = false) {
-        if browser?.sharedSync != nil { accessChanged(); return }
+        if browser?.checkingPeopleInventory == true {
+            if !started || loaded == nil && version == nil { accessChanged() }
+            else {
+                cancel()
+                afterInventory = { [weak self] in self?.list(offset: offset, refresh: refresh) }
+            }
+            return
+        }
         if offset == 0 { groups = []; total = 0 }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let message = source == .nas ? "正在读取 NAS 人物…" : "正在整理本机人脸…"
@@ -661,6 +700,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
 
     func toggle(_ group: PeopleGroup) {
         guard !busy else { return }
+        cancelSearch()
         if let position = selection.groups.firstIndex(where: { $0.id == group.id }) {
             if fromSearch && selection.excluded.insert(group.id).inserted {
                 issue = ""
@@ -680,6 +720,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     }
 
     func removeFromSelection(_ id: String) {
+        cancelSearch()
         if keeperID == id { keeperID = nil }
         selection.excluded.remove(id)
         selection.groups.removeAll { $0.id == id }
@@ -815,7 +856,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
 
     func resolve(_ done: @escaping (PeopleFilter?) -> Void) {
         cancelSearch()
-        if fromSearch, !selection.groups.isEmpty, waitingForInventory || (busy && listing) {
+        if !selection.groups.isEmpty, browser?.checkingPeopleInventory == true || waitingForInventory || (fromSearch && busy && listing) {
             pendingSubmission = done
             return
         }

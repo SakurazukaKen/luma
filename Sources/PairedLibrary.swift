@@ -121,7 +121,11 @@ extension Browser {
                     checkingProtection = false
                     pairedSync = nil
                     let refresh = sharedSync === flag
-                    if refresh { sharedSync = nil }
+                    if refresh {
+                        // load() publishes the new checkpoint and its copies asynchronously.
+                        publishingPeopleInventory = root == path && !singlePhoto
+                        sharedSync = nil
+                    }
                     guard root == path else { return }
                     if denied {
                         transfers.rated.requests.removeAll()

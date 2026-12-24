@@ -1759,6 +1759,7 @@ const PoseModel = (() => {
       21:()=>id==="girl" ? 250 : 36, 25:()=>255,
       13:(_,x)=>id==="maid" && Math.abs(x)<.65*r ? 255 : 84, 19:()=>211, 17:()=>71
     };
+    const irises = [-1,1].map(side=>({side,vertices:[]}));
     const seen = new Set();
     for (let start=0; start<points.length; start++) {
       if (seen.has(start)) continue;
@@ -1772,6 +1773,12 @@ const PoseModel = (() => {
       if (Math.abs(x)<r*.2 || Math.abs(y)>r*.35) continue;
       const tone = toneByVertexCount[part.length];
       if (tone) for (const j of part) tones[j] = tone(points[j][1],x,j);
+      // Keep the pupil and catchlights attached to the sculpt's iris.
+      // The outer 13-vertex fans on Maid and Lady are fixed lashes.
+      const eye = irises[x>0 ? 1 : 0];
+      if (part.length===spec.iris) eye.iris = part;
+      if (part.length===spec.iris || [21,25,19].includes(part.length) ||
+          (part.length===13 && id==="maid" && Math.abs(x)<.65*r)) eye.vertices.push(...part);
     }
     // A few eyelid faces have reversed winding. Trace each open
     // seam by its undirected edges instead of assuming a common normal.
@@ -1816,7 +1823,7 @@ const PoseModel = (() => {
       });
     }
     if (id==="maid") rim = joinMaid(local,faces,links,rim,neck,loops);
-    const art = {points:local,faces,tones,rim,neck};
+    const art = {points:local,faces,tones,rim,neck,irises};
     facesByName.set(id,art);
     return art;
   }
@@ -3584,14 +3591,39 @@ const PoseModel = (() => {
     const visible = faces.subarray(0,n);
     const normals = surfaceNormals(out,visible);
     layer.softenCrown?.(out,normals,xyz.length/3);
-    return {out,triangles:visible,normals,tones:hideHead ? null : art.tones,ridges:layer.ridges};
+    return {out,triangles:visible,normals,tones:art?.tones,ridges:layer.ridges,irises:art?.irises};
   }
 
   function styleSurface(xyz,triangles,pose,hair,face,sourceCamera) {
     const styled = styledGeometry(xyz,triangles,pose,hair,true,false,face);
     if (!styled) return null;
     const {out,triangles:visible,normals,tones,ridges} = styled;
-    return surfaceRenderer(out,visible,sourceCamera,{reference:xyz,tones,normals,ridges});
+    const gaze = styled.irises.every(eye=>eye.iris) && {axes:pose.axes,radius:pose.radius,eyes:styled.irises};
+    return surfaceRenderer(out,visible,sourceCamera,{reference:xyz,tones,normals,ridges,gaze});
+  }
+
+  function aimEyes(xyz,{axes,radius,eyes},camera) {
+    const posed = xyz.slice();
+    for (const {iris,vertices,side} of eyes) {
+      const center = mul(iris.map(i=>surfacePoint(xyz,i)).reduce(add),1/iris.length);
+      const ray = sub(camera,center), distance = Math.hypot(...ray);
+      if (!(distance>radius) || dot(ray,axes[2])<=0) continue;
+      const dx = radius*limit(.26*dot(ray,axes[0])/distance,-.08,.08);
+      const dy = radius*limit(.23*dot(ray,axes[1])/distance,-.045,.045);
+      // Follow the slope and curvature of the eye under the fixed lids.
+      const depth = Math.sqrt((.26*radius)**2-dx*dx-dy*dy)-.26*radius;
+      const travel = axesVector(axes,dx,dy,0);
+      for (const i of vertices) {
+        // Only tuck the leading edge in. Lifting the trailing edge of
+        // these shallow sculpted discs can poke it through the lashes.
+        const tilt = Math.max(0,dot(sub(surfacePoint(xyz,i),center),travel)/(.26*radius));
+        const [x,y,z] = add(travel,mul(axes[2],-side*.3*dx+.14*dy+depth-tilt));
+        posed[3*i] += x;
+        posed[3*i+1] -= y;
+        posed[3*i+2] -= z;
+      }
+    }
+    return posed;
   }
 
   function surfaceShade(nx,ny,nz,i,count,tones,ridges) {
@@ -3639,7 +3671,7 @@ const PoseModel = (() => {
   // Native MHR vertices are already in camera space (Y down, Z away).
   // Apply only the upright photo's layout, never the fitted OBJ camera.
   function surfaceRenderer(xyz,triangles,{width:fw,height:fh,focal35},
-                           {reference=xyz,tones,normals=surfaceNormals(xyz,triangles),ridges}={}) {
+                           {reference=xyz,tones,normals=surfaceNormals(xyz,triangles),ridges,gaze}={}) {
     const points = Array.from({length:xyz.length/3}, () => ({x:0,y:0,z:0,value:0}));
     const focal = cameraFocal(fw,fh,focal35);
     // Orbit about the person, including in a group shot well away from
@@ -3681,10 +3713,20 @@ const PoseModel = (() => {
         lens = perspectiveLens(oz*(current/focal),cx,cy);
         scale = focal*photo.width/fw*zoom/oz;
       }
+      let vertices = xyz;
+      if (view.followGaze && gaze) {
+        // Undo the orbit in the head's Y-up, Z-forward coordinates.
+        // Even an untagged SAM photo uses perspective at the film diagonal.
+        const d = lens?.distance ?? (whole ? distance : oz);
+        const pivot = [ox,-oy,-oz];
+        const axes = [[ca,0,-sa],[-sa*sb,cb,-ca*sb],[sa*cb,sb,ca*cb]];
+        const camera = add(pivot,axesVector(axes,whole ? 0 : -ox,whole ? 0 : oy,d));
+        vertices = aimEyes(xyz,gaze,camera);
+      }
       let nearest = Infinity;
       for (let i=0, j=0; i<points.length; i++, j+=3) {
         const p = points[i];
-        const x = xyz[j]-ox, y = xyz[j+1]-oy, z = xyz[j+2]-oz;
+        const x = vertices[j]-ox, y = vertices[j+1]-oy, z = vertices[j+2]-oz;
         const back = ca*z-sa*x;
         p.x = ca*x+sa*z+(whole ? 0 : ox);
         p.y = cb*y-sb*back+(whole ? 0 : oy);
@@ -3758,6 +3800,7 @@ const PoseModel = (() => {
       triangles.fill(0);
       normals.fill(0);
       ridges?.fill(0);
+      gaze = null;
       reference = null;
       points.length = 0;
     }
