@@ -511,6 +511,13 @@ const PoseViewer = (() => {
   const wholeBody = get("whole-body");
   const surfaceButton = get("surface"), surfaceStatus = get("surface-status");
   const surfaceEdit = get("surface-edit");
+  const gaze = get("surface-gaze");
+  let followGaze = false;
+  gaze.onclick = () => {
+    if (!surface?.styled) return;
+    gaze.setAttribute("aria-pressed",followGaze = !followGaze);
+    update({});
+  };
   const relativeAngles = {front:"原角度",left:"左转",back:"半圈",right:"右转"};
   const defaultAngles = new Map([...directions].map(button => [button,button.textContent]));
   let surface, previousView;
@@ -805,7 +812,7 @@ const PoseViewer = (() => {
       // The source projection already uses the film diagonal without EXIF.
       // Only the whole-body camera needs the estimate supplied explicitly.
       if (samPhoto && whole && !estimate.focal35) options.focal35 ??= PoseModel.filmDiagonal;
-      pixels = mesh.render({...options,whole,ground:false,photo,clip});
+      pixels = mesh.render({...options,whole,ground:false,photo,clip,followGaze});
     } else pixels = renderer(options);
     const frame = new ImageData(pixels,size.width,size.height);
     if (canvas.width !== size.width) canvas.width = size.width;
@@ -1200,6 +1207,7 @@ const PoseViewer = (() => {
     }
     function changed(message,switching) {
       if (message && !surface.active) return failed(message);
+      gaze.hidden = !surface.styled;
       surfaceStatus.textContent = message;
       get("surface-style-tools").hidden = get("surface-hair").hidden;
       if (switching) return update({});

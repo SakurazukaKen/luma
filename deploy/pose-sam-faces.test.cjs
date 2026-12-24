@@ -16,6 +16,71 @@ function renderer(...assets) {
 const preview = renderer(pack), view = {width:540,height:720,dragging:true};
 const faces = {maid:"Maid",lady:"Lady",girl:"Girl"};
 
+// Enlarge the eyes on the synthetic SAM photo. The darkest pixels at the
+// centre of each eye belong to the pupil on all three bundled sculpts.
+const closeup = {width:500,height:240,zoom:8,photo:{left:10,top:-200,width:480,height:640},
+  focal35:400,panY:1540/240};
+function pupils(image) {
+  return [0,250].map(start=>{
+    let n = 0, x = 0, y = 0;
+    for (let j=50; j<190; j++) for (let i=start; i<start+250; i++) {
+      const offset = 4*(j*closeup.width+i);
+      if (image[offset+3]===255 && image[offset]<50) { n++; x+=i; y+=j; }
+    }
+    assert.ok(n>30,"visible pupil");
+    return [x/n,y/n];
+  });
+}
+
+test("SAM gaze moves both pupils towards small horizontal and vertical orbits on every face", {skip:!pack},()=>{
+  const {data,projection} = stylePair();
+  const raw = preview.prepareSurface(data,projection);
+  for (const face of Object.keys(faces)) {
+    const mesh = raw.style("none",face);
+    for (const [yaw,pitch] of [[-.16,0],[.16,0],[0,-.16],[0,.16]]) {
+      const frame = {...closeup,yaw,pitch};
+      const base = mesh.render(frame), initial = pupils(base);
+      const following = pupils(mesh.render({...frame,followGaze:true}));
+      for (const [i,[x,y]] of following.entries()) {
+        const delta = yaw ? (x-initial[i][0])*Math.sign(yaw) : (initial[i][1]-y)*Math.sign(pitch);
+        assert.ok(delta>3,face+" eye "+i+" moved "+delta);
+      }
+      assert.deepEqual(mesh.render(frame),base);
+    }
+  }
+  raw.clear();
+});
+
+test("the catchlight stays behind Lady's upper eyelid on a diagonal orbit", {skip:!pack},()=>{
+  const {data,projection} = stylePair();
+  const raw = preview.prepareSurface(data,projection);
+  const mesh = raw.style("none","lady");
+  const frame = {...closeup,yaw:.16,pitch:.136};
+  const baseline = mesh.render(frame), following = mesh.render({...frame,followGaze:true});
+  // At this angle the right-hand eyelid covers the area directly above
+  // the outer edge of the pupil. White highlights must disappear behind it.
+  for (let y=95; y<=103; y++) for (let x=360; x<=378; x++) {
+    const i = 4*(y*frame.width+x);
+    if (baseline[i]<130) assert.ok(following[i]<200,"eyelid at "+x+","+y);
+  }
+  raw.clear();
+});
+
+test("a downward glance keeps the trailing iris behind the upper lid", {skip:!pack},()=>{
+  const {data,projection} = stylePair();
+  const raw = preview.prepareSurface(data,projection);
+  for (const face of ["maid","girl"]) {
+    const mesh = raw.style("none",face);
+    const frame = {...closeup,yaw:.31,pitch:-.2};
+    const baseline = mesh.render(frame), following = mesh.render({...frame,followGaze:true});
+    for (let y=65; y<=75; y++) for (let x=58; x<=78; x++) {
+      const i = 4*(y*frame.width+x);
+      if (baseline[i]>140) assert.ok(following[i]>100,face+" eyelid at "+x+","+y);
+    }
+  }
+  raw.clear();
+});
+
 test("SAM face keys are stable even when the optional meshes are unavailable",()=>{
   for (const model of [renderer(),preview]) {
     assert.deepEqual({...model.samFaces},faces);

@@ -1104,6 +1104,7 @@ export function mannequinPanel(byId, openTasks, expireSession) {
   function show(item, offline, subject) {
     if (get("panel").hidden) item = undefined;
     if (item?.revision === current?.revision && disconnected === offline) return;
+    if (!item) get("surface-gaze").setAttribute("aria-pressed","false");
     requestedPerson = subject;
     current = item;
     disconnected = offline;
