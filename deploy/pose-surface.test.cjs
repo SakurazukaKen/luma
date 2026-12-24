@@ -419,7 +419,7 @@ test("Mac SAM-only rechecks resources and permissions before retrying a mesh", a
     return {...response,surfaceAvailable:true,surfacePreferred:true};
   }};
   const {get,canvas,viewer,image,click} = await editor(t,{webkit:{messageHandlers:{posePhotoSAM}}});
-  for (const reason of [/本机.*资源/,/授权.*变化/]) {
+  for (const reason of [/本机.*资源/,/核对.*画面.*重试/]) {
     assert.match(get("surface-status").textContent,reason);
     assert.ok(canvas.hidden && !image() && !get("surface").hidden && !get("photo-frame").childElementCount);
     assert.equal(viewer.snapshot,null);
@@ -492,7 +492,8 @@ test("Mac SAM-only lets the user choose another person when the current guide is
   change("subject","1");
   await tick();
   assert.ok(main.hidden && !picture.firstElementChild && !canvas.width);
-  assert.match(get("surface-status").textContent,/授权.*变化/);
+  assert.match(get("surface-status").textContent,/核对.*画面.*重试/);
+  assert.doesNotMatch(get("surface-status").textContent,/授权|变化/);
   assert.deepEqual(messages,[-1,0,1,{surface:1},0,1]);
 });
 
@@ -765,7 +766,7 @@ test("Mac SAM-only rolls back a failed look frame and reports a failed redraw in
   assert.ok(image().equals(first));
 });
 
-test("Mac SAM-only distinguishes a revoked request from an invalid mesh and cancels pending work on close", async t => {
+test("Mac SAM-only distinguishes a failed request from an invalid mesh and cancels pending work on close", async t => {
   const late = Promise.withResolvers();
   let requests = 0, cancels = 0;
   const posePhotoSAM = {async postMessage(value) {
@@ -778,7 +779,8 @@ test("Mac SAM-only distinguishes a revoked request from an invalid mesh and canc
     return late.promise;
   }};
   const {get,canvas,image,click,win} = await editor(t,{webkit:{messageHandlers:{posePhotoSAM}}});
-  assert.match(get("surface-status").textContent,/授权.*变化/);
+  assert.match(get("surface-status").textContent,/网格请求.*重试/);
+  assert.doesNotMatch(get("surface-status").textContent,/授权|变化/);
   click("surface");
   await tick();
   assert.match(get("surface-status").textContent,/网格校验失败/);

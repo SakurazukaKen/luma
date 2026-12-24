@@ -1256,7 +1256,7 @@ const PoseViewer = (() => {
       let response;
       try { response = await samPhoto.postMessage(index); }
       catch {
-        if (requested === revision) failed("授权或画面已变化，请重新核对。");
+        if (requested === revision) failed("未能核对当前画面，请重试。");
         return;
       }
       if (requested !== revision) return;

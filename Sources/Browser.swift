@@ -110,7 +110,7 @@ final class Browser: NSView {
     var excluded = Set(LibrarySettings().exclusions)
     var localAIExcluded = Set(LibrarySettings().aiExclusions) {
         didSet {
-            guidedPreview?.recheckPresentation()
+            photoPoseRulesChanged()
             #if LUMA2
             if oldValue != localAIExcluded { peopleAccessChanged() }
             #endif
@@ -198,7 +198,10 @@ final class Browser: NSView {
             #endif
         }
     }
-    var sharedExcluded = Set<String>(), sharedAIExcluded = Set<String>()
+    var sharedExcluded = Set<String>()
+    var sharedAIExcluded = Set<String>() {
+        didSet { if oldValue != sharedAIExcluded { photoPoseRulesChanged() } }
+    }
     var eligibleCount = 0, macEligibleCount = 0
     var backupTask: StopFlag?
     var backupRows: [String: Int]?

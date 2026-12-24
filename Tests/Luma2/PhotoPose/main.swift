@@ -416,7 +416,8 @@ browser.showPhotoPose(detect: { image in
     return person(image)
 }, present: { bridge = $0 })
 wait { !browser.convertingPose }
-expect(bridge == nil && browser.notice.contains("变化"),
+expect(bridge == nil && browser.notice.contains("原片已变化") && browser.notice.contains("重新选择") &&
+       !browser.notice.contains("授权"),
        "即使原位替换保留修改时间和大小，也不能打开过期对照。实际提示「\(browser.notice)」")
 print("PASS · 识别时原片被原位替换会阻止展示旧结果")
 
@@ -448,7 +449,7 @@ browser.showPhotoPose(detect: { image in
     return person(image)
 }, present: { bridge = $0 })
 wait { !browser.convertingPose }
-expect(bridge == nil && browser.notice.contains("授权"), "识别中撤销权限后不能展示原片，并须提示授权变化")
+expect(bridge == nil && browser.notice.contains("排除 AI") && browser.notice.contains("选择"), "识别中排除后不能展示原片，并须提示重新选择")
 browser.localAIExcluded = []
 browser.showPhotoPose(detect: person)
 wait { !browser.convertingPose }
@@ -465,6 +466,49 @@ expect(!photoVisible(), "打开对照后撤权，立即拒绝继续读图并停�
 wait { revoked }
 bridge?.stop()
 print("PASS · 打开对照后撤权会拒绝继续读图并由定时复核停止展示")
+
+// Observe the actual window cover, including periodic checks after opening.
+func checkPreviewEndings() throws {
+    let temp = dir(env["TMPDIR"]!).appendingPathComponent("preview")
+    try fm.createDirectory(at: temp, withIntermediateDirectories: true)
+    let file = temp.appendingPathComponent("one.JPG")
+    defer { browser.list = [shot, paired] }
+    for reason in ["排除 AI", "找不到原片", "原片已变化", "换图"] {
+        try jpg.write(to: file, options: .atomic)
+        let source = try SourceFolder(root: temp.path, relative: "", flag: StopFlag()).photos[0]
+        browser.list = [source, shot]
+        browser.notice = ""
+        var opened: PosePhotoBridge?
+        browser.showPhotoPose(detect: person, present: { opened = $0 })
+        wait { !browser.convertingPose }
+        let window = PoseWindow()
+        guard let opened, let panel = window.makePanel(frame: browser.bounds, db: db, photo: opened),
+              let view = panel.contentView as? WKWebView else { throw fault("未打开单图预览 " + browser.notice) }
+        defer { if window.isPresenting { panel.close() } }
+        wait { view.url != nil && !view.isLoading }
+        switch reason {
+        case "排除 AI":
+            browser.localAIExcluded = [temp.path]
+            browser.localAIExcluded = []
+        case "找不到原片": try fm.removeItem(at: file)
+        case "原片已变化": try overwriteKeepingStamp(file)
+        default:
+            browser.select(1)
+            browser.select(0)
+        }
+        wait { panel.contentView !== view }
+        let notices = panel.contentView?.subviews.compactMap { ($0 as? NSTextField)?.stringValue } ?? []
+        expect(browser.notice.isEmpty, "预览结束不再叠加图库提示")
+        if reason == "换图" {
+            expect(!window.isPresenting && notices.isEmpty, "主动切走再返回应静默结束原预览")
+        } else {
+            expect(notices.count == 1 && notices[0].contains(reason) && notices[0].contains("请") && !notices[0].contains("授权"),
+                   "停止预览时只提示一次具体原因和下一步，期望「\(reason)」，实际「\(notices)」")
+        }
+    }
+}
+try checkPreviewEndings()
+print("PASS · 排除、删除、原位替换各提示一次，切图再返回静默结束预览")
 
 // A local day remains usable with a saved shared policy and no shared device.
 // The synthetic mount is absent and the entire remote copy is AI-excluded.

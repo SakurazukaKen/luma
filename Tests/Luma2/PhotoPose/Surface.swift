@@ -31,6 +31,19 @@ func checkReopenedPhoto(_ browser: Browser) throws {
     }
     wait { passed != nil }
     expect(passed == true, "新进程仍以原来的人物、转头和真实网格自动打开单人照片")
+    let source = browser.current!
+    browser.notice = ""
+    browser.list = [source.identified(nil)]
+    browser.sharedSync = StopFlag()
+    browser.mac.previousOnly.insert("another-copy")
+    RunLoop.main.run(until: Date().addingTimeInterval(2.2))
+    browser.sharedSync = nil
+    expect(panel.contentView === view && browser.notice.isEmpty,
+           "同一副本从浏览版本补齐为已核验画面，跨过定时检查后仍应保留原 SAM 页面")
+    browser.list = [source]
+    browser.sharedSync = StopFlag()
+    browser.sharedSync = nil
+    expect(panel.contentView === view && browser.notice.isEmpty, "重新列出同一文件仍保留预览")
 }
 
 func checkSurface(_ browser: Browser, worker: URL) throws {
@@ -99,14 +112,14 @@ func checkSurface(_ browser: Browser, worker: URL) throws {
     try Data("<!doctype html><title>Local comparison</title>".utf8).write(to: page)
     let config = WKWebViewConfiguration()
     config.websiteDataStore = .nonPersistent()
-    func open() throws -> PosePhotoBridge {
+    func open(onRevoked: @escaping () -> Void = {}) throws -> PosePhotoBridge {
         var opened: PosePhotoBridge?
         browser.showPhotoPose(present: { opened = $0 })
         wait { !browser.convertingPose }
         guard let bridge = opened else { throw fault("未进入本机三维姿态对照 " + browser.notice) }
         config.userContentController.removeAllScriptMessageHandlers()
         config.userContentController.addScriptMessageHandler(bridge, contentWorld: .page, name: bridge.handlerName)
-        bridge.install(page: page) { [weak bridge] in bridge?.stop() }
+        bridge.install(page: page, onRevoked: onRevoked)
         return bridge
     }
     let launches = model.appendingPathComponent("launches")
@@ -389,6 +402,9 @@ func checkSurface(_ browser: Browser, worker: URL) throws {
         expect(!canSave(), "中止生成后也不能另存或导出")
     }
     try interrupt { check("return await request({cancelSurface:true}) === true", "后台生成时能立即取消") }
+    let afterCancel = try runs()
+    check("return await request({surface:2}) === null", "停止后迟到的生成请求不能重新取得旧人物网格")
+    expect(try runs() == afterCancel, "迟到请求不得重新启动进程")
     try interrupt { check("return (await request(0)).index === 0", "后台生成时能立即切人") }
     check("return await request({surface:2}) === null", "切人后不能取回旧网格")
     try interrupt { check("return await request(-2) === true", "离开对照取消生成") }
@@ -505,7 +521,8 @@ func checkSurface(_ browser: Browser, worker: URL) throws {
         for change in [false, true] {
             try SAMPhotoCache.clear(in: browser.db.directory)
             browser.list = [restored.identified(nil)]
-            bridge = try open()
+            var endings = 0
+            bridge = try open { endings += 1 }
             check("return (await request(2)).focal35 === 85", "生成前仍以 85 mm 为准")
             check("""
                 const mesh = await request({surface:2});
@@ -515,6 +532,7 @@ func checkSurface(_ browser: Browser, worker: URL) throws {
                 if change { try! overwriteKeepingStamp(jpeg, with: alternate) }
                 try! fm.removeItem(at: started)
             }
+            expect(endings == (change ? 1 : 0), "一旦核实焦距变化就应结束展示，不能先报生成失败再重复提示")
             bridge.stop()
         }
         try overwriteKeepingStamp(jpeg, with: originalJPEG)
@@ -549,6 +567,16 @@ func checkSurface(_ browser: Browser, worker: URL) throws {
         browser.select(0)
     }
     browser.list[0] = fresh
+    browser.notice = ""
+    browser.showPhotoPose(present: { _ in expect(false, "短暂撤销后不能恢复之前的识别") })
+    wait { fm.fileExists(atPath: started.path) }
+    let revokedWork = try String(contentsOf: started, encoding: .utf8)
+    browser.localAIExcluded = [folder.path]
+    browser.localAIExcluded = []
+    expect(!browser.convertingPose && browser.notice.contains("排除 AI") && browser.notice.contains("选择"),
+           "明确排除当前文件夹时立即停止识别，提示重新选择，实际「\(browser.notice)」")
+    wait { !fm.fileExists(atPath: revokedWork) }
+    try fm.removeItem(at: started)
     try fm.removeItem(at: response)
     print("PASS · 首次核验中停止、已核验后切图均终止 SAM 识别子进程")
     // Cancellation may arrive just as the final frame check succeeds.
