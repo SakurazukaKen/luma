@@ -446,6 +446,19 @@ def visible(db, horizon, groups=None, *, ignored=False):
     """, [*params, horizon] + ([groups] if groups else []))
 
 
+def stamp_membership(db, groups, horizon):
+    """Only fingerprint visible frames of the requested groups, never names or covers."""
+    if not groups:
+        return
+    rows, params = visible(db, horizon, [g["id"] for g in groups])
+    stamps = dict(db.execute(f"""
+        SELECT cluster::text, md5(string_agg(frame, ',' ORDER BY frame))
+        FROM ({rows}) members GROUP BY cluster
+    """, params).fetchall())
+    for group in groups:
+        group["membership"] = stamps.get(group["id"], "")
+
+
 def page(db, data, horizon, native):
     single = data.get("group")
     rows, params = visible(db, horizon, [single] if single else None, ignored=data.get("ignored", False))
@@ -488,6 +501,8 @@ def page(db, data, horizon, native):
             for key, _, _, frame in intersections:
                 indexed[key].setdefault("sharedFrames", []).append(frame)
     if not single:
+        if native and not data.get("ignored") and not data.get("moveFrom"):
+            stamp_membership(db, groups, horizon)
         return dict(total=result[0][0], groups=groups)
     if not groups:
         raise Refused("stale")
@@ -810,12 +825,15 @@ def request(db, data, *, native=False, device=None):
                 SELECT id::text,name FROM luma_ai.face_clusters WHERE id=ANY(%s::uuid[])
             """, (ids,)).fetchall())
             result = dict(groups=[dict(id=group, name=names[group]) for group in ids])
+            stamp_membership(db, result["groups"], horizon)
         elif action == "search":
             result = search(db, data, horizon, native)
         elif action == "history":
             result = face_history.page(db, data)
         elif action == "similar":
             result = similar(db, data, horizon, native)
+            if native:
+                stamp_membership(db, result["groups"], horizon)
         elif action in PAGES:
             result = page(db, data, horizon, native)
         else:

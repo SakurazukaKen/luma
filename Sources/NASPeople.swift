@@ -78,6 +78,7 @@ final class NASPeople: PeopleDirectory {
         let count: Int
         let cover: Member
         let sharedFrames: Set<String>?
+        let membership: String?
         let profile: UUID?
     }
 
@@ -255,7 +256,7 @@ final class NASPeople: PeopleDirectory {
         guard page.groups.allSatisfy({ $0.count > 0 && $0.id != target }) else { throw SharedResultFailure.incompatible }
         let faces = try covers(page.groups.map(\.cover), flag: flag)
         let rows = zip(page.groups, faces).map {
-            PeopleGroup(id: $0.id, name: $0.name, count: $0.count, cover: $1, frames: $0.sharedFrames ?? [], profile: $0.profile)
+            PeopleGroup(id: $0.id, name: $0.name, count: $0.count, cover: $1, frames: $0.sharedFrames ?? [], profile: $0.profile, membership: $0.membership)
         }
         return PeopleDirectoryPage(version: page.version, total: page.total, rows: rows)
     }
@@ -276,7 +277,10 @@ final class NASPeople: PeopleDirectory {
     }
 
     private struct References: Decodable {
-        struct Reference: Decodable { let id, name: String }
+        struct Reference: Decodable {
+            let id, name: String
+            let membership: String?
+        }
         let groups: [Reference]
     }
 
@@ -289,7 +293,7 @@ final class NASPeople: PeopleDirectory {
         return try zip(groups, page.groups).map { old, latest in
             guard UUID(uuidString: latest.id) != nil else { throw SharedResultFailure.incompatible }
             let placeholder = PeopleFace(id: old.cover.id, frame: "", box: [], shot: nil)
-            return PeopleGroup(id: latest.id, name: latest.name, count: 0, cover: placeholder)
+            return PeopleGroup(id: latest.id, name: latest.name, count: 0, cover: placeholder, membership: latest.membership)
         }
     }
 

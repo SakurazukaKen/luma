@@ -426,7 +426,8 @@ final class LocalPeople: PeopleDirectory {
             let cover = choices.covers[id].flatMap { key in members.first { $0.face.id == key } } ?? members[0]
             return try PeopleGroup(id: id, name: choices.names[id] ?? "", count: members.count, cover: preview(cover, trash),
                                    frames: groups[id]!.frames, models: groups[id]!.models, rejected: groups[id]!.rejected,
-                                   denied: choices.denied?[id] ?? [], profile: choices.profiles?[id])
+                                   denied: choices.denied?[id] ?? [], profile: choices.profiles?[id],
+                                   membership: membership(members))
         }
         try check(version, flag)
         return PeopleDirectoryPage(version: self.version, total: matches.count, rows: rows)
@@ -457,6 +458,10 @@ final class LocalPeople: PeopleDirectory {
         }
     }
 
+    private func membership(_ members: [Member]) -> String {
+        hashName(members.map(\.face.frame).sorted().joined(separator: ","))
+    }
+
     func currentGroup(_ old: PeopleGroup) throws -> PeopleGroup {
         var id = choices.redirects?[old.id] ?? old.id
         // Automatically grouped faces can acquire an earlier seed on import.
@@ -470,7 +475,8 @@ final class LocalPeople: PeopleDirectory {
         let cover = choices.covers[id].flatMap { key in members.first { $0.face.id == key } } ?? members.first
         let face = try cover.map { try preview($0, RecycledCopies(directory: db.directory)) } ??
             PeopleFace(id: old.cover.id, frame: "", box: [], shot: nil)
-        return PeopleGroup(id: id, name: choices.names[id] ?? "", count: members.count, cover: face)
+        return PeopleGroup(id: id, name: choices.names[id] ?? "", count: members.count, cover: face,
+                           membership: membership(members))
     }
 
     func search(groups ids: [String], mode: PeopleMode, version: String, flag: StopFlag) throws -> PeopleMatches {
@@ -682,11 +688,12 @@ extension LocalPeople {
     }
 
     func exchange(device: LibraryDevice, snapshot: SharedSnapshot, flag: StopFlag, manualOnly: Bool = false,
-                  verify: () throws -> Void) throws -> (frames: Set<String>, review: Set<String>) {
+                  verify: () throws -> Void) throws -> (frames: Set<String>, review: Set<String>, change: String?) {
         var exchanged = Set<String>()
         guard let token = library.access.token else { throw SharedResultFailure.changed }
         let profile = "face/" + FaceDetection.version
         var journal = choices.exchange ?? FaceExchange(service: device.serviceID)
+        let previous = journal.version
         guard journal.service == device.serviceID else { throw DeviceFailure.identity }
         let auth = ["token": token, "inventory": snapshot.state.cursor, "profile": profile]
         func call(_ operation: String, _ fields: [String: Any]) throws -> [String: Any] {
@@ -707,7 +714,7 @@ extension LocalPeople {
             targets[frame] = photo
         }
         let hasEdits = !journal.pending.isEmpty
-        if manualOnly && !hasEdits { return ([], journal.review) }
+        if manualOnly && !hasEdits { return ([], journal.review, nil) }
         let legacy = try db.faceCorrections().regions
         var assignments = [String: [[String: Any]]]()
         let eligible = Set(groups.compactMap { id, group in
@@ -798,7 +805,7 @@ extension LocalPeople {
                 try check(nil, flag)
                 try save(saved)
             }
-            return ([], journal.review)
+            return ([], journal.review, nil)
         }
         // Each accepted page commits the cursor, decisions and descriptors
         // together. A crash can replay the last upload but never skip a page.
@@ -855,7 +862,9 @@ extension LocalPeople {
                 try save(saved)
             }
         } while journal.after != nil || journal.version == nil
-        return (exchanged, journal.review.union(journal.decisionReview ?? []).intersection(targets.keys))
+        // A complete removal can advance the directory with zero returned rows.
+        let change = previous == journal.version && exchanged.isEmpty ? nil : journal.version
+        return (exchanged, journal.review.union(journal.decisionReview ?? []).intersection(targets.keys), change)
     }
 
     private func accept(_ row: FaceExchange.Frame, photo: Shot, saved: inout Choices,

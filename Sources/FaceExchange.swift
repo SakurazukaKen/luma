@@ -126,8 +126,10 @@ extension Browser {
         db.owner {
             if root == policy.root, pairedSync === flag {
                 faceExchange = (root, result.frames, result.review)
-                if !result.frames.isEmpty {
-                    refreshFaceResults()
+                if let version = result.change {
+                    peopleCache?.clear()
+                    if peopleSearch?.source == .local || peopleFilter?.source == .local { localFacesChanged() }
+                    remoteFacesChanged(version)
                 }
             }
         }

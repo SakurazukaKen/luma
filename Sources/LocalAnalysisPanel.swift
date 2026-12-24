@@ -57,9 +57,6 @@ struct LocalAnalysisPanel: View {
                     browser.stopSemanticAnalysis()
                 }
             }
-            #if LUMA2
-            if module == .face && action != .status { browser.localFacesChanged() }
-            #endif
             let flag = StopFlag(), generation = browser.analysisGeneration
             let settings = service.settings
             stop = flag
@@ -82,6 +79,9 @@ struct LocalAnalysisPanel: View {
                 }
                 DispatchQueue.main.async {
                     stop = nil
+                    #if LUMA2
+                    if module == .face && action != .status { browser.localFacesChanged() }
+                    #endif
                     guard !flag.value else { notice = "已停止"; return }
                     do {
                         guard browser.analysisGeneration == generation,

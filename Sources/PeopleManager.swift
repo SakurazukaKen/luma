@@ -1,5 +1,6 @@
 #if LUMA2
 import SwiftUI
+import Combine
 
 private let mint = Color(nsColor: accent)
 private let quiet = Color(nsColor: sub)
@@ -422,6 +423,51 @@ private struct MergePeople: View {
     }
 }
 
+// SwiftUI aligns the new page to a whole tile, losing any partial scroll.
+// Capture the leading item before publication and restore its offset after layout.
+private struct PeopleScrollAnchor: NSViewRepresentable {
+    let session: PeopleSession
+    let width: CGFloat?
+
+    final class Anchor: NSView {
+        var subscription: AnyCancellable?
+        var columns = 1
+        var step: CGFloat = 0
+        var horizontal = false
+        var ids = [String]()
+
+        func apply(_ next: [String]) {
+            defer { ids = next }
+            guard !ids.isEmpty, !next.isEmpty, next != ids, step > 0, let scroll = enclosingScrollView else { return }
+            let point = scroll.documentVisibleRect.origin
+            let offset = horizontal ? point.x : point.y
+            let shifted = PeoplePositions(ids, next).offset(offset, step: step, columns: columns)
+            DispatchQueue.main.async { [weak self, weak scroll] in
+                guard let self, let scroll, self.ids == next else { return }
+                scroll.window?.contentView?.layoutSubtreeIfNeeded()
+                var target = point
+                if self.horizontal { target.x = shifted } else { target.y = shifted }
+                scroll.contentView.scroll(to: target)
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> Anchor {
+        let view = Anchor()
+        view.subscription = session.$groups.sink { [weak view] in view?.apply($0.map(\.id)) }
+        return view
+    }
+
+    func updateNSView(_ view: Anchor, context: Context) {
+        view.horizontal = width != nil
+        view.step = width ?? session.wallSize + 15
+        if width == nil {
+            view.columns = max(1, Int((view.bounds.width + 8) / (session.wallSize + 17)))
+        }
+    }
+}
+
 struct PeopleSearchSection: View {
     @ObservedObject var session: PeopleSession
 
@@ -471,6 +517,7 @@ struct PeopleSearchSection: View {
                             .onAppear { if group.id == session.groups.last?.id { session.more() } }
                     }
                 }.scrollTargetLayout()
+                    .background(PeopleScrollAnchor(session: session, width: width))
             }.scrollIndicators(.hidden).scrollTargetBehavior(.viewAligned).disabled(session.busy)
         }.frame(height: 68)
     }
@@ -749,6 +796,7 @@ struct PeopleManager: View {
                             }
                     }
                 }.disabled(session.busy).padding(.top, 5)
+                    .background { if !session.managing { PeopleScrollAnchor(session: session, width: nil) } }
             }
             let loaded = session.detail == nil ? session.groups.count : session.members.count
             let total = session.detail == nil ? session.total : session.memberTotal

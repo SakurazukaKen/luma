@@ -1,6 +1,7 @@
 #if LUMA2
 import AppKit
 import Combine
+import SwiftUI
 
 // The paired device boundary mirrors face_groups.py. Use a real isolated
 // shared index and synthetic digests, without any pairing or mounted volume.
@@ -13,6 +14,7 @@ private final class PeopleDevice: MacRatingDevice {
     let second = "10000000-0000-4000-8000-000000000002"
     var copyFrame: String?
     var inventory = "snapshot"
+    var peopleVersion: String?
     var onInventory: (() -> Void)?
     var queries = [JSON]()
     var operations = [String]()
@@ -38,7 +40,9 @@ private final class PeopleDevice: MacRatingDevice {
         switch operation {
         case "protection.check":
             if let prior = fields["checkInventory"] as? String {
-                return ["current": fields["token"] as? String == "policy", "inventoryCurrent": prior == inventory]
+                var result: JSON = ["current": fields["token"] as? String == "policy", "inventoryCurrent": prior == inventory]
+                if prior == inventory, fields["checkPeople"] as? Bool == true { result["peopleVersion"] = peopleVersion }
+                return result
             }
             if fields["early"] as? Bool == true { return ["current":true, "early":[]] }
             return ["current":true, "faceExchange":1]
@@ -287,6 +291,7 @@ func runNASPeopleTests() throws {
     let paired = PeopleLibrary(url: url, root: device.root, checkpoint: state, photos: remote,
                                corrections: .init(), access: access, exclusions: [])
     try checkQuietDirectory(device, library: paired, state: state)
+    try checkChangingDirectory(device, library: paired, state: state)
     try checkOfflineTransfer(device, local: local, library: paired, snapshot: shared.snapshot(root: device.root)!)
     device.response = { [unowned device] _ in
         var policy = try shared.protection()!
@@ -299,6 +304,230 @@ func runNASPeopleTests() throws {
     try changed { try nas.change(edits[0].0, version: "v1", flag: flag) }
     guard device.queries.count == afterRevocation else { throw fault("授权变更后不可发出编辑请求") }
     print("PASS · 分页版本漂移与请求途中授权变化整批失效")
+}
+
+private func checkChangingDirectory(_ device: PeopleDevice, library: PeopleLibrary, state: LibraryCheckpoint) throws {
+    let view = Browser(try Ratings(library.url))
+    view.root = state.root
+    view.ratingPeer = { device }
+    view.unified = true
+    view.firstOpen = false
+    view.showSharedInventory(state, photos: library.photos, groups: Dictionary(grouping: library.photos, by: \.date))
+    let window = NSWindow(contentRect: view.bounds, styleMask: [.titled], backing: .buffered, defer: false)
+    window.contentView = view
+    let original = LibrarySettings()
+    defer { original.save(); device.peopleVersion = nil }
+    var settings = original
+    settings.source = device.root
+    settings.save()
+    var groups = (1...49).map { index -> PeopleDevice.JSON in
+        var row = device.group(index)
+        row["id"] = String(format: "10000000-0000-4000-8000-%012d", index)
+        row["name"] = "同场 \(index)"
+        return row
+    }
+    var hits = Array(1...32)
+    groups[0]["membership"] = "a"
+    groups[0]["count"] = hits.count
+    device.peopleVersion = "v1"
+    device.response = { [unowned device] fields in
+        if fields["action"] as? String == "search" {
+            guard fields["groups"] as? [String] == [device.first] else { throw fault("提交了未选定的人物") }
+            return ["state":"ok", "version":device.peopleVersion!, "matches":hits.map(device.member), "total":hits.count]
+        }
+        if fields["action"] as? String == "references", let ids = fields["groups"] as? [String] {
+            guard ids == [device.second] else { return ["state":"stale"] }
+            let references = ids.map { id in ["id":id == device.second ? device.first : id, "name":"同场 云"] }
+            return ["state":"ok","version":device.peopleVersion!,"groups":references]
+        }
+        guard fields["action"] as? String == "list", let offset = fields["offset"] as? Int,
+              let limit = fields["limit"] as? Int else { throw fault("草稿不应自动提交") }
+        return ["state":"ok", "version":device.peopleVersion!, "total":groups.count,
+                "groups":Array(groups.dropFirst(offset).prefix(limit))]
+    }
+    view.search()
+    let draft = view.searchSession!.people
+    draft.start()
+    settle(draft)
+    draft.query = "同"
+    settle(draft)
+    draft.more()
+    settle(draft)
+    draft.toggle(draft.groups[0])
+    draft.toggle(draft.groups[1])
+    draft.mode = .any
+    let responder = window.firstResponder
+    var changes = [Int]()
+    let rows = draft.$groups.dropFirst().sink { changes.append($0.count) }
+    defer { rows.cancel() }
+    func poll(until ready: () -> Bool) {
+        view.pollPairedLibrary()
+        let deadline = Date().addingTimeInterval(4)
+        while (view.checkingProtection || view.searching || !ready()) && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+    }
+    groups[0]["name"] = "同场 云"
+    groups[48]["name"] = "同场 雨"
+    device.peopleVersion = "v2"
+    poll { draft.groups.last?.name == "同场 雨" }
+    let before = device.queries.count
+    poll { true }
+    guard changes == [49], draft.groups.first?.name == "同场 云", draft.groups.last?.name == "同场 雨",
+          draft.selection.groups.map(\.name) == ["同场 云","同场 2"], draft.mode == .any,
+          draft.query == "同", window.firstResponder === responder, draft.issue.isEmpty,
+          device.queries.count == before else {
+        throw fault("NAS 改名应原地更新勾选和第二页，重复通知无变化 · \(changes) · " + draft.issue)
+    }
+    print("PASS · NAS 轮询更新选中和未选中名称，保留第二页和找人草稿")
+
+    groups.remove(at: 1)
+    hits.append(33)
+    groups[0]["count"] = hits.count
+    groups[0]["membership"] = "b"
+    device.peopleVersion = "v3"
+    poll { draft.total == 48 }
+    guard draft.selection.groups.map(\.id) == [device.first], draft.mode == .any, draft.issue.isEmpty,
+          draft.query == "同", changes == [49,48] else {
+        throw fault("任意一人中已选组应跟随 NAS 合并并去重 · \(draft.selection.groups.map(\.id))")
+    }
+    print("PASS · 归属唯一的 NAS 合并保留草稿勾选并去重")
+
+    let lost = draft.groups[12]
+    draft.toggle(lost)
+    draft.toggle(lost)
+    groups.remove(at: 12)
+    device.peopleVersion = "v4"
+    poll { draft.total == 47 }
+    draft.toggle(draft.groups[1])
+    let prior = device.queries.count
+    view.searchSession!.parse(applyNow: true)
+    settle(draft)
+    guard draft.blocked, draft.issue.contains(lost.name), draft.selection.excluded == [lost.id],
+          draft.groups.count == 47, device.queries.count == prior else {
+        throw fault("无法确认排除组时应只提示该组，其他勾选不能跳过核对 · " + draft.issue)
+    }
+    draft.removeFromSelection(lost.id)
+    guard !draft.blocked, draft.issue.isEmpty, draft.selection.groups.count == 2 else {
+        throw fault("移除失效条件后应能继续使用其他勾选")
+    }
+    print("PASS · 移除缺少唯一归属的排除组前拒绝扩大筛选范围")
+
+    let pane = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 260),
+                        styleMask: [.borderless], backing: .buffered, defer: false)
+    let host = NSHostingView(rootView: PeopleSearchSection(session: draft).frame(width: 360))
+    pane.contentView = host
+    func render() {
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    }
+    func scroll(_ view: NSView) -> NSScrollView? {
+        if let value = view as? NSScrollView, (value.documentView?.frame.width ?? 0) > 1000 { return value }
+        return view.subviews.lazy.compactMap(scroll).first
+    }
+    render()
+    guard let wall = scroll(host) else { throw fault("应能滚动找人候选项") }
+    wall.contentView.scroll(to: NSPoint(x: 733, y: 0))
+    wall.reflectScrolledClipView(wall.contentView)
+    render()
+    let x = wall.documentVisibleRect.minX
+    let pinned = draft.groups[10].id
+    var added = device.group(50)
+    added["id"] = "10000000-0000-4000-8000-000000000050"
+    added["name"] = "同场 新"
+    groups.insert(added, at: 0)
+    device.peopleVersion = "v5"
+    poll { draft.total == 48 }
+    render()
+    guard x > 700, draft.groups[11].id == pinned, scroll(host) === wall,
+          abs(wall.documentVisibleRect.minX - x - 72) < 1 else {
+        throw fault("组前新增应保留首个可见项与相对偏移 · \(x) → \(wall.documentVisibleRect.minX)")
+    }
+    groups.remove(at: 11)
+    groups.remove(at: 0)
+    device.peopleVersion = "v6"
+    poll { draft.total == 46 }
+    render()
+    guard abs(wall.documentVisibleRect.minX - x) < 1 else {
+        throw fault("可见首项与前项同时移除后应就近定位 · \(wall.documentVisibleRect.minX)")
+    }
+    print("PASS · SwiftUI 横排首项前插与移除保留邻近项和相对位置")
+
+    draft.clearSelection()
+    draft.toggle(draft.groups[0])
+    view.searchSession!.parse(applyNow: true)
+    settle(draft)
+    guard view.list.count == 33, let chosen = view.list.last else { throw fault("应已提交 33 张人物命中") }
+    view.select(32)
+    view.checkedPhotos = [chosen.cacheID]
+    view.search()
+    draft.toggle(draft.groups[1])
+    let sent = device.queries.count
+    groups[0]["name"] = "同场 晚云"
+    device.peopleVersion = "v7"
+    poll { view.query.contains("晚云") }
+    guard view.query.contains("晚云"), view.peopleFilter?.selection.groups.count == 1,
+          draft.selection.groups.count == 2, view.checkedPhotos == [chosen.cacheID],
+          !device.queries.dropFirst(sent).contains(where: { $0["action"] as? String == "search" }) else {
+        throw fault("只改名时应原地更新已提交筛选，不重跑照片搜索 · " + view.query)
+    }
+    print("PASS · 已提交的 NAS 人物改名只更新名称，不提交草稿或重跑命中")
+
+    let removed = view.list[10]
+    view.checkedPhotos.insert(removed.cacheID)
+    hits.removeAll { $0 == removed.sharedRevision! }
+    hits.append(68)
+    groups[0]["membership"] = "c"
+    device.peopleVersion = "v8"
+    poll { view.list.contains(where: { $0.sharedRevision == 68 }) }
+    poll { true }
+    guard view.list.count == 33, !view.list.contains(where: { $0.cacheID == removed.cacheID }),
+          view.current?.cacheID == chosen.cacheID, view.checkedPhotos == [chosen.cacheID],
+          draft.selection.groups.count == 2, view.peopleFilter?.selection.groups.count == 1,
+          device.queries.dropFirst(sent).filter({ $0["action"] as? String == "search" }).count == 1 else {
+        throw fault("命中一增一减后应只核对已提交组并保留当前照片和有效勾选 · " + view.query)
+    }
+    print("PASS · 命中总量不变仍能核对已提交的增减，保留当前照片和有效勾选")
+
+    view.switchMode(false)
+    view.select(16)
+    view.stripX = 13 * 112 + 9
+    let neighbor = view.list[17]
+    let removedIDs = [view.list[1], view.list[2], view.list[16]].compactMap(\.sharedRevision)
+    hits.removeAll { removedIDs.contains($0) }
+    groups[0]["count"] = hits.count
+    groups[0]["membership"] = "d"
+    device.peopleVersion = "v9"
+    poll { view.list.count == 30 }
+    guard view.current?.cacheID == neighbor.cacheID, view.stripX == 11 * 112 + 9,
+          view.checkedPhotos == [chosen.cacheID] else {
+        throw fault("当前照片消失后应就近定位并保留胶片首项偏移 · \(view.current?.main ?? "-") · \(view.stripX)")
+    }
+    print("PASS · 已提交结果同时移除当前照片和此前的命中，胶片与当前照片各自定位")
+
+    let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 410),
+                         styleMask: [.borderless], backing: .buffered, defer: false)
+    let grid = NSHostingView(rootView: PeopleManager(session: draft).frame(width: 680, height: 410))
+    panel.contentView = grid
+    grid.layoutSubtreeIfNeeded()
+    render()
+    func vertical(_ view: NSView) -> NSScrollView? {
+        if let value = view as? NSScrollView, (value.documentView?.frame.height ?? 0) > 500 { return value }
+        return view.subviews.lazy.compactMap(vertical).first
+    }
+    guard let tiles = vertical(grid) else { throw fault("找人展开后应显示可滚动的人脸墙") }
+    tiles.contentView.scroll(to: NSPoint(x: 0, y: 192))
+    tiles.reflectScrolledClipView(tiles.contentView)
+    render()
+    let top = tiles.documentVisibleRect.minY
+    groups.removeSubrange(2..<9)
+    device.peopleVersion = "v10"
+    poll { draft.total == 39 }
+    render()
+    guard vertical(grid) === tiles, top > 170, abs(tiles.documentVisibleRect.minY - top + 87) < 1 else {
+        throw fault("展开人脸墙应保留第一可见行的相对位置 · \(top) → \(tiles.documentVisibleRect.minY)")
+    }
+    print("PASS · SwiftUI 人脸墙在前排移除后保留非首屏偏移")
 }
 
 private func checkQuietDirectory(_ device: PeopleDevice, library: PeopleLibrary, state: LibraryCheckpoint) throws {
@@ -452,7 +681,8 @@ private func checkQuietDirectory(_ device: PeopleDevice, library: PeopleLibrary,
     defer { device.onInventory = nil }
     view.pollPairedLibrary()
     let end = Date().addingTimeInterval(5)
-    while (view.checkingProtection || view.scanning != nil || view.searching || draft.busy) && Date() < end {
+    while (view.checkingProtection || view.scanning != nil || view.searching || draft.busy ||
+           view.peopleFilter?.selection.groups.count != 3) && Date() < end {
         RunLoop.main.run(until: Date().addingTimeInterval(0.01))
     }
     let resumed = device.queries.dropFirst(sentBefore)
@@ -494,14 +724,23 @@ private func checkOfflineTransfer(_ device: PeopleDevice, local: Shot, library: 
     var veto = false
     var linked: String?
     var visibilityVersion = "before"
+    var sourceName = "原组"
     func handle(_ i: Int) -> String { device.member(i)["id"] as! String }
     let detection: [String:Any] = ["box":[0.2,0.1,0.4,0.6], "eyes":[], "confidence":0.95,
                                    "vector":[1.0] + Array(repeating: 0.0, count: 511)]
     device.response = { fields in
+        if fields["action"] as? String == "list" {
+            let names = [device.first: sourceName, device.second: "目标", third!: "独立"]
+            let rows = [8, 6, 4].map { i -> PeopleDevice.JSON in
+                let id = group[i-1]
+                return ["id": id, "name": names[id]!, "count": group.filter { $0 == id }.count, "cover":device.member(i)]
+            }
+            return ["state":"ok", "version":visibilityVersion, "total":rows.count, "groups":rows]
+        }
         guard let change = fields["change"] as? [String:Any] else {
             var rows = [[String:Any]]()
             for i in 1...8 {
-                let name = group[i-1] == device.first ? "原组" : group[i-1] == device.second ? "目标" : "独立"
+                let name = group[i-1] == device.first ? sourceName : group[i-1] == device.second ? "目标" : "独立"
                 var member: [String:Any] = ["id":handle(i), "box":detection["box"]!, "name":name,
                     "group":group[i-1], "aliases":[], "cover":covers.contains(i), "previousCover":false]
                 if group[i-1] == device.second {
@@ -637,6 +876,13 @@ private func checkOfflineTransfer(_ device: PeopleDevice, local: Shot, library: 
           viewer.zoom, viewer.offset == NSPoint(x: 4, y: 5), viewer.offlineCount == 3 else {
         throw fault("人物搜索断开原片应切换到同画面副本并保留勾选与位置，实际 \(viewer.current?.main ?? "-")")
     }
+    viewer.search()
+    editor.people.start()
+    settle(editor.people)
+    editor.people.toggle(editor.people.groups.first { $0.id == device.first }!)
+    var counts = [Int]()
+    let visible = editor.people.$groups.dropFirst().sink { counts.append($0.count) }
+    defer { visible.cancel() }
     viewer.sharedSync = StopFlag()
     guard viewer.list.count == 4 else { throw fault("核对开始时应保持已验证的人物命中") }
     group[4] = device.second
@@ -653,7 +899,39 @@ private func checkOfflineTransfer(_ device: PeopleDevice, local: Shot, library: 
           viewer.zoom, viewer.offset == NSPoint(x: 4, y: 5) else {
         throw fault("重连应新增一个人物命中且不扩大已有勾选 · " + viewer.searchSummary)
     }
+    let deadline = Date().addingTimeInterval(4)
+    while editor.people.groups.first(where: { $0.id == device.second })?.count != 5 && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    guard counts == [3], editor.people.selection.groups.count == 2, viewer.peopleFilter?.selection.groups.count == 1 else {
+        throw fault("重连交换应保持找人草稿和候选项，原地变更目标组 · \(counts)")
+    }
     print("PASS · 配对人物检索按同画面切换可用副本，重连增加命中且保留勾选与位置")
+    let legacy = Browser(try Ratings(library.url))
+    legacy.root = device.root
+    legacy.ratingPeer = { device }
+    legacy.unified = true
+    legacy.firstOpen = false
+    legacy.showSharedInventory(snapshot.state, photos: library.photos, groups: sections)
+    legacy.search()
+    let choices = legacy.searchSession!.people
+    choices.start()
+    settle(choices)
+    guard let picked = choices.groups.last else { throw fault("旧 NAS 首次载入失败 · " + choices.issue) }
+    choices.toggle(picked)
+    visibilityVersion = "legacy-change"
+    sourceName = "旧版改名"
+    legacy.pairedSync = StopFlag()
+    try legacy.exchangeFaces(store, device: device, snapshot: snapshot, policy: store.protection()!, flag: legacy.pairedSync!)
+    legacy.pairedSync = nil
+    let limit = Date().addingTimeInterval(3)
+    while choices.groups.last?.name != sourceName && Date() < limit {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    guard choices.selection.groups.first?.name == sourceName, legacy.peopleFilter == nil else {
+        throw fault("没有版本回执的 NAS 应通过自动人脸交换通知尚未提交的找人草稿")
+    }
+    print("PASS · 旧 NAS 通过自动人脸交换更新尚未提交的找人草稿")
     try checkLiveDirectory(device, library: library, state: snapshot.state)
 }
 
@@ -729,9 +1007,12 @@ private func checkLiveDirectory(_ device: PeopleDevice, library: PeopleLibrary, 
     settle(draft)
     guard results.count == 2, searches == 2, listings == 3 else { throw fault("等待中的提交应自动继续一次") }
     version = "online2"
+    var empty = false
+    let visible = draft.$groups.sink { if $0.isEmpty { empty = true } }
+    defer { visible.cancel() }
     submit()
     settle(draft)
-    guard results.count == 3, results.last?.version == version, searches == 4 else {
+    guard !empty, results.count == 3, results.last?.version == version, searches == 4 else {
         throw fault("分组更新后仅重试一次只读检索 · " + draft.issue)
     }
     reject = true
