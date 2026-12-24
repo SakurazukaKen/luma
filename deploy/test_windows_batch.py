@@ -21,6 +21,73 @@ def digest(data):
 
 
 class VectorRuntime(unittest.TestCase):
+    def test_decoder_count_tracks_available_physical_memory(self):
+        import ctypes
+
+        def memory(pointer):
+            status = pointer._obj
+            status.available = free << 30
+            return free is not None and free > 0
+
+        api = SimpleNamespace(kernel32=SimpleNamespace(GlobalMemoryStatusEx=memory))
+        with patch.object(ctypes, "windll", api, create=True), patch.object(
+                sys, "platform", "win32"), patch.object(os, "cpu_count", return_value=8):
+            for free, expected in ((0, 1), (3, 1), (6, 2), (8, 3), (32, 4)):
+                self.assertEqual(worker._jpeg_workers(), expected)
+
+    def test_jpeg_decode_overlaps_pipe_and_preserves_failed_slots(self):
+        first, second = Event(), Event()
+        jpeg = b"\xff\xd8\xff"
+
+        def feed():
+            yield jpeg + b"1"
+            self.assertTrue(first.wait(3))
+            yield jpeg + b"2"
+            yield b"png"
+            yield jpeg + b"4"
+
+        def decode(data, *, tiff):
+            if data.endswith(b"1"):
+                first.set()
+                if not second.wait(3):
+                    return b"serialized"
+            if data.endswith(b"2"):
+                second.set()
+                raise ValueError("bad photo")
+            return data if tiff else b"wrong format"
+
+        with patch.object(worker, "_jpeg_workers", return_value=2), patch.object(worker, "decode", decode):
+            self.assertEqual(worker._decode_group(feed(), tiff=True), [jpeg + b"1", None, b"png", jpeg + b"4"])
+            with self.assertRaises(ValueError):
+                worker._decode_group([jpeg] * 5, tiff=True)
+
+    def test_large_jpeg_and_low_memory_use_serial_decoder(self):
+        from threading import current_thread
+        owner = current_thread()
+        with patch.object(worker, "decode", lambda *a, **kw: current_thread()):
+            for workers, limit in ((4, 2), (1, 64)):
+                with patch.object(worker, "_jpeg_workers", return_value=workers), patch.object(
+                        worker, "PREFETCH_LIMIT", limit):
+                    self.assertEqual(worker._decode_group([b"\xff\xd8\xff", b"png"], tiff=True), [owner, owner])
+
+    def test_parallel_jpeg_matches_serial_pixels(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow required")
+        inputs = []
+        for orientation in (1, 3, 6, 8):
+            stream = io.BytesIO()
+            exif = Image.Exif()
+            exif[274] = orientation
+            Image.linear_gradient("L").resize((120, 48)).convert("RGB").save(stream, "JPEG", exif=exif)
+            inputs.append(stream.getvalue())
+        with patch.object(worker, "_jpeg_workers", return_value=4):
+            images = worker._decode_group(inputs, tiff=True)
+        for raw, image in zip(inputs, images):
+            expected = worker.decode(raw, tiff=True)
+            self.assertEqual((image.size, image.tobytes()), (expected.size, expected.tobytes()))
+
     def test_semantic_child_decodes_separately_and_runs_one_forward_with_only_valid_images(self):
         try:
             from PIL import Image

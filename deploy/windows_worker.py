@@ -189,6 +189,56 @@ def validate_vector(data, profile=PROFILE):
         raise ValueError("invalid embedding for selected profile")
 
 
+def _jpeg_workers():
+    # Full-resolution RGB plus orientation and resampling buffers can be
+    # much larger than the compressed input. Recheck headroom every batch.
+    if sys.platform != "win32":
+        return 1
+    import ctypes
+    from ctypes import wintypes
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [("length", wintypes.DWORD), ("load", wintypes.DWORD),
+                    ("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
+                    ("unused", ctypes.c_uint64 * 5)]
+
+    status = MemoryStatus()
+    status.length = ctypes.sizeof(status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return 1
+    # Reserve 2 GiB for the model and other work, then 2 GiB per decoder.
+    return max(1, min(BATCH_LIMIT, os.cpu_count() or 1, (status.available >> 31) - 1))
+
+
+def _decode_group(originals, *, tiff):
+    """Overlap JPEG decoding with the pipe reader. Keep the original row order."""
+    def one(data):
+        try:
+            return decode(data, tiff=tiff)
+        except Exception:
+            return None
+
+    images, pending = [], []
+
+    def collect():
+        images.extend(future.result() for future in pending)
+        pending.clear()
+
+    workers = _jpeg_workers()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for data in originals:
+            if len(images) + len(pending) >= BATCH_LIMIT:
+                raise ValueError("invalid batch")
+            if workers > 1 and len(data) <= PREFETCH_LIMIT and data.startswith(b"\xff\xd8\xff"):
+                pending.append(pool.submit(one, data))
+            else:
+                collect()
+                images.append(one(data))
+            del data
+        collect()
+    return images
+
+
 def prepare(args, runtime, *, profile=PROFILE):
     os.environ.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", TRANSFORMERS_OFFLINE="1")
     from encoder import load
@@ -215,16 +265,10 @@ def prepare(args, runtime, *, profile=PROFILE):
         # Keep only bounded, upright pixels in the child. A bad decode must
         # leave a hole in its own slot, never shift another photograph's row.
         images, indices, rows = [], [], []
-        for data in originals:
-            if len(rows) >= BATCH_LIMIT:
-                raise ValueError("invalid batch")
+        for image in _decode_group(originals, tiff=profile == GEMMA_PROFILE):
             rows.append(None)
-            try:
-                image = decode(data, tiff=profile == GEMMA_PROFILE)
-            except Exception:
+            if image is None:
                 continue
-            finally:
-                del data
             indices.append(len(rows) - 1)
             images.append(image)
         offset = 0
