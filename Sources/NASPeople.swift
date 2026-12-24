@@ -47,6 +47,10 @@ final class NASPeople: PeopleDirectory {
         try check(flag)
     }
 
+    func usesInventory(_ checkpoint: LibraryCheckpoint?) -> Bool {
+        checkpoint?.cursor == library.checkpoint?.cursor
+    }
+
     private func check(_ flag: StopFlag) throws {
         try flag.checkpoint()
         guard let state = try store.checkpoint(), state.revoked != true, state.complete, state.cursor == cursor, state.protected == true,
