@@ -2,8 +2,9 @@ import AppKit
 
 private extension AnalysisAccess {
     func requirePoseAccess(_ shot: Shot) throws {
-        guard shot.inheritedAIExclusion != true, exclusion(shot.folder) == nil else { throw PhotoInputIssue.excluded }
-        guard visible(shot) else { throw PhotoInputIssue.deleted }
+        guard allows(shot) else {
+            throw visible(shot) ? PhotoInputIssue.excluded : PhotoInputIssue.deleted
+        }
     }
 
     // Only this manual request can use the selected read-only copy.
@@ -74,11 +75,12 @@ struct PhotoPoseSelection {
     }
 
     func checkedAccess(in browser: Browser, verified: Shot?) throws -> AnalysisAccess? {
-        guard current(in: browser, verified: verified), let selected = browser.current else { return nil }
+        guard let selected = browser.current, browser.root == root, selected.id == source.id else { return nil }
+        guard current(in: browser, verified: verified) else { throw PhotoInputIssue.changed }
         var policy = try browser.photoPoseAccess(for: source)
         #if LUMA2
         if policy.liftBrowseOnlyForPose(selected), let verified,
-           let frame = try browser.db.expectedReadOnlyFrame(selected), frame != verified.frameVersion { return nil }
+           let frame = try browser.db.expectedReadOnlyFrame(selected), frame != verified.frameVersion { throw PhotoInputIssue.changed }
         guard policy.shared == access.shared else { return nil }
         try policy.requirePoseAccess(selected)
         try policy.requirePoseAccess(verified ?? source)

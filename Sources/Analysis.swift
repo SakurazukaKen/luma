@@ -323,8 +323,9 @@ extension AnalysisAccess {
         var bytes = Data()
         let jpeg = shot.paired ? JPEGFrame() : nil
         func read(_ name: String, keep: Bool) throws -> PhotoEvidence {
-            guard try authorized(), validMember(name, stem: shot.stem), shot.files.contains(name),
-                  let handle = try openOriginal(file(shot.path(name))) else { throw fault("原片不可用或授权已变化") }
+            guard try authorized(), validMember(name, stem: shot.stem), shot.files.contains(name)
+            else { throw PhotoInputIssue.unverified }
+            guard let handle = try openOriginal(file(shot.path(name))) else { throw PhotoInputIssue.missing }
             defer { try? handle.close() }
             var info = stat()
             guard fstat(handle.fileDescriptor, &info) == 0, let member = BrowseVersion.Member(info),
@@ -354,7 +355,7 @@ extension AnalysisAccess {
                                        priorFrame: previous.priorFrame(shot)) { url, _ in
             try read(url.lastPathComponent, keep: false)
         }
-        guard let verified, try authorized() else { throw fault("授权或原片已变化，请重新选择") }
+        guard let verified, try authorized() else { throw PhotoInputIssue.unverified }
         guard let input = try Self.decodeInput(name: display, verified: bytes,
                                                raw: display == shot.raw, jpeg: display == shot.jpg, forPhotoPose: true)
         else { throw fault("无法解码当前原片，请检查文件是否完整") }

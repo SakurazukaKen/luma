@@ -229,26 +229,26 @@ extension SemanticIndex {
                                  in directory: URL, detect: ((CGImage) throws -> [PoseDetection])?,
                                  loaded: () throws -> Shot? = { nil },
                                  authorized: (Shot?) throws -> AnalysisAccess?) throws -> (Shot, PoseComparison) {
-        guard let access = try authorized(nil) else { throw fault("授权或画面已变化") }
+        guard let access = try authorized(nil) else { throw PhotoInputIssue.unverified }
         _ = try temporaryPoseEpoch(on: selection.source, in: directory, access: access)
         let shot = try selection.resolved(previous, loaded: loaded)
-        guard let access = try authorized(nil) else { throw fault("授权或画面已变化") }
+        guard let access = try authorized(nil) else { throw PhotoInputIssue.unverified }
         let epoch = try temporaryPoseEpoch(on: shot, in: directory, access: access)
         let stamps: [FileStamp], photo: Shot, input: AnalysisInput
         if shot.needsIdentity {
             stamps = try access.stamps(shot)
             (photo, input) = try access.readPoseFrame(shot, previous: previous, flag: flag) { try authorized(nil) != nil }
         } else {
-            guard shot.frameVersion != nil, let access = try authorized(shot) else { throw fault("授权或画面已变化") }
+            guard shot.frameVersion != nil, let access = try authorized(shot) else { throw PhotoInputIssue.unverified }
             var verified = shot
             // Older local copies may have only the digest evidence. Bind its
             // ctime as well, including the RAW we don't decode for a JPG pair.
             // Members without stamps are checked by digest in poseStamps.
             if detect == nil, shot.browseVersion == nil, access.canCachePhotoPose(shot) {
                 guard let live = shot.browsed(nil).browseVersion, let proof = shot.evidence,
-                      proof.stamp == nil || live.primary.matches(proof) else { throw fault("画面已变化") }
+                      proof.stamp == nil || live.primary.matches(proof) else { throw PhotoInputIssue.changed }
                 if shot.paired, let jpg = shot.jpg, let pair = proof.companions?[jpg], pair.stamp != nil,
-                   live.jpeg?.matches(pair) != true { throw fault("画面已变化") }
+                   live.jpeg?.matches(pair) != true { throw PhotoInputIssue.changed }
                 verified.browseVersion = live
             }
             photo = verified
@@ -268,7 +268,7 @@ extension SemanticIndex {
         // committed policy and the selected file, even for a cache hit.
         guard let source = shot.frameVersion, input.fileName == (shot.jpg ?? shot.photoName), let access = try authorized(),
               try temporaryPoseEpoch(on: shot, in: directory, access: access) == epoch || manual
-        else { throw fault("授权或画面已变化") }
+        else { throw PhotoInputIssue.unverified }
         let detections: [PoseDetection]
         let model: String
         #if LUMA2
@@ -277,14 +277,14 @@ extension SemanticIndex {
         if let detect {
             detections = try detect(input.image)
         } else if manual, let stop {
-            guard try access.stillShows(shot, stamps: stamps) else { throw fault("画面已变化") }
+            guard try access.stillShows(shot, stamps: stamps) else { throw PhotoInputIssue.changed }
             let cache = access.canCachePhotoPose(shot) ? SAMPhotoCache(directory: directory, shot: shot,
                 visual: input.version, focal35: input.focal35, epoch: epoch, access: access) : nil
             var session: RTMPose.PhotoSession?
             if let saved = cache?.detections() {
                 detections = saved
             } else {
-                guard let access = try authorized() else { throw fault("授权或画面已变化") }
+                guard let access = try authorized() else { throw PhotoInputIssue.unverified }
                 let runtime = try RTMPose.samRuntime(access: access)
                 (detections, session) = try RTMPose.beginPhoto(input.image, runtime: runtime,
                                                               focal35: input.focal35, stop: stop)
@@ -313,8 +313,9 @@ extension SemanticIndex {
         #endif
         let frame = PoseFrame(source: source, model: model, visual: input.version, detections: detections)
         let jpeg = try PoseComparison.rendition(input, on: shot)
-        guard let access = try authorized(), try temporaryPoseEpoch(on: shot, in: directory, access: access) == epoch || manual,
-              try access.stillShows(shot, stamps: stamps) else { throw fault("授权或画面已变化") }
+        guard let access = try authorized(), try temporaryPoseEpoch(on: shot, in: directory, access: access) == epoch || manual
+        else { throw PhotoInputIssue.unverified }
+        guard try access.stillShows(shot, stamps: stamps) else { throw PhotoInputIssue.changed }
         var comparison = PoseComparison(frame: frame, stamps: stamps, jpeg: jpeg, temporaryEpoch: epoch,
                                         directions: directions, focal35: input.focal35)
         #if LUMA2

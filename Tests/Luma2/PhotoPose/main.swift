@@ -416,7 +416,8 @@ browser.showPhotoPose(detect: { image in
     return person(image)
 }, present: { bridge = $0 })
 wait { !browser.convertingPose }
-expect(bridge == nil && browser.notice.contains("变化"),
+expect(bridge == nil && browser.notice.contains("原片已变化") && browser.notice.contains("重新选择") &&
+       !browser.notice.contains("授权"),
        "即使原位替换保留修改时间和大小，也不能打开过期对照。实际提示「\(browser.notice)」")
 print("PASS · 识别时原片被原位替换会阻止展示旧结果")
 
