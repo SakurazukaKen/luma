@@ -536,6 +536,102 @@ test("Mac SAM gaze redraws the same eyes at the chosen lens and restores the exa
   assert.deepEqual(messages,[-1,{surface:0}]);
 });
 
+test("Mac SAM gaze keeps the orbit, crop and lens through whole-body framing and styling", {skip:!realStyle}, async t=>{
+  const {get,win,click,canvas,image,change,document,messages} = await singleSAM(t,subject);
+  const key = (key,shiftKey=false) => canvas.dispatchEvent(new win.KeyboardEvent("keydown",{key,shiftKey}));
+  click("focus-subject");
+  click("overlay");
+  document.querySelector('[data-focal="85"]').click();
+  key("ArrowRight");
+  await tick();
+  const angled = image();
+  click("surface-gaze");
+  await tick();
+  const following = image();
+  assert.ok(!following.equals(angled));
+  click("whole-body");
+  await tick();
+  assert.ok(!image().equals(following));
+  click("whole-body");
+  click("overlay");
+  await tick();
+  assert.ok(image().equals(following),"same camera on return");
+  click("focus-subject");
+  await tick();
+  click("focus-subject");
+  await tick();
+  assert.ok(image().equals(following),"the focus crop does not turn the camera");
+  click("whole-body");
+  click("overlay");
+  await tick();
+  assert.ok(image().equals(following),"overlay retains the chosen angle");
+  click("surface-gaze");
+  await tick();
+  assert.ok(image().equals(angled));
+  key("+");
+  key("ArrowDown",true);
+  change("surface-face","girl");
+  change("surface-hair","pony");
+  await tick();
+  const styled = image();
+  click("surface-gaze");
+  change("surface-face","maid");
+  change("surface-hair","short");
+  await tick();
+  change("surface-face","girl");
+  change("surface-hair","pony");
+  await tick();
+  assert.ok(!image().equals(styled));
+  assert.equal(get("surface-gaze").getAttribute("aria-pressed"),"true");
+  click("surface-gaze");
+  await tick();
+  assert.ok(image().equals(styled));
+  assert.equal(get("lens-reading").textContent,"手调 85 mm");
+  assert.equal(get("focus-subject").getAttribute("aria-pressed"),"true");
+  assert.deepEqual(messages,[-1,{surface:0}]);
+});
+
+test("Mac SAM gaze uses the next person's own pose even after a late mesh", {skip:!realStyle}, async t=>{
+  const other = require("./pose-style-fixture.cjs").stylePair(.12);
+  const late = Promise.withResolvers(), loads = [];
+  const posePhotoSAM = {async postMessage(value) {
+    if (value.cancelSurface) return true;
+    if (value.surface != null) {
+      loads.push(value.surface);
+      if (loads.length===3) return late.promise;
+      return value.surface ? other.data : subject.data;
+    }
+    const index = Math.max(0,value);
+    return {...(index ? other : subject).projection,index,count:2,jpeg:"synthetic",
+      surfaceAvailable:true,surfacePreferred:true};
+  }};
+  const {change,get,click,canvas,image,win} = await editor(t,{webkit:{messageHandlers:{posePhotoSAM}}});
+  click("surface-gaze");
+  await tick();
+  const first = image();
+  canvas.dispatchEvent(new win.KeyboardEvent("keydown",{key:"ArrowLeft"}));
+  change("subject","1");
+  await until(()=>canvas.width);
+  const second = image();
+  assert.ok(!first.equals(second),"two distinct subjects");
+  assert.equal(get("surface-gaze").getAttribute("aria-pressed"),"true");
+  change("subject","0");
+  await until(()=>loads.length===3);
+  change("subject","1");
+  await until(()=>canvas.width);
+  late.resolve(subject.data);
+  await tick();
+  assert.ok(image().equals(second));
+  click("surface-gaze");
+  await tick();
+  const fresh = await singleSAM(t,other);
+  assert.ok(image().equals(fresh.image()));
+  fresh.click("surface-gaze");
+  await tick();
+  assert.ok(second.equals(fresh.image()));
+  assert.deepEqual(loads,[0,1,0,1]);
+});
+
 test("Mac SAM-only keeps the temporary appearance on the same mesh, with no original or editor switch", async t => {
   const {get,viewer,image,click,win,change,messages} = await singleSAM(t,subject);
   const first = image();
@@ -1695,8 +1791,9 @@ function service(reply, photo=projection(), windows) {
     if (url !== "/api/pose-comparison") throw Error("unexpected request");
     if (!body.choice) return new Response(null,{status:204});
     const form = new FormData();
-    form.append("projection",JSON.stringify(photo));
-    if (!photo.photoUnavailable) form.append("photo",new Blob(["synthetic"],{type:"image/jpeg"}),"frame.jpg");
+    const person = Array.isArray(photo) ? photo[choices.findIndex(row=>row.choice===body.choice)] : photo;
+    form.append("projection",JSON.stringify(person));
+    if (!person.photoUnavailable) form.append("photo",new Blob(["synthetic"],{type:"image/jpeg"}),"frame.jpg");
     return new Response(form,{headers:{"X-Luma-Binding":binding}});
   }
   return {requests,fetch,surfaces:()=>requests.filter(r=>r.url==="/api/pose-surface")};
@@ -1876,7 +1973,11 @@ async function gallery(t,reply=()=>Response.json(sample),photo,windows,renderer=
     drawImage(){},putImageData(image){ pixels = Buffer.from(image.data); }
   });
   win.HTMLCanvasElement.prototype.getBoundingClientRect = () => ({...frame,x:0,y:0});
-  win.createImageBitmap = async blob=>{ if (!blob) throw Error("no image"); return {...frame,...photo,close(){}}; };
+  win.createImageBitmap = async blob=>{
+    if (!blob) throw Error("no image");
+    // All choices refer to the same upright photograph.
+    return {...frame,...(Array.isArray(photo) ? photo[0] : photo),close(){}};
+  };
   win.requestAnimationFrame = setImmediate;
   win.cancelAnimationFrame = clearImmediate;
   if (windows) {
@@ -2380,6 +2481,94 @@ for (const pointerType of ["mouse","touch"]) test("inline Web SAM gaze with "+po
   assert.ok(image().equals(base));
   assert.deepEqual(transfers(),initial);
   assert.equal(surfaces().length,1);
+});
+
+test("Web SAM gaze returns from whole-body framing to the same focused lens and style", {skip:!realStyle}, async t=>{
+  const flow = windowsAnalysis();
+  flow.status({action:"start3d"});
+  const {get,win,click,image,requests} = await gallery(t,()=>Response.json(subject.data),
+    {...subject.projection,surfaceCached:true},flow);
+  const transfers = () => requests.filter(r=>r.url!=="/api/pose-comparison" || r.body.choice);
+  const initial = transfers();
+  click("surface-gaze");
+  const original = image();
+  click("surface-gaze");
+  click("focus");
+  get("figure").dispatchEvent(new win.KeyboardEvent("keydown",{key:"ArrowRight",bubbles:true}));
+  get("lens").querySelector('[data-focal="85"]').click();
+  for (const [id,value] of [["surface-face","lady"],["surface-hair","twin"]]) {
+    get(id).value = value;
+    get(id).dispatchEvent(new win.Event("change"));
+  }
+  await tick();
+  const base = image();
+  click("surface-gaze");
+  const focused = image();
+  assert.ok(!focused.equals(base));
+  click("surface-whole");
+  assert.ok(!image().equals(focused));
+  click("surface-whole");
+  assert.equal(get("lens-reading").textContent,"手调 85 mm");
+  assert.equal(get("focus").getAttribute("aria-pressed"),"true");
+  assert.ok(image().equals(focused));
+  click("focus");
+  click("focus");
+  assert.ok(image().equals(focused),"the focus crop does not turn the camera");
+  click("surface-whole");
+  click("overlay");
+  assert.ok(image().equals(focused),"overlay retains the chosen angle");
+  click("surface-gaze");
+  assert.ok(image().equals(base));
+  click("surface-gaze");
+  for (const [id,value] of [["surface-face","maid"],["surface-hair","short"]]) {
+    get(id).value = value;
+    get(id).dispatchEvent(new win.Event("change"));
+  }
+  get("figure").dispatchEvent(new win.KeyboardEvent("keydown",{key:"0",bubbles:true}));
+  assert.ok(image().equals(original),"reset follows the original camera with the new look");
+  assert.equal(get("lens-reading").textContent,"估算 43.27 mm");
+  assert.deepEqual(transfers(),initial);
+});
+
+test("Web SAM gaze follows the new person across a delayed reply and resets on close", {skip:!realStyle}, async t=>{
+  const flow = windowsAnalysis(2);
+  flow.status({action:"start3d"});
+  const people = [subject,require("./pose-style-fixture.cjs").stylePair(-.12)];
+  const projections = people.map(({projection})=>({...projection,surfaceCached:true}));
+  const late = Promise.withResolvers();
+  const {get,click,image,select,surfaces,win} = await gallery(t,({choice})=>{
+    if (surfaces().length===3) return late.promise;
+    return Response.json(people[choices.findIndex(row=>row.choice===choice)].data);
+  },projections,flow);
+  const show = async index => {
+    select(index);
+    await until(()=>!get("preview").hidden);
+    return image();
+  };
+  await show(0);
+  click("surface-gaze");
+  const first = image();
+  get("figure").dispatchEvent(new win.KeyboardEvent("keydown",{key:"ArrowLeft",bubbles:true}));
+  await tick();
+  const second = await show(1);
+  assert.ok(!first.equals(second),"two distinct subjects");
+  assert.equal(get("surface-gaze").getAttribute("aria-pressed"),"true");
+  select(0);
+  await until(()=>surfaces().length===3);
+  assert.ok(get("preview").hidden && !get("figure").width);
+  await show(1);
+  late.resolve(Response.json(subject.data));
+  await tick();
+  assert.ok(image().equals(second));
+  click("close");
+  document.getElementById("white").click();
+  await until(()=>get("choices").children.length===2);
+  const fresh = await show(1);
+  assert.equal(get("surface-gaze").getAttribute("aria-pressed"),"false");
+  assert.ok(!fresh.equals(second));
+  click("surface-gaze");
+  assert.ok(image().equals(second));
+  assert.deepEqual(surfaces().map(r=>r.body.choice),[0,1,0,1,1].map(i=>choices[i].choice));
 });
 
 test("closing and reopening the Web SAM panel starts a fresh gaze setting", {skip:!realStyle}, async t=>{

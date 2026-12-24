@@ -51,6 +51,28 @@ test("SAM gaze moves both pupils towards small horizontal and vertical orbits on
   raw.clear();
 });
 
+test("SAM eyes follow the lens distance but ignore digital zoom and pan", {skip:!pack},()=>{
+  const {data,projection} = stylePair();
+  const raw = preview.prepareSurface(data,projection);
+  const mesh = raw.style("none");
+  // This face is above the optical axis. A closer camera requires a
+  // steeper downward gaze, even when we pan the eyes to screen centre.
+  function glance(frame) {
+    const rest = pupils(mesh.render(frame));
+    return pupils(mesh.render({...frame,followGaze:true})).map(([x,y],i)=>
+      [(x-rest[i][0])/frame.zoom,(y-rest[i][1])/frame.zoom]);
+  }
+  const lens = {...closeup,panY:1600/240,focal35:85};
+  const near = glance(lens), far = glance({...lens,focal35:400});
+  const estimate = glance({...lens,focal35:undefined});
+  const cropped = glance({...lens,zoom:6,panX:35/500,panY:1220/240});
+  for (let eye=0; eye<2; eye++) {
+    assert.ok(estimate[eye][1]>near[eye][1] && near[eye][1]>far[eye][1]);
+    for (const axis of [0,1]) assert.ok(Math.abs(near[eye][axis]-cropped[eye][axis])<.1);
+  }
+  raw.clear();
+});
+
 test("the catchlight stays behind Lady's upper eyelid on a diagonal orbit", {skip:!pack},()=>{
   const {data,projection} = stylePair();
   const raw = preview.prepareSurface(data,projection);
