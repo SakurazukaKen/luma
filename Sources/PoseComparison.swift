@@ -7,6 +7,7 @@ struct PoseComparison {
     let frame: PoseFrame
     let stamps: [FileStamp]
     let jpeg: Data
+    var readback = PoseReadback()
     var temporaryEpoch: Int64?
     var directions: [PoseDirection?] = []
     var focal35: Double?
@@ -193,8 +194,10 @@ extension AnalysisAccess {
     }
     #endif
 
-    func stillShows(_ shot: Shot, stamps expected: [FileStamp]) throws -> Bool {
-        guard try stamps(shot) == expected else { return false }
+    func stillShows(_ shot: Shot, stamps expected: [FileStamp], readback: PoseReadback = PoseReadback(),
+                    pass: Int = 0) throws -> Bool {
+        let live = try stamps(shot) { try readback.check($0, handle: $1, info: $2, pass: pass) }
+        guard live == expected else { return false }
         #if LUMA2
         // FileStamp excludes ctime because opening an SMB member can
         // change it. Local in-place edits can restore every other field.
@@ -235,6 +238,7 @@ extension SemanticIndex {
         guard let access = try authorized(nil) else { throw PhotoInputIssue.unverified }
         let epoch = try temporaryPoseEpoch(on: shot, in: directory, access: access)
         let stamps: [FileStamp], photo: Shot, input: AnalysisInput
+        var readback = PoseReadback()
         if shot.needsIdentity {
             stamps = try access.stamps(shot)
             (photo, input) = try access.readPoseFrame(shot, previous: previous, flag: flag) { try authorized(nil) != nil }
@@ -252,22 +256,24 @@ extension SemanticIndex {
                 verified.browseVersion = live
             }
             photo = verified
-            stamps = try access.poseStamps(shot)
+            stamps = try access.poseStamps(shot) { readback.record($0, change: $1, bytes: $2) }
             input = try access.verifiedInput(shot, forPhotoPose: true)
         }
         return try (photo, compare(photo, input: input, stamps: stamps, epoch: epoch, in: directory,
-                                   detect: detect, stop: flag, manual: true, authorized: { try authorized(photo) }))
+                                   detect: detect, stop: flag, manual: true, readback: readback,
+                                   authorized: { try authorized(photo) }))
     }
     #endif
 
     private static func compare(_ shot: Shot, input: AnalysisInput, stamps: [FileStamp], epoch: Int64,
                                 in directory: URL, detect: ((CGImage) throws -> [PoseDetection])?,
-                                stop: StopFlag?, manual: Bool = false, authorized: () throws -> AnalysisAccess?) throws -> PoseComparison {
+                                stop: StopFlag?, manual: Bool = false, readback: PoseReadback = PoseReadback(),
+                                authorized: () throws -> AnalysisAccess?) throws -> PoseComparison {
         // The manual request is fenced by its own generation. Unrelated index
         // cleanup can advance the analysis epoch. Always validate the latest
         // committed policy and the selected file, even for a cache hit.
         guard let source = shot.frameVersion, input.fileName == (shot.jpg ?? shot.photoName), let access = try authorized(),
-              try temporaryPoseEpoch(on: shot, in: directory, access: access) == epoch || manual
+              try allowsTemporaryPose(on: shot, in: directory, access: access, epoch: epoch, manual: manual)
         else { throw PhotoInputIssue.unverified }
         let detections: [PoseDetection]
         let model: String
@@ -277,7 +283,7 @@ extension SemanticIndex {
         if let detect {
             detections = try detect(input.image)
         } else if manual, let stop {
-            guard try access.stillShows(shot, stamps: stamps) else { throw PhotoInputIssue.changed }
+            guard try access.stillShows(shot, stamps: stamps, readback: readback) else { throw PhotoInputIssue.changed }
             let cache = access.canCachePhotoPose(shot) ? SAMPhotoCache(directory: directory, shot: shot,
                 visual: input.version, focal35: input.focal35, epoch: epoch, access: access) : nil
             var session: RTMPose.PhotoSession?
@@ -313,10 +319,11 @@ extension SemanticIndex {
         #endif
         let frame = PoseFrame(source: source, model: model, visual: input.version, detections: detections)
         let jpeg = try PoseComparison.rendition(input, on: shot)
-        guard let access = try authorized(), try temporaryPoseEpoch(on: shot, in: directory, access: access) == epoch || manual
+        guard let access = try authorized(),
+              try allowsTemporaryPose(on: shot, in: directory, access: access, epoch: epoch, manual: manual)
         else { throw PhotoInputIssue.unverified }
-        guard try access.stillShows(shot, stamps: stamps) else { throw PhotoInputIssue.changed }
-        var comparison = PoseComparison(frame: frame, stamps: stamps, jpeg: jpeg, temporaryEpoch: epoch,
+        guard try access.stillShows(shot, stamps: stamps, readback: readback) else { throw PhotoInputIssue.changed }
+        var comparison = PoseComparison(frame: frame, stamps: stamps, jpeg: jpeg, readback: readback, temporaryEpoch: epoch,
                                         directions: directions, focal35: input.focal35)
         #if LUMA2
         comparison.manualSAM = manualSAM

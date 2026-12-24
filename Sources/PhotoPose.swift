@@ -198,7 +198,8 @@ extension Browser {
                     #endif
                     // A sync can start between the final file check and presentation.
                     try PhotoPoseWait.check(flag, afterWait: {
-                        guard let latest = try authorized(photo), try latest.stillShows(photo, stamps: comparison.stamps) else {
+                        guard let latest = try authorized(photo), try latest.stillShows(
+                            photo, stamps: comparison.stamps, readback: comparison.readback) else {
                             throw fault("无法核实原片，请刷新文件夹后重新选择")
                         }
                         _ = try SemanticIndex.temporaryPoseEpoch(on: photo, in: directory, access: latest)

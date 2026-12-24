@@ -284,6 +284,8 @@ final class PosePhotoBridge: NSObject, WKScriptMessageHandlerWithReply {
         if isPhotoSAM { return "posePhotoSAM" }
         return demo == nil ? "posePhoto" : "poseDemo"
     }
+    private var readback = PoseReadback()
+    private var readbackPass = 0
     private let expected: [FileStamp]
     private let visual: VisualVersion
     private var checking = false
@@ -341,6 +343,7 @@ final class PosePhotoBridge: NSObject, WKScriptMessageHandlerWithReply {
                     ?? choices.firstIndex(where: \.hasTorso) ?? 0
             }
             demo = nil
+            readback = photo.readback
             expected = photo.stamps
             visual = photo.frame.visual
         case .independent(let pose):
@@ -455,10 +458,13 @@ final class PosePhotoBridge: NSObject, WKScriptMessageHandlerWithReply {
         #if LUMA2
         let cache = manualSAM?.cache
         #endif
-        DispatchQueue.global(qos: .userInitiated).async { [access, shot, visual, expected, temporaryEpoch] in
+        let pass = readbackPass
+        readbackPass += 1
+        DispatchQueue.global(qos: .userInitiated).async { [access, shot, visual, expected, temporaryEpoch, readback] in
             let result = Result { () throws -> Bool in
                 if let temporaryEpoch {
-                    guard try SemanticIndex.temporaryPoseEpoch(on: shot, in: directory, access: access) == temporaryEpoch || manual
+                    guard try SemanticIndex.allowsTemporaryPose(on: shot, in: directory, access: access,
+                                                                epoch: temporaryEpoch, manual: manual)
                     else { return false }
                     if output {
                         guard try access.poseStamps(shot) == expected else { return false }
@@ -468,7 +474,8 @@ final class PosePhotoBridge: NSObject, WKScriptMessageHandlerWithReply {
                 } else if output {
                     return try SemanticIndex(directory: directory).allowsPoseOutput(on: shot, access: access, visual: visual)
                 }
-                guard try access.stillShows(shot, stamps: expected) else { throw PhotoInputIssue.changed }
+                guard try access.stillShows(shot, stamps: expected, readback: readback, pass: pass)
+                else { throw PhotoInputIssue.changed }
                 return true
             }
             let source: SurfaceSource? = {
@@ -564,7 +571,8 @@ final class PosePhotoBridge: NSObject, WKScriptMessageHandlerWithReply {
             // Decode again only to send a new PNG or without that evidence.
             func verify(needsImage: Bool) throws -> CGImage? {
                 let access = try currentAccess()
-                guard try SemanticIndex.temporaryPoseEpoch(on: shot, in: directory, access: access) == temporaryEpoch || photoSAM
+                guard try SemanticIndex.allowsTemporaryPose(on: shot, in: directory, access: access,
+                                                            epoch: temporaryEpoch, manual: photoSAM)
                 else { throw fault("授权或画面已变化") }
                 if case .model(let runtime) = offer.source, RTMPose.surfaceRuntime(access: access) != runtime {
                     throw fault("网格资源已变化")

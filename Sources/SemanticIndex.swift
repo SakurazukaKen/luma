@@ -72,6 +72,14 @@ final class SemanticIndex {
         return try index?.analysisGeneration() ?? 0
     }
 
+    // Manual requests have their own lifetime. Only the generation comparison
+    // is optional. Always check current policy, visibility and recycling.
+    static func allowsTemporaryPose(on shot: Shot, in directory: URL, access: AnalysisAccess,
+                                    epoch: Int64, manual: Bool) throws -> Bool {
+        let current = try temporaryPoseEpoch(on: shot, in: directory, access: access)
+        return manual || current == epoch
+    }
+
     init(directory: URL, profile: SemanticProfile = .shared, cacheQueries: Bool = false) throws {
         self.cacheQueries = cacheQueries
         self.profile = profile

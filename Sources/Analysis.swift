@@ -180,7 +180,7 @@ struct AnalysisAccess: Equatable {
 
     // Do not follow a replacement path between claim and commit. A receipt
     // that is still in progress makes the entire group ineligible.
-    func stamps(_ shot: Shot) throws -> [FileStamp] {
+    func stamps(_ shot: Shot, inspect: (String, FileHandle, stat) throws -> Void = { _, _, _ in }) throws -> [FileStamp] {
         guard allows(shot) else { throw fault("该副本已删除或排除") }
         try checkFolder(shot.folder)
         try verifyTransfer(dir(shot.folder), stem: shot.stem) { $0.isSubset(of: shot.files) }
@@ -193,6 +193,7 @@ struct AnalysisAccess: Equatable {
             let current = try FileStamp(info)
             let prior = name == shot.photoName ? shot.evidence : shot.evidence?.companions?[name]
             if let saved = prior?.stamp, saved != current { throw PhotoInputIssue.changed }
+            try inspect(name, handle, info)
             return current
         }
     }
@@ -366,10 +367,47 @@ extension AnalysisAccess {
 }
 #endif
 
+// A mounted original may lack reliable change times. During the initial
+// full verification retain only block digests. Recheck the header (EXIF)
+// and rotate through the rest without rereading a large RAW on every tick.
+// New mesh requests still require the full file proof.
+struct PoseReadback {
+    private struct Block {
+        let offset: UInt64
+        let count: Int
+        let digest: SHA256.Digest
+    }
+    private var blocks = [String: [Block]]()
+    private var changes = [String: timespec]()
+
+    mutating func record(_ name: String, change: timespec, bytes: Data) {
+        changes[name] = change
+        let last = blocks[name]?.last
+        let offset = (last?.offset ?? 0) + UInt64(last?.count ?? 0)
+        blocks[name, default: []].append(Block(offset: offset, count: bytes.count, digest: SHA256.hash(data: bytes)))
+    }
+
+    func check(_ name: String, handle: FileHandle, info: stat, pass: Int) throws {
+        guard let parts = blocks[name], let header = parts.first else { return }
+        // smbfs can substitute mtime for ctime, or change ctime on every
+        // open. Only a stable, independently reported ctime saves the read.
+        let change = info.st_ctimespec, modified = info.st_mtimespec
+        if let old = changes[name], change.tv_sec == old.tv_sec, change.tv_nsec == old.tv_nsec,
+           change.tv_sec != modified.tv_sec || change.tv_nsec != modified.tv_nsec { return }
+        func verify(_ block: Block) throws {
+            try handle.seek(toOffset: block.offset)
+            guard let bytes = try handle.read(upToCount: block.count), bytes.count == block.count,
+                  SHA256.hash(data: bytes) == block.digest else { throw PhotoInputIssue.changed }
+        }
+        try verify(header)
+        if parts.count > 1 { try verify(parts[1 + pass % (parts.count - 1)]) }
+    }
+}
+
 extension AnalysisAccess {
     // A shared inventory digest alone cannot prove that the current mount
     // still holds that frame. Check every unstamped member via the safe fd.
-    func poseStamps(_ shot: Shot) throws -> [FileStamp] {
+    func poseStamps(_ shot: Shot, observe: (String, timespec, Data) -> Void = { _, _, _ in }) throws -> [FileStamp] {
         let before = try stamps(shot)
         var unstamped = false
         for name in Set([shot.photoName, shot.jpg].compactMap({ $0 })) {
@@ -379,8 +417,13 @@ extension AnalysisAccess {
             unstamped = true
             guard let handle = try openOriginal(file(shot.path(name))) else { throw fault("请重新核验画面") }
             defer { try? handle.close() }
+            var info = stat()
+            guard fstat(handle.fileDescriptor, &info) == 0 else { throw PhotoInputIssue.unverified }
             var digest = SHA256()
-            while let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty { digest.update(data: data) }
+            while let data = try handle.read(upToCount: 1024 * 1024), !data.isEmpty {
+                digest.update(data: data)
+                observe(name, info.st_ctimespec, data)
+            }
             let expected = main ? shot.evidence?.digest : shot.pairedDigest
             guard Data(digest.finalize()).base64EncodedString() == expected else { throw fault("画面已更换，请刷新") }
         }

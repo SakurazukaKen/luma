@@ -538,7 +538,25 @@ func checkSurface(_ browser: Browser, worker: URL) throws {
         try overwriteKeepingStamp(jpeg, with: originalJPEG)
         browser.list = try SourceFolder(root: temp.path, relative: "", flag: StopFlag()).photos
         try expectNoSavedPhoto("生成中焦距变化后不保存旧画面的识别或网格")
+        var shared = oldPair
+        shared.sharedRevision = 2
+        shared.sharedDigests = [shared.main: oldPair.evidence!.digest, "pair.JPG": oldPair.pairedDigest!]
+        shared.evidence = PhotoEvidence(digest: oldPair.evidence!.digest, stamp: nil, changeSeconds: -1, changeNanos: -1)
+        browser.list = [shared]
+        try Data("focal".utf8).write(to: response)
+        var ended = 0
+        bridge = try open { ended += 1 }
+        check("""
+            return (await request(2)).focal35 === 85 && (await request({surface:2})).format === 'mhr-lod1-v1';
+            """, "共享清单无本机浏览记录时可查看原 85 mm 网格")
+        RunLoop.main.run(until: Date().addingTimeInterval(2.2))
+        expect(ended == 0, "未变化的共享网格保持展示")
+        try overwriteKeepingStamp(jpeg, with: alternate)
+        RunLoop.main.run(until: Date().addingTimeInterval(4.2))
+        expect(ended == 1, "共享副本同路径和时间戳原位修改焦距后，已展示的网格必须只结束一次")
+        bridge.stop()
         try fm.removeItem(at: response)
+        print("PASS · 共享副本原位改焦距会停用已展示网格")
         print("PASS · SAM 生成期间同像素 JPEG 原位改焦距，回读拒绝旧网格")
     }
     print("PASS · 首次核验和已核验配对的焦距在识别、对照及网格请求中一致")
