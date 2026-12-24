@@ -1,5 +1,6 @@
 #if LUMA2
 import AppKit
+import Combine
 
 // The paired device boundary mirrors face_groups.py. Use a real isolated
 // shared index and synthetic digests, without any pairing or mounted volume.
@@ -11,6 +12,8 @@ private final class PeopleDevice: MacRatingDevice {
     let first = "10000000-0000-4000-8000-000000000001"
     let second = "10000000-0000-4000-8000-000000000002"
     var copyFrame: String?
+    var inventory = "snapshot"
+    var onInventory: (() -> Void)?
     var queries = [JSON]()
     var operations = [String]()
     var response: (JSON) throws -> JSON = { _ in throw fault("意外的人物请求") }
@@ -33,17 +36,24 @@ private final class PeopleDevice: MacRatingDevice {
         if operation == "jobs.selection" { return ["accepted": true] }
         operations.append(operation)
         switch operation {
+        case "protection.check":
+            if let prior = fields["checkInventory"] as? String {
+                return ["current": fields["token"] as? String == "policy", "inventoryCurrent": prior == inventory]
+            }
+            if fields["early"] as? Bool == true { return ["current":true, "early":[]] }
+            return ["current":true, "faceExchange":1]
         case "protection.sync":
             return ["epoch": 2, "token": "policy", "folders": ["excluded"], "history": [:], "cleared": 0, "deletions": []]
         case "protection.ack": return ["accepted": true]
         case "library.sync":
+            onInventory?()
             let groups: [JSON] = (1...81).map { i in
                 ["revision": i, "location": "album/\(i)", "files": [["path": "album/\(i).jpg", "sha256": frame(i)]]]
             }
             return ["online": true, "reset": true, "count": groups.count, "groups": groups, "invalidate": [],
-                    "complete": true, "cursor": "snapshot", "excluded": [], "aiExcluded": ["excluded"]]
+                    "complete": true, "cursor": inventory, "excluded": [], "aiExcluded": ["excluded"]]
         case "faces.groups", "faces.sync", "faces.apply":
-            guard fields["token"] as? String == "policy", fields["inventory"] as? String == "snapshot"
+            guard fields["token"] as? String == "policy", fields["inventory"] as? String == inventory
             else { throw fault("缺少 NAS 当前授权和清单") }
             queries.append(fields)
             return try response(fields)
@@ -72,7 +82,7 @@ func runNASPeopleTests() throws {
     let local = try copy("local")
     device.copyFrame = local.frameVersion
     let shared = try SharedLibrary(url)
-    let state = try shared.receive(device, root: device.root)
+    let state = try shared.receive(device, root: device.root, firstRatingMode: .off)
     let remote = try shared.snapshot(root: device.root)!.photos
     let access = try shared.protection()!.access(local: [])
     let input = PeopleLibrary(url: url, root: device.root, checkpoint: state, photos: [remote[0]],
@@ -276,6 +286,7 @@ func runNASPeopleTests() throws {
     try changed { try nas.search(groups: [device.first], mode: .all, version: "v1", flag: flag) }
     let paired = PeopleLibrary(url: url, root: device.root, checkpoint: state, photos: remote,
                                corrections: .init(), access: access, exclusions: [])
+    try checkQuietDirectory(device, library: paired, state: state)
     try checkOfflineTransfer(device, local: local, library: paired, snapshot: shared.snapshot(root: device.root)!)
     device.response = { [unowned device] _ in
         var policy = try shared.protection()!
@@ -288,6 +299,182 @@ func runNASPeopleTests() throws {
     try changed { try nas.change(edits[0].0, version: "v1", flag: flag) }
     guard device.queries.count == afterRevocation else { throw fault("授权变更后不可发出编辑请求") }
     print("PASS · 分页版本漂移与请求途中授权变化整批失效")
+}
+
+private func checkQuietDirectory(_ device: PeopleDevice, library: PeopleLibrary, state: LibraryCheckpoint) throws {
+    let view = Browser(try Ratings(library.url))
+    view.root = state.root
+    view.ratingPeer = { device }
+    view.unified = true
+    view.firstOpen = false
+    let other = assemble([["other", "outside.jpg"]], root: "/test-library")[0]
+    view.mac.photos = [other]
+    let sections = Dictionary(grouping: library.photos, by: \.date)
+    view.showSharedInventory(state, photos: library.photos, groups: sections)
+    let window = NSWindow(contentRect: view.bounds, styleMask: [.titled], backing: .buffered, defer: false)
+    window.contentView = view
+    device.response = { [unowned device] fields in
+        if fields["action"] as? String == "search" {
+            return ["state":"ok", "version":"v1", "total":1, "matches":[device.member(1)]]
+        }
+        if fields["action"] as? String == "references" {
+            return ["state":"ok", "version":"v1", "groups":[["id":device.first, "name":"同场 1"]]]
+        }
+        guard fields["action"] as? String == "list", let offset = fields["offset"] as? Int,
+              let limit = fields["limit"] as? Int else { throw fault("草稿不应自动提交") }
+        let rows = (1...49).dropFirst(offset).prefix(limit).map { index in
+            var row = device.group(index)
+            row["id"] = String(format: "10000000-0000-4000-8000-%012d", index)
+            row["name"] = "同场 \(index)"
+            return row
+        }
+        return ["state":"ok", "version":"v1", "total":49, "groups":rows]
+    }
+    view.search()
+    let draft = view.searchSession!.people
+    draft.start()
+    settle(draft)
+    draft.query = "同"
+    settle(draft)
+    guard draft.groups.count == 48 else { throw fault("找人没有显示第一页 · " + draft.issue) }
+    func check(_ phase: String) throws {
+        let before = device.queries.count, ids = draft.groups.map(\.id), responder = window.firstResponder
+        var flicker = [String]()
+        let rows = draft.$groups.sink { if $0.map(\.id) != ids { flicker.append("剩 \($0.count) 组") } }
+        let progress = draft.$progress.sink { if !$0.isEmpty { flicker.append($0) } }
+        let issues = draft.$issue.sink { if !$0.isEmpty { flicker.append($0) } }
+        defer { rows.cancel(); progress.cancel(); issues.cancel() }
+        for _ in 0..<2 {
+            view.sharedSync = StopFlag()
+            view.sharedSync = nil
+            view.showSharedInventory(state, photos: library.photos, groups: sections)
+            settle(draft)
+        }
+        let requests = device.queries.dropFirst(before).compactMap { $0["action"] as? String }
+        guard flicker.isEmpty, requests.isEmpty, draft.query == "同", window.firstResponder === responder else {
+            throw fault("\(phase)时核对相同清单 · \(flicker) · \(requests)")
+        }
+    }
+    let original = LibrarySettings()
+    defer { original.save() }
+    var settings = original
+    settings.source = device.root
+    settings.save()
+    let operations = device.operations.count, beforePoll = device.queries.count
+    view.pollPairedLibrary()
+    let deadline = Date().addingTimeInterval(5)
+    while view.checkingProtection && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    let observed = device.operations.dropFirst(operations)
+    guard !view.checkingProtection, observed.contains("protection.check"), !observed.contains("library.sync"),
+          device.queries.count == beforePoll, draft.groups.count == 48, draft.issue.isEmpty else {
+        throw fault("无变化轮询不应重新读取清单与人脸 · \(observed)")
+    }
+    try check("输入")
+    draft.more()
+    settle(draft)
+    guard draft.groups.count == 49 else { throw fault("找人没有显示第二页") }
+    try check("翻页")
+    draft.toggle(draft.groups[0])
+    draft.toggle(draft.groups[1])
+    draft.toggle(draft.groups[48])
+    draft.toggle(draft.groups[48])
+    try check("勾选")
+    guard draft.selection.included.map(\.id) == [device.first, device.second], draft.mode == .all,
+          draft.selection.excluded == [draft.groups[48].id] else { throw fault("未保留同框及排除条件") }
+    print("PASS · 核对相同清单保留找人输入、翻页、同框和排除草稿")
+
+    draft.clearSelection()
+    draft.toggle(draft.groups[0])
+    view.searchSession!.parse(applyNow: true)
+    settle(draft)
+    guard let photo = view.current, view.list.map(\.main) == ["1.jpg"] else { throw fault("未提交找人 · " + draft.issue) }
+    view.checkedPhotos = [photo.cacheID]
+    view.gridY = 92
+    view.search()
+    draft.toggle(draft.groups[1])
+    draft.mode = .any
+    let before = device.queries.count
+    for event in ["评分", "相同清单"] {
+        if event == "评分" {
+            try view.db.set(other.id, 4)
+            view.recount()
+            view.rebuild(photo.id, preserveView: true)
+        } else {
+            view.showSharedInventory(state, photos: library.photos, groups: sections)
+        }
+        let deadline = Date().addingTimeInterval(4)
+        while view.searching && Date() < deadline {
+            guard view.list.count == 1 else { throw fault("\(event)期间命中被清空") }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        settle(draft)
+        let requests = device.queries.dropFirst(before).compactMap { $0["action"] as? String }
+        guard requests.isEmpty, view.current?.cacheID == photo.cacheID, view.checkedPhotos == [photo.cacheID],
+              view.gridY == 92, draft.groups.count == 49, draft.selection.groups.count == 2, draft.mode == .any,
+              view.peopleFilter?.selection.groups.map(\.id) == [device.first] else {
+            throw fault("\(event)打断已提交找人或改变待提交条件 · \(requests) · \(draft.groups.count) 组")
+        }
+    }
+    print("PASS · 无关目录评分与相同清单保留已提交结果和不同的待提交条件")
+
+    let shared = try SharedLibrary(library.url)
+    var flicker = [String]()
+    let rows = draft.$groups.sink { if $0.count != 49 { flicker.append("剩 \($0.count) 组") } }
+    let progress = draft.$progress.sink { if !$0.isEmpty { flicker.append($0) } }
+    defer { rows.cancel(); progress.cancel() }
+    device.inventory = "republished"
+    view.sharedSync = StopFlag()
+    _ = try shared.receive(device, root: device.root)
+    view.sharedSync = nil
+    let updated = try shared.snapshot(root: device.root)!
+    view.showSharedInventory(updated.state, photos: updated.photos, groups: sections)
+    settle(draft)
+    guard flicker.isEmpty, device.queries.count == before, draft.issue.isEmpty,
+          view.current?.cacheID == photo.cacheID, view.checkedPhotos == [photo.cacheID] else {
+        throw fault("相同内容重新发布不应打断找人 · \(flicker) · \(draft.issue)")
+    }
+    view.searchSession!.parse(applyNow: true)
+    settle(draft)
+    let sent = device.queries.dropFirst(before)
+    guard sent.count == 1, sent.first?["inventory"] as? String == "republished",
+          sent.first?["action"] as? String == "search", view.peopleFilter?.selection.groups.count == 2 else {
+        throw fault("新提交应使用已核对的新清单 · " + draft.issue)
+    }
+    print("PASS · 相同内容重新发布不刷新找人，下一次提交使用新清单")
+
+    view.search()
+    draft.toggle(draft.groups[2])
+    let sentBefore = device.queries.count
+    device.inventory = "snapshot"
+    device.onInventory = {
+        DispatchQueue.main.sync { view.searchSession!.parse(applyNow: true) }
+    }
+    defer { device.onInventory = nil }
+    view.pollPairedLibrary()
+    let end = Date().addingTimeInterval(5)
+    while (view.checkingProtection || view.scanning != nil || view.searching || draft.busy) && Date() < end {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    let resumed = device.queries.dropFirst(sentBefore)
+    guard resumed.count == 1, resumed.first?["inventory"] as? String == "snapshot",
+          resumed.first?["action"] as? String == "search", view.peopleFilter?.selection.groups.count == 3 else {
+        throw fault("共享清单发布前的提交应等新内容载入 · \(resumed.compactMap { $0["action"] as? String }) · \(draft.issue) · \(view.searchSummary)")
+    }
+    print("PASS · 配对核对与清单发布重叠时，提交只使用最新清单一次")
+
+    view.search()
+    let submitted = device.queries.count
+    view.sharedSync = StopFlag()
+    view.searchSession!.parse(applyNow: true)
+    draft.mode = .all
+    draft.removeFromSelection(device.first)
+    view.sharedSync = nil
+    settle(draft)
+    guard device.queries.count == submitted, view.peopleFilter?.selection.groups.count == 3,
+          draft.selection.groups.count == 2, draft.mode == .all, view.searchPanel != nil else {
+        throw fault("核对期间修改条件后不得自动提交新草稿")
+    }
+    print("PASS · 等待核对时修改同框或移除人物，旧提交不自动套用新草稿")
 }
 
 // Reopen the client after the first receipt is lost. Only the authorized
@@ -451,10 +638,13 @@ private func checkOfflineTransfer(_ device: PeopleDevice, local: Shot, library: 
         throw fault("人物搜索断开原片应切换到同画面副本并保留勾选与位置，实际 \(viewer.current?.main ?? "-")")
     }
     viewer.sharedSync = StopFlag()
-    guard viewer.list.isEmpty else { throw fault("权限核对时暂停人物命中") }
+    guard viewer.list.count == 4 else { throw fault("核对开始时应保持已验证的人物命中") }
     group[4] = device.second
     visibilityVersion = "received"
-    try exchange()
+    let store = try SharedLibrary(library.url)
+    viewer.pairedSync = viewer.sharedSync
+    try viewer.exchangeFaces(store, device: device, snapshot: snapshot, policy: store.protection()!, flag: viewer.pairedSync!)
+    viewer.pairedSync = nil
     viewer.sharedSync = nil
     viewer.sharedSourceConnected()
     viewer.showSharedInventory(snapshot.state, photos: library.photos, groups: sections)
@@ -510,11 +700,10 @@ private func checkLiveDirectory(_ device: PeopleDevice, library: PeopleLibrary, 
     guard listings == 2, draft.source == .nas, draft.groups.map(\.name) == ["同场"] else {
         throw fault("启动时应等待配对完成，优先显示 NAS 当前分组 · " + draft.issue)
     }
-    view.peopleAccessChanged()
-    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    draft.reload()
     settle(draft)
     guard listings == 3, draft.groups.count == 1, draft.issue.isEmpty else {
-        throw fault("首次打开后发布共享清单应重新读取空选择的人物列表")
+        throw fault("用户主动刷新应重新读取人物列表")
     }
     draft.toggle(draft.groups[0])
     var results = [PeopleFilter]()
@@ -523,21 +712,32 @@ private func checkLiveDirectory(_ device: PeopleDevice, library: PeopleLibrary, 
     guard submitted.wait(timeout: .now() + 3) == .success else { throw fault("未提交 NAS 人物查询") }
     view.sharedSync = StopFlag()
     release.signal()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+    guard results.isEmpty, draft.groups.count == 1, draft.issue.isEmpty else {
+        throw fault("提交途中核对应保留列表、暂缓交付 · \(draft.groups.count) 组 · " + draft.issue)
+    }
     view.sharedSync = nil
     settle(draft)
-    guard results.count == 1, results.first?.matches?.represented == 1, searches == 2 else {
-        throw fault("轮询期间应丢弃旧结果，重新核对后完成同一次提交 · " + draft.issue)
+    guard results.count == 1, results.first?.matches?.represented == 1, searches == 1, listings == 3 else {
+        throw fault("核对通过后应只交付一次，无需重读列表或重复搜索 · " + draft.issue)
     }
+    view.sharedSync = StopFlag()
+    submit()
+    guard results.count == 1, searches == 1, draft.issue.isEmpty else { throw fault("核对期间提交应静默等待") }
+    view.sharedSync = nil
+    view.sharedSync = nil
+    settle(draft)
+    guard results.count == 2, searches == 2, listings == 3 else { throw fault("等待中的提交应自动继续一次") }
     version = "online2"
     submit()
     settle(draft)
-    guard results.count == 2, results.last?.version == version, searches == 4 else {
+    guard results.count == 3, results.last?.version == version, searches == 4 else {
         throw fault("分组更新后仅重试一次只读检索 · " + draft.issue)
     }
     reject = true
     submit()
     settle(draft)
-    guard results.count == 2, searches == 5, !draft.issue.isEmpty, draft.blocked else {
+    guard results.count == 3, searches == 5, !draft.issue.isEmpty, draft.blocked else {
         throw fault("权限失效不得重试或显示本机替代结果")
     }
     print("PASS · 已有离线索引优先查在线人物，轮询后重验提交，目录过期仅重试读，授权变化拒绝")

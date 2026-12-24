@@ -132,9 +132,14 @@ extension Browser {
     func recount(reusingLocal: Bool = false) {
         let reuse = reusingLocal && combined.ratingRevision == db.identities.ratingRevision &&
             combined.exclusions == effectiveExclusions && combined.local.photos.count == mac.photos.count
+        #if LUMA2
+        let previous = combined
+        #endif
         combine(reusingLocal: reuse)
         #if LUMA2
-        peopleFilter?.needsRefresh = true
+        if let filter = peopleFilter, filter.matches == nil || !combined.samePeopleCopies(as: previous) {
+            peopleFilter?.needsRefresh = true
+        }
         updateDateProgress(reusingLocal: reuse)
         updateFolderTree()
         #endif

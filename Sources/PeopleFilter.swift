@@ -128,6 +128,20 @@ extension PeopleSelection {
     }
 }
 
+extension UnifiedLibrary {
+    // Recounting ratings does not change the eligible copies of a face.
+    func samePeopleCopies(as previous: UnifiedLibrary) -> Bool {
+        func same(_ left: Shot, _ right: Shot) -> Bool {
+            left.id == right.id && left.files == right.files && left.frameVersion == right.frameVersion &&
+            left.sharedRevision == right.sharedRevision && left.inheritedAIExclusion == right.inheritedAIExclusion &&
+            left.browseVersion == right.browseVersion && left.evidence == right.evidence
+        }
+        return peopleCorrections == previous.peopleCorrections && browseOnly == previous.browseOnly &&
+            local.photos.elementsEqual(previous.local.photos, by: same) &&
+            source.photos.elementsEqual(previous.source.photos, by: same)
+    }
+}
+
 extension Browser {
     func refreshPeople(_ filter: PeopleFilter, flag: StopFlag, then: @escaping () -> Void) {
         let load = peopleLibrary(), make = PeopleSession.directory(ratingPeer)
@@ -173,14 +187,12 @@ extension Browser {
         rebuild()
     }
 
-    func peopleAccessChanged(except inventory: StopFlag? = nil) {
+    func peopleAccessChanged() {
         peopleAccessGeneration = UUID()
         peopleCache?.clear()
         let active = workspace?.tool as? PeopleSession
-        if let active, inventory == nil || active.inventory !== inventory { active.accessChanged() }
-        if let draft = searchSession?.people, draft !== active, inventory == nil || draft.inventory !== inventory {
-            draft.accessChanged()
-        }
+        active?.accessChanged()
+        if let draft = searchSession?.people, draft !== active { draft.accessChanged() }
         invalidatePeople()
     }
 
@@ -192,8 +204,9 @@ extension Browser {
 
     func refreshFaceResults() {
         peopleCache?.clear()
-        guard peopleFilter != nil, !clearingAnalysis, sharedSync == nil else { return }
+        guard peopleFilter != nil, !clearingAnalysis else { return }
         peopleFilter?.needsRefresh = true
+        guard sharedSync == nil else { return }
         rebuild(current?.id, at: index, preserveView: true)
     }
 
