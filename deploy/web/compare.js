@@ -33,6 +33,7 @@ export function showMannequin(get, {model, projection, bitmap, loadSurface, char
   const host = get("preview"), source = get("photo"), figure = get("figure");
   const frame = model.surfaceFrame(projection);
   const faceSelect = get("surface-face"), hairSelect = get("surface-hair");
+  const gaze = get("surface-gaze");
   const focus = get("focus"), opacity = get("opacity");
   let surface, drag, animation, yaw = 0, pitch = 0, whole = false;
   const lens = get("lens"), slider = get("lens-range");
@@ -92,7 +93,8 @@ export function showMannequin(get, {model, projection, bitmap, loadSurface, char
       }
       if (bitmap && !turning) source.getContext("2d").drawImage(bitmap,photo.left,photo.top,photo.width,photo.height);
       const focal35 = manual ?? (whole && !exif ? model.filmDiagonal : undefined);
-      const pixels = surface.mesh.render({width,height,photo,clip,yaw,pitch,whole,dragging,focal35});
+      const followGaze = gaze.getAttribute("aria-pressed")==="true";
+      const pixels = surface.mesh.render({width,height,photo,clip,yaw,pitch,whole,dragging,focal35,followGaze});
       figure.getContext("2d").putImageData(new win.ImageData(pixels,width,height),0,0);
       surface.didDraw();
     } catch { surface.drawFailed(); }
@@ -166,6 +168,11 @@ export function showMannequin(get, {model, projection, bitmap, loadSurface, char
     originalAngle();
     draw();
   },{signal});
+  gaze.addEventListener("click",() => {
+    if (!surface.styled) return;
+    gaze.setAttribute("aria-pressed",gaze.getAttribute("aria-pressed")!=="true");
+    draw(true);
+  },{signal});
   get("surface-whole").addEventListener("click",() => {
     if (whole) return get("surface-reset").click();
     whole = true;
@@ -182,6 +189,7 @@ export function showMannequin(get, {model, projection, bitmap, loadSurface, char
     get("status").textContent = "";
     get("surface-status").textContent = (bitmap ? "" : "无可用的对照原片 · ") + message;
     get("style-tools").hidden = hairSelect.hidden;
+    gaze.hidden = !surface.styled;
     source.hidden = get("overlay").hidden = get("pair").hidden = !bitmap;
     host.classList.toggle("mesh-only",!bitmap);
     get("surface-tools").hidden = host.hidden = get("controls").hidden = false;

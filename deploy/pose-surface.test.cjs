@@ -496,6 +496,46 @@ test("Mac SAM-only lets the user choose another person when the current guide is
   assert.deepEqual(messages,[-1,0,1,{surface:1},0,1]);
 });
 
+test("SAM gaze starts off in each Mac window and is available only on the styled preview", {skip:!realStyle}, async t => {
+  const {get,click,messages} = await singleSAM(t,subject);
+  const toggle = get("surface-gaze");
+  assert.ok(toggle && !toggle.hidden && toggle.closest("#surface-style-tools"));
+  assert.equal(toggle.textContent,"目光跟随");
+  assert.equal(toggle.getAttribute("aria-pressed"),"false");
+  click("surface-gaze");
+  await tick();
+  assert.equal(toggle.getAttribute("aria-pressed"),"true");
+  const other = await singleSAM(t,subject);
+  assert.equal(other.get("surface-gaze").getAttribute("aria-pressed"),"false");
+  assert.deepEqual(messages,[-1,{surface:0}]);
+  const raw = await singleSAM(t);
+  assert.ok(raw.get("surface-gaze").hidden);
+});
+
+test("Mac SAM gaze redraws the same eyes at the chosen lens and restores the exact frame", {skip:!realStyle}, async t => {
+  const {get,canvas,win,image,click,viewer,change,messages,document} = await singleSAM(t,subject);
+  change("surface-face","lady");
+  change("surface-hair","twin");
+  document.querySelector('[data-focal="85"]').click();
+  canvas.dispatchEvent(new win.KeyboardEvent("keydown",{key:"ArrowRight"}));
+  await tick();
+  const base = image(), camera = viewer.view;
+  assert.equal(camera.focal35,85);
+  for (let i=0; i<2; i++) {
+    click("surface-gaze");
+    await tick();
+    assert.ok(!image().equals(base));
+    assert.deepEqual(image().subarray(frame.width*90*4),base.subarray(frame.width*90*4));
+    click("surface-gaze");
+    await tick();
+    assert.ok(image().equals(base));
+    assert.deepEqual(viewer.view,camera);
+    assert.equal(get("surface-face").value,"lady");
+    assert.equal(get("surface-hair").value,"twin");
+  }
+  assert.deepEqual(messages,[-1,{surface:0}]);
+});
+
 test("Mac SAM-only keeps the temporary appearance on the same mesh, with no original or editor switch", async t => {
   const {get,viewer,image,click,win,change,messages} = await singleSAM(t,subject);
   const first = image();
@@ -2311,6 +2351,49 @@ for (const [status,reason,expected] of [
   assert.equal(surfaces().length,1);
   assert.equal(surfaces()[0].body.cachedOnly,cached ? true : undefined);
   assert.ok(!get("open") && !get("estimate"));
+});
+
+for (const pointerType of ["mouse","touch"]) test("inline Web SAM gaze with "+pointerType+" restores the same view without a transfer", {skip:!realStyle}, async t=>{
+  const flow = windowsAnalysis();
+  flow.status({action:"start3d"});
+  const {win,get,image,surfaces,requests} = await gallery(t,()=>Response.json(subject.data),
+    {...subject.projection,surfaceCached:true},flow);
+  const toggle = get("surface-gaze");
+  assert.ok(toggle && !toggle.hidden && toggle.closest("#white-controls"));
+  assert.equal(toggle.textContent,"目光跟随");
+  assert.equal(toggle.getAttribute("aria-pressed"),"false");
+  const transfers = () => requests.filter(r=>r.url!=="/api/pose-comparison" || r.body.choice);
+  const initial = transfers();
+  const orbit = (type,clientX)=>get("figure").dispatchEvent(new win.PointerEvent("pointer"+type,
+    {pointerType,pointerId:1,clientX,clientY:80,button:0,bubbles:true}));
+  orbit("down",170);
+  orbit("move",150);
+  orbit("up",150);
+  await tick();
+  const base = image();
+  toggle.click();
+  await tick();
+  assert.equal(toggle.getAttribute("aria-pressed"),"true");
+  assert.ok(!image().equals(base));
+  toggle.click();
+  await tick();
+  assert.ok(image().equals(base));
+  assert.deepEqual(transfers(),initial);
+  assert.equal(surfaces().length,1);
+});
+
+test("closing and reopening the Web SAM panel starts a fresh gaze setting", {skip:!realStyle}, async t=>{
+  const flow = windowsAnalysis();
+  flow.status({action:"start3d"});
+  const {get,click,image} = await gallery(t,()=>Response.json(subject.data),{...subject.projection,surfaceCached:true},flow);
+  const first = image();
+  click("surface-gaze");
+  click("close");
+  assert.ok(get("preview").hidden);
+  document.getElementById("white").click();
+  await until(()=>!get("preview").hidden);
+  assert.equal(get("surface-gaze").getAttribute("aria-pressed"),"false");
+  assert.ok(image().equals(first));
 });
 
 test("turning, overlay, focus and whole-body framing all use the selected SAM mesh", async t => {
