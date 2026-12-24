@@ -32,7 +32,7 @@ final class OfflineThumbnails {
         active = flag
         progress = "核对离线缩略图"
         let database = client.db.url, pairing = client.ratingPeer
-        let folder = client.folderPath.isEmpty ? client.current?.folder : client.folderPath
+        let folder = client.folderPath.isEmpty ? client.current?.folder : client.priorityFolder(under: client.root)
         let selected = client.current?.frameVersion
         DispatchQueue.global(qos: .background).async { [weak self, weak client] in
             var finished = false, revoked = false, issue = ""

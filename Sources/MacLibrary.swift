@@ -215,8 +215,7 @@ extension Browser {
     var selectionPhotos: [Shot] {
         #if LUMA2
         if !folderPath.isEmpty {
-            let prefix = folderPath + "/"
-            return scopePhotos.filter { $0.folder == folderPath || $0.folder.hasPrefix(prefix) }
+            return scopePhotos.filter { folderTree.locations.contains($0, in: folderPath) }
         }
         #endif
         guard let day else { return scopePhotos }

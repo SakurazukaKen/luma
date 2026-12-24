@@ -1,6 +1,33 @@
 import AppKit
 
 func checkFolderTree(_ parent: URL, jpeg: Data) throws {
+    do {
+        let nas = "/Volumes/media/photos", mac = "/Mac/ImportPhotos"
+        let day = "2026/2026-03-08"
+        let remote = assemble([[day, "A.jpg"]], root: nas)[0]
+        let different = assemble([["260308", "A.jpg"]], root: mac)[0]
+        let copy = assemble([["legacy", "renamed.jpg"]], root: mac)[0]
+        let local = assemble([[day, "other.jpg"]], root: mac)[0]
+        var library = UnifiedLibrary()
+        library.source.photos = [remote]
+        library.source.first = ["a": 0]
+        library.local.photos = [different, copy, local]
+        library.local.first = ["b": 0, "a": 1, "c": 2]
+        var folders = Set(library.photos.map(\.folder))
+        let locations = FolderLocations(source: nas, target: mac, library: library, folders: &folders)
+        var tree = FolderTree(folders: folders, locations: locations)
+        for (shot, id) in [(remote, "a"), (different, "b"), (copy, "a"), (local, "c")] {
+            tree.include(shot, id: id, stars: 0)
+        }
+        expect(tree.rows(folded: []).map(\.title) == ["全部", "2026", "2026-03-08"] &&
+               tree.label(day) == "0 / 3" && tree.label("") == "0 / 3", "新旧日期共用目录，同名异图不合并")
+        tree.update([copy, remote], id: "a", rated: true)
+        expect(tree.label("2026") == "1 / 3" && tree.label(day) == "1 / 3" &&
+               tree.rows(folded: ["2026"]).count == 2, "跨端改星只计一次，按合并年份折叠")
+        expect(locations.directories(day) == [mac + "/260308", mac + "/" + day, nas + "/" + day] &&
+               locations.directories("2026") == [mac + "/2026", nas + "/2026"], "排除菜单只接收实际目录")
+        print("PASS · NAS 和 ImportPhotos 共用年份日期，保留同名异图与物理目录边界")
+    }
     try fm.createDirectory(at: parent.appendingPathComponent("路径浏览"), withIntermediateDirectories: true)
     let root = parent.appendingPathComponent("路径浏览").standardizedFileURL.resolvingSymlinksInPath()
     let database = parent.appendingPathComponent("路径索引")
@@ -184,6 +211,26 @@ func checkFolderTree(_ parent: URL, jpeg: Data) throws {
     click(nas.appendingPathComponent("1999-11-10"))
     expect(view.current?.capture?.day == "2026-01-01" && view.offlineCount == 1 && view.list.count == 1,
            "真实路径与相机日期独立，离线副本可浏览")
+    // Only the designated receiving directory shares the paired outline.
+    let previousTarget = view.target
+    view.target = root
+    view.recount()
+    click(nil)
+    let outline = view.folderTree.rows(folded: [])
+    expect(!outline.contains { $0.path == nas.path || $0.path == root.path } &&
+           outline.filter { $0.title == "夜场" }.count == 2,
+           "同一张的两个本机副本都跟随归档目录，其他照片保留自己的子目录")
+    click(nas.appendingPathComponent("1999-11-10/夜场"))
+    expect(view.list.count == 1 && view.offlineCount == 0 && view.current?.folder.hasPrefix(root.path) == true &&
+           view.folderTree.label("1999-11-10/夜场") == "1 / 1", "归档子目录去重并优先使用可读本机原片")
+    view.applySearch(PhotoSearch(include: [.filename("副本")]))
+    waitForPhotos(view)
+    click(nas.appendingPathComponent("1999-11-10"))
+    expect(view.list.map(\.id) == [copy.id] && view.folderMatches?.counts["1999-11-10"] == 1,
+           "搜索按合并后的目录投影，名称匹配仍指向真实副本")
+    view.target = previousTarget
+    view.recount()
+    print("PASS · 配对归档与接收目录共用一棵树，改名后副本、评分和搜索仍合并")
     view.applySearch(PhotoSearch(include: [.path("1999-11-10"), .day("2026-01-01", "2026-01-01")]))
     waitForPhotos(view)
     let coverage = view.accessibilityLabel() ?? ""

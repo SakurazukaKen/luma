@@ -1,21 +1,86 @@
 #if LUMA2
 import AppKit
 
-// The empty path is the synthetic "all" node. Every other key is an
-// absolute physical directory, including the selected library roots.
+// The paired archive and the Mac receiving directory share a relative
+// outline. Other libraries keep their absolute keys. Never use a display
+// path for file operations or for evaluating a physical path predicate.
+struct FolderLocations {
+    private var relative = [String: String]()
+    private var copies = [String: [String]]()
+    private var physical = [String: Set<String>]()
+
+    init() {}
+
+    init(source: String, target: String, library: UnifiedLibrary, folders: inout Set<String>) {
+        var imports = Set<String>()
+        for folder in folders {
+            if folder == source || folder.hasPrefix(source + "/") {
+                relative[folder] = String(folder.dropFirst(source.count + 1))
+            } else if !target.isEmpty && (folder == target || folder.hasPrefix(target + "/")) {
+                imports.insert(folder)
+                var name = String(folder.dropFirst(target.count + 1))
+                if let first = name.split(separator: "/").first, first.count == 6,
+                   let day = canonicalDate(String(first)) {
+                    name = String(day.prefix(4)) + "/" + day + String(name.dropFirst(first.count))
+                }
+                relative[folder] = name
+            }
+        }
+        // The same original can still be in an old Mac directory after a
+        // NAS rename. Follow confirmed identities, including manual splits.
+        var visible = Set<String>()
+        if !imports.isEmpty {
+            for id in library.local.first.keys {
+                let archive = Set(library.source.copies(id).compactMap { relative[$0.folder] })
+                for shot in library.local.copies(id) where imports.contains(shot.folder) {
+                    if archive.isEmpty || relative[shot.folder].map(archive.contains) == true { visible.insert(shot.folder) }
+                    if !archive.isEmpty { copies[shot.id] = Array(archive) }
+                }
+            }
+        }
+        folders = Set(folders.compactMap { folder in
+            guard let name = relative[folder] else { return folder }
+            let local = imports.contains(folder)
+            if local && !visible.contains(folder) { return nil }
+            let base = local ? target : source
+            var path = folder, key = name
+            while path != base && !key.isEmpty {
+                if !physical[key, default: []].insert(path).inserted { break }
+                path = (path as NSString).deletingLastPathComponent
+                key = (key as NSString).deletingLastPathComponent
+            }
+            return name
+        })
+    }
+
+    func paths(_ shot: Shot) -> [String] {
+        copies[shot.id] ?? [relative[shot.folder] ?? shot.folder]
+    }
+
+    func contains(_ shot: Shot, in path: String) -> Bool {
+        path.isEmpty || paths(shot).contains { $0 == path || $0.hasPrefix(path + "/") }
+    }
+
+    func directories(_ key: String) -> Set<String> {
+        key.hasPrefix("/") ? [key] : physical[key] ?? []
+    }
+}
+
 struct FolderTree {
+    let locations: FolderLocations
     private(set) var parents = [String: String]()
     private var progress = [String: DateProgress]()
     private(set) var children = [String: [String]]()
     private var outline = [DateRow]()
     private var collapsed = Set<String>()
 
-    init(roots: Set<String> = [], folders: Set<String> = []) {
+    init(roots: Set<String> = [], folders: Set<String> = [], locations: FolderLocations = FolderLocations()) {
+        self.locations = locations
         var known = Set<String>()
         for folder in roots.union(folders) where !folder.isEmpty {
             var path = folder
             let base = roots.filter { folder == $0 || folder.hasPrefix($0 + "/") }
-                .min { $0.count < $1.count } ?? folder
+                .min { $0.count < $1.count } ?? (folder.hasPrefix("/") ? folder : "")
             while known.insert(path).inserted {
                 let parent = path == base ? "" : (path as NSString).deletingLastPathComponent
                 parents[path] = parent
@@ -28,21 +93,23 @@ struct FolderTree {
     }
 
     mutating func include(_ shot: Shot, id: String, stars: Int) {
-        var path = shot.folder
-        while true {
-            progress[path, default: DateProgress()].include(id, stars: stars)
-            guard let parent = parents[path] else { break }
-            path = parent
+        for var path in locations.paths(shot) {
+            while true {
+                progress[path, default: DateProgress()].include(id, stars: stars)
+                guard let parent = parents[path] else { break }
+                path = parent
+            }
         }
     }
 
     mutating func update(_ copies: [Shot], id: String, rated: Bool) {
         for shot in copies {
-            var path = shot.folder
-            while true {
-                progress[path]?.update(id, rated: rated)
-                guard let parent = parents[path] else { break }
-                path = parent
+            for var path in locations.paths(shot) {
+                while true {
+                    progress[path]?.update(id, rated: rated)
+                    guard let parent = parents[path] else { break }
+                    path = parent
+                }
             }
         }
     }
@@ -69,22 +136,25 @@ struct FolderTree {
 // Retain only copies that passed the committed query. A path change
 // projects the ranked identities locally, without re-encoding the query.
 struct FolderMatches {
+    private let locations: FolderLocations
     private let result: SearchScope.Results
     private var alternatives = [String: [Shot]]()
     private(set) var counts = [String: Int]()
 
     init(_ browser: Browser, _ global: SearchScope.Results) {
         result = global
+        locations = browser.folderTree.locations
         for hit in global.photos {
             let copies = browser.combined.copies(browser.db.identity(hit))
             var paths = Set<String>()
             for copy in copies where copy.id == hit.id || global.qualifyingPaths.contains(copy.id) {
                 if copy.id != hit.id { alternatives[hit.id, default: []].append(copy) }
-                var path = copy.folder
-                while paths.insert(path).inserted {
-                    counts[path, default: 0] += 1
-                    guard let parent = browser.folderTree.parents[path] else { break }
-                    path = parent
+                for var path in locations.paths(copy) {
+                    while paths.insert(path).inserted {
+                        counts[path, default: 0] += 1
+                        guard let parent = browser.folderTree.parents[path] else { break }
+                        path = parent
+                    }
                 }
             }
         }
@@ -92,7 +162,7 @@ struct FolderMatches {
 
     func localCopy(of hit: Shot, in path: String, scope: SearchScope) -> Shot? {
         alternatives[hit.id]?.first { copy in
-            (path.isEmpty || copy.folder == path || copy.folder.hasPrefix(path + "/")) &&
+            locations.contains(copy, in: path) &&
                 copy.frameVersion == hit.frameVersion && scope.available(copy)
         }
     }
@@ -100,8 +170,7 @@ struct FolderMatches {
     func selection(_ path: String, scope: SearchScope) -> SearchScope.Results {
         guard !path.isEmpty else { return result }
         var subset = result
-        let prefix = path + "/"
-        func inside(_ shot: Shot) -> Bool { shot.folder == path || shot.folder.hasPrefix(prefix) }
+        func inside(_ shot: Shot) -> Bool { locations.contains(shot, in: path) }
         subset.photos = []
         subset.selected = nil
         subset.counts.offline = 0
@@ -118,6 +187,11 @@ struct FolderMatches {
 }
 
 extension Browser {
+    func priorityFolder(under base: String) -> String {
+        guard !folderPath.isEmpty, !folderPath.hasPrefix("/") else { return folderPath }
+        return folderTree.locations.directories(folderPath).filter { $0.hasPrefix(base + "/") }.sorted().first ?? ""
+    }
+
     var indexCoverage: String? {
         var parts = [String]()
         func progress(_ title: String, _ count: Int, _ total: Int) -> String {
@@ -152,7 +226,7 @@ extension Browser {
     func folderLabel(_ path: String) -> String {
         if query.isEmpty {
             let value = folderTree.label(path)
-            if indexCoverage != nil && (path.isEmpty || path == root || path.hasPrefix(root + "/")) {
+            if indexCoverage != nil && (!path.hasPrefix("/") || path == root || path.hasPrefix(root + "/")) {
                 return value == "0 / 0" ? "…" : value + "⁺"
             }
             return value
@@ -176,7 +250,14 @@ extension Browser {
                 }
             }
         }
-        folderTree = FolderTree(roots: roots, folders: paths)
+        var locations = FolderLocations()
+        if !singlePhoto, !root.isEmpty, sharedCheckpoint != nil {
+            let destination = target.standardizedFileURL.path
+            roots.remove(root)
+            roots.remove(destination)
+            locations = FolderLocations(source: root, target: destination, library: combined, folders: &paths)
+        }
+        folderTree = FolderTree(roots: roots, folders: paths, locations: locations)
         let ratings = RatingSnapshot(db)
         for index in [combined.local, combined.source] {
             for shot in index.photos {
@@ -291,7 +372,7 @@ extension Browser {
                 }
                 let symbol = path.isEmpty ? "square.grid.2x2" : branch && !fold ? "folder.fill" : "folder"
                 icon(symbol, R(x: x + 16, y: y, width: 20, height: height), 12,
-                     exclusion(path) != nil ? gold : selected ? accent : sub)
+                     folderTree.locations.directories(path).contains(where: { exclusion($0) != nil }) ? gold : selected ? accent : sub)
                 let progress = folderLabel(path)
                 let width = ceil((progress as NSString).size(withAttributes: [
                     .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)

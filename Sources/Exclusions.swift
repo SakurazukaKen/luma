@@ -53,7 +53,8 @@ extension Browser {
             menu.addItem(withTitle: "浏览 · 全部", action: #selector(browseAllFolders), keyEquivalent: "").target = self
             return menu
         }
-        let paths = [row.path]
+        let paths = folderTree.locations.directories(row.path)
+        guard !paths.isEmpty else { return nil }
         #else
         let date = row.path
         var paths = Set((scopeDays[date] ?? []).map(\.folder))

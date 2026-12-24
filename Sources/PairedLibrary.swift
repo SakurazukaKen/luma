@@ -98,7 +98,7 @@ extension Browser {
               ratingExchange == nil, !clearingAnalysis, !clearingPoseCache else { return }
         let path = root, peer = ratingPeer, grant = macRatingGrant, flag = StopFlag()
         let started = RatingChange.now
-        let priority = !folderPath.isEmpty ? folderPath : current?.folder ??
+        let priority = !folderPath.isEmpty ? priorityFolder(under: root) : current?.folder ??
             prefs.string(forKey: lastKey).map { ($0 as NSString).deletingLastPathComponent }
         let mount = transfers.volumes.mount
         checkOriginals()

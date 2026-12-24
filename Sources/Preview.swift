@@ -858,7 +858,7 @@ extension Browser {
         guard !photos.isEmpty else { return }
         let flag = holds.flag(.thumbnail)
         localThumbnails = flag
-        pipe.cacheThumbnails(photos, folder: folderPath, flag: flag) { [weak self] in
+        pipe.cacheThumbnails(photos, folder: priorityFolder(under: target.path), flag: flag) { [weak self] in
             if self?.localThumbnails === flag { self?.localThumbnails = nil }
         }
     }
