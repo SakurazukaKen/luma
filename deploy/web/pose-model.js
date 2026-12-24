@@ -2068,6 +2068,7 @@ const PoseModel = (() => {
       const bend = add(mul(bow,taper),arc);
       return t=>point(add(mix(start,target,t),mul(bend,t*(1-t))));
     });
+    const neckStart = next;
     last = lower;
     for (let j=1; j<5; j++) {
       const ring = neckPaths.map(sample=>sample(j/5));
@@ -2077,7 +2078,7 @@ const PoseModel = (() => {
     bridge(last,end,faces);
     if (next>trunkStart) throw Error("脸型过大");
     while (next<trunkStart) point(center);
-    return faces;
+    return {faces,neckStart};
   }
 
   const fade = (a,b,x) => {
@@ -3570,7 +3571,7 @@ const PoseModel = (() => {
     shapeSurface(xyz,out,pose,triangles);
     out.set(layer.vertices,xyz.length);
     const art = hideHead ? null : faceReference(face);
-    const head = hideHead ? closeCollar(out,pose) : poseFace(out,pose,art);
+    const {faces:head,neckStart} = hideHead ? {faces:closeCollar(out,pose)} : poseFace(out,pose,art);
     // Only this temporary copy exchanges the head. Never draw the SAM
     // face under the artist's features, including from below or in profile.
     const faces = new Uint16Array(triangles.length+head.length+layer.faces.length);
@@ -3591,25 +3592,93 @@ const PoseModel = (() => {
     const visible = faces.subarray(0,n);
     const normals = surfaceNormals(out,visible);
     layer.softenCrown?.(out,normals,xyz.length/3);
-    return {out,triangles:visible,normals,tones:art?.tones,ridges:layer.ridges,irises:art?.irises};
+    return {out,triangles:visible,normals,neckStart,tones:art?.tones,ridges:layer.ridges,irises:art?.irises};
   }
 
   function styleSurface(xyz,triangles,pose,hair,face,sourceCamera) {
     const styled = styledGeometry(xyz,triangles,pose,hair,true,false,face);
     if (!styled) return null;
     const {out,triangles:visible,normals,tones,ridges} = styled;
-    const gaze = styled.irises.every(eye=>eye.iris) && {axes:pose.axes,radius:pose.radius,eyes:styled.irises};
+    const gaze = gazeRig(styled,pose,xyz.length/3);
     return surfaceRenderer(out,visible,sourceCamera,{reference:xyz,tones,normals,ridges,gaze});
   }
 
-  function aimEyes(xyz,{axes,radius,eyes},camera) {
-    const posed = xyz.slice();
+  function gazeRig({out,neckStart,irises},pose,hairStart) {
+    const {axes,chestAxes} = pose;
+    if (!irises.every(eye=>eye.iris) || dot(axes[2],chestAxes[2])<0 || dot(axes[1],chestAxes[1])<0) return null;
+    const weights = new Float32Array(out.length/3);
+    weights.fill(1,0,neckStart);
+    // The four bridge rings go from the stationary collar to the jaw.
+    for (let k=0; k<4; k++) {
+      const first = neckStart+k*neckBase.length;
+      weights.fill(fade(0,5,k+1),first,first+neckBase.length);
+    }
+    // Keep the roots with the cranium. Loose lengths ease back into the
+    // original drape over the fixed shoulder and back.
+    for (let i=hairStart; i<weights.length; i++) {
+      const drop = -dot(sub(surfacePoint(out,i),pose.center),pose.axes[1])/pose.height;
+      weights[i] = fade(1.48,.49,drop);
+    }
+    return {pose,eyes:irises,weights};
+  }
+
+  function followCamera(xyz,normals,{pose,eyes,weights},camera) {
+    const {center,axes,radius} = pose;
+    const ray = sub(camera,center);
+    const [x,y,z] = axes.map(axis=>dot(ray,axis));
+    // Feather the start and stop of each head motion. Between these
+    // short ramps the head takes the excess beyond a comfortable glance.
+    const ramp = t=>t<=0 ? 0 : t<.12 ? t*t/.24 : t-.06;
+    const turn = (angle,eye,range,rest,maximum)=>{
+      const cap = limit(maximum-Math.sign(angle)*rest,0,range);
+      const excess = Math.abs(angle)-eye+.06;
+      return Math.sign(angle)*(ramp(excess)-ramp(excess-cap));
+    };
+    const horizontal = Math.atan2(x,z), vertical = Math.atan2(y,Math.hypot(x,z));
+    // Release before either pole or the rear seam. Using only the
+    // generated frame keeps the path reversible even after a large drag.
+    const follow = fade(2.18,1.06,Math.abs(horizontal))*fade(1.36,.60,Math.abs(vertical));
+    if (!follow || Math.hypot(...ray)<=2*radius) return {vertices:xyz,lighting:normals};
+    // An already turned head has less travel towards that shoulder.
+    // Measure the chest in the generated head frame so roll is preserved.
+    const chest = pose.chestAxes[2];
+    const restYaw = Math.atan2(-dot(chest,axes[0]),dot(chest,axes[2]));
+    const restPitch = Math.asin(limit(dot(pose.chestAxes[1],axes[2]),-1,1));
+    const yaw = turn(horizontal,.21,.75,restYaw,1.26)*follow;
+    const pitch = turn(vertical,.15,.35,restPitch,.66)*follow;
+    const [right,up,front] = headFrame(axes[1],axes[0],axes[2],yaw);
+    const forward = add(mul(front,Math.cos(pitch)),mul(up,Math.sin(pitch)));
+    const turned = [right,cross(forward,right),forward];
+    const vertices = xyz.slice();
+    let lighting = normals;
+    if (yaw || pitch) {
+      lighting = normals.slice();
+      const delta = turned.map((axis,i)=>sub(axis,axes[i]));
+      const rows = [0,1,2].map(i=>axesVector(axes,delta[0][i],delta[1][i],delta[2][i]));
+      function rotate(src,out,j,x,y,z) {
+        out[j] = src[j]+rows[0][0]*x+rows[0][1]*y+rows[0][2]*z;
+        out[j+1] = src[j+1]-rows[1][0]*x-rows[1][1]*y-rows[1][2]*z;
+        out[j+2] = src[j+2]-rows[2][0]*x-rows[2][1]*y-rows[2][2]*z;
+      }
+      for (let i=0; i<weights.length; i++) {
+        const w = weights[i], j = 3*i;
+        if (!w) continue;
+        rotate(xyz,vertices,j,w*(xyz[j]-center[0]),w*(-xyz[j+1]-center[1]),w*(-xyz[j+2]-center[2]));
+        rotate(normals,lighting,j,w*normals[j],-w*normals[j+1],-w*normals[j+2]);
+      }
+    }
+    aimEyes(vertices,turned,radius,eyes,camera,follow);
+    return {vertices,lighting};
+  }
+
+  function aimEyes(xyz,axes,radius,eyes,camera,follow) {
     for (const {iris,vertices,side} of eyes) {
       const center = mul(iris.map(i=>surfacePoint(xyz,i)).reduce(add),1/iris.length);
       const ray = sub(camera,center), distance = Math.hypot(...ray);
       if (!(distance>radius) || dot(ray,axes[2])<=0) continue;
-      const dx = radius*limit(.26*dot(ray,axes[0])/distance,-.08,.08);
-      const dy = radius*limit(.23*dot(ray,axes[1])/distance,-.045,.045);
+      const reach = radius*follow*fade(0,.4,dot(ray,axes[2])/distance);
+      const dx = reach*limit(.26*dot(ray,axes[0])/distance,-.08,.08);
+      const dy = reach*limit(.23*dot(ray,axes[1])/distance,-.045,.045);
       // Follow the slope and curvature of the eye under the fixed lids.
       const depth = Math.sqrt((.26*radius)**2-dx*dx-dy*dy)-.26*radius;
       const travel = axesVector(axes,dx,dy,0);
@@ -3618,12 +3687,11 @@ const PoseModel = (() => {
         // these shallow sculpted discs can poke it through the lashes.
         const tilt = Math.max(0,dot(sub(surfacePoint(xyz,i),center),travel)/(.26*radius));
         const [x,y,z] = add(travel,mul(axes[2],-side*.3*dx+.14*dy+depth-tilt));
-        posed[3*i] += x;
-        posed[3*i+1] -= y;
-        posed[3*i+2] -= z;
+        xyz[3*i] += x;
+        xyz[3*i+1] -= y;
+        xyz[3*i+2] -= z;
       }
     }
-    return posed;
   }
 
   function surfaceShade(nx,ny,nz,i,count,tones,ridges) {
@@ -3713,7 +3781,7 @@ const PoseModel = (() => {
         lens = perspectiveLens(oz*(current/focal),cx,cy);
         scale = focal*photo.width/fw*zoom/oz;
       }
-      let vertices = xyz;
+      let vertices = xyz, lighting = normals;
       if (view.followGaze && gaze) {
         // Undo the orbit in the head's Y-up, Z-forward coordinates.
         // Even an untagged SAM photo uses perspective at the film diagonal.
@@ -3721,7 +3789,7 @@ const PoseModel = (() => {
         const pivot = [ox,-oy,-oz];
         const axes = [[ca,0,-sa],[-sa*sb,cb,-ca*sb],[sa*cb,sb,ca*cb]];
         const camera = add(pivot,axesVector(axes,whole ? 0 : -ox,whole ? 0 : oy,d));
-        vertices = aimEyes(xyz,gaze,camera);
+        ({vertices,lighting} = followCamera(xyz,normals,gaze,camera));
       }
       let nearest = Infinity;
       for (let i=0, j=0; i<points.length; i++, j+=3) {
@@ -3738,7 +3806,7 @@ const PoseModel = (() => {
           p.z = cb*back+sb*y+(whole ? distance : oz);
           nearest = Math.min(nearest,p.z);
         }
-        const u = normals[j], v = normals[j+1], w = normals[j+2];
+        const u = lighting[j], v = lighting[j+1], w = lighting[j+2];
         const nx = ca*u+sa*w, ny = cb*v-sb*(ca*w-sa*u), nz = cb*(ca*w-sa*u)+sb*v;
         p.value = surfaceShade(nx,ny,nz,i,reference.length/3,tones,ridges);
       }
@@ -3941,7 +4009,7 @@ const PoseModel = (() => {
         if (!signal.aborted) clear("生成超时，已保留"+original+"。");
       },125000);
       if (timeout) signal.addEventListener("abort",() => win.clearTimeout(timeout),{once:true});
-      let failure = samOnly ? "授权或画面已变化，请重新核对。" : "网格不可用，已保留"+original+"。";
+      let failure = samOnly ? "SAM 网格请求未完成，请重试。" : "网格不可用，已保留"+original+"。";
       try {
         let result = await request(signal);
         if (signal.aborted) return;

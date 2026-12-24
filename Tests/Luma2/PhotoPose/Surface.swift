@@ -31,6 +31,19 @@ func checkReopenedPhoto(_ browser: Browser) throws {
     }
     wait { passed != nil }
     expect(passed == true, "新进程仍以原来的人物、转头和真实网格自动打开单人照片")
+    let source = browser.current!
+    browser.notice = ""
+    browser.list = [source.identified(nil)]
+    browser.sharedSync = StopFlag()
+    browser.mac.previousOnly.insert("another-copy")
+    RunLoop.main.run(until: Date().addingTimeInterval(2.2))
+    browser.sharedSync = nil
+    expect(panel.contentView === view && browser.notice.isEmpty,
+           "同一副本从浏览版本补齐为已核验画面，跨过定时检查后仍应保留原 SAM 页面")
+    browser.list = [source]
+    browser.sharedSync = StopFlag()
+    browser.sharedSync = nil
+    expect(panel.contentView === view && browser.notice.isEmpty, "重新列出同一文件仍保留预览")
 }
 
 func checkSurface(_ browser: Browser, worker: URL) throws {
@@ -99,14 +112,14 @@ func checkSurface(_ browser: Browser, worker: URL) throws {
     try Data("<!doctype html><title>Local comparison</title>".utf8).write(to: page)
     let config = WKWebViewConfiguration()
     config.websiteDataStore = .nonPersistent()
-    func open() throws -> PosePhotoBridge {
+    func open(onRevoked: @escaping () -> Void = {}) throws -> PosePhotoBridge {
         var opened: PosePhotoBridge?
         browser.showPhotoPose(present: { opened = $0 })
         wait { !browser.convertingPose }
         guard let bridge = opened else { throw fault("未进入本机三维姿态对照 " + browser.notice) }
         config.userContentController.removeAllScriptMessageHandlers()
         config.userContentController.addScriptMessageHandler(bridge, contentWorld: .page, name: bridge.handlerName)
-        bridge.install(page: page) { [weak bridge] in bridge?.stop() }
+        bridge.install(page: page, onRevoked: onRevoked)
         return bridge
     }
     let launches = model.appendingPathComponent("launches")
@@ -119,6 +132,54 @@ func checkSurface(_ browser: Browser, worker: URL) throws {
         expect(last.hasPrefix("photo "), "最近一次启动应为单图会话")
         return String(last.dropFirst("photo ".count))
     }
+    // Simulate a mounted copy whose shared inventory is still being checked.
+    // The hidden toolbar can surface the worker's failure without ordering a panel.
+    let localPhoto = browser.current!
+    var sharedPhoto = localPhoto.identified(nil)
+    sharedPhoto.sharedRevision = 1
+    sharedPhoto.sharedDigests = [sharedPhoto.main: sharedPhoto.frameVersion!]
+    browser.list = [sharedPhoto]
+    browser.notice = ""
+    browser.sharedSync = StopFlag()
+    try Data("detect-failed".utf8).write(to: response)
+    clickPhotoPose()
+    expect(browser.convertingPose && browser.notice.isEmpty, "共享副本核对中点击一次应保留请求，实际提示「\(browser.notice)」")
+    clickPhotoPose()
+    browser.sharedSync = nil
+    browser.sharedSync = StopFlag()
+    clickPhotoPose()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+    expect(try runs().isEmpty && browser.convertingPose && browser.notice.isEmpty, "未核实前不得读取共享原片或启动识别")
+    browser.sharedSync = nil
+    browser.sharedSync = nil
+    wait { !browser.convertingPose }
+    expect(try runs() == ["photo"] && browser.notice.contains("本机姿势推理失败"),
+           "停止的请求不能复活，第二次请求应自动接续一次并显示实际失败原因「\(browser.notice)」")
+    let started = model.appendingPathComponent("started")
+    try Data("held-detect".utf8).write(to: response)
+    browser.notice = ""
+    var presentations = [PosePhotoBridge]()
+    browser.showPhotoPose(present: { presentations.append($0) })
+    wait { fm.fileExists(atPath: started.path) }
+    browser.sharedSync = StopFlag()
+    try fm.removeItem(at: started)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+    expect(browser.convertingPose && presentations.isEmpty && browser.notice.isEmpty,
+           "识别回包后应等待共享核对再展示，实际提示「\(browser.notice)」")
+    browser.sharedSync = nil
+    browser.sharedSourceConnected()
+    browser.sharedSync = nil
+    wait { !browser.convertingPose }
+    expect(try runs() == ["photo", "photo"] && presentations.count == 1 && browser.notice.isEmpty,
+           "重新连接后自动展示原请求且不重复识别，实际提示「\(browser.notice)」")
+    presentations.first?.stop()
+    print("PASS · 识别中共享核对，推理先结束时等待并接续一次")
+    browser.list = [localPhoto]
+    browser.notice = ""
+    try fm.removeItem(at: response)
+    try Data().write(to: launches)
+    print("PASS · 真实工具栏在共享副本等待期间可停止，连续核对完成后仅提交一次")
+    browser.list = [sharedPhoto]
     var bridge = try open()
     // Observe lifetime without retaining the worker or its pipes. The
     // preview stays open after its final model response.
@@ -146,6 +207,23 @@ func checkSurface(_ browser: Browser, worker: URL) throws {
         wait { approved != nil }
         return approved == true
     }
+    try Data("held-mesh".utf8).write(to: response)
+    check("return (await request(2)).surfacePreferred === true", "选择共享副本右侧人物")
+    check("return (await request({surface:2}))?.format === 'mhr-lod1-v1'", "核对晚于生成完成时自动交付原请求") {
+        wait { fm.fileExists(atPath: started.path) }
+        browser.sharedSync = StopFlag()
+        try! fm.removeItem(at: started)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        browser.sharedSync = nil
+        browser.sharedSync = nil
+    }
+    expect(try runs() == ["photo"], "共享副本核对通过无需再次启动推理进程")
+    bridge.stop()
+    print("PASS · 生成中核对，先到的网格只交付一次")
+    try fm.removeItem(at: response)
+    try Data().write(to: launches)
+    browser.list = [localPhoto]
+    bridge = try open()
     expect(!canSave(), "选人前禁用另存和导出")
     check("""
         const projection = await request(-1);
@@ -189,11 +267,13 @@ func checkSurface(_ browser: Browser, worker: URL) throws {
     wait { !fm.fileExists(atPath: firstWork) }
     print("PASS · 临时三维引导和本地资源共同决定当前人物能否请求原生网格")
     bridge.stop()
+    browser.sharedSync = StopFlag()
     guard let reopened = try? open() else {
         expect(false, "本机旧版只读副本已有网格，缺少模型仍应打开，实际提示「\(browser.notice)」")
         return
     }
     bridge = reopened
+    browser.localAIExcluded = [model.appendingPathComponent("other").path]
     check("""
         const group = await request(-1);
         if (group.count !== 3 || group.surfacePreferred || 'surfaceCached' in group ||
@@ -212,6 +292,14 @@ func checkSurface(_ browser: Browser, worker: URL) throws {
         """, "未缓存的人物不能借用同一图中另一人的网格")
     expect(try runs() == firstRun && !SemanticIndex.exists(in: browser.db.directory),
            "无模型重开时不启动推理进程或普通分析索引")
+    browser.localAIExcluded = []
+    browser.sharedSync = nil
+    let unrelatedIndex = try SemanticIndex(directory: browser.db.directory)
+    try unrelatedIndex.remove(.semantic, sources: ["other-photo"])
+    check("""
+        const person = await request(0);
+        return person.surfaceCached === true && (await request({surface:0}))?.format === 'mhr-lod1-v1';
+        """, "无关照片清理语义索引后仍可直接读取当前人物的缓存")
     print("PASS · 已授权本机只读副本重开无需模型，仍按所选人物区分网格")
     try Data([1]).write(to: assets.appendingPathComponent("LICENSE.txt"))
     check("""
@@ -296,7 +384,6 @@ func checkSurface(_ browser: Browser, worker: URL) throws {
     bridge.stop()
     try SAMPhotoCache.clear(in: browser.db.directory)
     bridge = try open()
-    let started = model.appendingPathComponent("started")
     func interrupt(_ action: () -> Void) throws {
         try Data("slow".utf8).write(to: response)
         check("return (await request(2)).surfaceAvailable === true", "重新选择有三维引导的人物")
@@ -315,6 +402,9 @@ func checkSurface(_ browser: Browser, worker: URL) throws {
         expect(!canSave(), "中止生成后也不能另存或导出")
     }
     try interrupt { check("return await request({cancelSurface:true}) === true", "后台生成时能立即取消") }
+    let afterCancel = try runs()
+    check("return await request({surface:2}) === null", "停止后迟到的生成请求不能重新取得旧人物网格")
+    expect(try runs() == afterCancel, "迟到请求不得重新启动进程")
     try interrupt { check("return (await request(0)).index === 0", "后台生成时能立即切人") }
     check("return await request({surface:2}) === null", "切人后不能取回旧网格")
     try interrupt { check("return await request(-2) === true", "离开对照取消生成") }
@@ -431,7 +521,8 @@ func checkSurface(_ browser: Browser, worker: URL) throws {
         for change in [false, true] {
             try SAMPhotoCache.clear(in: browser.db.directory)
             browser.list = [restored.identified(nil)]
-            bridge = try open()
+            var endings = 0
+            bridge = try open { endings += 1 }
             check("return (await request(2)).focal35 === 85", "生成前仍以 85 mm 为准")
             check("""
                 const mesh = await request({surface:2});
@@ -441,6 +532,7 @@ func checkSurface(_ browser: Browser, worker: URL) throws {
                 if change { try! overwriteKeepingStamp(jpeg, with: alternate) }
                 try! fm.removeItem(at: started)
             }
+            expect(endings == (change ? 1 : 0), "一旦核实焦距变化就应结束展示，不能先报生成失败再重复提示")
             bridge.stop()
         }
         try overwriteKeepingStamp(jpeg, with: originalJPEG)
@@ -475,6 +567,16 @@ func checkSurface(_ browser: Browser, worker: URL) throws {
         browser.select(0)
     }
     browser.list[0] = fresh
+    browser.notice = ""
+    browser.showPhotoPose(present: { _ in expect(false, "短暂撤销后不能恢复之前的识别") })
+    wait { fm.fileExists(atPath: started.path) }
+    let revokedWork = try String(contentsOf: started, encoding: .utf8)
+    browser.localAIExcluded = [folder.path]
+    browser.localAIExcluded = []
+    expect(!browser.convertingPose && browser.notice.contains("排除 AI") && browser.notice.contains("选择"),
+           "明确排除当前文件夹时立即停止识别，提示重新选择，实际「\(browser.notice)」")
+    wait { !fm.fileExists(atPath: revokedWork) }
+    try fm.removeItem(at: started)
     try fm.removeItem(at: response)
     print("PASS · 首次核验中停止、已核验后切图均终止 SAM 识别子进程")
     // Cancellation may arrive just as the final frame check succeeds.
@@ -482,12 +584,12 @@ func checkSurface(_ browser: Browser, worker: URL) throws {
     let flag = StopFlag()
     do {
         _ = try SemanticIndex.preparePhotoPose(selection, previous: RatingSnapshot(browser.db), flag: flag,
-            in: browser.db.directory, access: selection.access, detect: { _ in
+            in: browser.db.directory, detect: { _ in
                 expect(false, "已停止的画面不能再交给识别器")
                 return []
             }, authorized: { verified in
                 if verified != nil { flag.stop() }
-                return true
+                return selection.access
             })
         expect(false, "识别启动前停止不能产生结果")
     } catch { expect(flag.value && error.localizedDescription.contains("停止"), "启动前停止须中止识别") }

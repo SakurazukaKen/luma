@@ -99,15 +99,18 @@ export function showMannequin(get, {model, projection, bitmap, loadSurface, char
       surface.didDraw();
     } catch { surface.drawFailed(); }
   }
+  function setWhole(value) {
+    whole = value;
+    get("surface-whole").setAttribute("aria-pressed",String(whole));
+  }
   function originalAngle() {
     yaw = pitch = 0;
-    whole = false;
+    setWhole(false);
     focus.setAttribute("aria-pressed","false");
-    get("surface-whole").setAttribute("aria-pressed","false");
   }
   function layout(mode) {
     if (!bitmap && mode === "overlay") return;
-    if (whole && mode === "overlay") originalAngle();
+    if (whole && mode === "overlay") setWhole(false);
     host.dataset.mode = mode;
     for (const key of ["pair","overlay"]) get(key).setAttribute("aria-pressed",String(key === mode));
     get("opacity-row").hidden = mode !== "overlay";
@@ -120,7 +123,7 @@ export function showMannequin(get, {model, projection, bitmap, loadSurface, char
   },{signal});
   focus.addEventListener("click",()=>{
     const next = focus.getAttribute("aria-pressed") !== "true";
-    originalAngle();
+    setWhole(false);
     focus.setAttribute("aria-pressed",String(next));
     draw();
   },{signal});
@@ -174,9 +177,7 @@ export function showMannequin(get, {model, projection, bitmap, loadSurface, char
     draw(true);
   },{signal});
   get("surface-whole").addEventListener("click",() => {
-    if (whole) return get("surface-reset").click();
-    whole = true;
-    get("surface-whole").setAttribute("aria-pressed","true");
+    setWhole(!whole);
     layout("pair");
   },{signal});
   function change(message,switching) {

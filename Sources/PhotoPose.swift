@@ -1,16 +1,15 @@
 import AppKit
 
 private extension AnalysisAccess {
+    func requirePoseAccess(_ shot: Shot) throws {
+        guard allows(shot) else {
+            throw visible(shot) ? PhotoInputIssue.excluded : PhotoInputIssue.deleted
+        }
+    }
+
     // Only this manual request can use the selected read-only copy.
     mutating func liftBrowseOnlyForPose(_ shot: Shot) -> Bool {
         browseOnly.remove(shot.id) != nil
-    }
-
-    func stillAllowsPose(_ shot: Shot, under policy: AnalysisAccess) -> Bool {
-        // Loading the inventory changes management status, not AI permissions.
-        var current = policy
-        current.browseOnly = browseOnly
-        return current == self && allows(shot)
     }
 }
 
@@ -24,10 +23,10 @@ struct PhotoPoseSelection {
     #if LUMA2
     private var pending: SourceOrder?
 
-    func resolved(_ previous: RatingSnapshot) throws -> Shot {
+    func resolved(_ previous: RatingSnapshot, loaded: () throws -> Shot?) throws -> Shot {
         guard let pending else { return source }
-        guard let photo = pending.checked(source, cached: previous.cached[source.id]) else {
-            throw fault("当前照片尚未核实，请等目录加载完成后重试")
+        guard let photo = try pending.checked(source, cached: previous.cached[source.id]) ?? loaded() else {
+            throw fault("无法核实当前照片，请刷新文件夹后重新选择")
         }
         return photo
     }
@@ -36,7 +35,7 @@ struct PhotoPoseSelection {
     init(_ shot: Shot, in browser: Browser) throws {
         source = shot
         root = browser.root
-        let policy = try browser.currentAnalysisAccess()
+        let policy = try browser.photoPoseAccess(for: shot)
         #if LUMA2
         if shot.unidentified == true, let listing = browser.currentSource, listing.firstScreen,
            listing.folder.root == root, let order = listing.folder.order {
@@ -50,7 +49,7 @@ struct PhotoPoseSelection {
         expected = shot.frameVersion
         access = policy
         #endif
-        guard access.allows(shot) else { throw fault("当前副本已排除 AI 分析或已删除") }
+        try access.requirePoseAccess(shot)
     }
 
     func current(in browser: Browser, verified: Shot? = nil) -> Bool {
@@ -60,24 +59,89 @@ struct PhotoPoseSelection {
                   expected == nil || version == expected else { return false }
         }
         #if LUMA2
-        if pending != nil {
-            guard current.files == source.files else { return false }
-            if let verified, current.unidentified != true {
-                if let key = current.browseID { return key == verified.browseVersion?.key }
-                return current.frameVersion == verified.frameVersion
-            }
-            return true
+        guard current.photoName == source.photoName, current.jpg == source.jpg else { return false }
+        if pending != nil, verified == nil || current.unidentified == true { return true }
+        // A directory refresh can replace the browsing key with the digest of
+        // exactly the same pair. Prefer both digests as soon as they exist.
+        let reference = verified ?? source
+        if let frame = reference.frameVersion, let live = current.frameVersion {
+            return frame == live
+        }
+        if let key = reference.browseVersion?.key {
+            return key == current.browseVersion?.key
         }
         #endif
         return current.cacheID == source.cacheID
     }
 
-    func stillAllowed(in browser: Browser) throws -> Bool {
-        try access.stillAllowsPose(source, under: browser.currentAnalysisAccess())
+    func checkedAccess(in browser: Browser, verified: Shot?) throws -> AnalysisAccess? {
+        guard let selected = browser.current, browser.root == root, selected.id == source.id else { return nil }
+        guard current(in: browser, verified: verified) else { throw PhotoInputIssue.changed }
+        var policy = try browser.photoPoseAccess(for: source)
+        #if LUMA2
+        if policy.liftBrowseOnlyForPose(selected), let verified,
+           let frame = try browser.db.expectedReadOnlyFrame(selected), frame != verified.frameVersion { throw PhotoInputIssue.changed }
+        guard policy.shared == access.shared else { return nil }
+        try policy.requirePoseAccess(selected)
+        try policy.requirePoseAccess(verified ?? source)
+        #else
+        guard policy == access, policy.allows(source) else { return nil }
+        #endif
+        return policy
+    }
+}
+
+struct PhotoPoseWait: Error {
+    let group: DispatchGroup
+
+    static func untilFinished(_ group: inout DispatchGroup?) throws -> Never {
+        if let group { throw PhotoPoseWait(group: group) }
+        let gate = DispatchGroup()
+        gate.enter()
+        group = gate
+        throw PhotoPoseWait(group: gate)
+    }
+
+    // Only a worker waits. Keep its decoded input or response and repeat
+    // just the policy check when the shared inventory finishes.
+    static func check<T>(_ flag: StopFlag, afterWait: () throws -> Void = {}, _ body: () throws -> T) throws -> T {
+        while true {
+            try flag.checkpoint()
+            do { return try DispatchQueue.main.sync(execute: body) }
+            catch let pending as PhotoPoseWait {
+                while pending.group.wait(timeout: .now() + 0.1) == .timedOut { try flag.checkpoint() }
+                try flag.checkpoint()
+                try afterWait()
+            }
+        }
     }
 }
 
 extension Browser {
+    func photoPoseRulesChanged() {
+        guidedPreview?.recheckPresentation()
+        guard let photoPoseTask, let current,
+              AnalysisAccess(folders: localAIExcluded.union(sharedAIExcluded)).exclusion(current.folder) != nil else { return }
+        photoPoseTask.stop()
+        self.photoPoseTask = nil
+        toast(PhotoInputIssue.excluded.localizedDescription)
+    }
+
+    fileprivate func photoPoseAccess(for shot: Shot) throws -> AnalysisAccess {
+        #if LUMA2
+        try AnalysisAccess(folders: localAIExcluded.union(sharedAIExcluded)).requirePoseAccess(shot)
+        guard sharedSync != nil else { return try currentAnalysisAccess() }
+        let library = try SharedLibrary(db.url)
+        if shot.sharedRevision == nil, shot.sharedDigests == nil, try library.protection()?.pending != true {
+            let access = try analysisAccessReader(duringPhotoPose: true)()
+            if access.canCachePhotoPose(shot) { return access }
+        }
+        try PhotoPoseWait.untilFinished(&photoPoseSync)
+        #else
+        return try currentAnalysisAccess()
+        #endif
+    }
+
     var convertingPose: Bool { photoPoseTask != nil }
 
     // Explicitly requested on the current copy. Moving to another picture,
@@ -89,7 +153,7 @@ extension Browser {
         guard !clearingPoseCache else { return toast("正在清除白模缓存，请稍后重试") }
         #endif
         guard let selected = current else { return toast("请先选一张照片") }
-        guard !clearingAnalysis, !transfers.busy, copying == nil, sharedSync == nil
+        guard !clearingAnalysis, !transfers.busy, copying == nil
         else { return toast("请等待传输、同步或清理完成，再识别姿势") }
         do {
             let selection = try PhotoPoseSelection(selected, in: self)
@@ -107,42 +171,68 @@ extension Browser {
             photoPoseTask = flag
             stopSlide()
             DispatchQueue.global(qos: .userInitiated).async { [weak self, weak parent] in
-                let work = Result {
-                    try flag.checkpoint()
-                    let authorized = { (verified: Shot?) in
-                        try DispatchQueue.main.sync { [weak self, weak parent] in
-                            guard let self, let parent, window === parent, photoPoseTask === flag,
-                                  !flag.value, selection.current(in: self, verified: verified), photoPoseGeneration == generation,
-                                  !clearingAnalysis, !transfers.busy, copying == nil else { return false }
-                            return try selection.stillAllowed(in: self)
-                        }
+                func authorized(_ verified: Shot?) throws -> AnalysisAccess? {
+                    try PhotoPoseWait.check(flag) { [weak self, weak parent] in
+                        guard let self, let parent, window === parent, photoPoseTask === flag,
+                              !flag.value, photoPoseGeneration == generation,
+                              !clearingAnalysis, !transfers.busy, copying == nil else { return nil }
+                        return try selection.checkedAccess(in: self, verified: verified)
                     }
+                }
+                do {
                     #if LUMA2
-                    return try SemanticIndex.preparePhotoPose(selection, previous: previous, flag: flag,
-                        in: directory, access: access, detect: detect, authorized: authorized)
+                    let (photo, comparison) = try SemanticIndex.preparePhotoPose(selection, previous: previous, flag: flag,
+                        in: directory, detect: detect, loaded: {
+                            try PhotoPoseWait.check(flag) { [weak self] in
+                                guard let self, photoPoseTask === flag, selection.current(in: self),
+                                      let current else { return nil }
+                                if current.unidentified != true { return current }
+                                if scanning != nil { try PhotoPoseWait.untilFinished(&photoPoseScan) }
+                                return nil
+                            }
+                        }, authorized: authorized)
                     #else
                     let photo = selection.source
                     let comparison = try SemanticIndex.temporaryPoseComparison(
-                        on: photo, in: directory, access: access, detect: detect, authorized: { try authorized(photo) })
-                    return (photo, comparison)
+                        on: photo, in: directory, access: access, detect: detect, authorized: { try authorized(photo) != nil })
                     #endif
-                }
-                DispatchQueue.main.async { [weak self, weak parent] in
-                    guard let self, photoPoseTask === flag else { return }
-                    photoPoseTask = nil
-                    guard !flag.value, selection.current(in: self), let parent, window === parent,
-                          !PoseWindow.shared.isPresenting else { return }
-                    do {
-                        let (photo, comparison) = try work.get()
+                    // A sync can start between the final file check and presentation.
+                    try PhotoPoseWait.check(flag, afterWait: {
+                        guard let latest = try authorized(photo), try latest.stillShows(photo, stamps: comparison.stamps) else {
+                            throw fault("无法核实原片，请刷新文件夹后重新选择")
+                        }
+                        _ = try SemanticIndex.temporaryPoseEpoch(on: photo, in: directory, access: latest)
+                    }) { [weak self, weak parent] in
+                        guard let self, photoPoseTask === flag else { return }
+                        guard !flag.value, selection.current(in: self), let parent, window === parent,
+                              !PoseWindow.shared.isPresenting else { photoPoseTask = nil; return }
                         let bridge = try PosePhotoBridge(browser: self, shot: photo, access: access,
                             generation: generation, content: .comparison(comparison), selection: selection)
-                        if let present { return present(bridge) }
+                        if let present { photoPoseTask = nil; return present(bridge) }
                         guard parent.isVisible, parent.attachedSheet == nil, NSApp.modalWindow == nil else {
                             throw fault("请回到当前照片后重新识别姿势")
                         }
+                        photoPoseTask = nil
                         PoseWindow.shared.show(from: parent, db: db, photo: bridge)
-                    } catch { toast(error.localizedDescription) }
+                    }
+                } catch {
+                    DispatchQueue.main.async { [weak self, weak parent] in
+                        guard let self, photoPoseTask === flag else { return }
+                        photoPoseTask = nil
+                        if !flag.value, selection.current(in: self), window === parent { toast(error.localizedDescription) }
+                    }
                 }
+            }
+        } catch let pending as PhotoPoseWait {
+            let flag = StopFlag()
+            photoPoseTask = flag
+            stopSlide()
+            pending.group.notify(queue: .main) { [weak self, weak parent = window, root, photoPoseGeneration] in
+                guard let self, photoPoseTask === flag else { return }
+                photoPoseTask = nil
+                guard self.root == root, self.photoPoseGeneration == photoPoseGeneration,
+                      window === parent, current?.cacheID == selected.cacheID else { return }
+                showPhotoPose(detect: detect, present: present)
             }
         } catch { toast(error.localizedDescription) }
     }

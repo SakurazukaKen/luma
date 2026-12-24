@@ -21,6 +21,15 @@ func holdWorker() throws {
     try Data(path.utf8).write(to: URL(fileURLWithPath: args[5] + "/started"), options: .atomic)
     Thread.sleep(forTimeInterval: 5)
 }
+func delayedReply() throws {
+    let started = URL(fileURLWithPath: args[5] + "/started")
+    try Data().write(to: started, options: .withoutOverwriting)
+    let deadline = Date().addingTimeInterval(5)
+    while FileManager.default.fileExists(atPath: started.path) {
+        guard Date() < deadline else { exit(4) }
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+}
 let lens = mode == "focal" || mode == "held-focal" ? ["--focal35", "85.0"] : []
 guard Array(args.dropFirst(8)) == lens + (photo ? ["--photo-session"] : surface ? ["--surface"] : []) else { exit(2) }
 func body(_ x: Double, guided: Bool) -> [String: Any] {
@@ -50,6 +59,7 @@ if photo {
 var people: [[String: Any]] = []
 if !surface {
     guard input.starts(with: png) else { exit(2) }
+    if mode == "held-detect" { try delayedReply() }
     if mode == "slow-detect" { try holdWorker() }
     if mode == "detect-failed" { exit(1) }
     if mode == "single" {
@@ -102,14 +112,7 @@ while photo || surface {
     var vertices = Array(repeating: vertex, count: 18439).flatMap { $0 }
     var faces = (0..<(36874 * 3)).map { UInt16($0 % 18439) }
     switch mode {
-    case "held-focal":
-        let started = URL(fileURLWithPath: args[5] + "/started")
-        try Data().write(to: started, options: .withoutOverwriting)
-        let deadline = Date().addingTimeInterval(5)
-        while FileManager.default.fileExists(atPath: started.path) {
-            guard Date() < deadline else { exit(4) }
-            Thread.sleep(forTimeInterval: 0.01)
-        }
+    case "held-focal", "held-mesh": try delayedReply()
     case "slow": try holdWorker()
     case "nonfinite": vertices[0] = .nan
     case "behind": vertices[2] = 0

@@ -326,7 +326,7 @@ final class NASDispatchSession: ObservableObject {
         checked = []
         options = []
         browser.sharedSync = flag
-        browser.stopSemanticAnalysis()
+        browser.stopSemanticAnalysis(preservingPhotoPose: true)
         message = "核对 NAS 授权与 AI 排除"
         DispatchQueue.global(qos: .utility).async { [weak self, weak browser] in
             let result = Result { () throws -> Void in
@@ -345,7 +345,7 @@ final class NASDispatchSession: ObservableObject {
             DispatchQueue.main.async { [weak self, weak browser] in
                 if let browser, browser.sharedSync === flag {
                     browser.sharedSync = nil
-                    if resume, browser.root == root { browser.scheduleSemanticAnalysis() }
+                    if resume, browser.root == root { browser.scheduleSemanticAnalysis(preservingPhotoPose: true) }
                     browser.needsDisplay = true
                 }
                 guard let self, self.active === flag else { return }

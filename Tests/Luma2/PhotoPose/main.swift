@@ -65,11 +65,15 @@ func clickPhotoPose() {
     browser.mouseDown(with: event(.leftMouseDown))
     browser.mouseUp(with: event(.leftMouseUp))
 }
+browser.notice = ""
+browser.sharedSync = StopFlag()
 clickPhotoPose()
 expect(browser.convertingPose, "点击工具栏应立即启动转换，实际提示「\(browser.notice)」")
 clickPhotoPose()
 expect(!browser.convertingPose && !PoseWindow.shared.isPresenting, "再次点击同一位置应立即停止识别")
-print("PASS · 真实工具栏点击启动和停止照片转白模")
+browser.sharedSync = nil
+expect(browser.notice.isEmpty, "后台核对期间启动和停止不应提示重试")
+print("PASS · 后台核对期间真实工具栏点击启动和停止照片转白模")
 
 func wait(_ finished: () -> Bool) {
     let deadline = Date().addingTimeInterval(10)
@@ -213,6 +217,24 @@ expect(browser.current?.browseID == shot.browseID && bridge != nil,
        "仅有名称时应先核对所选原片，刷新为同图浏览版本后完成识别。实际提示「\(browser.notice)」")
 bridge?.stop()
 print("PASS · 首屏当前名称核实后可升级为同一照片的浏览版本")
+
+let staleOrder = SourceOrder(names: [pending], written: timespec(tv_sec: 0, tv_nsec: 0))
+let cachedNames = SourceFolder(root: folder.path, relative: "", first: [], order: staleOrder)
+browser.scanning = StopFlag()
+browser.showSource(SourceSelection(folder: cachedNames, page: nil, firstScreen: true),
+                   visible: [], receipts: [:], preserving: true)
+browser.notice = ""
+bridge = nil
+browser.showPhotoPose(detect: person, present: { bridge = $0 })
+RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+expect(browser.convertingPose && bridge == nil && browser.notice.isEmpty,
+       "首屏只有过期名称，等待当前目录补全时不应提示重试「\(browser.notice)」")
+browser.scanning = nil
+finishLoading()
+wait { !browser.convertingPose }
+expect(bridge != nil && browser.notice.isEmpty, "目录补全后自动核验并打开同一副本「\(browser.notice)」")
+bridge?.stop()
+print("PASS · 首屏名称不足以核实时，等实际目录补全后仅识别当前副本")
 
 // The local inventory can arrive while the first NAS photo is being analyzed.
 let loaded = DispatchSemaphore(value: 0)
@@ -394,7 +416,8 @@ browser.showPhotoPose(detect: { image in
     return person(image)
 }, present: { bridge = $0 })
 wait { !browser.convertingPose }
-expect(bridge == nil && browser.notice.contains("变化"),
+expect(bridge == nil && browser.notice.contains("原片已变化") && browser.notice.contains("重新选择") &&
+       !browser.notice.contains("授权"),
        "即使原位替换保留修改时间和大小，也不能打开过期对照。实际提示「\(browser.notice)」")
 print("PASS · 识别时原片被原位替换会阻止展示旧结果")
 
@@ -426,7 +449,7 @@ browser.showPhotoPose(detect: { image in
     return person(image)
 }, present: { bridge = $0 })
 wait { !browser.convertingPose }
-expect(bridge == nil && browser.notice.contains("授权"), "识别中撤销权限后不能展示原片，并须提示授权变化")
+expect(bridge == nil && browser.notice.contains("排除 AI") && browser.notice.contains("选择"), "识别中排除后不能展示原片，并须提示重新选择")
 browser.localAIExcluded = []
 browser.showPhotoPose(detect: person)
 wait { !browser.convertingPose }
@@ -444,6 +467,49 @@ wait { revoked }
 bridge?.stop()
 print("PASS · 打开对照后撤权会拒绝继续读图并由定时复核停止展示")
 
+// Observe the actual window cover, including periodic checks after opening.
+func checkPreviewEndings() throws {
+    let temp = dir(env["TMPDIR"]!).appendingPathComponent("preview")
+    try fm.createDirectory(at: temp, withIntermediateDirectories: true)
+    let file = temp.appendingPathComponent("one.JPG")
+    defer { browser.list = [shot, paired] }
+    for reason in ["排除 AI", "找不到原片", "原片已变化", "换图"] {
+        try jpg.write(to: file, options: .atomic)
+        let source = try SourceFolder(root: temp.path, relative: "", flag: StopFlag()).photos[0]
+        browser.list = [source, shot]
+        browser.notice = ""
+        var opened: PosePhotoBridge?
+        browser.showPhotoPose(detect: person, present: { opened = $0 })
+        wait { !browser.convertingPose }
+        let window = PoseWindow()
+        guard let opened, let panel = window.makePanel(frame: browser.bounds, db: db, photo: opened),
+              let view = panel.contentView as? WKWebView else { throw fault("未打开单图预览 " + browser.notice) }
+        defer { if window.isPresenting { panel.close() } }
+        wait { view.url != nil && !view.isLoading }
+        switch reason {
+        case "排除 AI":
+            browser.localAIExcluded = [temp.path]
+            browser.localAIExcluded = []
+        case "找不到原片": try fm.removeItem(at: file)
+        case "原片已变化": try overwriteKeepingStamp(file)
+        default:
+            browser.select(1)
+            browser.select(0)
+        }
+        wait { panel.contentView !== view }
+        let notices = panel.contentView?.subviews.compactMap { ($0 as? NSTextField)?.stringValue } ?? []
+        expect(browser.notice.isEmpty, "预览结束不再叠加图库提示")
+        if reason == "换图" {
+            expect(!window.isPresenting && notices.isEmpty, "主动切走再返回应静默结束原预览")
+        } else {
+            expect(notices.count == 1 && notices[0].contains(reason) && notices[0].contains("请") && !notices[0].contains("授权"),
+                   "停止预览时只提示一次具体原因和下一步，期望「\(reason)」，实际「\(notices)」")
+        }
+    }
+}
+try checkPreviewEndings()
+print("PASS · 排除、删除、原位替换各提示一次，切图再返回静默结束预览")
+
 // A local day remains usable with a saved shared policy and no shared device.
 // The synthetic mount is absent and the entire remote copy is AI-excluded.
 try fm.moveItem(at: root, to: root.appendingPathExtension("offline"))
@@ -456,7 +522,18 @@ browser.onMac = true
 browser.list = browser.mac.photos
 browser.localAIExcluded = []
 bridge = nil
-browser.showPhotoPose(detect: person, present: { bridge = $0 })
+browser.showPhotoPose(detect: { image in
+    try DispatchQueue.main.sync {
+        browser.sharedSync = StopFlag()
+        let updated = ProtectionPage(epoch: 2, token: "offline-2", folders: ["other"], history: [:], cleared: 0, deletions: [])
+        let newPolicy = SharedProtection(root: root.path, service: "offline-test", page: updated, pending: false)
+        try JSONEncoder().encode(newPolicy).write(to: SharedLibrary(db.url).policyURL, options: .atomic)
+        try policyIndex.commitPolicy(updated.token, epoch: updated.epoch)
+        try policyIndex.remove(.semantic, sources: ["other-frame"])
+        browser.sharedSync = nil
+    }
+    return person(image)
+}, present: { bridge = $0 })
 wait { !browser.convertingPose }
 expect(bridge != nil, "本地日期无需连接共享服务，实际提示「\(browser.notice)」")
 installProjection {}

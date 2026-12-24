@@ -91,6 +91,20 @@ struct SharedRead: Equatable, Codable {
     }
 }
 
+enum PhotoInputIssue: LocalizedError {
+    case missing, changed, excluded, deleted, unverified
+
+    var errorDescription: String? {
+        switch self {
+        case .missing: return "找不到原片，请检查文件位置"
+        case .changed: return "原片已变化，请刷新文件夹后重新选择"
+        case .excluded: return "此文件夹已排除 AI 分析，请选择其他文件夹的照片"
+        case .deleted: return "当前副本已删除，请检查 Luma 回收站或选择其他照片"
+        case .unverified: return "未能核对当前照片，请刷新文件夹后重试"
+        }
+    }
+}
+
 struct AnalysisAccess: Equatable {
     let folders: Set<String>
     var deleted = [String: [String: Int]]()
@@ -171,14 +185,14 @@ struct AnalysisAccess: Equatable {
         try checkFolder(shot.folder)
         try verifyTransfer(dir(shot.folder), stem: shot.stem) { $0.isSubset(of: shot.files) }
         return try Set([shot.photoName, shot.jpg].compactMap { $0 }).sorted().map { name in
-            guard validMember(name, stem: shot.stem), shot.files.contains(name),
-                  let handle = try openOriginal(file(shot.path(name))) else { throw fault("原片不可用") }
+            guard validMember(name, stem: shot.stem), shot.files.contains(name) else { throw PhotoInputIssue.unverified }
+            guard let handle = try openOriginal(file(shot.path(name))) else { throw PhotoInputIssue.missing }
             defer { try? handle.close() }
             var info = stat()
             guard fstat(handle.fileDescriptor, &info) == 0 else { throw fault("无法核验分析输入") }
             let current = try FileStamp(info)
             let prior = name == shot.photoName ? shot.evidence : shot.evidence?.companions?[name]
-            if let saved = prior?.stamp, saved != current { throw fault("原片已更改，请刷新图库") }
+            if let saved = prior?.stamp, saved != current { throw PhotoInputIssue.changed }
             return current
         }
     }
@@ -309,8 +323,9 @@ extension AnalysisAccess {
         var bytes = Data()
         let jpeg = shot.paired ? JPEGFrame() : nil
         func read(_ name: String, keep: Bool) throws -> PhotoEvidence {
-            guard try authorized(), validMember(name, stem: shot.stem), shot.files.contains(name),
-                  let handle = try openOriginal(file(shot.path(name))) else { throw fault("原片不可用或授权已变化") }
+            guard try authorized(), validMember(name, stem: shot.stem), shot.files.contains(name)
+            else { throw PhotoInputIssue.unverified }
+            guard let handle = try openOriginal(file(shot.path(name))) else { throw PhotoInputIssue.missing }
             defer { try? handle.close() }
             var info = stat()
             guard fstat(handle.fileDescriptor, &info) == 0, let member = BrowseVersion.Member(info),
@@ -340,7 +355,7 @@ extension AnalysisAccess {
                                        priorFrame: previous.priorFrame(shot)) { url, _ in
             try read(url.lastPathComponent, keep: false)
         }
-        guard let verified, try authorized() else { throw fault("授权或原片已变化，请重新选择") }
+        guard let verified, try authorized() else { throw PhotoInputIssue.unverified }
         guard let input = try Self.decodeInput(name: display, verified: bytes,
                                                raw: display == shot.raw, jpeg: display == shot.jpg, forPhotoPose: true)
         else { throw fault("无法解码当前原片，请检查文件是否完整") }

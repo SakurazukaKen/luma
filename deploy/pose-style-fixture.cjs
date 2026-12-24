@@ -1,9 +1,9 @@
 // UI contract only. No photo, reference geometry or licensed mesh.
 // Pad unused slots with the median depth and repeat complete triangles.
-function stylePair() {
+function stylePair(offsetX=0) {
   const width=480, height=640, xyz=new Float32Array(18439*3), indices=[];
   for (let i=2; i<xyz.length; i+=3) xyz[i]=1;
-  function put(id,x,y,z=0) { xyz.set([x,-y,1-z],3*id); }
+  function put(id,x,y,z=0) { xyz.set([x+offsetX,-y,1-z],3*id); }
   function form(start,x,y,z,rx,ry,rz) {
     const m=20;
     for (let i=0; i<=14; i++) {
@@ -26,7 +26,7 @@ function stylePair() {
   const guide={}, joints={};
   function joint(key,ids,x,y,z=0) {
     for (const i of ids) put(i,x,y,z);
-    const u=.5+x*800/width/(1-z), v=.5-y*800/height/(1-z);
+    const u=.5+(x+offsetX)*800/width/(1-z), v=.5-y*800/height/(1-z);
     guide[key]=[u,v,1-z];
     joints[key]={x:u,y:v,visibility:"visible",confidence:.9};
   }
