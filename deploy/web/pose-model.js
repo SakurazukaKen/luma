@@ -3941,7 +3941,7 @@ const PoseModel = (() => {
         if (!signal.aborted) clear("生成超时，已保留"+original+"。");
       },125000);
       if (timeout) signal.addEventListener("abort",() => win.clearTimeout(timeout),{once:true});
-      let failure = samOnly ? "授权或画面已变化，请重新核对。" : "网格不可用，已保留"+original+"。";
+      let failure = samOnly ? "SAM 网格请求未完成，请重试。" : "网格不可用，已保留"+original+"。";
       try {
         let result = await request(signal);
         if (signal.aborted) return;

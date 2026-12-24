@@ -1,6 +1,11 @@
 import AppKit
 
 private extension AnalysisAccess {
+    func requirePoseAccess(_ shot: Shot) throws {
+        guard shot.inheritedAIExclusion != true, exclusion(shot.folder) == nil else { throw PhotoInputIssue.excluded }
+        guard visible(shot) else { throw PhotoInputIssue.deleted }
+    }
+
     // Only this manual request can use the selected read-only copy.
     mutating func liftBrowseOnlyForPose(_ shot: Shot) -> Bool {
         browseOnly.remove(shot.id) != nil
@@ -43,7 +48,7 @@ struct PhotoPoseSelection {
         expected = shot.frameVersion
         access = policy
         #endif
-        guard access.allows(shot) else { throw fault("当前副本已排除 AI 分析或已删除") }
+        try access.requirePoseAccess(shot)
     }
 
     func current(in browser: Browser, verified: Shot? = nil) -> Bool {
@@ -53,13 +58,16 @@ struct PhotoPoseSelection {
                   expected == nil || version == expected else { return false }
         }
         #if LUMA2
-        if pending != nil {
-            guard current.files == source.files else { return false }
-            if let verified, current.unidentified != true {
-                if let key = current.browseID { return key == verified.browseVersion?.key }
-                return current.frameVersion == verified.frameVersion
-            }
-            return true
+        guard current.photoName == source.photoName, current.jpg == source.jpg else { return false }
+        if pending != nil, verified == nil || current.unidentified == true { return true }
+        // A directory refresh can replace the browsing key with the digest of
+        // exactly the same pair. Prefer both digests as soon as they exist.
+        let reference = verified ?? source
+        if let frame = reference.frameVersion, let live = current.frameVersion {
+            return frame == live
+        }
+        if let key = reference.browseVersion?.key {
+            return key == current.browseVersion?.key
         }
         #endif
         return current.cacheID == source.cacheID
@@ -71,7 +79,9 @@ struct PhotoPoseSelection {
         #if LUMA2
         if policy.liftBrowseOnlyForPose(selected), let verified,
            let frame = try browser.db.expectedReadOnlyFrame(selected), frame != verified.frameVersion { return nil }
-        guard policy.shared == access.shared, policy.allows(selected), policy.allows(verified ?? source) else { return nil }
+        guard policy.shared == access.shared else { return nil }
+        try policy.requirePoseAccess(selected)
+        try policy.requirePoseAccess(verified ?? source)
         #else
         guard policy == access, policy.allows(source) else { return nil }
         #endif
@@ -106,8 +116,18 @@ struct PhotoPoseWait: Error {
 }
 
 extension Browser {
+    func photoPoseRulesChanged() {
+        guidedPreview?.recheckPresentation()
+        guard let photoPoseTask, let current,
+              AnalysisAccess(folders: localAIExcluded.union(sharedAIExcluded)).exclusion(current.folder) != nil else { return }
+        photoPoseTask.stop()
+        self.photoPoseTask = nil
+        toast(PhotoInputIssue.excluded.localizedDescription)
+    }
+
     fileprivate func photoPoseAccess(for shot: Shot) throws -> AnalysisAccess {
         #if LUMA2
+        try AnalysisAccess(folders: localAIExcluded.union(sharedAIExcluded)).requirePoseAccess(shot)
         guard sharedSync != nil else { return try currentAnalysisAccess() }
         let library = try SharedLibrary(db.url)
         if shot.sharedRevision == nil, shot.sharedDigests == nil, try library.protection()?.pending != true {
