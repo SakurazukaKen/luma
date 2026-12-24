@@ -138,7 +138,7 @@ extension Browser {
         combine(reusingLocal: reuse)
         #if LUMA2
         if let filter = peopleFilter, filter.matches == nil || !combined.samePeopleCopies(as: previous) {
-            peopleFilter?.needsRefresh = true
+            peopleFilter?.refresh = .copies
         }
         updateDateProgress(reusingLocal: reuse)
         updateFolderTree()

@@ -235,6 +235,7 @@ final class StudioSearchField: NSSearchField, NSSearchFieldDelegate {
 
     #if LUMA2
     func controlTextDidChange(_ obj: Notification) {
+        browser?.searchSession?.people.cancelSearch()
         browser?.needsDisplay = true
         browser?.searchPanel?.needsDisplay = true
     }
@@ -342,6 +343,11 @@ final class SearchSession: ObservableObject {
         #endif
         browser.searchField.stringValue = semantic?.text ?? ""
         #if LUMA2
+        // A submission includes the whole draft. Typing into another field
+        // while the inventory is pending must keep that editor open.
+        $draft.combineLatest($reference, $pending, $order).dropFirst().sink { [weak people] _ in
+            people?.cancelSearch()
+        }.store(in: &subscriptions)
         objectWillChange.merge(with: people.objectWillChange).sink { [weak browser] in
             browser?.needsDisplay = true
             browser?.searchPanel?.needsDisplay = true
@@ -401,7 +407,8 @@ final class SearchSession: ObservableObject {
         #if LUMA2
         let keyword = browser.searchField.stringValue, submittedOrder = order
         people.resolve { [weak self, weak browser] filter in
-            guard let self, let browser, browser.searchSession === self else { return }
+            guard let self, let browser, browser.searchSession === self,
+                  browser.searchField.stringValue == keyword else { return }
             self.committedKeyword = keyword
             browser.hideSearch()
             browser.locationFilter = .all
@@ -431,6 +438,7 @@ final class SearchSession: ObservableObject {
         var items: [(String, () -> Void)] = []
         if let browser, !browser.searchField.stringValue.isEmpty {
             items.append(("关键词 " + browser.searchField.stringValue, { [weak browser] in
+                browser?.searchSession?.people.cancelSearch()
                 browser?.searchField.stringValue = ""
                 browser?.searchPanel?.needsDisplay = true
             }))

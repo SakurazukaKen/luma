@@ -630,7 +630,7 @@ extension Browser {
         let flag = StopFlag()
         pendingSearch = flag
         #if LUMA2
-        if let peopleFilter, peopleFilter.needsRefresh, sharedSync == nil, !clearingAnalysis {
+        if let peopleFilter, peopleFilter.refresh != nil, sharedSync == nil, !clearingAnalysis {
             if !preserveView { list = []; resultCounts = SearchCounts(); folderMatches = nil }
             refreshPeople(peopleFilter, flag: flag) { [weak self] in
                 self?.rebuild(keep, at: fallback, resume: resume, grouped: grouped,

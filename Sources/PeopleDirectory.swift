@@ -192,6 +192,8 @@ enum PeopleDirectoryError: LocalizedError {
 // Each instance is used on one background queue, including construction.
 // Write conflicts must never be replayed. Search resolves *all* pages.
 protocol PeopleDirectory: AnyObject {
+    func currentGroupIfPresent(_ prior: PeopleGroup, version: String, flag: StopFlag) throws -> PeopleGroup?
+    func currentGroups(_ groups: [PeopleGroup], version: String, flag: StopFlag, refreshing: Bool) throws -> [PeopleGroup]
     func ignored(q: String, offset: Int, limit: Int, version: String?, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup>
     func list(q: String, offset: Int, limit: Int, version: String?, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup>
     func targets(from origin: String, q: String, offset: Int, limit: Int, version: String, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup>
@@ -203,6 +205,27 @@ protocol PeopleDirectory: AnyObject {
 
 // Local pages already contain the authorized frames needed to check a transfer.
 extension PeopleDirectory {
+    func currentGroups(_ groups: [PeopleGroup], version: String, flag: StopFlag, refreshing: Bool) throws -> [PeopleGroup] {
+        try groups.map {
+            guard let group = try currentGroupIfPresent($0, version: version, flag: flag) else { throw PeopleDirectoryError.changed }
+            return group
+        }
+    }
+
+    // Keep the prior ID as the key even when a merge has redirected it.
+    func groupsByPriorID(_ prior: [PeopleGroup], rows: [PeopleGroup], version: String,
+                         flag: StopFlag) throws -> [String: PeopleGroup] {
+        guard Set(rows.map(\.id)).count == rows.count else { throw PeopleDirectoryError.changed }
+        var result = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+        var checked = Set(result.keys)
+        for group in prior where checked.insert(group.id).inserted {
+            if let target = try currentGroupIfPresent(group, version: version, flag: flag) {
+                result[group.id] = result[target.id] ?? target
+            }
+        }
+        return result
+    }
+
     func targets(from origin: String, q: String, offset: Int, limit: Int,
                  version: String, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup> {
         try list(q: q, offset: offset, limit: limit, version: version, flag: flag)

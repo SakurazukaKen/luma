@@ -67,7 +67,7 @@ struct SavedPeople: Codable {
             PeopleGroup(id: id, name: "", count: 0, cover: PeopleFace(id: anchor, frame: "", box: [], shot: nil))
         }
         let selection = PeopleSelection(groups: groups, mode: mode, excluded: excluded)
-        return PeopleFilter(source: source, version: "", selection: selection, matches: nil, needsRefresh: true)
+        return PeopleFilter(source: source, version: "", selection: selection, matches: nil, refresh: .copies)
     }
 }
 
@@ -95,7 +95,8 @@ struct PeopleFilter {
         }
     }
     var suspended: Position?
-    var needsRefresh = false
+    enum Refresh { case directory, copies }
+    var refresh: Refresh?
     var issue: String?
 
     // A new name or cover changes a label but does not change a search.
@@ -121,7 +122,7 @@ struct PeopleFilter {
 
     var title: String {
         if let issue { return issue }
-        guard matches != nil else { return needsRefresh ? "正在核对人物…" : "人物筛选已失效" }
+        guard matches != nil else { return refresh != nil ? "正在核对人物…" : "人物筛选已失效" }
         let names = selection.groups.prefix(2).map { (selection.excluded.contains($0.id) ? "排除 " : "") + $0.title }
         let extra = selection.groups.count > 2 ? " 等 \(selection.groups.count) 人" : ""
         return names.joined(separator: selection.mode == .all ? " + " : " / ") + extra
@@ -155,20 +156,12 @@ extension PeopleSelection {
 
     func resolve(in directory: PeopleDirectory, version: String, source: PeopleSource,
                  photos: [Shot], flag: StopFlag, refreshing: Bool = false) throws -> PeopleFilter {
-        var current = self
-        let updated: [PeopleGroup]?
-        if let local = directory as? LocalPeople {
-            updated = try groups.map(local.currentGroup)
-        } else if refreshing, let nas = directory as? NASPeople {
-            updated = try nas.currentGroups(groups, version: version, flag: flag)
-        } else { updated = nil }
-        if let updated {
-            let next = following(updated)
-            if let issue = next.issue {
-                return PeopleFilter(source: source, version: version, selection: self, matches: nil, issue: issue)
-            }
-            current = next.selection
+        let updated = try directory.currentGroups(groups, version: version, flag: flag, refreshing: refreshing)
+        let next = following(updated)
+        if let issue = next.issue {
+            return PeopleFilter(source: source, version: version, selection: self, matches: nil, issue: issue)
         }
+        let current = next.selection
         let ids = current.included.map(\.id)
         var result = try ids.isEmpty
             ? PeopleMatches(cacheIDs: Set(photos.lazy.map(\.cacheID)), total: 0, represented: 0)
@@ -209,6 +202,11 @@ extension Browser {
                 let library = try load()
                 let directory = try make(filter.source, library, flag, false)
                 let page = try directory.list(q: "", offset: 0, limit: 1, version: nil, flag: flag)
+                if filter.refresh == .directory, filter.matches != nil {
+                    let references = try directory.groupsByPriorID(filter.selection.groups, rows: [],
+                                                                  version: page.version, flag: flag)
+                    return try filter.updating(references, in: directory, version: page.version, photos: library.photos, flag: flag)
+                }
                 return try filter.selection.resolve(in: directory, version: page.version, source: filter.source,
                                                      photos: library.photos, flag: flag, refreshing: true)
             }
@@ -265,16 +263,16 @@ extension Browser {
         if let draft = peopleSearch, draft.source == .nas, draft.hasDirectory, !checkingPeopleInventory {
             draft.updateDirectory(remote: version)
         } else if let filter = peopleFilter, filter.source == .nas, filter.version != version {
-            refreshFaceResults()
+            refreshFaceResults(.directory)
         } else if checkingPeopleInventory, peopleSearch?.source == .nas {
             peopleSearch?.updateDirectory(remote: version)
         }
     }
 
-    func refreshFaceResults() {
+    func refreshFaceResults(_ reason: PeopleFilter.Refresh = .copies) {
         peopleCache?.clear()
         guard peopleFilter != nil, !clearingAnalysis else { return }
-        peopleFilter?.needsRefresh = true
+        if peopleFilter?.refresh != .copies { peopleFilter?.refresh = reason }
         guard sharedSync == nil else { return }
         rebuild(current?.id, at: index, preserveView: true)
     }

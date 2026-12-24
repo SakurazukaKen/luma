@@ -215,8 +215,13 @@ func testLocalPeople(in folder: URL) throws {
             throw fault("离线索引更新应保留命中和未提交人物 · \(changes) · " + draft.issue)
         }
         name(b, "风")
+        draft.query = "风"
         searching.localFacesChanged()
         waitFor { draft.selection.groups.first?.name == "风" }
+        guard draft.issue.isEmpty, draft.groups.map(\.name) == ["风"], draft.selection.groups.map(\.name) == ["风", "雨"],
+              searching.list.count == 3, !searching.query.contains("东风") else {
+            throw fault("本机一次性通知与找人输入重叠，须接续最新名称和已提交命中 · " + draft.issue)
+        }
         print("PASS · 本机改名保留未提交条件，已提交命中与名称同步更新")
     }
     viewer.closeWorkspace()

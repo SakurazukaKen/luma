@@ -286,7 +286,18 @@ final class NASPeople: PeopleDirectory {
 
     // Before the first offline exchange there is no local redirect journal.
     // Ask for names and group IDs only, under the same inventory and version.
-    func currentGroups(_ groups: [PeopleGroup], version: String, flag: StopFlag) throws -> [PeopleGroup] {
+    func currentGroupIfPresent(_ prior: PeopleGroup, version: String, flag: StopFlag) throws -> PeopleGroup? {
+        do { return try currentGroups([prior], version: version, flag: flag, refreshing: true).first }
+        catch PeopleDirectoryError.stale {
+            // A missing group and a newer generation both return stale. Only
+            // treat the reference as missing if the version still holds.
+            _ = try list(q: "", offset: 0, limit: 1, version: version, flag: flag)
+            return nil
+        }
+    }
+
+    func currentGroups(_ groups: [PeopleGroup], version: String, flag: StopFlag, refreshing: Bool) throws -> [PeopleGroup] {
+        guard refreshing else { return groups }
         let page: References = try request(["action": "references", "groups": groups.map(\.id)],
                                            version: version, flag: flag)
         guard page.groups.count == groups.count else { throw SharedResultFailure.incompatible }

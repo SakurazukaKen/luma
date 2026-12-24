@@ -42,6 +42,9 @@ final class Directory: PeopleDirectory {
     var current = "a"
     var mergeResult: (version: String, groups: [PeopleGroup])?
     var writes = 0
+    func currentGroupIfPresent(_ prior: PeopleGroup, version: String, flag: StopFlag) throws -> PeopleGroup? {
+        groups.first { $0.id == prior.id }
+    }
     init(_ first: PeopleGroup, extra: [PeopleGroup] = []) {
         groups = [first, PeopleGroup(id: "second", name: "绿", count: 1, cover: first.cover)] + extra
     }

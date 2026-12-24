@@ -55,7 +55,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     private var version: String?
     private var updating: StopFlag?
     private var updatingVersion: String?
-    private var directoryPending = false
+    private var pendingDirectoryCount: Int?
     var hasDirectory: Bool { started && version != nil }
     private var started = false
     private var resetting = false
@@ -109,6 +109,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     @Published var query = "" {
         didSet {
             guard query != oldValue, !resetting else { return }
+            cancelSearch()
             list(delay: 0.22)
         }
     }
@@ -364,6 +365,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     }
 
     private func request<Value>(_ message: String, listing: Bool = false, delay: TimeInterval = 0, refresh: Bool = false,
+                                directoryLimit: Int? = nil,
                                 work: @escaping (PeopleDirectory, StopFlag) throws -> Value,
                                 then: @escaping (PeopleSession, Value) -> Void) {
         guard let browser else { return }
@@ -435,6 +437,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                 let search = self.resolving === flag
                 self.active = nil
                 self.progress = ""
+                defer { self.resumeDirectoryUpdate() }
                 guard unchanged else {
                     if listing, self.retryInitialDirectory() { return }
                     self.invalidate()
@@ -442,7 +445,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                 }
                 if cursor != browser.sharedCheckpoint?.cursor, !sync, listing || search {
                     // The read used the old grant. Never replay a write.
-                    self.request(message, listing: listing, work: work, then: then)
+                    self.request(message, listing: listing, directoryLimit: directoryLimit, work: work, then: then)
                     if search { self.resolving = self.active }
                     return
                 }
@@ -456,6 +459,13 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                 case .failure(PeopleDirectoryError.conflict) where self.mergeDraft != nil || self.managing:
                     self.issue = PeopleDirectoryError.conflict.localizedDescription
                 case .failure(let error):
+                    // Only retry directory reads, never writes or revocations.
+                    // A local edit can invalidate the directory currently in use.
+                    if let directoryLimit, self.version != nil, let reason = error as? PeopleDirectoryError,
+                       reason == .stale || (reason == .changed && source == .local && self.pendingDirectoryCount != nil) {
+                        self.updateDirectory(minimumCount: directoryLimit)
+                        return
+                    }
                     if listing, case PeopleDirectoryError.changed = error, self.retryInitialDirectory() { return }
                     // Falling back is safe for a new listing only. Never reinterpret
                     // an existing NAS selection or replay a write against local groups.
@@ -497,6 +507,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     }
 
     private func reset() {
+        pendingDirectoryCount = nil
         pendingSubmission = nil
         waitingForInventory = false
         cancel()
@@ -555,7 +566,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             return
         }
         guard waitingForInventory else {
-            if directoryPending { updateDirectory() }
+            resumeDirectoryUpdate()
             if !busy, let done = pendingSubmission { resolve(done) }
             return
         }
@@ -596,14 +607,15 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let message = source == .nas ? "正在读取 NAS 人物…" : "正在整理本机人脸…"
         let recheck = blocked && fromSearch && source == .nas && !selection.groups.isEmpty
-        request(message, listing: true, delay: delay, refresh: refresh) { [version, showingIgnored, selection] directory, flag in
+        request(message, listing: true, delay: delay, refresh: refresh,
+                directoryLimit: managing || showingIgnored ? nil : offset + 48) { [version, showingIgnored, selection] directory, flag in
             let page: PeopleDirectoryPage<PeopleGroup>
             if showingIgnored {
                 page = try directory.ignored(q: q, offset: offset, limit: 48, version: version, flag: flag)
             } else {
                 page = try directory.list(q: q, offset: offset, limit: 48, version: recheck ? nil : version, flag: flag)
             }
-            let references = recheck ? try (directory as? NASPeople)?.currentGroups(selection.groups, version: page.version, flag: flag) : nil
+            let references = recheck ? try directory.currentGroups(selection.groups, version: page.version, flag: flag, refreshing: true) : nil
             return (page, references)
         } then: { state, result in
             let (page, references) = result
@@ -850,17 +862,25 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         return nil
     }
 
+    private func resumeDirectoryUpdate() {
+        if let count = pendingDirectoryCount, !busy { updateDirectory(minimumCount: count) }
+    }
+
     // Fetch a consistent prefix off the main thread. A background read must
     // not disable the search field, announce loading, or publish partial pages.
-    func updateDirectory(remote: String? = nil) {
-        guard let browser, !managing, started, let version, remote != version,
-              remote == nil || source == .nas, !browser.clearingAnalysis else { return }
-        if browser.checkingPeopleInventory { directoryPending = true; return }
-        directoryPending = false
-        guard !busy, updating == nil || remote == nil || updatingVersion != remote else { return }
+    func updateDirectory(remote: String? = nil, minimumCount: Int = 48) {
+        guard let browser, !managing, started, remote == nil || (source == .nas && remote != version),
+              !browser.clearingAnalysis else { return }
+        let count = max(minimumCount, groups.count, pendingDirectoryCount ?? 0)
+        if busy || browser.checkingPeopleInventory {
+            pendingDirectoryCount = count
+            return
+        }
+        pendingDirectoryCount = nil
+        guard let version, updating == nil || remote == nil || updatingVersion != remote else { return }
         let flag = StopFlag(), load = browser.peopleLibrary(), access = browser.peopleAccessGeneration
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let count = max(48, groups.count), cursor = browser.sharedCheckpoint?.cursor
+        let cursor = browser.sharedCheckpoint?.cursor
         updating?.stop()
         updating = flag
         updatingVersion = remote
@@ -871,40 +891,20 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                 let library = try load()
                 let directory = try make(source, library, flag, false)
                 var rows = [PeopleGroup]()
-                var current: String?
+                var pageVersion: String?
                 while true {
-                    let page = try directory.list(q: q, offset: rows.count, limit: 48, version: current, flag: flag)
-                    current = page.version
+                    let page = try directory.list(q: q, offset: rows.count, limit: 48, version: pageVersion, flag: flag)
+                    pageVersion = page.version
                     for var group in page.rows {
                         group.number = rows.count + 1
                         rows.append(group)
                     }
                     if rows.count >= min(page.total, count) || page.rows.isEmpty {
-                        guard Set(rows.map(\.id)).count == rows.count else { throw PeopleDirectoryError.changed }
-                        var current = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
-                        var seen = Set(current.keys)
-                        let missing = (selection.groups + (submitted?.selection.groups ?? [])).filter { seen.insert($0.id).inserted }
-                        if let local = directory as? LocalPeople {
-                            for prior in missing {
-                                do { current[prior.id] = try local.currentGroup(prior) }
-                                catch PeopleDirectoryError.changed { continue }
-                            }
-                        }
-                        if !missing.isEmpty, let nas = directory as? NASPeople {
-                            for prior in missing {
-                                do {
-                                    let target = try nas.currentGroups([prior], version: page.version, flag: flag)[0]
-                                    current[prior.id] = current[target.id] ?? target
-                                } catch PeopleDirectoryError.stale {
-                                    // A missing reference and a concurrent edit both return
-                                    // stale. Only publish the former under this same horizon.
-                                    _ = try nas.list(q: q, offset: 0, limit: 1, version: page.version, flag: flag)
-                                }
-                            }
-                        }
+                        let prior = selection.groups + (submitted?.selection.groups ?? [])
+                        let groupsByPriorID = try directory.groupsByPriorID(prior, rows: rows, version: page.version, flag: flag)
                         let filter = submitted?.version == page.version ? nil :
-                            try submitted?.updating(current, in: directory, version: page.version, photos: library.photos, flag: flag)
-                        return (directory, PeopleDirectoryPage(version: page.version, total: page.total, rows: rows), current, filter)
+                            try submitted?.updating(groupsByPriorID, in: directory, version: page.version, photos: library.photos, flag: flag)
+                        return (directory, PeopleDirectoryPage(version: page.version, total: page.total, rows: rows), groupsByPriorID, filter)
                     }
                 }
             }
@@ -914,14 +914,22 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                 guard let browser = self.browser, browser.peopleAccessGeneration == access,
                       self.version == version, !browser.clearingAnalysis else { return }
                 if browser.checkingPeopleInventory || browser.sharedCheckpoint?.cursor != cursor {
-                    self.updateDirectory(remote: remote)
+                    self.updateDirectory(remote: remote, minimumCount: count)
                     return
                 }
-                guard case let .success((directory, page, current, filter)) = result else { return }
+                if case .failure(PeopleDirectoryError.changed) = result { self.invalidate(); return }
+                guard case let .success((directory, page, groupsByPriorID, filter)) = result else { return }
+                // A newly checked row may have left the query while the
+                // response was in flight. Resolve it before publishing.
+                let requested = Set(selection.groups.map(\.id))
+                if self.selection.groups.contains(where: { !requested.contains($0.id) && groupsByPriorID[$0.id] == nil }) {
+                    self.updateDirectory(remote: remote, minimumCount: count)
+                    return
+                }
                 self.version = page.version
                 self.loaded?.directory = directory
-                self.unresolved = Set(self.selection.groups.map(\.id)).subtracting(current.keys)
-                let next = self.selection.following(self.selection.groups.map { current[$0.id] ?? $0 })
+                self.unresolved = Set(self.selection.groups.map(\.id)).subtracting(groupsByPriorID.keys)
+                let next = self.selection.following(self.selection.groups.map { groupsByPriorID[$0.id] ?? $0 })
                 if let issue = next.issue {
                     self.blocked = true
                     self.issue = issue
@@ -945,6 +953,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                 }
                 if page.total != self.total { self.total = page.total }
                 if !self.groups.elementsEqual(page.rows, by: PeopleGroup.sameOption) { self.groups = page.rows }
+                if let done = self.pendingSubmission { self.resolve(done) }
             }
         }
     }
@@ -964,7 +973,10 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
 
     func cancelSearch() {
         pendingSubmission = nil
-        if let resolving, active === resolving { cancel() }
+        if let resolving, active === resolving {
+            cancel()
+            resumeDirectoryUpdate()
+        }
     }
 
     func resolve(_ done: @escaping (PeopleFilter?) -> Void) {
@@ -984,7 +996,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         request("正在查找照片…") { directory, flag in
             do {
                 return try selection.resolve(in: directory, version: version, source: source, photos: photos, flag: flag)
-            } catch PeopleDirectoryError.stale where directory is NASPeople {
+            } catch PeopleDirectoryError.stale {
                 // A group review can advance the directory while the search
                 // editor is open. Revalidate every reference under one new
                 // version, discarding all partial results from the first read.

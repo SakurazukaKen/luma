@@ -34,6 +34,28 @@ private final class PeopleDevice: MacRatingDevice {
         ["id": index == 1 ? first : second, "name": index == 1 ? "同场" : "", "count": 1, "cover": member(index)]
     }
 
+    func directoryGroups() -> [JSON] {
+        (1...49).map { index in
+            var row = group(index)
+            row["id"] = String(format: "10000000-0000-4000-8000-%012d", index)
+            row["name"] = "同场 \(index)"
+            return row
+        }
+    }
+
+    func browser(_ library: PeopleLibrary, state: LibraryCheckpoint, local: [Shot] = []) throws -> (Browser, NSWindow) {
+        let view = Browser(try Ratings(library.url))
+        view.root = state.root
+        view.ratingPeer = { self }
+        view.unified = true
+        view.firstOpen = false
+        view.mac.photos = local
+        view.showSharedInventory(state, photos: library.photos, groups: Dictionary(grouping: library.photos, by: \.date))
+        let window = NSWindow(contentRect: view.bounds, styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = view
+        return (view, window)
+    }
+
     func call(_ operation: String, _ fields: JSON) throws -> JSON {
         if operation == "jobs.selection" { return ["accepted": true] }
         operations.append(operation)
@@ -307,26 +329,15 @@ func runNASPeopleTests() throws {
 }
 
 private func checkChangingDirectory(_ device: PeopleDevice, library: PeopleLibrary, state: LibraryCheckpoint) throws {
-    let view = Browser(try Ratings(library.url))
-    view.root = state.root
-    view.ratingPeer = { device }
-    view.unified = true
-    view.firstOpen = false
-    view.showSharedInventory(state, photos: library.photos, groups: Dictionary(grouping: library.photos, by: \.date))
-    let window = NSWindow(contentRect: view.bounds, styleMask: [.titled], backing: .buffered, defer: false)
-    window.contentView = view
+    let (view, window) = try device.browser(library, state: state)
     let original = LibrarySettings()
     defer { original.save(); device.peopleVersion = nil }
     var settings = original
     settings.source = device.root
     settings.save()
-    var groups = (1...49).map { index -> PeopleDevice.JSON in
-        var row = device.group(index)
-        row["id"] = String(format: "10000000-0000-4000-8000-%012d", index)
-        row["name"] = "同场 \(index)"
-        return row
-    }
+    var groups = device.directoryGroups()
     var duringList: (() -> Void)?
+    var renamedID: String?
     var hits = Array(1...32)
     groups[0]["membership"] = "a"
     groups[0]["count"] = hits.count
@@ -337,12 +348,20 @@ private func checkChangingDirectory(_ device: PeopleDevice, library: PeopleLibra
             return ["state":"ok", "version":device.peopleVersion!, "matches":hits.map(device.member), "total":hits.count]
         }
         if fields["action"] as? String == "references", let ids = fields["groups"] as? [String] {
+            if ids == [device.first] {
+                let current = ["id":device.first, "name":groups[0]["name"]!, "membership":groups[0]["membership"]!]
+                return ["state":"ok","version":device.peopleVersion!,"groups":[current]]
+            }
+            if let renamedID, ids == [renamedID] {
+                return ["state":"ok","version":device.peopleVersion!,"groups":[["id":renamedID, "name":"远山"]]]
+            }
             guard ids == [device.second] else { return ["state":"stale"] }
             let references = ids.map { id in ["id":id == device.second ? device.first : id, "name":"同场 云"] }
             return ["state":"ok","version":device.peopleVersion!,"groups":references]
         }
         guard fields["action"] as? String == "list", let offset = fields["offset"] as? Int,
               let limit = fields["limit"] as? Int else { throw fault("草稿不应自动提交") }
+        if let version = fields["version"] as? String, version != device.peopleVersion { return ["state":"stale"] }
         duringList?()
         return ["state":"ok", "version":device.peopleVersion!, "total":groups.count,
                 "groups":Array(groups.dropFirst(offset).prefix(limit))]
@@ -353,9 +372,26 @@ private func checkChangingDirectory(_ device: PeopleDevice, library: PeopleLibra
     settle(draft)
     draft.query = "同"
     settle(draft)
+    draft.toggle(draft.groups[0])
+    view.searchSession!.parse(applyNow: true)
+    settle(draft)
+    view.search()
+    groups[0]["name"] = "同场 晨云"
+    device.peopleVersion = "v1a"
+    var pages = [Int]()
+    let paging = draft.$groups.dropFirst().sink { pages.append($0.count) }
     draft.more()
     settle(draft)
-    draft.toggle(draft.groups[0])
+    let deadline = Date().addingTimeInterval(3)
+    while draft.issue.isEmpty && draft.groups.count != 49 && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    paging.cancel()
+    guard pages == [49], draft.selection.groups.first?.name == "同场 晨云",
+          draft.issue.isEmpty, view.list.count == hits.count, view.peopleFilter?.matches != nil else {
+        throw fault("翻页先遇到目录版本变化须原地接续，保留勾选和已提交命中 · \(pages) · " + draft.issue)
+    }
+    print("PASS · 翻页先于版本通知时原地接续新目录，不清空已提交命中")
     draft.toggle(draft.groups[1])
     draft.mode = .any
     let responder = window.firstResponder
@@ -548,20 +584,55 @@ private func checkChangingDirectory(_ device: PeopleDevice, library: PeopleLibra
         throw fault("目录回包遇到清单核对后，后续相同的版本通知仍应生效")
     }
     print("PASS · 目录回包与下一次清单核对重叠时不会漏掉实际改名")
+
+    let moved = draft.groups.last!
+    renamedID = moved.id
+    groups.removeLast()
+    device.peopleVersion = "v12"
+    duringList = {
+        DispatchQueue.main.sync {
+            if !draft.selection.groups.contains(where: { $0.id == moved.id }) { draft.toggle(moved) }
+        }
+    }
+    var blocked = false
+    let block = draft.$blocked.sink { if $0 { blocked = true } }
+    poll { draft.total == 38 }
+    block.cancel()
+    duringList = nil
+    guard draft.total == 38, !blocked, draft.issue.isEmpty, draft.selection.groups.last?.name == "远山",
+          draft.selection.groups.last?.id == moved.id, view.peopleFilter?.selection.groups.count == 1 else {
+        throw fault("新版列表返回前新选的组改名后不再匹配，应核对并保留勾选 · " + draft.issue)
+    }
+    print("PASS · 回包期间新选人物移出搜索范围时核对有效归属")
+
+    let saved = SavedView(name: "云", search: PhotoSearch(), people: SavedPeople(view.peopleFilter!))
+    view.openView(saved)
+    poll { view.list.count == hits.count }
+    guard view.searchSession == nil, view.list.count == hits.count else { throw fault("应已打开保存的找人视图") }
+    let initial = device.queries.count
+    groups[2]["name"] = "另一人"
+    device.peopleVersion = "v13"
+    poll { view.peopleFilter?.version == "v13" }
+    let actions = device.queries.dropFirst(initial).compactMap { $0["action"] as? String }
+    guard actions.contains("references"), !actions.contains("search"), view.list.count == hits.count,
+          view.peopleFilter?.version == "v13" else {
+        throw fault("保存视图遇到无关改名时不应重跑照片搜索 · \(actions)")
+    }
+    hits.removeLast()
+    groups[0]["membership"] = "e"
+    groups[0]["count"] = hits.count
+    device.peopleVersion = "v14"
+    poll { view.list.count == hits.count }
+    guard view.list.count == hits.count, device.queries.dropFirst(initial).filter({ $0["action"] as? String == "search" }).count == 1
+    else { throw fault("保存视图所选组成员变化时仍应更新一次命中") }
+    print("PASS · 保存的找人视图只在所选组成员变化时重查照片")
 }
 
 private func checkQuietDirectory(_ device: PeopleDevice, library: PeopleLibrary, state: LibraryCheckpoint) throws {
-    let view = Browser(try Ratings(library.url))
-    view.root = state.root
-    view.ratingPeer = { device }
-    view.unified = true
-    view.firstOpen = false
     let other = assemble([["other", "outside.jpg"]], root: "/test-library")[0]
-    view.mac.photos = [other]
+    let (view, window) = try device.browser(library, state: state, local: [other])
     let sections = Dictionary(grouping: library.photos, by: \.date)
-    view.showSharedInventory(state, photos: library.photos, groups: sections)
-    let window = NSWindow(contentRect: view.bounds, styleMask: [.titled], backing: .buffered, defer: false)
-    window.contentView = view
+    let groups = device.directoryGroups()
     device.response = { [unowned device] fields in
         if fields["action"] as? String == "search" {
             return ["state":"ok", "version":"v1", "total":1, "matches":[device.member(1)]]
@@ -571,13 +642,8 @@ private func checkQuietDirectory(_ device: PeopleDevice, library: PeopleLibrary,
         }
         guard fields["action"] as? String == "list", let offset = fields["offset"] as? Int,
               let limit = fields["limit"] as? Int else { throw fault("草稿不应自动提交") }
-        let rows = (1...49).dropFirst(offset).prefix(limit).map { index in
-            var row = device.group(index)
-            row["id"] = String(format: "10000000-0000-4000-8000-%012d", index)
-            row["name"] = "同场 \(index)"
-            return row
-        }
-        return ["state":"ok", "version":"v1", "total":49, "groups":rows]
+        return ["state":"ok", "version":"v1", "total":groups.count,
+                "groups":Array(groups.dropFirst(offset).prefix(limit))]
     }
     view.search()
     let draft = view.searchSession!.people
@@ -725,6 +791,26 @@ private func checkQuietDirectory(_ device: PeopleDevice, library: PeopleLibrary,
         throw fault("核对期间修改条件后不得自动提交新草稿")
     }
     print("PASS · 等待核对时修改同框或移除人物，旧提交不自动套用新草稿")
+
+    let editor = view.searchSession!
+    for changeStars in [true, false] {
+        editor.minimumStars = 3
+        view.sharedSync = StopFlag()
+        editor.parse(applyNow: true)
+        if changeStars { editor.minimumStars = 5 }
+        else {
+            view.searchField.stringValue = "山"
+            view.searchField.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+        }
+        view.sharedSync = nil
+        settle(draft)
+        guard view.searchPanel != nil, device.queries.count == submitted,
+              view.peopleFilter?.selection.groups.count == 3,
+              changeStars ? editor.minimumStars == 5 : view.searchField.stringValue == "山" else {
+            throw fault("等待清单时继续编辑星级或关键词，不应自动提交旧条件或关闭窗口")
+        }
+    }
+    print("PASS · 等待期间改星级或继续输入关键词，取消旧提交并保留编辑器")
 }
 
 // Reopen the client after the first receipt is lost. Only the authorized
