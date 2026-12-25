@@ -258,6 +258,7 @@ extension Browser {
             return seen.insert(id).inserted ? copy : nil
         }
         ordered += results.photos.filter { !seen.contains(db.identity($0)) }
+        browseOrder?.reservePreview(ordered, corrections: corrections)
         results.photos = ordered
         if let keep {
             let target = byPath[keep].flatMap { checked[$0]?.id } ?? keep

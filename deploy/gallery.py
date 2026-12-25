@@ -156,6 +156,38 @@ def observed_files(location, stamps):
             for name, stamp in sorted(stamps.items())]
 
 
+def capture_order(scope):
+    # One indexed copy per identity, before pagination. Never inspect files.
+    # Compare numeric runs by length then digits so P2 precedes P10 even on
+    # PostgreSQL installations without ICU. A unique path breaks all ties.
+    return f"""
+        SELECT photo,anchor,shot_day,shot_time,
+            CASE WHEN shot_time IS NOT NULL THEN ARRAY(
+                SELECT CASE WHEN token[1] IS NULL THEN token[2]
+                    ELSE '0'||lpad(length(ltrim(token[1],'0'))::text,3,'0')||ltrim(token[1],'0') END
+                FROM regexp_matches(split_part(anchor,'/',-1),'([0-9]+)|([^0-9]+)','g') token
+            ) END COLLATE "C" AS filename
+        FROM (
+            SELECT h.photo,h.anchor,g.capture->>'day' AS shot_day,
+                CASE WHEN g.capture->>'day' IS NOT NULL AND length(g.capture->>'captured')>=19
+                     THEN substr(g.capture->>'captured',12,8) END AS shot_time
+            FROM ({scope}) h JOIN public.nas_groups g ON g.location=h.anchor
+        ) dates
+    """
+
+
+def page_order(by_capture, direction):
+    columns = [("anchor", direction)]
+    if by_capture:
+        columns = [("shot_day", "DESC"), ("shot_time", "ASC"), ("filename", "ASC"),
+                   ('anchor COLLATE "C"', "DESC")]
+    # Flip every column, including null placement, when fetching from the tail.
+    reverse = [f"CASE WHEN tail_skip < skipped THEN {key} END "
+               f"{'ASC' if order == 'DESC' else 'DESC'} NULLS FIRST" for key, order in columns]
+    forward = [f"{key} {order} NULLS LAST" for key, order in columns]
+    return ", ".join(reverse + forward), ", ".join(forward)
+
+
 def listing(offset, limit, collection="", key=None, focus=False, semantic=False, vector=None,
             unrated=False, conditions=None, reference=None, session=None, day=None, profile=jobs.PROFILE,
             faces=None):
@@ -225,7 +257,7 @@ def listing(offset, limit, collection="", key=None, focus=False, semantic=False,
             if snapshot["online"] and not (key or collection or unrated or conditions is not None or faces is not None):
                 scope += f" UNION ALL SELECT NULL, g.location FROM public.nas_groups g WHERE {CANDIDATE}"
                 if day:
-                    scope += f" AND ({views.DAY})=%s"
+                    scope += f" AND ({views.day_column(day)})=%s"
                     params.append(day)
             if key and focus and "name" not in view:
                 target = view.get("photo")
@@ -245,7 +277,10 @@ def listing(offset, limit, collection="", key=None, focus=False, semantic=False,
             # the nearer end so a tail page needs only a small top-N heap.
             # Cap the page explicitly so the planner can bound the copy join
             # even when the last page's actual length depends on the count.
-            reverse = "ASC" if direction == "DESC" else "DESC"
+            by_capture = not key and conditions is None and faces is None
+            if by_capture:
+                scope = capture_order(scope)
+            slice_order, display_order = page_order(by_capture, direction)
             # For a face filter only the matching copy may supply the display
             # revision. A duplicate may have an excluded or different companion.
             exact = "AND g.location=page.anchor" if faces is not None else ""
@@ -257,17 +292,17 @@ def listing(offset, limit, collection="", key=None, focus=False, semantic=False,
                            least(wanted, greatest(0, total-skipped)) AS available FROM summary
                 ),
                 page AS (
-                    SELECT total, photo, anchor FROM bounds
+                    SELECT total, slice.* FROM bounds
                     LEFT JOIN LATERAL (
                         SELECT * FROM hits
-                        ORDER BY CASE WHEN tail_skip < skipped THEN anchor END {reverse}, anchor {direction}
+                        ORDER BY {slice_order}
                         LIMIT available OFFSET least(skipped, tail_skip)
                     ) AS slice ON true LIMIT %s
                 )
                 SELECT total,g.photo,coalesce(g.revision,c.revision),g.files,c.location,c.stamps,g.observation
                 FROM page LEFT JOIN public.nas_groups g ON g.photo=page.photo AND g.state='ready' {exact}
                 LEFT JOIN public.nas_groups c ON page.photo IS NULL AND c.location=page.anchor
-                ORDER BY anchor {direction},(g.location=anchor) DESC,g.location DESC
+                ORDER BY {display_order},(g.location=anchor) DESC,g.location DESC
             """, (*params, limit, offset, limit)).fetchall()
             count = page[0][0]
             observations = {row[2]: str(row[-1]) for row in page if row[-1] is not None}

@@ -592,7 +592,8 @@ async function loadPage(start = 0, selection = 0, anchor) {
     collections = new Set(result.collections || []);
     count = result.count;
     byId("order").textContent = ranked() ? (semantic.pending ? "未分析" : "相似度降序") :
-      activeView?.order === "ascending" ? "路径升序" : "路径降序";
+      activeView?.order === "ascending" ? "路径升序" :
+      activeView || semantic || faces.active() ? "路径降序" : "拍摄日 ↓ · 当天时间 ↑";
     if (ranked()) {
       emptyIndex = !semantic.pending && !count && result.coverage === 0 && result.eligible > 0;
       byId("coverage").textContent = "Gemma 2" + " · 覆盖 " + result.coverage + "/" + result.eligible +
@@ -1492,7 +1493,6 @@ function setView({ activeView: view, collection: field, unrated: onlyUnrated }, 
   activeView = view;
   collection = field;
   unrated = onlyUnrated;
-  byId("order").textContent = view?.order === "ascending" ? "路径升序" : "路径降序";
 }
 
 function applyView(view) {

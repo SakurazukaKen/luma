@@ -496,6 +496,7 @@ extension Browser {
         if changeSource {
             folderPath = ""
             previousFolderPath = ""
+            openingPosition = nil
             catalogSync.cancel()
             sourceFolder = nil
             if !singlePhoto {

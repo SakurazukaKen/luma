@@ -706,3 +706,21 @@ body:has(nav[hidden]) #comparison span { display: none }
   #paths-list label>span:last-child { grid-column:2; text-align:left }
   #paths-history { order:3; flex-basis:100% }
 }
+
+/* NAS task inspector */
+#analysis-dialog .switch { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+#analysis-dialog .switch button { font-size: 12px; white-space: normal; }
+#analysis-manage { grid-column: span 2; }
+#analysis-totals { display: grid; grid-template-columns: repeat(5, 1fr); margin: 12px 0; background: var(--canvas); padding: 10px 0; border-radius: 9px; }
+#analysis-totals span { text-align: center; font-size: 11px; color: var(--muted); }
+#analysis-totals strong { display: block; color: var(--ink); font-size: 16px; }
+#analysis-totals [data-state=active] strong, #analysis-focus [data-state=active] { color: var(--accent); }
+#analysis-totals [data-state=failed] strong, #analysis-focus [data-state=failed] { color: var(--amber); }
+#analysis-focus article { padding: 12px; margin: 10px 0; border: 1px solid var(--line); border-radius: 10px; overflow-wrap: anywhere; }
+#analysis-focus article div { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
+#analysis-focus article span { font-size: 12px; text-align: right; }
+#analysis-focus table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12px; }
+#analysis-focus :is(th,td) { text-align: center; padding: 7px 1px; border-bottom: 1px solid var(--line); }
+#analysis-focus th:first-child { width: 32%; text-align: left; overflow-wrap: anywhere; font-weight: 500; }
+#analysis-focus th button { padding-inline: 5px; color: var(--accent); }
+#analysis-focus small { display: block; margin-block: 12px; }

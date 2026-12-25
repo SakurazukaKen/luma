@@ -138,7 +138,7 @@ async function run(browser) {
     await get("#message button").waitFor();
     assert.equal(await get("#frames [aria-current]").textContent(), "A.JPG★★★★");
     await press("#grid");
-    assert.equal(await get("#order").innerText(), "路径降序");
+    assert.equal(await get("#order").innerText(), "拍摄日 ↓ · 当天时间 ↑");
     assert.match(await get("#sync").textContent(), /待同步 · 1/);
     await screen("range");
     await press("#message button");

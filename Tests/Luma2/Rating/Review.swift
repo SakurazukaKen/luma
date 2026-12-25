@@ -65,6 +65,7 @@ func checkPortraitCulling(_ root: URL, jpeg: Data) throws {
         total: shots.count, complete: true, lastSync: nil, excluded: [], aiExcluded: []))
     for (i, var shot) in shots.enumerated() {
         shot.sharedRevision = i + 1
+        shot.evidence?.capture = Capture(day: "2026-01-04", captured: "2026:01:04 10:00:0\(i)")
         shot.sharedDigests = [shot.main: shot.evidence!.digest]
         try seed("INSERT INTO shared_photo VALUES ('\(i)', ?)", shot)
     }
@@ -105,6 +106,72 @@ func checkPortraitCulling(_ root: URL, jpeg: Data) throws {
     expect(shared.list.map(\.main) == ["D.jpg"] && shared.current?.browseID != nil,
            "共享日期可以切到未读取内容摘要的本机独有日期")
     print("PASS · 共享索引和本机目录按已知副本汇总，无需读取本机照片内容")
+
+    shared.setLocationFilter(.all)
+    shared.setDay(nil)
+    let order = shared.list.map(shared.db.identity)
+    let middle = shots[1]
+    shared.select(shared.list.firstIndex { $0.id == middle.id }!)
+    shared.rate(3, advance: true)
+    let next = shared.current?.id
+    expect(shared.db.value(middle) == 3 && next == shots[2].id, "改星后按原顺序前进到下一张")
+    let received = day.appendingPathComponent("别名.jpg")
+    try fm.copyItem(at: file(middle.path(middle.main)), to: received)
+    let copy = assemble([["", received.lastPathComponent]], root: day.path)[0].identified(nil)
+    try shared.db.index([copy], receipts: [:])
+    shared.loadMac(catalog: nil, roots: [mac])
+    waitForPhotos(shared)
+    expect(shared.list.map(shared.db.identity) == order && shared.current?.id == next,
+           "打分前进后接收异名本机副本，保留 NAS 顺序和当前选片")
+    shared.setFilter(.unrated)
+    expect(!shared.list.contains { shared.db.identity($0) == shared.db.identity(middle) },
+           "未评分仍移除已评分照片")
+    shared.setFilter(.all)
+    expect(shared.list.map(shared.db.identity) == order, "切回全部不把本机副本排到前面")
+    for i in shared.library.indices {
+        shared.library[i].evidence?.capture = Capture(day: "2026-01-04", captured: "2026:01:04 10:00:0\(2-i)")
+    }
+    shared.recount()
+    shared.rebuild(shared.current?.id, at: shared.index, preserveView: true)
+    expect(shared.list.map(shared.db.identity) == order, "后台清单顺序变化时保留本次选片顺序")
+    shared.setDay("260104")
+    shared.setDay(nil)
+    expect(shared.list.prefix(3).map(shared.db.identity) == shots.reversed().map(shared.db.identity),
+           "重新进入图库时使用最新的 NAS 拍摄时间")
+    let updated = shared.list.map(shared.db.identity)
+    shared.load(true, checkShared: false)
+    waitForPhotos(shared)
+    expect(shared.list.map(shared.db.identity) == updated, "刷新共享快照不改变已显示的顺序")
+    let reopened = Browser(try Ratings(db.url))
+    reopened.root = folder.path
+    reopened.loadMac(catalog: nil, roots: [mac])
+    waitForPhotos(reopened)
+    reopened.load(checkShared: false)
+    waitForPhotos(reopened)
+    expect(reopened.list.map(reopened.db.identity) == order && reopened.list[1].main == copy.main,
+           "重开后按 NAS 位置排列，同时优先显示本机副本")
+    print("PASS · 评分接收、筛选、刷新和重新打开保留 NAS 顺序")
+
+    try checkIndexedResume(root, shots: shots)
+    let dates = Browser(try Ratings(root.appendingPathComponent("dates.sqlite")))
+    dates.unified = true
+    let examples: [(String, String?, String?)] = [
+        ("P10", "2026-06-02", "09:00:00"), ("P2", "2026-06-02", "09:00:00"),
+        ("DSC_0001", "2026-06-02", "11:00:00"), ("DSC_9999", "2026-06-02", "10:00:00"),
+        ("旧", "2026-06-01", "08:00:00"), ("无时间", "2026-06-02", nil), ("未知", nil, nil)
+    ]
+    dates.library = examples.enumerated().map { i, row in
+        var shot = assemble([["", row.0 + ".jpg"]], root: "/unmounted")[0]
+        shot.sharedRevision = i + 1
+        shot.evidence = PhotoEvidence(digest: "date-\(i)", stamp: nil, changeSeconds: 0, changeNanos: 0,
+            capture: Capture(day: row.1, captured: row.2.map { row.1! + " " + $0 }))
+        return shot
+    }
+    dates.recount()
+    dates.rebuild()
+    expect(dates.list.map(\.stem) == ["P2", "P10", "DSC_9999", "DSC_0001", "无时间", "旧", "未知"],
+           "离线索引跨日倒序、日内正序，同秒按自然文件名，只有日期排在当日末尾")
+    print("PASS · 离线拍摄时间排序覆盖同秒连拍、编号回绕及缺失时间")
 }
 
 func checkSourceResume(_ root: URL, jpeg: Data) throws {

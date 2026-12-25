@@ -1489,6 +1489,43 @@ class Gallery(Browser):
         self.assertEqual([i["name"] for i in page["items"]], ["A.jpg"])
         self.assertEqual(len(page["items"][0]["files"]), 2)
 
+    async def test_indexed_order_and_year_folders(self):
+        from server import database
+        year = self.root / "2026"
+        self.addCleanup(shutil.rmtree, year)
+        entries = [
+            ("2026-06-02", "P10", "09:00:00"), ("2026-06-02", "P2", "09:00:00"),
+            ("2026-06-02", "DSC_0001", "11:00:00"), ("2026-06-02", "DSC_9999", "10:00:00"),
+            ("2026-06-02", "OnlyDay", None), ("2026-06-01", "Older", "08:00:00"),
+            ("2026-06-01", "Unknown", None)]
+        for day, name, _ in entries:
+            folder = year / day / "场次"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / (name + ".jpg")).write_bytes(name.encode())
+        await self.photo()
+        with database() as db:
+            for day, name, clock in entries[:-1]:
+                db.execute("UPDATE public.nas_groups SET capture=%s::jsonb WHERE location=%s",
+                           (json.dumps(dict(day=day, captured=day + " " + clock if clock else None)),
+                            f"2026/{day}/场次/{name.lower()}"))
+        expected = ["P2", "P10", "DSC_9999", "DSC_0001", "OnlyDay", "Older", "Unknown"]
+        async def read(**options):
+            response = await self.client.get("/api/photos", params=options)
+            self.assertEqual(response.status, 200, await response.text())
+            return (await response.json())["items"]
+        for offset in range(8):
+            rows = await read(limit=3, offset=offset)
+            self.assertEqual([Path(i["name"]).stem for i in rows], expected[offset:offset+3])
+        item = (await read())[2]
+        edit = dict(photo=item["photo"], id=str(uuid.uuid4()), stars=5, base=[])
+        self.assertEqual((await self.rate(edit)).status, 200)
+        self.assertEqual([Path(i["name"]).stem for i in await read()], expected)
+        counts = await (await self.client.get("/api/folders")).json()
+        self.assertEqual(counts["folders"], {"2026-06-01": 2, "2026-06-02": 5})
+        self.assertEqual(counts["ratedFolders"]["2026-06-02"], 1)
+        self.assertEqual(len(await read(day="2026")), 7)
+        self.assertEqual([Path(i["name"]).stem for i in await read(day="2026-06-02")], expected[:5])
+
     async def test_both_ends_of_filtered_gallery(self):
         for name in "ABCDEFGH":
             (self.folder / (name + ".jpg")).write_bytes(name.encode())

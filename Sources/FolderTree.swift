@@ -389,6 +389,7 @@ extension Browser {
 
     func selectFolder(_ path: String) {
         guard !singlePhoto else { return }
+        openingPosition = nil
         selectingPhotos()
         if scanning !== indexingFolders { stopSourceNavigation() }
         day = nil

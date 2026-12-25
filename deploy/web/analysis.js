@@ -186,7 +186,148 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
     if (typeof rated?.backfillPaused === "boolean") refreshRated(!rated.backfillPaused, false, null, "backfillPaused");
   };
   toggle.onclick = () => { if (rated) refreshRated(!rated.paused); };
+  // Use the same authorized reports as the dispatch controls. Reading a
+  // matrix never enrolls a job or opens a thumbnail.
+  const focus = get("focus");
+  const tabs = ["auto","issues","workers","matrix","manage"];
+  let section = "auto", detailRequest, detailPage;
+  function node(tag, text) {
+    const el = document.createElement(tag);
+    el.textContent = text;
+    return el;
+  }
+  function jump(key, title, range = "all") {
+    const button = node("button", title);
+    button.onclick = () => open(range, key);
+    return button;
+  }
+  function showTotals(rows) {
+    const fields = {active:"运行",waiting:"等待",held:"暂停",failed:"待处理",completed:"完成"};
+    const total = field => rows.reduce((n,row) => n + row[field], 0);
+    get("totals").replaceChildren(...Object.entries(fields).map(([key,title]) => {
+      const stat = node("span",title);
+      stat.prepend(node("strong",total(key).toLocaleString()));
+      if (total(key)) stat.dataset.state = key;
+      return stat;
+    }));
+  }
+  function showWorkers(rows) {
+    const devices = new Map();
+    for (const row of rows) for (const worker of row.workers) {
+      if (!devices.has(worker.id)) devices.set(worker.id, []);
+      devices.get(worker.id).push({worker, module:row.module});
+    }
+    const all = [...devices.values()].map(records => records[0].worker);
+    focus.replaceChildren(node("h4","计算节点 · " + devices.size));
+    if (!devices.size) focus.append(node("p","暂无已配对的计算节点"));
+    for (const records of devices.values()) {
+      const card = node("article","");
+      card.append(node("strong",nodeName(all, records[0].worker.id)));
+      for (const {worker,module} of records) {
+        const issue = nodeIssue(worker) || pressure[worker.pressure];
+        const state = [worker.active && "处理中 " + worker.active, issue].filter(Boolean).join(" · ");
+        const line = node("div","");
+        line.append(jump(module,ratedModules[module]),node("span",state || (rated.paused ? "暂停领取" : "在线")));
+        card.append(line);
+      }
+      focus.append(card);
+    }
+    focus.append(node("small","点模块查看调度设置和节点偏好。"));
+  }
+  function detailKey() {
+    return JSON.stringify(gallery().page.map(item => [item.revision,!!item.pending]));
+  }
+  async function showDetails(rows) {
+    detailRequest?.abort();
+    const {signal} = detailRequest = new AbortController();
+    const matrix = section === "matrix";
+    const photos = gallery().page.filter(item => !item.pending);
+    const revisions = photos.map(item => item.revision);
+    detailPage = matrix ? detailKey() : undefined;
+    if (matrix && !revisions.length) {
+      focus.replaceChildren(node("p","当前页暂无已核验照片"));
+      return;
+    }
+    if (!focus.children.length) focus.append(node("p","正在读取任务…"));
+    try {
+      const reports = await Promise.all(rows.filter(row=>row.enabled).map(async row => {
+        const scope = matrix ? {revisions} : {folder:"."};
+        const data = await request({action:"status",module:row.module,...scope},
+          AbortSignal.any([signal,AbortSignal.timeout(15000)]),expireSession);
+        if (data.state !== "ok" || (row.module === "pose" ? !data.profile?.startsWith("pose/") : data.profile !== dispatchProfiles[row.module])) throw Error();
+        if (matrix) {
+          checkDispatch(data,row.module,revisions);
+          if (!data.tasks) throw Error();
+        }
+        return {module:row.module,data};
+      }));
+      if (signal.aborted || !visible()) return;
+      if (matrix && detailPage !== detailKey()) return showDetails(rows);
+      if (!matrix) {
+        focus.replaceChildren(node("h4","待处理 · 全部 NAS 队列"));
+        const issues = reports.filter(({data}) => data.failed?.length);
+        if (!issues.length) focus.append(node("p","当前没有失败的任务"));
+        for (const {module,data} of issues) {
+          const card = node("article","");
+          const count = Object.values(data.failures).reduce((n,v)=>n+v,0);
+          card.append(node("strong",ratedModules[module]+" · "+count+" 项失败"));
+          for (const row of data.failed.slice(0,5)) {
+            card.append(node("p",row.location+" · "+(reasons[row.reason] || row.reason)));
+          }
+          card.append(jump(module,"查看失败照片与重试"));
+          focus.append(card);
+        }
+        return;
+      }
+      const table = node("table","");
+      table.setAttribute("aria-label","当前页照片的分析状态");
+      const header = table.createTHead().insertRow();
+      header.append(node("th","照片"));
+      const tasks = reports.map(({module,data}) => {
+        const title = node("th","");
+        title.append(jump(module, {pose:"白模",face:"人脸",gemma:"语义"}[module], "page"));
+        header.append(title);
+        return new Map(data.tasks.map(task => [task.revision,task]));
+      });
+      const body = table.createTBody();
+      for (const photo of photos) {
+        const line = body.insertRow();
+        line.append(node("th",photo.name));
+        tasks.forEach((items,i) => {
+          const task = items.get(photo.revision), cell = line.insertCell();
+          cell.textContent = task ? taskLabels[task.state] : "—";
+          cell.title = taskDetail(task,reports[i].data.dispatchNodes);
+          if (task) cell.dataset.state = task.state;
+        });
+      }
+      focus.replaceChildren(node("h4","照片明细 · 当前页 "+photos.length+" 组"),table,
+        node("small","点列标题查看该模块的派单和节点详情。— 表示未获准分析。"));
+    } catch {
+      if (!signal.aborted) focus.replaceChildren(node("p","无法核对当前任务，请刷新进度。"));
+    }
+  }
+  function showSection(next) {
+    section = next;
+    detailRequest?.abort();
+    detailPage = undefined;
+    focus.replaceChildren();
+    for (const tab of tabs) get(tab).setAttribute("aria-pressed",String(tab === next));
+    get("queues").hidden = next !== "auto";
+    focus.hidden = next === "auto" || next === "manage";
+    if (!rated || focus.hidden) return;
+    if (next === "workers") showWorkers(rated.modules);
+    else showDetails(rated.modules);
+  }
+  for (const tab of ["issues","workers","matrix"]) {
+    get(tab).onclick = () => {
+      if (changing || pending) return;
+      if (get("rated").hidden) open();
+      showSection(tab);
+    };
+  }
   function ratedError(text) {
+    detailRequest?.abort();
+    focus.replaceChildren();
     win.clearInterval(countdown);
     rated = undefined;
     toggle.disabled = get("summary").hidden = true;
@@ -230,6 +371,9 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
     badge.classList.toggle("failed",failed>0);
     badge.title = "自动任务 · 上次刷新 "+new Date().toLocaleTimeString();
     rated = data;
+    showTotals(data.modules);
+    if (section === "workers") showWorkers(data.modules);
+    if (section === "matrix" || section === "issues") showDetails(data.modules);
     get("summary").hidden = false;
     const delay = waiting ? Math.min(5, data.selectionWait) : active ? 5 : 15;
     ratedTimer = win.setTimeout(()=>refreshRated(undefined,true), delay*1000);
@@ -278,6 +422,9 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
     }
   }
   function stopRated() {
+    detailRequest?.abort();
+    detailPage = undefined;
+    focus.replaceChildren();
     win.clearInterval(countdown);
     win.clearTimeout(ratedTimer);
     overview?.abort();
@@ -570,6 +717,7 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
         stopRated();
         ratedError(offline);
       } else if (!overview) refreshRated();
+      else if (section === "matrix" && rated && detailPage !== detailKey()) showDetails(rated.modules);
       return false;
     }
     if (!range || dialog.hidden) return false;
@@ -650,8 +798,7 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
     get("rated").hidden = manual;
     get("summary").hidden = true;
     get("manual").hidden = !manual;
-    get("auto").setAttribute("aria-pressed",String(!manual));
-    get("manage").setAttribute("aria-pressed",String(manual));
+    showSection(manual ? "manage" : "auto");
     get("folder").value = "";
     scope.value = initialScope || "all";
     if (initialModule) module.value = initialModule;
@@ -660,7 +807,7 @@ export function analysisPanel(byId, gallery, { showPane, closePane, onLeave, exp
     if (manual) choose();
     else refreshRated();
   }
-  get("auto").onclick = () => { if (get("rated").hidden) open(); };
+  get("auto").onclick = () => get("rated").hidden ? open() : showSection("auto");
   get("manage").onclick = () => {
     if (get("manual").hidden) open("all",rated?.modules.find(row=>row.enabled)?.module);
   };

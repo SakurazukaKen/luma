@@ -144,7 +144,15 @@ SCENE = f"""
 """
 EXCLUDED = """NOT EXISTS (SELECT FROM public.nas_exclusions
     WHERE NOT ai AND (folder='.' OR starts_with(g.location,folder||'/')))"""
-DAY = "CASE WHEN strpos(g.location,'/')>0 THEN split_part(g.location,'/',1) ELSE '根目录' END"
+TOP_FOLDER = "CASE WHEN strpos(g.location,'/')>0 THEN split_part(g.location,'/',1) ELSE '根目录' END"
+# Mirror folderDay in web/views.js. Keep ordinary first-level folders intact.
+DAY = f"""CASE WHEN g.location ~ '^[0-9]{{4}}/([0-9]{{6}}|[0-9]{{8}}|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})[^/]*/'
+          THEN split_part(g.location,'/',2) ELSE {TOP_FOLDER} END"""
+
+
+def day_column(day):
+    # Bookmarks saved by an older client may still select a whole year.
+    return TOP_FOLDER if re.fullmatch("[0-9]{4}", day) else DAY
 
 
 # Persisted IDs match Swift Filter and the Web picker. Local-only IDs are reserved.
@@ -341,7 +349,7 @@ def conditions(data, db=None, evidence=None, *, has_exclusions=True, unrated=Fal
     if data["scope"] == "mac":
         clauses.append("false")
     if "day" in data:
-        clauses.append(f"({DAY})=%s")
+        clauses.append(f"({day_column(data['day'])})=%s")
         params.append(data["day"])
     if mode == PAIRED:
         clauses.append(f"""{RAW_MEMBER} AND EXISTS (SELECT FROM jsonb_array_elements(g.files) f WHERE {JPEG})""")

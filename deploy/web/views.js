@@ -1,4 +1,20 @@
-// The first directory is the Mac day key, independent of any EXIF date rule.
+// Keep folder membership independent of the indexed EXIF sort order.
+function folderDay(path) {
+  const parts = path.split("/");
+  if (parts.length < 2) return "根目录";
+  if (parts.length > 2 && /^\d{4}$/.test(parts[0]) && /^(?:\d{6}|\d{4}-\d{2}-\d{2})/.test(parts[1])) return parts[1];
+  return parts[0];
+}
+
+function dateParts(day) {
+  const match = /^(?:(\d{4})-?(\d{2})-?(\d{2})|(\d{2})(\d{2})(\d{2}))(.*)$/.exec(day);
+  if (!match) return;
+  const year = match[1] || "20" + match[4], month = match[2] || match[5], date = match[3] || match[6];
+  const parsed = new Date(Date.UTC(+year, +month - 1, +date));
+  if (parsed.getUTCFullYear() !== +year || parsed.getUTCMonth() !== +month - 1 || parsed.getUTCDate() !== +date) return;
+  return {year, title: month + " 月 " + date + " 日" + match[7], key: year + month + date + match[7]};
+}
+
 export function folderPicker(get, request, choose) {
   const panel = get("folders"), list = get("folder-list"), all = get("all-folders");
   const clear = get("clear-folder"), toggle = get("show-folders");
@@ -64,7 +80,7 @@ export function folderPicker(get, request, choose) {
   // rating so reopening offline on a different page still shows its effect.
   function baseline(item) {
     if (!item?.photo) return;
-    const days = item.files.map(({ path }) => path.includes("/") ? path.split("/", 1)[0] : "根目录");
+    const days = item.files.map(({ path }) => folderDay(path));
     return { inventory: version?.inventory, journal: version?.journal,
       rated: item.rating.stars > 0, days: [...new Set(["", ...days])] };
   }
@@ -172,8 +188,8 @@ export function folderPicker(get, request, choose) {
         if (existing.lastChild.textContent !== total) existing.lastChild.textContent = total;
         continue;
       }
-      const date = /^(\d{2})(\d{2})(\d{2})(.*)$/.exec(day);
-      const year = date ? "20" + date[1] : "其他";
+      const date = dateParts(day);
+      const year = date?.year ?? "其他";
       if (!groups.has(year)) {
         const group = document.createElement("details");
         const label = document.createElement("summary");
@@ -187,14 +203,15 @@ export function folderPicker(get, request, choose) {
       const button = document.createElement("button"), label = document.createElement("span");
       const count = document.createElement("small");
       count.textContent = total;
-      label.textContent = date ? date[2] + " 月 " + date[3] + " 日" + date[4] : day;
+      label.textContent = date?.title ?? day;
+      button.dataset.sort = date?.key ?? day;
       button.title = day;
       button.disabled = all.disabled;
       button.onclick = () => pick(day);
       button.append(label, count);
       buttons.set(day, button);
       const group = groups.get(year);
-      group.insertBefore(button, [...group.children].find(node => node.title && node.title < day) || null);
+      group.insertBefore(button, [...group.children].find(node => node.dataset.sort < button.dataset.sort) || null);
     }
     select(current);
     if (toggle) toggle.hidden = false;

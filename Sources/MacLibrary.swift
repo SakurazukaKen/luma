@@ -362,6 +362,12 @@ extension Browser {
                 refreshBackupStates()
                 countCopied = mac.photos.count
                 if onMac || combinesCopies {
+                    #if LUMA2
+                    if firstOpen && root.isEmpty && onMac {
+                        firstOpen = false
+                        if day == nil { openingPosition = BrowsePosition(lastKey: lastKey) }
+                    }
+                    #endif
                     if let day, scopeDays[day] == nil { self.day = nil }
                     rebuild(keep, at: self.index, preserveView: true)
                 } else if filter.usesBackupState { rebuild(current?.id) }

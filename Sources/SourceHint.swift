@@ -133,6 +133,7 @@ extension SourceFolder {
         guard let hint = SourceHint.read(own, requested: requested) ?? SourceHint.read(legacy, requested: requested),
               !flag.value else { return nil }
         var names = assemble([[hint.relative] + hint.names], root: root)
+        names = BrowseOrder.preview(names, cached: cached)
         let day = Self.sourceDay(root: root, relative: hint.relative)
         for index in names.indices {
             if let day { names[index].date = day }

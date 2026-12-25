@@ -225,6 +225,7 @@ struct SearchScope {
     #if LUMA2
     private var faceCopies: Set<String>?
     private var fallbackText: PhotoRule?
+    var browseOrder: BrowseOrder?
     var gemma: GemmaSearch?
     #endif
     var people: PersonIndex?
@@ -276,6 +277,7 @@ struct SearchScope {
         var evidence = [String: [String]]()
         #if LUMA2
         var qualifyingPaths = Set<String>()
+        var browseOrder: BrowseOrder?
         #endif
     }
 
@@ -408,10 +410,18 @@ struct SearchScope {
     func run(_ source: [Shot], keep: String?, flag: StopFlag, resume: String? = nil,
              access: AnalysisAccess? = nil, merge: Bool = true) -> Results? {
         var paths = Set<String>()
-        guard let (matches, target, choices) = select(source, keep: keep, flag: flag, resume: resume,
+        guard let (selected, target, choices) = select(source, keep: keep, flag: flag, resume: resume,
                                              access: access, merge: merge, paths: &paths) else { return nil }
+        #if LUMA2
+        var browsing = browseOrder
+        let matches = browsing?.arrange(selected, in: source, scope: self, flag: flag) ?? selected
+        if flag.value { return nil }
+        #else
+        let matches = selected
+        #endif
         var result = results(source, matches: matches, keep: keep, target: target, flag: flag, choices: choices)
         #if LUMA2
+        result?.browseOrder = browsing
         result?.qualifyingPaths = paths
         #endif
         return result
@@ -623,7 +633,7 @@ extension Browser {
         rebuild(grouped: grouped)
     }
 
-    func rebuild(_ keep: String? = nil, at fallback: Int = 0, resume: String? = nil, grouped: Bool = false,
+    func rebuild(_ requested: String? = nil, at fallback: Int = 0, resume: String? = nil, grouped: Bool = false,
                  preserveView: Bool = false, afterSelection: (() -> Void)? = nil) {
         let requester = grouped ? searchSession : nil
         pendingSearch?.stop()
@@ -633,18 +643,36 @@ extension Browser {
         if let peopleFilter, peopleFilter.refresh != nil, sharedSync == nil, !clearingAnalysis {
             if !preserveView { list = []; resultCounts = SearchCounts(); folderMatches = nil }
             refreshPeople(peopleFilter, flag: flag) { [weak self] in
-                self?.rebuild(keep, at: fallback, resume: resume, grouped: grouped,
+                self?.rebuild(requested, at: fallback, resume: resume, grouped: grouped,
                               preserveView: preserveView, afterSelection: afterSelection)
             }
             return
         }
-        #endif
-        let scope = SearchScope(self, preserveSelection: preserveView || afterSelection != nil)
-        #if LUMA2
+        if !browsesIndex || !query.isEmpty || searchOrder != nil || day != nil || resume != nil {
+            openingPosition = nil
+        }
+        let keep: String?
+        if let openingPosition {
+            guard let path = openingPhoto(openingPosition) else {
+                pendingSearch = nil
+                return
+            }
+            keep = path
+        } else { keep = requested }
+        var selection = SearchScope(self, preserveSelection: preserveView || afterSelection != nil)
+        if query.isEmpty && searchOrder == nil && !singlePhoto {
+            let context = BrowseOrder.Context(self)
+            if browseOrder?.context != context { browseOrder = BrowseOrder(context: context) }
+            // The first-screen name index already owns provisional positions.
+            if currentSource?.firstScreen != true { selection.browseOrder = browseOrder }
+        } else { browseOrder = nil }
+        let scope = selection
         let acrossFolders = !query.isEmpty && !singlePhoto && day == nil && (unified || root.isEmpty)
         folderMatches = nil
         let source = acrossFolders ? scopePhotos : selectionPhotos
         #else
+        let keep = requested
+        let scope = SearchScope(self, preserveSelection: preserveView || afterSelection != nil)
         let source = selectionPhotos
         #endif
         let anchor = preserveView ? current : nil
@@ -659,6 +687,8 @@ extension Browser {
                 checkedPhotos = Set(suspended.checked.map(\.cacheID))
             }
             var result = result
+            openingPosition = nil
+            if let updated = result.browseOrder { browseOrder = updated }
             includeSourceOrder(&result, keep: keep)
             if acrossFolders {
                 let matches = FolderMatches(self, result)

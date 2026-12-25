@@ -16,12 +16,13 @@ for file in Info.plist Luma.icns Semantic/*.py Benchmarks/Search/{semantic,vecto
     cp -X "$file" "$root/src/$file"
 done
 cd "$root/src"
+source deploy/luma2/release.sh
 out="$root/release"
 app="$out/Luma 2.app"
 plist="$app/Contents/Info.plist"
 bash deploy/luma2/bundle.sh "$out"
 test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = 2.5.0
-test "$(plutil -extract CFBundleVersion raw "$plist")" = 41
+test "$(plutil -extract CFBundleVersion raw "$plist")" = "$LUMA2_BUILD"
 cmp Semantic/mac_worker.py "$app/Contents/Resources/Semantic/mac_worker.py"
 cmp Semantic/sam_surface.py "$app/Contents/Resources/Semantic/sam_surface.py"
 cmp Semantic/embedding_gemma.py "$app/Contents/Resources/Semantic/embedding_gemma.py"

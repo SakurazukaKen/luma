@@ -73,6 +73,8 @@ final class Browser: NSView {
     var indexedFolders: Set<String>?
     var indexingFolders: StopFlag?
     var folderMatches: FolderMatches?
+    var browseOrder: BrowseOrder?
+    var openingPosition: BrowsePosition?
     var networkFolder = false
     var hasNAS: Bool { sharedCheckpoint != nil || networkFolder }
     let folderProgress = FolderProgress()
@@ -464,7 +466,12 @@ final class Browser: NSView {
         if sharedSync == nil { scheduleSemanticAnalysis() }
         let restoring = firstOpen
         let last = restoring ? prefs.string(forKey: lastKey) : current?.id
-        if firstOpen && !onMac { day = prefs.string(forKey: dayKey) }
+        if firstOpen && !onMac {
+            day = prefs.string(forKey: dayKey)
+            #if LUMA2
+            if day == nil { openingPosition = BrowsePosition(lastKey: lastKey) }
+            #endif
+        }
         firstOpen = false
         if !onMac {
             if let day, scopeDays[day] == nil { self.day = nil }
@@ -825,6 +832,7 @@ final class Browser: NSView {
         if let s = current {
             var position = s.id
             #if LUMA2
+            rememberBrowsePosition(s)
             // Restore by source path even if a verified Mac copy won the
             // first frame. The stored path is checked again when reopening.
             if let path = currentSource?.folder.relative,

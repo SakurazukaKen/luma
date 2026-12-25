@@ -414,6 +414,21 @@ test("a live score already counted by the server is not added twice while awaiti
   await until(() => get("#sync").textContent.includes("已保存"));
 });
 
+test("archive folders show the actual dates under each year and keep their original filter keys", async t => {
+  const {get, groups, items, notify} = await openFolders(t);
+  assert.match(get("#order").textContent, /拍摄日/);
+  groups["2026-11-08"] = [items[2]];
+  groups["20261221 夜场"] = [items[3]];
+  notify();
+  await until(() => get('button[title="2026-11-08"]'));
+  const year = get("#folder-list details");
+  assert.equal(year.querySelector("summary").textContent,"2026");
+  assert.deepEqual([...year.querySelectorAll("button span")].map(node=>node.textContent),
+    ["12 月 21 日 夜场","12 月 15 日","11 月 08 日"]);
+  get('button[title="2026-11-08"]').click();
+  await until(() => get("#frames").textContent === "C.JPG");
+});
+
 test("the date sidebar opens a year or folder in place and keeps grid and single-photo browsing", async t => {
   const { get, key } = await openFolders(t);
   await until(() => get('[aria-label="日期文件夹"] button[title="261215"]'));
@@ -5295,6 +5310,39 @@ test("the task overview counts rated photos once and separates model progress an
   assert.match(rows[2].textContent,/人脸识别.*完成 7 \/ 7/);
   assert.match(get("#analysis-rated").textContent,/候选.*不自动/);
   assert.doesNotMatch(get("#analysis-rated").textContent,/Large/);
+});
+
+test("background tasks summarize queues, group workers and join page details by revision without submitting work", async t => {
+  const {get} = await openGallery(t);
+  const calls = [];
+  global.fetch = async (url,options) => {
+    assert.equal(url,"/api/analysis");
+    const data = JSON.parse(options.body);
+    calls.push(data);
+    if (data.action === "rated") return Response.json(ratedStatus());
+    const profile = {pose:samProfile,gemma:gemmaProfile,face:faceProfile}[data.module];
+    if (!data.revisions) return Response.json(analysisStatus({profile,failures:{read:1},
+      failed:[{location:"相册/测试",reason:"read"}]}));
+    const tasks = data.revisions.map((revision,i)=>({revision,state:i ? "waiting" : "completed"})).reverse();
+    return Response.json(analysisStatus({profile,dispatchProfile:profile,dispatchNodes:[],tasks,eligible:3}));
+  };
+  get("#analysis").click();
+  await until(()=>get("#analysis-totals strong"));
+  assert.match(get("#analysis-totals").textContent,/1运行6等待1暂停1待处理12完成/);
+  get("#analysis-workers").click();
+  assert.equal(document.querySelectorAll("#analysis-focus article").length,2);
+  assert.match(get("#analysis-focus").textContent,/选片 <Mac>.*选片中/);
+  get("#analysis-issues").click();
+  await until(()=>get("#analysis-focus").textContent.includes("读取失败"));
+  get("#analysis-matrix").click();
+  await until(()=>get("#analysis-focus table"));
+  const rows = [...document.querySelectorAll("#analysis-focus tbody tr")];
+  assert.equal(rows.length,3);
+  assert.equal(rows[0].textContent,"A.JPG已完成已完成已完成");
+  assert.match(rows[1].textContent,/B.JPG等待领取/);
+  assert.ok(calls.every(call=>["rated","status"].includes(call.action)));
+  get("#analysis-auto").click();
+  assert.ok(get("#analysis-focus").hidden && !get("#analysis-queues").hidden);
 });
 
 test("rated results distinguish missing meshes from unfinished work without guessing face misses", async t => {
