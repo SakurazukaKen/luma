@@ -19,7 +19,7 @@ struct SourceFolder {
     let root: String
     let relative: String
     let folders: [String]
-    let photos: [Shot]
+    var photos: [Shot]
     // The full order is for navigation only. Only photos with current
     // file versions can enter the library, rating and transfer scopes.
     var order: SourceOrder?

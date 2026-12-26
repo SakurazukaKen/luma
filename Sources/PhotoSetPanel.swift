@@ -49,7 +49,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         return authorized && (restoring || (!browser.searching && browser.resultGeneration == results))
     }
 
-    func load() {
+    func load(after: (() -> Void)? = nil) {
         guard let browser else { return }
         let picking = browser.setPicker?.id
         guard picking == nil ? valid : authorized else { invalidate(clearSelection: true); return }
@@ -104,7 +104,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
                 do {
                     let (catalog, wall, epoch, revision) = try work.get()
                     guard try self.browser?.db.photoSetRevision(libraryID) == revision else {
-                        self.load()
+                        self.load(after: after)
                         return
                     }
                     self.revision = revision
@@ -131,6 +131,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
                         browser.rebuild(browser.current?.id, at: browser.index, preserveView: true)
                     }
                     self.checkAccess()
+                    if self.valid { after?() }
                 } catch { self.issue = error.localizedDescription }
             }
         }
@@ -324,6 +325,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         guard valid, !restoring, let browser, let organizer, let shot = organizer.coverCandidate,
               var updated = catalog, let index = updated.allGroups.firstIndex(where: { $0.id == organizer.current.id })
         else { return }
+        guard shot.evidence != nil else { notify("请先核验照片"); return }
         var operation = PhotoSetOperation(moved: [], offset: browser.db.identities.clockOffset)
         let identity = browser.db.identity(shot)
         operation.chooseCover(identity, for: organizer.current, in: updated.records)
@@ -368,6 +370,37 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
 
     private func move(_ selected: Set<String>, from source: SemanticPhotoSet, to destination: SemanticPhotoSet) {
         guard valid, !restoring, let browser, let catalog else { return }
+        // Unknown-day browsing may expose names or temporary rating keys.
+        // Only an explicit edit resolves the selected versions, never a cold
+        // wall load. Rebuild first: EXIF, copies and placement may now differ.
+        let intended = source.photos.filter { selected.contains($0.cacheID) }
+        if intended.contains(where: { $0.evidence == nil }) {
+            guard source.isPending, intended.allSatisfy(\.canRate) else {
+                notify("照片暂时无法核验，请刷新后重试")
+                return
+            }
+            let observed = revision
+            notify("正在核验所选照片…")
+            browser.withIdentified(intended) { [weak self] verified in
+                guard let self, !self.flag.value, browser.workspace?.tool === self else { return }
+                self.results = browser.resultGeneration
+                guard self.organizer?.current.id == source.id, self.organizer?.selected == selected,
+                      self.revision == observed else { self.load(); return }
+                let identities = Set(verified.map(browser.db.identity))
+                self.load { [weak self] in
+                    guard let self, self.revision == observed, let catalog = self.catalog,
+                          let pending = catalog.allGroups.first(where: { group in
+                              group.isPending && Set(group.photos.map(browser.db.identity)).isSuperset(of: identities)
+                          }), var state = PhotoSetOrganizer(date: pending.day, catalog: catalog, selecting: pending.id)
+                    else { self?.notify("核验后日期或归属已变化，请重新核对"); return }
+                    state.selected = Set(pending.photos.filter { identities.contains(browser.db.identity($0)) }.map(\.cacheID))
+                    self.organizer = state
+                    if destination.photos.isEmpty { self.split() }
+                    else { self.move(to: destination.id) }
+                }
+            } unavailable: { [weak self] in self?.notify("照片已变化或暂时无法核验，请刷新后重试") }
+            return
+        }
         let moved = source.movingSelection(selected, db: browser.db)
         var operation = PhotoSetOperation(moved: moved.manual, offset: browser.db.identities.clockOffset)
         let updated = catalog.moving(from: source, to: destination, selected: moved.photos,

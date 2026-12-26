@@ -393,5 +393,30 @@ func checkPhotoSetOrganizer(_ temporary: URL, jpeg: Data) throws {
            offline.groups?.last?.previews.isEmpty == true && offlineClient.setPicker == nil,
            "拆出唯一可展示的照片后，剩余成员暂时离线，原套不再显示已拆出的封面或预览")
     offline.leave()
+    let freshURL = base.appendingPathComponent("新文件.jpg")
+    try jpeg.write(to: freshURL)
+    let unverified = assemble([["", freshURL.lastPathComponent]], root: base.path)[0].browsed(nil)
+    inventory = [unverified]
+    let (firstTime, unsorted) = try open()
+    unsorted.organize(unsorted.days[0])
+    firstTime.selectAll(nil)
+    unsorted.split()
+    let until = Date().addingTimeInterval(3)
+    while unsorted.groups?.isEmpty == true && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    guard let made = unsorted.groups?.first else { throw fault("首次浏览建套失败 · " + unsorted.notice) }
+    unsorted.leave()
+    let confirmed = try unverified.identifiedForAction()
+    try db.index([confirmed], receipts: [:])
+    inventory = [confirmed]
+    let (afterCheck, confirmedSets) = try open()
+    expect(confirmedSets.groups?.first?.id == made.id && confirmedSets.groups?.first?.cover.id == confirmed.id &&
+           afterCheck.db.value(confirmed) == 0, "首次浏览建套，核验身份并重开后保留归属和封面")
+    confirmedSets.leave()
+    try (jpeg + Data("替换".utf8)).write(to: freshURL)
+    inventory = [try unverified.browsed(nil).identifiedForAction()]
+    let (nextTime, replacedFile) = try open()
+    expect(replacedFile.groups?.isEmpty == true && replacedFile.days.first?.pending == 1 &&
+           nextTime.setPicker == nil, "原路径换图不能继承未核验时建立的套图")
+    replacedFile.leave()
     print("PASS · 待整理建套、拆分、合并、选片范围、整批撤销、重开重评及离线占位")
 }
