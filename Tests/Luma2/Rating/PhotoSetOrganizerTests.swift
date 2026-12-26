@@ -424,12 +424,13 @@ func checkPhotoSetOrganizer(_ temporary: URL, jpeg: Data) throws {
     inventory = try [
         photo("甲一", 0, "红裙，淡妆", day: 17), photo("甲二", 1, "红裙、盘发", day: 17),
         photo("甲三", 2, "白裙，淡妆", day: 17), photo("甲四", 3, "淡妆", day: 17),
-        photo("甲五", 4, "淡妆", day: 17), photo("甲六", 5, "红色", day: 17)
+        photo("甲五", 4, "淡妆", day: 17), photo("甲六", 5, "红色", day: 17),
+        photo("甲七", 6, "红裙、白裙", day: 17)
     ]
     let (outfitClient, outfits) = try open()
     expect(outfits.groups?.map { $0.photos.map(\.stem) } == [["甲一", "甲二"], ["甲三"]] &&
-           outfits.days.first?.pending == 3 && outfitClient.setPicker == nil,
-           "只改妆发而主衣物相同仍同套，相同妆容换裙另成一套，仅妆发或颜色待整理")
+           outfits.days.first?.pending == 4 && outfitClient.setPicker == nil,
+           "只改妆发而主衣物相同仍同套，相同妆容换裙另成一套，仅妆发、颜色或多项不明造型待整理")
     outfits.leave()
 
     let freshURL = base.appendingPathComponent("新文件.jpg")

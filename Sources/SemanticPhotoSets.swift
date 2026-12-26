@@ -172,7 +172,9 @@ enum PhotoSetOutfit: Equatable {
                     !["妆容", "发型", "发色", "道具", "外搭"].contains(where: item.hasPrefix) &&
                     !["妆", "发", "马尾", "帽"].contains(where: item.hasSuffix)
             }
-        if !labels.isEmpty { self = .label(labels.joined(separator: "、")) }
+        // Several unlabeled notes have no reliable order or primary item.
+        guard labels.count <= 1 else { return nil }
+        if let label = labels.first { self = .label(label) }
         else if let id = person.cos?.costume, !id.isEmpty { self = .costume(id) }
         else { return nil }
     }
