@@ -14,9 +14,14 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     @Published private(set) var issue = ""
     @Published private(set) var coverIndex = 0
     private(set) var visible = 0
+    private(set) var catalog: PhotoSetCatalog?
+    let libraryID: String
+    private let sourceAllowed: Bool
 
     init(_ browser: Browser) throws {
         self.browser = browser
+        libraryID = browser.photoSetLibraryID
+        sourceAllowed = browser.photoSetSourceAllowed
         analysis = browser.analysisGeneration
         results = browser.resultGeneration
         original = browser.current?.cacheID
@@ -27,7 +32,8 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
 
     private var valid: Bool {
         guard let browser, browser.workspace?.tool === self, !flag.value else { return false }
-        return browser.analysisGeneration == analysis && browser.resultGeneration == results &&
+        return browser.photoSetLibraryID == libraryID && browser.photoSetSourceAllowed == sourceAllowed &&
+            browser.analysisGeneration == analysis && browser.resultGeneration == results &&
             !browser.clearingAnalysis && !browser.searching && !browser.transfers.busy &&
             (try? browser.currentAnalysisAccess()) == access
     }
@@ -35,26 +41,40 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     func load() {
         guard let browser, valid else { invalidate(); return }
         let url = browser.db.url, ranked = browser.list
-        browser.semantic.queries.async { [weak self, flag, access, original] in
+        let local = browser.singlePhoto ? [] : browser.combined.local.photos
+        #if LUMA2
+        // A page is a listing filter. SourceFolder already carries all
+        // verified versions from that level, with no extra filesystem read.
+        let source: [Shot]
+        if !sourceAllowed { source = [] }
+        else if browser.singlePhoto { source = ranked }
+        else { source = browser.currentSource?.folder.photos ?? browser.combined.source.photos }
+        #else
+        let source = browser.combined.source.photos
+        #endif
+        browser.semantic.queries.async { [weak self, flag, access, original, libraryID] in
             let work = Result {
                 try flag.checkpoint()
                 let db = try Ratings(url)
                 let index = try SemanticIndex(directory: db.directory)
                 let epoch = try index.analysisGeneration()
-                let groups = try db.semanticPhotoSets(ranked, access: access, flag: flag)
+                let catalog = try db.photoSetCatalog(local + source, matching: ranked, libraryID: libraryID,
+                                                     access: access, flag: flag)
+                let groups = catalog.groups
                 var count = 0, position = 0
                 for (i, group) in groups.enumerated() {
                     try flag.checkpoint()
                     count += group.photos.count
                     if group.photos.contains(where: { $0.cacheID == original }) { position = i }
                 }
-                return (groups, epoch, count, position)
+                return (catalog, groups, epoch, count, position)
             }
             DispatchQueue.main.async {
                 guard let self, !flag.value else { return }
                 guard self.valid else { self.invalidate(); return }
                 do {
-                    let (groups, epoch, count, position) = try work.get()
+                    let (catalog, groups, epoch, count, position) = try work.get()
+                    self.catalog = catalog
                     self.epoch = epoch
                     self.visible = count
                     self.coverIndex = position
@@ -70,15 +90,21 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     private func invalidate() {
         guard !flag.value else { return }
         stop()
+        catalog = nil
         groups = nil
         issue = "检索结果或分析授权已变化，请返回选片后重新打开套图。"
     }
 
     private func allows(_ shot: Shot) -> Bool {
-        guard let browser, let epoch, access.allows(shot) else { return false }
-        // Recheck the read-only index epoch, policy and recycle state, also
-        // when the photo being opened is not the first member of its set.
-        return (try? SemanticIndex.temporaryPoseEpoch(on: shot, in: browser.db.directory, access: access)) == epoch
+        guard let browser, let epoch, access.visible(shot), let catalog else { return false }
+        // The picker and organizer can both reveal members outside the hit list.
+        // Recheck the whole catalog with one recycle snapshot, including non-covers.
+        let directory = browser.db.directory
+        let trash = RecycledCopies(directory: directory)
+        guard trash.records.isEmpty || catalog.allGroups.allSatisfy({
+            trash.visible($0.photos).count == $0.photos.count
+        }) else { return false }
+        return (try? SemanticIndex.browsingEpoch(in: directory, access: access)) == epoch
     }
 
     func resume() {
@@ -99,7 +125,8 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         let group = groups[i]
         guard allows(group.cover) else { invalidate(); return }
         coverIndex = i
-        browser.pickPhotoSet(group.photos, title: String(format: "套图 %02d", i + 1))
+        let name = group.isPending ? "待整理" : String(format: "套图 %02d", i + 1)
+        browser.pickPhotoSet(group.photos, title: name + "  ·  " + (group.day ?? "日期未知"))
     }
 
     func leave() {
@@ -157,13 +184,13 @@ private struct PhotoSetPanel: View {
                         .padding(9)
                 }
             HStack {
-                Text(shot.main).lineLimit(1).truncationMode(.middle).fontWeight(.medium)
+                Text(group.isPending ? "待整理" : shot.main).lineLimit(1).truncationMode(.middle).fontWeight(.medium)
                     .foregroundStyle(selected ? Color(nsColor: accent) : .primary)
                 Spacer(minLength: 0)
                 if group.isFaceSuggestion {
                     Text("人脸建议").font(.caption).foregroundStyle(Color(nsColor: gold))
                 } else {
-                    Text(displayDate(shot.date)).font(.caption).foregroundStyle(.secondary)
+                    Text(group.day ?? "日期未知").font(.caption).foregroundStyle(.secondary)
                 }
             }.padding(.horizontal, 4)
         }.padding(7)
@@ -201,7 +228,7 @@ private struct PhotoSetPanel: View {
                 Divider()
                 if groups.isEmpty {
                     ContentUnavailableView("没有可显示的套图", systemImage: "square.stack",
-                        description: Text("当前命中已排除或不可见。可返回逐张浏览。"))
+                        description: Text("当前范围没有可浏览的照片。"))
                 } else {
                     grid(groups)
                 }
@@ -212,7 +239,7 @@ private struct PhotoSetPanel: View {
                     Text("方向键选择    ↩ 进入选片    Esc 返回选片")
                 }.foregroundStyle(.secondary).font(.callout).padding(.horizontal, 20).frame(height: 40)
             } else if session.issue.isEmpty {
-                ProgressView("正在整理已授权的搜索结果…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                ProgressView("正在整理可浏览的照片…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ContentUnavailableView {
                     Label("套图暂不可用", systemImage: "square.stack")

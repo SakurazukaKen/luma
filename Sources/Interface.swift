@@ -433,8 +433,7 @@ extension Browser: NSViewToolTipOwner {
             button(R(x: 84, y: 13, width: 126, height: 32), "chevron.left", "返回套图列表") { [unowned self] in
                 showPhotoSets()
             }
-            let date = picker.photos.first?.capture?.day ?? "日期未知"
-            label(picker.title + "  ·  " + date, R(x: left + 138, y: 13, width: w - 815, height: 32), 14, ink, .semibold)
+            label(picker.title, R(x: left + 138, y: 13, width: w - 815, height: 32), 14, ink, .semibold)
             let right = filterButton.minX
             label("\(list.count) 张", R(x: right - 340, y: 13, width: 90, height: 32), 13, sub, .medium, .right)
             #if LUMA2

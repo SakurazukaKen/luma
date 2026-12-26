@@ -1,44 +1,98 @@
-import Foundation
+import AppKit
 import ImageIO
 
 func checkSemanticPhotoSets(_ base: URL) throws {
+    _ = NSApplication.shared
     let db = try Ratings(base.appendingPathComponent("ratings.sqlite"))
     let access = AnalysisAccess(folders: [])
     let person = try db.saveProfile(ModelProfile(cn: "拍摄对象甲"))
     let other = try db.saveProfile(ModelProfile(cn: "拍摄对象乙"))
 
     func subject(_ name: String, _ model: PeopleEdit, look: String = "造型一",
-                 session: String = "场次甲") throws -> Shot {
+                 session: String = "场次甲", folder: String? = nil, time: String? = "2025:10:06 12:00:01") throws -> Shot {
         let proof = PhotoEvidence(digest: name, stamp: nil, changeSeconds: -1, changeNanos: -1,
-                                  capture: Capture(captured: "2025:10:06 12:00:01"))
-        let shot = Shot(folder: base.path, stem: name, files: [name+".jpg"], raw: nil, jpg: name+".jpg",
-                        id: base.path+"/"+name, format: "JPG", date: "20251006", evidence: proof, sharedRevision: 1)
+                                  capture: Capture(captured: time))
+        let path = folder.map { base.path + "/" + $0 } ?? base.path
+        let shot = Shot(folder: path, stem: name, files: [name+".jpg"], raw: nil, jpg: name+".jpg",
+                        id: path+"/"+name, format: "JPG", date: "20251006", evidence: proof, sharedRevision: 1)
         try db.index([shot], receipts: [:])
         _ = try db.savePerson(.init(frame: db.annotationFrame(shot)!, box: [0,0,1,1], role: .primary,
                                     model: model.id.uuidString, look: look, session: session), on: shot)
         return shot
     }
 
-    // The first cover keeps its original position. Expansion is the ordered subset of the ranked input.
+    func browse(_ photos: [Shot], matching search: PhotoSearch = PhotoSearch(), local: [Shot] = [],
+                excluded: Set<String> = [], root: String? = nil) throws -> [SemanticPhotoSet] {
+        let browser = try Browser(Ratings(db.url))
+        browser.root = root ?? base.path
+        browser.mac.photos = local
+        browser.localAIExcluded = excluded
+        browser.library = photos
+        browser.recount()
+        browser.applySearch(search)
+        let deadline = Date().addingTimeInterval(3)
+        while browser.searching && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        browser.showPhotoSets()
+        guard let session = browser.workspace?.tool as? PhotoSetSession else { throw fault("套图未打开") }
+        defer { session.leave() }
+        while session.groups == nil && session.issue.isEmpty && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        guard let groups = session.catalog?.groups else { throw fault("套图未加载 · " + session.issue) }
+        return groups
+    }
+
     let a = try subject("a", person)
     let b = try subject("b", person)
     let c = try subject("c", other)
     let d = try subject("d", person, look: "造型二")
-    let e = try subject("e", person, session: "场次乙")
+    let e = try subject("e", person, session: "场次乙", folder: "公园", time: "2025:10:06 23:59:59")
+    try db.mark(a, "tag:背景：棚拍", true)
+    try db.mark(e, "tag:背景：湖畔", true)
     let ranked = [b, c, a, d, e]
-    let sets = try db.semanticPhotoSets(ranked, access: access)
-    guard sets.map({ $0.cover.stem }) == ["b","c","d","e"],
-          sets.map({ $0.photos.map(\.stem) }) == [["b","a"],["c"],["d"],["e"]]
-    else { throw fault("套图封面必须按首个命中排序，异人、异造型、异场次须分开") }
+    let sets = try browse(ranked)
+    guard sets.count == 3, sets.contains(where: { Set($0.photos.map(\.stem)) == ["a","b","e"] }),
+          try db.people(on: e).first?.person?.session == "场次乙"
+    else { throw fault("同日同人同装跨场次归回，保留原场次，异人或换装另成套") }
+
+    let limitedSearch = try browse(ranked.reversed(), matching: PhotoSearch(include: [.filename("e.jpg")]))
+    guard limitedSearch.count == 1,
+          limitedSearch[0].photos.map(\.stem) == ["a", "b", "e"],
+          limitedSearch[0].id == sets.first(where: { $0.photos.count == 3 })?.id else {
+        throw fault("重新打开后搜索只命中一张，仍展示同一套图的全部成员和稳定标识")
+    }
+
+    let otherLibrary = try browse([a, b], root: base.path + "/另一图库")
+    guard let id = otherLibrary.first?.id, !sets.contains(where: { $0.id == id }) else {
+        throw fault("切换图库不能共用套图标识")
+    }
+
+    let midnight = try subject("night", person, session: "场次乙", time: "2025:10:07 00:00:00")
+    let unknown = try subject("unknown", person, time: nil)
+    let noLook = try subject("uncertain", person, look: "")
+    let days = try browse([e, midnight, unknown, noLook])
+    guard days.map(\.day) == ["2025-10-07", "2025-10-06", "2025-10-06", nil],
+          days.filter(\.isPending).flatMap(\.photos).map(\.stem) == ["uncertain", "unknown"],
+          days.filter({ !$0.isPending }).flatMap(\.photos).map(\.stem) == ["night", "e"] else {
+        throw fault("跨午夜按相机当地日期分套，缺失日期单列，服装不明待整理")
+    }
 
     let hidden = Shot(folder: base.path+"/private", stem: a.stem, files: a.files, raw: nil, jpg: a.jpg,
                   id: base.path+"/private/a", format: a.format, date: a.date,
                   evidence: a.evidence, sharedRevision: a.sharedRevision)
-    var limited = AnalysisAccess(folders: [hidden.folder])
+    let combined = try browse([hidden, b], local: [a])
+    guard combined.count == 1, combined[0].photos.map(\.id) == [a.id, b.id] else {
+        throw fault("已核验的同身份 Mac 与 NAS 副本只能出现一次，优先浏览本机副本")
+    }
+    var limited = AnalysisAccess(folders: [], browseOnly: [hidden.id])
     limited.deleted = [c.id: [c.frameVersion!: 1]]
     let visible = try db.semanticPhotoSets([hidden, b, b, c, a], access: limited)
-    guard visible.count == 1, visible[0].photos.map(\.id) == [b.id, a.id]
+    guard visible.count == 1, visible[0].photos.map(\.id) == [a.id, b.id]
     else { throw fault("排除与已删除副本不得占封面或进入展开结果，重复路径只保留一次") }
+
+    guard try browse([a, e], excluded: [base.path]).first?.photos.map(\.stem) == ["a", "e"] else {
+        throw fault("AI 排除不影响浏览及人工标注归属")
+    }
 
     let stopped = StopFlag()
     stopped.stop()
@@ -76,9 +130,54 @@ func checkSemanticPhotoSets(_ base: URL) throws {
     }
     let first = try cached(1,[1,0]), mid = try cached(2,[0.8,0.6]), last = try cached(3,[0,1])
     let missing = try cached(4,nil), later = try cached(5,[1,0],minute: 32)
-    let tentative = try db.semanticPhotoSets([mid, last, missing, first, later], access: access)
-    guard tentative.map({ $0.photos.map(\.id) }) == [[mid.id, first.id],[last.id],[missing.id],[later.id]]
-    else { throw fault("同一时段相似正脸可以收拢，但不得由中间帧串联异人、跨时段或猜测缺失人脸") }
+    func pair(_ directory: String, raw: Data, jpg: Shot) throws -> Shot {
+        let folder = base.appendingPathComponent(directory)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try raw.write(to: folder.appendingPathComponent("pair.ARW"))
+        try Data(contentsOf: file(jpg.path(jpg.main))).write(to: folder.appendingPathComponent("pair.JPG"))
+        let shot = assemble([["", "pair.ARW", "pair.JPG"]], root: folder.path)[0].identified(nil)
+        try db.index([shot], receipts: [:])
+        return shot
+    }
+    let raw = try Data(contentsOf: file(first.path(first.main)))
+    let local = try pair("mac", raw: raw, jpg: last)
+    _ = try db.savePerson(.init(frame: db.annotationFrame(local)!, box: [0,0,1,1], role: .primary,
+                                model: person.id.uuidString, look: "红裙"), on: local)
+    try db.mark(local, "album:样片", true)
+    try db.mark(local, "album:精选", true)
+    let archive = try pair("nas", raw: raw, jpg: last)
+    let localSets = try browse([local])
+    let archivedSets = try browse([archive])
+    guard localSets.first?.id == archivedSets.first?.id, archivedSets.first?.isPending == false,
+          archivedSets.first?.photos.first?.capture?.captured == "2025:10:06 15:00:01",
+          try browse([archive], local: [local]).flatMap(\.photos).count == 1 else {
+        throw fault("配对按 RAW 拍摄时间计一张，移至已核验副本后仍在同一套")
+    }
+    let replaced = try pair("mac", raw: raw, jpg: mid)
+    let replacedSets = try browse([replaced])
+    guard replacedSets.first?.isPending == true, db.collections(replaced) == ["album:样片", "album:精选"] else {
+        throw fault("只换配对 JPG 保留照片身份及相册，旧画面标注不能沿用")
+    }
+    _ = try db.savePerson(.init(frame: db.annotationFrame(replaced)!, box: [0,0,1,1], role: .primary,
+                                model: other.id.uuidString, look: "红裙"), on: replaced)
+    let disputed = try browse([archive], local: [replaced])
+    guard disputed.count == 1, disputed.first?.isPending == true, disputed.first?.photos.count == 1 else {
+        throw fault("同一身份两份副本的当前画面标注明确冲突，应只出现一次且待整理")
+    }
+    let newPhoto = try pair("mac", raw: Data("changed".utf8), jpg: mid)
+    let changed = try browse([newPhoto])
+    guard changed.first?.isPending == true, changed.first?.day == "2025-10-06",
+          db.collections(newPhoto).isEmpty else {
+        throw fault("同名换图不继承旧归属或普通相册，RAW 无时间时用 JPG 补缺")
+    }
+    let tentative = try browse([mid, last, missing, first, later])
+    guard tentative.flatMap(\.photos).count == 5,
+          tentative.filter(\.isPending).flatMap(\.photos).contains(where: { $0.id == missing.id }),
+          !tentative.contains(where: { group in
+              let ids = Set(group.photos.map(\.id))
+              return !group.isPending && ids.contains(first.id) && ids.contains(last.id)
+          })
+    else { throw fault("缺少证据应待整理，不能由中间帧串联异人") }
 
     func mark(_ photo: Shot, _ hair: String, _ clothing: [String]) throws {
         let edit = try db.people(on: photo).first!
@@ -86,20 +185,21 @@ func checkSemanticPhotoSets(_ base: URL) throws {
         p.colors = ManualColors(subject: edit.id, hair: [hair], clothing: clothing, iris: [])
         _ = try db.savePerson(p, on: photo, replacing: edit)
     }
-    let f = try subject("f", person), g = try subject("g", person)
+    let f = try subject("f", person, look: ""), g = try subject("g", person, look: "蓝衣")
     try mark(a, "银色", ["白","黑"])
     try mark(b, "银", ["黑","白色"])
     try mark(f, "红", ["白","黑"])
     try mark(g, "银", ["蓝"])
-    let colored = try db.semanticPhotoSets([b, f, a, g], access: access)
-    guard colored.map({ $0.photos.map(\.stem) }) == [["b","a"],["f"],["g"]]
-    else { throw fault("同一场次仍须尊重发色和衣色差异，颜色顺序和颜色后缀不影响归组") }
+    let colored = try browse([b, f, a, g])
+    guard colored.filter({ !$0.isPending }).map({ $0.photos.map(\.stem) }) == [["a","b"],["g"]],
+          colored.filter(\.isPending).flatMap(\.photos).map(\.stem) == ["f"]
+    else { throw fault("颜色顺序和颜色后缀不影响归组，同色不能证明同一主服装") }
 
     // Simulate a pending revision made for another service, awaiting review.
     let unowned = try db.people(on: a).first!
     try db.peopleSQL("UPDATE people_owner SET service=? WHERE version=?", ["foreign", unowned.version.uuidString])
     guard try db.peopleNeedsReview(unowned),
-          try db.semanticPhotoSets([b,a], access: access).count == 2 else {
+          try browse([b,a]).filter(\.isPending).flatMap(\.photos).map(\.id) == [a.id] else {
         throw fault("待核对人物记录不能作为同人证据")
     }
 
@@ -107,42 +207,35 @@ func checkSemanticPhotoSets(_ base: URL) throws {
     try db.mark(c, "tag:背景：棚拍", true)
     try db.mark(h, "tag:背景：湖畔", true)
     try db.mark(mid, "tag:背景：湖畔", true)
-    let reopened = try Ratings(db.url)
-    guard try reopened.semanticPhotoSets([c,h,mid,first], access: access).count == 4 else {
-        throw fault("人工标注场景不同，不能只按同人同场次或相似人脸归组")
-    }
+    guard try browse([c,h,mid,first]).contains(where: { $0.photos.map(\.stem) == ["c","h"] && !$0.isPending })
+    else { throw fault("同人同装换景仍归回") }
 
     let copy = Shot(folder: base.path+"/copy", stem: missing.stem, files: missing.files,
                     raw: nil, jpg: missing.jpg, id: base.path+"/copy/"+missing.stem,
                     format: missing.format, date: missing.date, evidence: missing.evidence)
-    guard try db.semanticPhotoSets([missing,copy], access: access).map({ $0.photos.map(\.id) }) ==
-            [[missing.id,copy.id]] else { throw fault("同一画面的多份副本不应占用多个封面") }
+    guard try browse([missing,copy]).flatMap(\.photos).count == 1 else { throw fault("同身份多份副本只计一次") }
     try db.identities.record(PhotoCorrection(date: Date(), copy: PhotoCopy(copy)!, action: .split("independent")))
-    guard try db.semanticPhotoSets([missing,copy], access: access).count == 2
-    else { throw fault("手动拆分的副本不能按相同摘要并回原套图") }
-
-    guard tentative.map(\.isFaceSuggestion) == [true, false, false, false],
-          !sets[0].isFaceSuggestion, sets[0].id == b.cacheID
-    else { throw fault("用人脸推测的组须和人工标注区分，单张不能显示为推测套图") }
+    guard try browse([missing,copy]).flatMap(\.photos).count == 2
+    else { throw fault("手动拆分的副本不能按相同摘要并回原身份") }
 
     var remote = try cached(6,[1,0])
     let old = remote.evidence!
     remote.evidence = PhotoEvidence(digest: old.digest, stamp: nil, changeSeconds: -1, changeNanos: -1,
                                     capture: old.capture)
     remote.sharedRevision = 1
-    guard try db.semanticPhotoSets([first,remote], access: access).count == 2 else {
+    guard try browse([first,remote]).filter(\.isPending).flatMap(\.photos).contains(where: { $0.id == remote.id }) else {
         throw fault("仅有清单摘要时不得因分组读取整张原图来核验人脸缓存")
     }
 
     let near = try cached(7,[1,0])
     let selected = try db.faceReview([near], access: access).groups[0].members
     try db.correctFaces(selected, action: .split, access: access)
-    guard try db.semanticPhotoSets([near,first], access: access).count == 2
+    guard try !browse([near,first]).contains(where: { !$0.isPending && $0.photos.count == 2 })
     else { throw fault("人工拆分后，不能再沿相似人脸将该照片并回") }
     let two = try subject("two", person)
     let single = try subject("single", person)
     _ = try db.savePerson(.init(frame: db.annotationFrame(two)!, box: [0,0,0.4,0.7], role: .secondary,
                                model: other.id.uuidString, look: "造型一", session: "场次甲"), on: two)
-    guard try db.semanticPhotoSets([two,single], access: access).count == 2
+    guard try browse([two,single]).filter(\.isPending).flatMap(\.photos).map(\.id) == [two.id]
     else { throw fault("多人照不能靠其中一个人物的标注与单人照合并") }
 }
