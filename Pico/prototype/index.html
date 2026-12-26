@@ -1,0 +1,26 @@
+<!doctype html>
+<!-- 一次性原型。?variant=A / B / C 比较底部胶片带、侧边选片墙和环绕选片。 -->
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Luma · 空间选片原型</title>
+<link rel="stylesheet" href="style.css">
+<body>
+<main>
+  <header>
+    <div class="brand"><svg viewBox="0 0 32 32" fill="none"><g stroke="currentColor" stroke-width="3" stroke-linecap="round">
+      <path d="M4 19Q4 5 18 5M10 25Q9 11 23 11M16 28Q15 17 28 17"/></g><circle cx="25" cy="25" r="3" fill="#ffc594"/></svg>Luma</div>
+    <div id="filters"></div>
+    <div id="zoomBar"></div>
+    <div id="tools"></div>
+  </header>
+  <section id="work"></section>
+  <footer id="meta"></footer>
+</main>
+<nav id="switcher" aria-label="切换布局"></nav>
+<div id="toast" role="status"></div>
+<dialog id="pop"></dialog>
+<script src="../../deploy/web/pose-female.js"></script>
+<script src="../../deploy/web/pose-model.js"></script>
+<script src="app.js"></script>
+<script src="rig.js"></script>
+</body></html>
