@@ -46,6 +46,9 @@ struct PhotoSetOperation: Codable {
         after.sets[group.id] = PhotoSetRevision(version: id, value: protection)
         let member = records.members[photo]
         let placement = PhotoSetPlacement(day: group.day, adjusted: member?.value?.adjusted ?? false, setID: group.id)
+        // A pinned member already has a version. A cover-only operation
+        // must not replace its move timestamp or undo an unrelated move.
+        guard member?.value != placement else { return }
         before.members[photo] = member
         after.members[photo] = PhotoSetRevision(version: id, value: placement)
     }

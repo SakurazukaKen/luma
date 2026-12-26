@@ -5,6 +5,7 @@ import Foundation
 private struct SharedSetEdit: Encodable {
     let id: UUID
     let undoOf: UUID?
+    let automatic: Bool?
     let at: Int64
     let offset: Int64?
     let moved: [String]
@@ -14,6 +15,7 @@ private struct SharedSetEdit: Encodable {
     init(_ edit: PhotoSetOperation) {
         id = edit.id
         undoOf = edit.undoOf
+        automatic = edit.automatic
         at = edit.at
         offset = edit.offset
         moved = edit.moved.sorted()
@@ -45,14 +47,17 @@ extension Ratings {
             """, [library])
     }
 
-    private func nextSetEdit(_ library: String, matching photos: Set<String>, deferred: Set<UUID>) throws -> SharedSetEdit? {
+    private func nextSetEdit(_ library: String, matching photos: Set<String>, purged: Set<String>,
+                             deferred: Set<UUID>) throws -> SharedSetEdit? {
         var waiting = deferred
         for operation in try pendingSets(library) {
             let edit = SharedSetEdit(operation)
             let covers = edit.after.sets.values.compactMap { $0.value?.cover }
             guard !waiting.contains(edit.id), waiting.isDisjoint(with: edit.base.values),
                   edit.undoOf.map({ !waiting.contains($0) }) ?? true,
-                  photos.isSuperset(of: edit.after.members.keys), photos.isSuperset(of: covers),
+                  edit.after.members.allSatisfy({ photo, member in
+                      photos.contains(photo) || (edit.automatic == true && member.value == nil && purged.contains(photo))
+                  }), photos.isSuperset(of: covers),
                   photos.isSuperset(of: edit.moved) else {
                 waiting.insert(edit.id)
                 continue
@@ -98,6 +103,7 @@ extension Ratings {
         guard snapshot.state.complete, snapshot.state.ratingService == device.serviceID,
               let id = owner({ identities.ratingLibrary }) else { return }
         let library = Self.sharedSetLibrary(service: device.serviceID, id: id)
+        let purged = policy.purgedPhotos
         var pull = true, waiting = Set<UUID>()
         while !flag.value {
             try validate()
@@ -105,7 +111,8 @@ extension Ratings {
                 guard try identities.ratingService() == device.serviceID, identities.ratingLibrary == id else {
                     throw DeviceFailure.identity
                 }
-                return try (photoSetCursor(library), pull ? nil : nextSetEdit(library, matching: photos, deferred: waiting))
+                let edit = try pull ? nil : nextSetEdit(library, matching: photos, purged: purged, deferred: waiting)
+                return try (photoSetCursor(library), edit)
             }
             if !pull && edit == nil { return }
             var request: [String: Any] = ["library": id.uuidString.lowercased(), "inventory": snapshot.state.cursor,

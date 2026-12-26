@@ -49,7 +49,9 @@ struct PhotoSetRemovals {
         for (path, frames) in access.deleted {
             for frame in frames.keys {
                 let copy = key(path, FrameDigests(stored: frame))
-                if removed.insert(copy).inserted { recoverable.insert(copy) }
+                if removed.insert(copy).inserted, !access.purgedPhotos.contains(copy.digest) {
+                    recoverable.insert(copy)
+                }
             }
         }
         func identity(_ copy: PhotoCopy) -> String { corrections.detached[copy] ?? copy.digest }
