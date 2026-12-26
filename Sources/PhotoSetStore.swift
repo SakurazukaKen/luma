@@ -72,10 +72,24 @@ extension Ratings {
                 payload TEXT NOT NULL, PRIMARY KEY(library, kind, entity)
             )
             """)
+        try peopleSQL("""
+            CREATE TABLE IF NOT EXISTS photo_set_confirmed (
+                library TEXT NOT NULL, kind TEXT NOT NULL, entity TEXT NOT NULL,
+                payload TEXT NOT NULL, PRIMARY KEY(library, kind, entity)
+            )
+            """)
+        try peopleSQL("""
+            CREATE TABLE IF NOT EXISTS photo_set_sync (
+                library TEXT PRIMARY KEY, cursor TEXT, revision INTEGER NOT NULL
+            )
+            """)
     }
 
     func photoSetRevision(_ library: String) throws -> Int64 {
-        let sql = "SELECT COALESCE(MAX(seq), 0) FROM photo_set_operation WHERE library=?"
+        let sql = """
+            SELECT COALESCE(MAX(seq), 0) + COALESCE((SELECT revision FROM photo_set_sync WHERE library=?1), 0)
+            FROM photo_set_operation WHERE library=?1
+            """
         return try payloads(Int64.self, sql, [library]).first ?? 0
     }
 

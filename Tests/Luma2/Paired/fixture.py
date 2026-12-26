@@ -183,5 +183,9 @@ with database() as db:
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 pin = devices.fingerprint(devices.certificate(devices.initialize(tls)))
 owner, worker = pair("mac"), pair("worker")
+if sys.argv[2:] == ["--sets"]:
+    from Sets.scenario import paired_sets
+    asyncio.run(paired_sets(work, tls, invitation, sys.argv[1]))
+    sys.exit(0)
 seed()
 sys.exit(asyncio.run(run()))

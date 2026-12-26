@@ -1,0 +1,122 @@
+import AppKit
+
+#if !LUMA_TESTING || !LUMA2
+#error("Only run via the isolated Luma 2 build")
+#endif
+
+let env = ProcessInfo.processInfo.environment
+guard let home = env["HOME"], home == env["CFFIXED_USER_HOME"],
+      home.hasPrefix("/private/tmp/luma-paired."), home.hasSuffix("/home"),
+      [support, cacheBase, defaultTarget].allSatisfy({ $0.path.hasPrefix(home + "/") || ("/private" + $0.path).hasPrefix(home + "/") }),
+      let port = UInt16(CommandLine.arguments[1]), let code = readLine() else { exit(2) }
+let originals = dir(home).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("originals")
+NSApplication.shared.setActivationPolicy(.prohibited)
+
+final class Peer: MacRatingDevice {
+    let device: MacDevice
+    var serviceID: String { device.serviceID }
+    var pairingID: String { device.pairingID }
+    init(_ device: MacDevice) { self.device = device }
+    func call(_ operation: String, _ payload: [String: Any]) throws -> [String: Any] {
+        // Only explicitly reconnect. A long poll would occupy PGlite's sole session.
+        if operation == "ratings.watch" { throw CancellationError() }
+        return try device.call(operation, payload)
+    }
+}
+
+let device = try MacDevice.pair(host: "127.0.0.1", port: port, code: code, name: "Test Mac")
+MacDevice.loopbackPairing = device
+let peer = Peer(device)
+var settings = LibrarySettings()
+settings.singlePhoto = false
+settings.receiveRated = false
+settings.source = originals.path
+settings.save()
+let db = try Ratings(support.appendingPathComponent("ratings.sqlite"))
+let browser = Browser(db)
+browser.root = originals.path
+browser.unified = true
+browser.firstOpen = false
+browser.sharedDevice = { device }
+browser.ratingPeer = { peer }
+let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 800),
+                      styleMask: [.titled], backing: .buffered, defer: false)
+window.contentView = browser
+browser.configureMacRatings(.automatic, pairing: peer.pairingID)
+
+func wait(_ ready: () -> Bool) throws {
+    let deadline = Date().addingTimeInterval(15)
+    while !ready() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    if !ready() { throw fault("等待同步超时 " + browser.sharedRatingMessage) }
+}
+
+func reconnect(keepingDay: Bool = false) throws {
+    if !keepingDay { browser.closeWorkspace() }
+    browser.resumePairedLibrary()
+    try wait {
+        !browser.checkingProtection && !browser.checkingPeopleInventory && browser.scanning == nil &&
+            !browser.searching && browser.sharedCheckpoint?.complete == true
+    }
+    if browser.sharedRatingMessage.contains("待重试") { throw fault(browser.sharedRatingMessage) }
+}
+
+func openDay() throws -> PhotoSetSession {
+    if let session = browser.workspace?.tool as? PhotoSetSession { return session }
+    browser.showPhotoSets()
+    guard let session = browser.workspace?.tool as? PhotoSetSession else { throw fault("套图未打开") }
+    try wait { session.groups != nil || !session.issue.isEmpty }
+    guard let day = session.days.first else { throw fault("缺少拍摄日 " + session.issue) }
+    session.organize(day)
+    return session
+}
+
+while let command = readLine() {
+    let args = command.components(separatedBy: " ")
+    if args[0] == "seed" {
+        try reconnect()
+        let model = try db.saveProfile(ModelProfile(cn: "测试"))
+        for shot in browser.list {
+            let look = shot.stem <= "4" ? "红" : shot.stem <= "6" ? "蓝" : "绿"
+            _ = try db.savePerson(.init(frame: db.annotationFrame(shot)!, box: [0,0,1,1], role: .primary,
+                                        model: model.id.uuidString, look: look), on: shot)
+        }
+        try reconnect()
+    }
+    if args[0] == "sync" { try reconnect() }
+    if args[0] == "sync-open" {
+        try reconnect(keepingDay: true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+    }
+    if args[0] == "local" {
+        browser.closeWorkspace()
+        let shot = assemble([["", "9.jpg"]], root: home)[0].identified(nil)
+        try db.index([shot], receipts: [:])
+        browser.mac.photos = [shot]
+        browser.recount()
+        browser.applySearch(PhotoSearch())
+        try wait { !browser.searching }
+    }
+    let session = try openDay()
+    if args[0] == "undo" {
+        session.undo()
+        browser.ratingWakeup?.cancel()
+    }
+    if args[0] == "move" {
+        func containing(_ name: String) -> SemanticPhotoSet {
+            session.organizer!.groups.first { $0.photos.contains { $0.stem == name } }!
+        }
+        let source = containing(String(args[1].first!))
+        session.openGroup(source.id)
+        for name in args[1] {
+            session.toggle(source.photos.first { $0.stem == String(name) }!)
+        }
+        session.move(to: args[2] == "-" ? nil : containing(args[2]).id)
+        browser.ratingWakeup?.cancel()
+    }
+    precondition(browser.transfers.jobs.isEmpty, "整理不得触发原片传输")
+    let result = session.organizer!.groups.map { group in
+        (group.isPending ? "-" : group.cover.stem) + "=" + group.photos.map(\.stem).joined()
+    }
+    print("ok " + result.joined(separator: " "))
+    fflush(stdout)
+}
