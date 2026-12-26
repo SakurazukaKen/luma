@@ -31,6 +31,7 @@ struct PhotoCorrection: Codable {
     let date: Date
     let copy: PhotoCopy
     let action: Action
+    var library: String?
 }
 
 struct PhotoCorrections {
@@ -58,6 +59,7 @@ struct PhotoCorrections {
     private(set) var events = [PhotoCorrection]()
     private(set) var detached = [PhotoCopy: String]()
     private(set) var reviews = [PhotoCopy: PhotoCorrection.Action]()
+    var legacyLibrary: String?
     private(set) var links = [String: (source: String, path: String)]()
     private(set) var previous = [PhotoCopy: String]()
 
@@ -75,8 +77,10 @@ struct PhotoCorrections {
             detached[event.copy] = key
         case .replaced, .reviewed:
             reviews[event.copy] = event.action
-        case .link(let edit, let source, let path): links[edit] = (source, path)
-        case .unlink(let edit, _): links[edit] = nil
+        case .link(let edit, let source, let path):
+            if event.library == nil { links[edit] = (source, path) }
+        case .unlink(let edit, _):
+            if event.library == nil { links[edit] = nil }
         case .undo:
             detached[event.copy] = nil
         }
@@ -107,16 +111,34 @@ extension Browser {
               let copy = PhotoCopy(shot),
               combined.photos.contains(where: { $0.id == shot.id && $0.cacheID == shot.cacheID })
         else { throw fault("图库正在更新或照片已变化，请重新核对") }
-        try db.identities.record(PhotoCorrection(date: Date(), copy: copy, action: action))
+        let event = PhotoCorrection(date: Date(), copy: copy, action: action)
         switch action {
         case .split, .undo:
+            try db.identities.record(event)
             history.removeAll { $0.shot.id == shot.id }
             if editOriginal?.id == shot.id { editOriginal = nil }
-        case .link, .unlink:
+        case .link(let edit, let source, _), .unlink(let edit, let source):
+            let linked: Bool
+            if case .link = action { linked = true } else { linked = false }
+            let library = photoSetLibraryID
+            let previous = try db.photoSetLinks(library)[edit]
+            var change = PhotoSetOperation(moved: [], offset: db.identities.clockOffset)
+            if let previous { change.before.links = [edit: previous] }
+            let value = PhotoSetLink(source: source, linked: linked)
+            change.after.links = [edit: PhotoSetRevision(version: change.id, value: value)]
+            var scoped = event
+            scoped.library = library
+            try db.identities.record(scoped) { insert in
+                try db.commitPhotoSet(change, library: library, correction: insert)
+            }
+            scheduleRatingCheck()
             ((setPicker?.covers.tool ?? workspace?.tool) as? PhotoSetSession)?.reloadMembership()
             needsDisplay = true
             return
-        default: needsDisplay = true; return
+        default:
+            try db.identities.record(event)
+            needsDisplay = true
+            return
         }
         recount()
         rebuild(current?.id, at: index)
@@ -132,8 +154,8 @@ extension Browser {
         guard let copy = PhotoCopy(shot), let key = db.identities.corrections.detached[copy] else {
             throw fault("找不到对应的拆分记录")
         }
-        let links = db.identities.corrections.links
-        guard links[key] == nil, !links.values.contains(where: { $0.source == key }) else {
+        let links = try editSources()
+        guard links[key] == nil, !links.values.contains(key) else {
             throw fault("请先解除此独立身份的成片关联，再撤销拆分")
         }
         try correct(shot, .undo(key))
@@ -181,10 +203,27 @@ extension Browser {
     }
 }
 
+extension PhotoCorrections {
+    func allowsLegacyLinks(in library: String) -> Bool {
+        legacyLibrary == library || (legacyLibrary == "local" && library.hasPrefix("local:"))
+    }
+
+    func sources(in library: String, links records: [String: PhotoSetRevision<PhotoSetLink>]) -> [String: String] {
+        var result = allowsLegacyLinks(in: library) ? links.mapValues(\.source) : [:]
+        for (edit, record) in records { result[edit] = record.value?.linked == true ? record.value?.source : nil }
+        return result
+    }
+}
+
 extension Browser {
+    func editSources() throws -> [String: String] {
+        let library = photoSetLibraryID
+        return try db.identities.corrections.sources(in: library, links: db.photoSetLinks(library))
+    }
+
     func editSource(_ shot: Shot) -> Shot? {
-        guard let link = db.identities.corrections.links[db.identity(shot)] else { return nil }
-        return combined.photos.first { db.identity($0) == link.source }
+        guard let source = try? editSources()[db.identity(shot)] else { return nil }
+        return combined.photos.first { db.identity($0) == source }
     }
 
     func linkEdit(_ shot: Shot, to original: Shot) throws {
@@ -193,18 +232,19 @@ extension Browser {
               combined.photos.contains(where: { $0.id == original.id && $0.cacheID == original.cacheID })
         else { throw fault("请重新选取原片") }
         var ancestor: String? = source
-        let links = db.identities.corrections.links
+        let links = try editSources()
+        var visited: Set<String> = [edit]
         while let key = ancestor {
-            guard key != edit else { throw fault("成片和原片需有独立身份，不能循环关联") }
-            ancestor = links[key]?.source
+            guard visited.insert(key).inserted else { throw fault("成片和原片需有独立身份，不能循环关联") }
+            ancestor = links[key]
         }
         try correct(shot, .link(edit: edit, source: source, path: original.path(original.main)))
     }
 
     func unlinkEdit(_ shot: Shot) throws {
         let edit = db.identity(shot)
-        guard let link = db.identities.corrections.links[edit] else { throw fault("没有关联的原片") }
-        try correct(shot, .unlink(edit: edit, source: link.source))
+        guard let source = try editSources()[edit] else { throw fault("没有关联的原片") }
+        try correct(shot, .unlink(edit: edit, source: source))
     }
 }
 

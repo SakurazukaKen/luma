@@ -176,9 +176,9 @@ extension Browser {
             if shot.evidence != nil {
                 section("照片身份")
                 button(row(28), "clock.arrow.circlepath", "关联依据与历史…") { [unowned self] in showEvidence(shot) }
-                if let link = db.identities.corrections.links[db.identity(shot)] {
-                    wrapped("成片 · 原片关联时的位置", color: sub)
-                    wrapped(link.path)
+                if (try? editSources()[db.identity(shot)]) != nil {
+                    wrapped("成片 · 已关联原片", color: sub)
+                    if let original = editSource(shot) { wrapped(original.path(original.main)) }
                     button(row(28), "arrow.uturn.backward", "在全部照片中打开原片") { [unowned self] in
                         guard let original = editSource(shot) else { toast("当前图库中找不到原片"); return }
                         showUnifiedLibrary()

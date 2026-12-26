@@ -2,8 +2,8 @@
 set -eu
 umask 077
 cd "$(dirname "$0")/../../.."
-if [[ $# != 2 || $1 != /* || ! -d "$1/@electric-sql/pglite-socket" || ( $2 != --sets && ( $2 != /* || ! -f "$2" || ! -f "$(dirname "$2")/standard.lumamhr" ) ) ]]; then
-    echo 'Usage: bash Tests/Luma2/Paired/test.sh /absolute/node_modules /absolute/standard.lumamesh|--sets' >&2
+if [[ $# != 2 || $1 != /* || ! -d "$1/@electric-sql/pglite-socket" || ( $2 != --sets && $2 != --links && ( $2 != /* || ! -f "$2" || ! -f "$(dirname "$2")/standard.lumamhr" ) ) ]]; then
+    echo 'Usage: bash Tests/Luma2/Paired/test.sh /absolute/node_modules /absolute/standard.lumamesh|--sets|--links' >&2
     exit 2
 fi
 work=$(mktemp -d /private/tmp/luma-paired.XXXXXXXX)
@@ -17,7 +17,7 @@ work="$PGHOST"
 trap 'rm -rf "$work"' EXIT
 ln -s "$1" "$work/node_modules"
 testcase=Tests/Luma2/Paired
-if [[ $2 == --sets ]]; then
+if [[ $2 == --sets || $2 == --links ]]; then
     testcase="$testcase/Sets"
 else
 mesh="$2"

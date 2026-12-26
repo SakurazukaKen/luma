@@ -21,14 +21,17 @@ extension Browser {
             if let reason = reviewReason(s) { lines.append("待复核 · " + reason) }
         }
         lines.append("\n纠正记录 · 最新在前")
+        let library = photoSetLibraryID
+        let legacy = db.identities.corrections.allowsLegacyLinks(in: library)
         for event in db.identities.corrections.events.reversed() {
+            if let owner = event.library, owner != library { continue }
             let detail: String
             switch event.action {
             case .link(let edit, let source, let path):
-                guard edit == identity || source == identity else { continue }
+                guard event.library != nil || legacy, edit == identity || source == identity else { continue }
                 detail = "关联成片 → " + path
             case .unlink(let edit, let source):
-                guard edit == identity || source == identity else { continue }
+                guard event.library != nil || legacy, edit == identity || source == identity else { continue }
                 detail = "解除成片关联"
             default:
                 guard event.copy.digest == digest else { continue }

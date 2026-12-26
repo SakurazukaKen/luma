@@ -203,7 +203,7 @@ extension Ratings {
         }
 
         let records = try photoSetRecords(libraryID)
-        let links = identities.corrections.links.mapValues(\.source)
+        let links = identities.corrections.sources(in: libraryID, links: records.links ?? [:])
         var unavailable = Set<String>()
         var members = try copies.map { key, copies -> PhotoSetMember in
             try flag.checkpoint()

@@ -222,5 +222,39 @@ func checkPhotoSetLinks(_ temporary: URL, jpeg: Data) throws {
     chain.move(to: blue)
     expect(chained.editSource(detail)?.id == view.id && chain.groups?.count == 1 &&
            chain.groups?.first?.photos.count == 4, "移动原片连带二次裁切，保留直接关联")
+    // An old local journal has paths and explicit digests but no library field.
+    // It must remain usable in the upgrade library, even after switching away.
+    let oldURL = base.appendingPathComponent("old.sqlite")
+    let library = UUID()
+    do {
+        let old = try Ratings(oldURL)
+        try old.index([original, edit], receipts: [:])
+        try old.identities.prepareSharing([], legacy: [:])
+        try old.identities.selectRatingService("first")
+        try old.identities.calibrate(library, offset: 0)
+        try old.identities.record(PhotoCorrection(date: Date(), copy: PhotoCopy(edit)!,
+            action: .link(edit: old.identity(edit), source: old.identity(original), path: original.path(original.main))))
+    }
+    func reopen(_ service: String, _ id: UUID) throws -> Browser {
+        let db = try Ratings(oldURL)
+        try db.identities.selectRatingService(service)
+        try db.identities.calibrate(id, offset: 0)
+        let browser = Browser(db)
+        browser.root = base.path
+        browser.sharedCheckpoint = LibraryCheckpoint(root: base.path, cursor: "index", total: 2,
+            complete: true, lastSync: nil, excluded: [], aiExcluded: [], ratingService: service)
+        browser.library = [original, edit]
+        browser.recount()
+        return browser
+    }
+    let firstLibrary = try reopen("first", library)
+    expect(firstLibrary.editSource(edit)?.id == original.id, "升级后保留原配对图库的本机关联")
+    let secondLibrary = try reopen("second", UUID())
+    expect(secondLibrary.editSource(edit) == nil, "另一配对图库即使两张照片完全相同也不继承关联")
+    let restoredLibrary = try reopen("first", library)
+    expect(restoredLibrary.editSource(edit)?.id == original.id, "切回图库保留旧关联")
+    try restoredLibrary.unlinkEdit(edit)
+    let detached = try reopen("first", library)
+    expect(detached.editSource(edit) == nil, "解除记录不能被旧版关联覆盖")
     print("PASS · 关联成片归套")
 }

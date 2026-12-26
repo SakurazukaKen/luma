@@ -196,7 +196,8 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     func refreshSharedSets(_ library: String) throws {
         guard let browser, library == libraryID, let catalog else { return }
         let updated = try browser.db.photoSetRecords(library)
-        guard updated.members != catalog.records.members || updated.sets != catalog.records.sets else { return }
+        guard updated.members != catalog.records.members || updated.sets != catalog.records.sets ||
+              updated.links != catalog.records.links else { return }
         reloadMembership()
     }
 

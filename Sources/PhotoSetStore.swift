@@ -16,7 +16,15 @@ struct PhotoSetRevision<Value: Codable & Equatable>: Codable, Equatable {
     let value: Value? // A versioned removal restores automatic behavior.
 }
 
+// A tombstone names the original too. Both identities must match the
+// paired library before either kind of change can leave this Mac.
+struct PhotoSetLink: Codable, Equatable {
+    let source: String
+    let linked: Bool
+}
+
 struct PhotoSetRecords: Codable {
+    var links: [String: PhotoSetRevision<PhotoSetLink>]?
     var members = [String: PhotoSetRevision<PhotoSetPlacement>]()
     var sets = [String: PhotoSetRevision<PhotoSetProtection>]()
 }
@@ -28,6 +36,10 @@ struct PhotoSetOperation: Codable {
     let offset: Int64?
     let moved: Set<String> // Other members merely retain the observed membership.
     var automatic: Bool? // Conditional repair. Never compete with a newer manual cover.
+    // Local queue dependency. Moving an export can stop following even
+    // when its original was not a member of either protected set.
+    var requiredLinks: [UUID: String]?
+    var following: [String: UUID]? // Conditional movement, indexed by export identity.
     var before = PhotoSetRecords()
     var after = PhotoSetRecords()
 
@@ -104,6 +116,18 @@ extension Ratings {
         return try payloads(Int64.self, sql, [library]).first ?? 0
     }
 
+    func photoSetLinks(_ library: String) throws -> [String: PhotoSetRevision<PhotoSetLink>] {
+        struct Row: Decodable {
+            let entity: String
+            let record: PhotoSetRevision<PhotoSetLink>
+        }
+        let rows = try payloads(Row.self, """
+            SELECT json_object('entity',entity,'record',json(payload))
+            FROM photo_set_record WHERE library=? AND kind='link'
+            """, [library])
+        return Dictionary(uniqueKeysWithValues: rows.map { ($0.entity, $0.record) })
+    }
+
     func photoSetRecords(_ library: String) throws -> PhotoSetRecords {
         struct Row<Value: Codable & Equatable>: Decodable {
             let entity: String
@@ -115,11 +139,12 @@ extension Ratings {
             """
         let members = try payloads(Row<PhotoSetPlacement>.self, sql, [library, "member"])
         let sets = try payloads(Row<PhotoSetProtection>.self, sql, [library, "set"])
-        return PhotoSetRecords(members: Dictionary(uniqueKeysWithValues: members.map { ($0.entity, $0.record) }),
+        return try PhotoSetRecords(links: photoSetLinks(library),
+                               members: Dictionary(uniqueKeysWithValues: members.map { ($0.entity, $0.record) }),
                                sets: Dictionary(uniqueKeysWithValues: sets.map { ($0.entity, $0.record) }))
     }
 
-    func commitPhotoSet(_ operation: PhotoSetOperation, library: String) throws {
+    func commitPhotoSet(_ operation: PhotoSetOperation, library: String, correction: () throws -> Void = {}) throws {
         let encoder = JSONEncoder()
         func save<Value>(_ kind: String, before: [String: PhotoSetRevision<Value>],
                          after: [String: PhotoSetRevision<Value>]) throws {
@@ -135,6 +160,10 @@ extension Ratings {
         }
         let payload = String(decoding: try encoder.encode(operation), as: UTF8.self)
         try peopleTransaction {
+            try correction()
+            if let links = operation.after.links {
+                try save("link", before: operation.before.links ?? [:], after: links)
+            }
             try save("member", before: operation.before.members, after: operation.after.members)
             try save("set", before: operation.before.sets, after: operation.after.sets)
             try peopleSQL("INSERT INTO photo_set_operation(library,id,payload) VALUES(?,?,?)",

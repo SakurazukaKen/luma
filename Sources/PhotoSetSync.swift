@@ -8,6 +8,7 @@ private struct SharedSetEdit: Encodable {
     let at: Int64
     let offset: Int64?
     let moved: [String]
+    let following: [String: UUID]?
     let base: [String: UUID]
     let after: PhotoSetRecords
 
@@ -17,7 +18,9 @@ private struct SharedSetEdit: Encodable {
         at = edit.at
         offset = edit.offset
         moved = edit.moved.sorted()
-        base = edit.before.members.mapValues(\.version).merging(edit.before.sets.mapValues(\.version)) { first, _ in first }
+        following = edit.following
+        base = edit.before.links?.mapValues(\.version) ??
+            edit.before.members.mapValues(\.version).merging(edit.before.sets.mapValues(\.version)) { first, _ in first }
         after = edit.after
     }
 }
@@ -52,8 +55,11 @@ extension Ratings {
             let covers = edit.after.sets.values.compactMap { $0.value?.cover }
             guard !waiting.contains(edit.id), waiting.isDisjoint(with: edit.base.values),
                   edit.undoOf.map({ !waiting.contains($0) }) ?? true,
+                  operation.requiredLinks?.allSatisfy({ !waiting.contains($0.key) && photos.contains($0.value) }) != false,
                   photos.isSuperset(of: edit.after.members.keys), photos.isSuperset(of: covers),
-                  photos.isSuperset(of: edit.moved) else {
+                  edit.after.links?.allSatisfy({ key, revision in
+                      photos.contains(key) && revision.value.map { photos.contains($0.source) } == true
+                  }) != false, photos.isSuperset(of: edit.moved) else {
                 waiting.insert(edit.id)
                 continue
             }
@@ -72,6 +78,7 @@ extension Ratings {
                 try peopleSQL("INSERT OR REPLACE INTO \(table) VALUES(?,?,?,?)", [library, kind, key, json])
             }
             func write(_ records: PhotoSetRecords, confirmed: Bool) throws {
+                for (key, record) in records.links ?? [:] { try save(record, kind: "link", key: key, confirmed: confirmed) }
                 for (key, record) in records.members { try save(record, kind: "member", key: key, confirmed: confirmed) }
                 for (key, record) in records.sets { try save(record, kind: "set", key: key, confirmed: confirmed) }
             }
@@ -147,6 +154,7 @@ extension Browser {
         defer {
             db.owner {
                 guard !flag.value, (try? db.photoSetCursor(library)) != prior else { return }
+                needsDisplay = true
                 let session = (workspace?.tool ?? setPicker?.covers.tool) as? PhotoSetSession
                 try? session?.refreshSharedSets(library)
             }

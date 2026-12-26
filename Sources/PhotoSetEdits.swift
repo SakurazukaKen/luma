@@ -78,6 +78,15 @@ extension PhotoSetCatalog {
         }
         operation.protect(source, in: records, db: db)
         operation.protect(target, in: records, db: db)
+        for key in moved {
+            guard let link = records.links?[key], let value = link.value, value.linked else { continue }
+            if operation.requiredLinks == nil { operation.requiredLinks = [:] }
+            operation.requiredLinks?[link.version] = value.source
+            if !operation.moved.contains(key), operation.after.members[key] != nil {
+                if operation.following == nil { operation.following = [:] }
+                operation.following?[key] = link.version
+            }
+        }
         result.records.members.merge(operation.after.members) { _, new in new }
         result.records.sets.merge(operation.after.sets) { _, new in new }
         return result
@@ -103,6 +112,7 @@ struct PhotoSetUndo {
         // Consecutive undos can have restored a value under a newer version.
         // Use only the versions this session has committed and the user saw.
         var inverse = PhotoSetOperation(moved: operation.moved, offset: offset, undoOf: operation.id)
+        inverse.requiredLinks = operation.requiredLinks
         for (key, expected) in operation.after.members {
             let observed = catalog.records.members[key]
             guard observed?.value == expected.value else { throw fault("照片归属已变化") }

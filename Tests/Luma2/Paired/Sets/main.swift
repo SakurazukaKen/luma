@@ -73,8 +73,36 @@ func openDay() throws -> PhotoSetSession {
     return session
 }
 
+func editCommand(_ args: [String]) throws -> String? {
+    func shot(_ name: String) -> Shot {
+        browser.combined.photos.first { $0.stem == name }!
+    }
+    switch args[0] {
+    case "link":
+        browser.closeWorkspace()
+        try browser.linkEdit(shot(args[1]), to: shot(args[2]))
+    case "unlink":
+        browser.closeWorkspace()
+        try browser.unlinkEdit(shot(args[1]))
+    case "rate":
+        browser.closeWorkspace()
+        try browser.db.set(shot(args[1]), Int(args[2])!)
+    case "inspect":
+        let edit = shot(args[1])
+        return (browser.editSource(edit)?.stem ?? "-") + " " + String(browser.db.value(edit))
+    default: return nil
+    }
+    browser.ratingWakeup?.cancel()
+    return nil
+}
+
 while let command = readLine() {
     let args = command.components(separatedBy: " ")
+    if let output = try editCommand(args) {
+        print("ok " + output)
+        fflush(stdout)
+        continue
+    }
     if args[0] == "seed" {
         try reconnect()
         let model = try db.saveProfile(ModelProfile(cn: "测试"))

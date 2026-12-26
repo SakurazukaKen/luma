@@ -11,7 +11,7 @@ import devices
 import ingest
 
 
-async def paired_sets(work, tls, invitation, binary):
+async def paired_sets(work, tls, invitation, binary, mode):
     originals = work / "originals"
     originals.mkdir()
     for n in range(1, 9):
@@ -79,6 +79,10 @@ async def paired_sets(work, tls, invitation, binary):
             await run("A", "seed", "1=1234 5=56 7=78")
             await start("B")
             await run("B", "sync", "1=1234 5=56 7=78")
+            if mode == "--links":
+                from Sets.links import linked_sets
+                await linked_sets(run, work, peers, start, edits, lock)
+                return
             operations.clear()
             await run("B", "move 2 7", "1=134 7=278 5=56")
             await run("A", "move 1 5", "5=156 2=234 7=78")

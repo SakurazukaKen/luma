@@ -35,11 +35,24 @@ def set_id(value):
 def valid(edit):
     try:
         if (not isinstance(edit, dict)
-                or set(edit) - {"id", "at", "offset", "base", "moved", "after", "undoOf"}
+                or set(edit) - {"id", "at", "offset", "base", "moved", "after", "undoOf", "following"}
                 or not identifier(edit["id"]) or "at" not in edit or not ratings.valid_clock(edit)
                 or ("undoOf" in edit and not identifier(edit["undoOf"]))
-                or set(edit["after"]) != {"members", "sets"}):
+                or set(edit["after"]) - {"members", "sets", "links"}):
             return False
+        if "links" in edit["after"]:
+            links = edit["after"]["links"]
+            if (not isinstance(links, dict) or len(links) != 1 or edit["after"]["members"] != {}
+                    or edit["after"]["sets"] != {} or edit["moved"] != [] or "undoOf" in edit
+                    or "following" in edit or edit.get("automatic")):
+                return False
+            photo, record = next(iter(links.items()))
+            value = record["value"]
+            return (ratings._digest(photo) and set(record) == {"version", "value"} and record["version"] == edit["id"]
+                    and set(value) == {"source", "linked"} and type(value["linked"]) is bool
+                    and ratings._digest(value["source"]) and value["source"] != photo
+                    and isinstance(edit["base"], dict) and set(edit["base"]).issubset(links)
+                    and all(map(identifier, edit["base"].values())))
         members, sets = edit["after"]["members"], edit["after"]["sets"]
         if (not isinstance(members, dict) or not isinstance(sets, dict)
                 or not isinstance(edit["moved"], list) or not set(edit["moved"]).issubset(members)
@@ -47,6 +60,13 @@ def valid(edit):
                 or not all(map(identifier, edit["base"].values()))
                 or not all(map(ratings._digest, members)) or not all(map(set_id, sets))):
             return False
+        if "following" in edit:
+            following = edit["following"]
+            if (not isinstance(following, dict) or not edit["moved"] or "undoOf" in edit
+                    or not set(following).issubset(members.keys() - set(edit["moved"]))
+                    or not all(map(identifier, following.values()))
+                    or any(members[photo]["value"]["adjusted"] for photo in following)):
+                return False
         for record in (*members.values(), *sets.values()):
             if (not isinstance(record, dict) or set(record) - {"version", "value"}
                     or record["version"] != edit["id"]
@@ -83,6 +103,9 @@ def inverse_matches(db, edit, heads):
     original = target[0]
     if edit["moved"] != original["moved"]:
         return False
+    following = original.get("following", {})
+    if len(matching_links(db, following)) != len(following):
+        return False
     ids = set(original["base"].values()) | set(edit["base"].values())
     history = {str(key).upper(): (records, undo) for key, records, undo in db.execute("""
         SELECT id,records,edit->>'undoOf' FROM public.photo_set_events WHERE id=ANY(%s::uuid[])
@@ -108,17 +131,50 @@ def inverse_matches(db, edit, heads):
     return True
 
 
+def matching_links(db, following):
+    if not following:
+        return {}
+    return {photo: source for photo, version, source in db.execute("""
+        SELECT substr(entity,6),record->>'version',record #>> '{value,source}' FROM public.photo_set_heads
+        WHERE entity=ANY(%s) AND record #>> '{value,linked}'='true'
+    """, (["link:" + key for key in following],)) if following[photo] == version}
+
+
+def carry_edits(db, edit, current, accepted):
+    """Carry an export only while its observed link and the original's
+    destination still hold. A standalone placement always takes precedence."""
+    sources = matching_links(db, edit.get("following"))
+    after = edit["after"]["members"]
+    while sources:
+        ready = {key for key, source in sources.items() if source in accepted}
+        if not ready:
+            break
+        for key in ready:
+            source = sources.pop(key)
+            if key in current and current[key][0].get("value", {}).get("adjusted"):
+                continue
+            if all(after[key]["value"].get(field) == accepted[source]["value"].get(field)
+                   for field in ("day", "setID")):
+                accepted[key] = after[key]
+
+
 def merge(db, edit, current, corrected):
     after = edit["after"]
     moved = set(edit["moved"])
     patch = dict(members={}, sets={})
     for key, record in after["members"].items():
+        if key in edit.get("following", {}):
+            continue
         # Retaining a suggestion protects the remaining group. It cannot
         # reclaim a photo independently moved on another device.
         if key in current:
-            if key not in moved:
-                continue
             head, time, explicit = current[key]
+            if key not in moved:
+                # Undo may have restored automatic placement. The next
+                # gesture can retain that member again after seeing the undo.
+                if "value" not in head and edit["base"].get(key) == head["version"]:
+                    patch["members"][key] = record
+                continue
             # An observed head always loses, even across a clock rollback.
             # For siblings, equal or uncertain clocks use first receipt order.
             if (explicit and edit["base"].get(key) != head["version"]
@@ -127,6 +183,8 @@ def merge(db, edit, current, corrected):
         patch["members"][key] = record
     if moved and moved.isdisjoint(patch["members"]):
         return dict(members={}, sets={})
+    if moved:
+        carry_edits(db, edit, current, patch["members"])
     affected = set(after["sets"])
     for key in patch["members"]:
         if key in current:
@@ -155,6 +213,31 @@ def merge(db, edit, current, corrected):
 
     return patch
 
+def merge_link(db, edit, corrected):
+    # Links and placements on the same digest have independent version histories.
+    photo, record = next(iter(edit["after"]["links"].items()))
+    current = db.execute("""
+        SELECT record,corrected FROM public.photo_set_heads WHERE entity=%s
+    """, ("link:" + photo,)).fetchone()
+    if current and current[0]["version"] != edit["base"].get(photo):
+        if current[1] is not None and corrected is not None and current[1] > corrected:
+            return dict(members={}, sets={})
+    if record["value"]["linked"]:
+        # Two Macs can make opposing links before either sees the other.
+        visited = {photo}
+        source = record["value"]["source"]
+        while source:
+            if source in visited:
+                return dict(members={}, sets={})
+            visited.add(source)
+            parent = db.execute("""
+                SELECT record #>> '{value,source}' FROM public.photo_set_heads
+                WHERE entity=%s AND record #>> '{value,linked}'='true'
+            """, ("link:" + source,)).fetchone()
+            source = parent[0] if parent else None
+    return edit["after"]
+
+
 def submit(db, actor, edit, stamp, sent_at):
     if not valid(edit):
         return "invalid"
@@ -164,6 +247,9 @@ def submit(db, actor, edit, stamp, sent_at):
     after = edit["after"]
     photos = sorted(set(after["members"]) | {v["value"]["cover"] for v in after["sets"].values()
                                              if "cover" in v.get("value", {})})
+    if "links" in after:
+        photo, record = next(iter(after["links"].items()))
+        photos = sorted([photo, record["value"]["source"]])
     for start in range(0, len(photos), 256):
         batch = photos[start:start+256]
         if ratings.match(db, actor, dict(photos=batch, protection=stamp)).get("known") != batch:
@@ -181,7 +267,10 @@ def submit(db, actor, edit, stamp, sent_at):
     """, (list(keys),))}
     reversible = edit["base"] == {k: row[0]["version"] for k, row in current.items()}
     status = "accepted"
-    if "undoOf" in edit:
+    if "links" in after:
+        reversible = False
+        patch = merge_link(db, edit, corrected)
+    elif "undoOf" in edit:
         if reversible and inverse_matches(db, edit, current):
             patch = after
         else:
@@ -192,7 +281,9 @@ def submit(db, actor, edit, stamp, sent_at):
         patch = merge(db, edit, current, corrected)
 
     moved = set(edit["moved"])
-    for records in patch.values():
+    for kind, records in patch.items():
+        if kind == "links":
+            records = {"link:" + photo: record for photo, record in records.items()}
         db.execute("""
             INSERT INTO public.photo_set_heads(entity,record,corrected,moved)
             SELECT key,value,%s,key=ANY(%s::text[]) FROM jsonb_each(%s)
