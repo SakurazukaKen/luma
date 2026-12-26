@@ -106,6 +106,7 @@ struct WorkspaceThumbnail: View {
     let pipeline: Pipeline
     let shot: Shot
     var fill = false
+    var onFailure: ((Shot) -> Void)?
     @State private var image: NSImage?
 
     var body: some View {
@@ -126,6 +127,7 @@ struct WorkspaceThumbnail: View {
             if image == nil, let tile = await WorkspaceTileReader.shared.thumbnail(shot, stamp: pipeline.epoch), !Task.isCancelled {
                 image = NSImage(cgImage: tile, size: .zero)
             }
+            if image == nil && !Task.isCancelled { onFailure?(shot) }
         }
     }
 }

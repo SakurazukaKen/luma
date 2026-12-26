@@ -11,6 +11,8 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     private var revision: Int64?
     private var previewOnline = false
     private var checkingPreviews = false
+    private var failedPreviews = Set<String>()
+    fileprivate var visibleCards = Set<String>()
     private let flag = StopFlag()
     @Published private(set) var organizer: PhotoSetOrganizer?
     var organizing: PhotoSetDay? { organizer?.day }
@@ -54,7 +56,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         let picking = browser.setPicker?.id
         guard picking == nil ? valid : authorized else { invalidate(clearSelection: true); return }
         let url = browser.db.url, ratings = RatingSnapshot(browser.db)
-        let previews = PhotoSetPreviews(pipeline: browser.pipe, stamp: browser.pipe.epoch, online: browser.online)
+        let previews = PhotoSetPreviews(browser, failed: failedPreviews)
         let query = browser.semanticQuery == nil ? nil : browser.resultCounts.setQuery
         let canExpand = picking == nil && browser.hasPhotoSetStarFilter && (browser.semanticQuery == nil || query != nil)
         let scope = canExpand ? SearchScope(browser, withoutStars: true) : nil
@@ -98,7 +100,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
                 return (catalog, PhotoSetWall(catalog, focusing: original), epoch, revision)
             }
             DispatchQueue.main.async {
-                guard let self, !flag.value else { return }
+                guard let self, !flag.value, previews.failed == self.failedPreviews else { return }
                 guard let browser = self.browser, browser.setPicker?.id == picking else { return }
                 guard picking == nil ? self.valid : self.authorized else { self.invalidate(clearSelection: true); return }
                 do {
@@ -139,28 +141,44 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
 
     func stop() { flag.stop() }
 
-    // Retry missing covers on the existing access timer, off the main
-    // thread. Read the current library decision when a preview arrives.
+    func failedCover(_ shot: Shot) {
+        guard valid, !restoring, failedPreviews.insert(shot.cacheID).inserted else { return }
+        load()
+    }
+
+    // Only visible cards may probe a remote file. Keep these probes off
+    // both the main queue and the semantic query queue.
     func refreshCovers() {
         checkAccess()
         guard valid, !restoring, !checkingPreviews, let browser, let catalog else { return }
         if previewOnline != browser.online { load(); return }
-        let missing = catalog.allGroups.filter { !$0.isPending && !$0.unavailable.isEmpty }
-        guard !missing.isEmpty else { return }
-        checkingPreviews = true
-        let previews = PhotoSetPreviews(pipeline: browser.pipe, stamp: browser.pipe.epoch, online: browser.online)
+        var visible = visibleCards
+        if let groups, groups.indices.contains(coverIndex) { visible.insert(groups[coverIndex].id) }
+        if let organizer { visible.insert(organizer.current.id) }
+        let previews = PhotoSetPreviews(browser, failed: failedPreviews)
+        let cards = catalog.allGroups.filter {
+            !$0.isPending && (visible.contains($0.id) || (!previews.network && catalog.matching.contains($0.id)))
+        }
         let corrections = browser.db.identities.corrections
-        browser.semantic.queries.async { [weak self, flag] in
-            let recovered = missing.contains { group in
-                !flag.value && group.photos.contains {
-                    group.unavailable.contains($0.cacheID) &&
-                    (group.coverIdentity == nil || corrections.identity($0) == group.coverIdentity) && previews.available($0)
+        checkingPreviews = true
+        DispatchQueue.global(qos: .utility).async { [weak self, flag] in
+            var lost = [Shot](), recovered = [String]()
+            for card in cards where !flag.value {
+                if let cover = card.coverPhoto, !previews.available(cover, checkingCover: true) {
+                    lost.append(cover)
+                }
+                for shot in card.photos where card.unavailable.contains(shot.cacheID) &&
+                    (card.coverIdentity == nil || corrections.identity(shot) == card.coverIdentity) {
+                    if previews.available(shot, checkingCover: true) { recovered.append(shot.cacheID) }
                 }
             }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [lost, recovered] in
                 guard let self else { return }
                 self.checkingPreviews = false
-                if recovered && self.valid && !self.restoring { self.load() }
+                guard self.valid, !self.restoring, !lost.isEmpty || !recovered.isEmpty else { return }
+                self.failedPreviews.formUnion(lost.map(\.cacheID))
+                self.failedPreviews.subtract(recovered)
+                self.load()
             }
         }
     }
@@ -563,6 +581,7 @@ private struct SetCard: View {
     let group: SemanticPhotoSet
     let width: CGFloat
     let selected: Bool
+    let session: PhotoSetSession
     let action: () -> Void
     @State private var hovered = false
 
@@ -573,7 +592,7 @@ private struct SetCard: View {
         Button(action: action) {
             VStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
-                    WorkspaceThumbnail(pipeline: pipeline, shot: group.cover, fill: true)
+                    WorkspaceThumbnail(pipeline: pipeline, shot: group.cover, fill: true, onFailure: session.failedCover)
                         .frame(width: width, height: height - strip - 3)
                     HStack(spacing: 3) {
                         ForEach(group.previews, id: \.cacheID) { photo in
@@ -605,6 +624,8 @@ private struct SetCard: View {
         .buttonStyle(.plain).onHover { hovered = $0 }
         .accessibilityLabel("\(group.name)，\(group.photos.count) 张，\(group.timeRange)")
         .accessibilityHint("进入选片")
+        .onAppear { session.visibleCards.insert(group.id) }
+        .onDisappear { session.visibleCards.remove(group.id) }
     }
 }
 
@@ -641,7 +662,7 @@ private struct PhotoSetPanel: View {
                                 Section {
                                     ForEach(day.cards, id: \.self) { i in
                                         SetCard(pipeline: pipeline, group: wall.groups[i], width: layout.cardWidth,
-                                                selected: i == focus) { session.activate(i) }.id(i)
+                                                selected: i == focus, session: session) { session.activate(i) }.id(i)
                                     }
                                 } header: {
                                     DayLine(day: day) { session.organize(day) }.id(day.id)

@@ -86,6 +86,29 @@ func checkPhotoSetCovers(_ temporary: URL, jpeg: Data) throws {
             try fm.moveItem(at: connected ? stored : source, to: connected ? source : stored)
         }
     }
+    let live = try open()
+    try reconnect(false)
+    live.refreshCovers()
+    func waitForCover(_ session: PhotoSetSession, _ expected: Shot) {
+        let until = Date().addingTimeInterval(1)
+        while session.groups?.last?.cover.id != expected.id && Date() < until {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        expect(session.groups?.last?.cover.id == expected.id, "打开列表期间单张失效或恢复，应显示 " + expected.stem)
+    }
+    waitForCover(live, third)
+    live.leave()
+    inventory[2].sharedRevision = 1
+    let shared = try open()
+    browser.online = true
+    shared.refreshCovers()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+    expect(shared.groups?.last?.cover.id == third.id, "共享根在线不能证明单张主图可读")
+    try reconnect(true)
+    shared.refreshCovers()
+    waitForCover(shared, paired)
+    shared.leave()
+    inventory[2] = paired
     try reconnect(false)
     let cache = OfflineThumbnails.file(paired.frameVersion!)
     try Data("损坏的缩略图".utf8).write(to: cache)

@@ -7,20 +7,44 @@ struct PhotoSetPreviews {
     let pipeline: Pipeline
     let stamp: String
     let online: Bool
+    let failed: Set<String>
+    private let networkRoot: String?
+    var network: Bool { networkRoot != nil }
 
-    func available(_ shot: Shot) -> Bool {
-        if shot.sharedRevision != nil || shot.sharedDigests != nil {
-            if online { return true }
-        } else if fm.isReadableFile(atPath: shot.path(shot.jpg ?? shot.main)) ||
-                    (shot.paired && fm.isReadableFile(atPath: shot.path(shot.main))) {
-            return true
+    init(_ browser: Browser, failed: Set<String>) {
+        pipeline = browser.pipe
+        stamp = pipeline.epoch
+        online = browser.online
+        self.failed = failed
+        #if LUMA2
+        networkRoot = browser.hasNAS ? browser.root : nil
+        #else
+        networkRoot = browser.sharedCheckpoint == nil ? nil : browser.root
+        #endif
+    }
+
+    func available(_ shot: Shot, checkingCover: Bool = false) -> Bool {
+        let remote = networkRoot.map { shot.folder == $0 || shot.folder.hasPrefix($0 + "/") } ?? false
+        let shared = shot.sharedRevision != nil || shot.sharedDigests != nil
+        let canRead = online || (!shared && !remote)
+        if canRead && !failed.contains(shot.cacheID) {
+            // Do not stat an entire SMB inventory. Only actual card loads
+            // and the separate visible-cover check probe individual files.
+            if remote && !checkingCover { return true }
+            if fm.isReadableFile(atPath: shot.path(shot.jpg ?? shot.main)) ||
+               (shot.paired && fm.isReadableFile(atPath: shot.path(shot.main))) { return true }
         }
         if pipeline.get(shot, .tile) != nil || pipeline.get(shot, .view) != nil { return true }
-        return [Quality.tile, .view].contains {
+        let cached = [Quality.tile, .view].contains {
             let url = Request(shot: shot, quality: $0).cacheURL(stamp)
             guard let image = CGImageSourceCreateWithURL(url as CFURL, nil) else { return false }
             return CGImageSourceGetCount(image) > 0 && CGImageSourceGetStatus(image) == .statusComplete
         }
+        if cached { return true }
+        guard checkingCover, canRead, failed.contains(shot.cacheID),
+              fm.isReadableFile(atPath: shot.path(shot.jpg ?? shot.main)) ||
+              (shot.paired && fm.isReadableFile(atPath: shot.path(shot.main))) else { return false }
+        return render(Request(shot: shot, quality: .tile)) != nil
     }
 }
 

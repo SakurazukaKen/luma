@@ -214,7 +214,7 @@ extension Ratings {
             try flag.checkpoint()
             var copies = copies
             if let previews {
-                if let i = copies.firstIndex(where: previews.available) { copies.swapAt(0, i) }
+                if let i = copies.firstIndex(where: { previews.available($0) }) { copies.swapAt(0, i) }
                 else { unavailable.insert(key) }
             }
             let days = Set(copies.compactMap(\.indexedCaptureDay))

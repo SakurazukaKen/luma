@@ -112,7 +112,7 @@ struct PhotoSetOrganizerPanel: View {
                     let outline = RoundedRectangle(cornerRadius: 8)
                     Button { session.openGroup(group.id) } label: {
                         VStack(alignment: .leading, spacing: 6) {
-                            WorkspaceThumbnail(pipeline: pipeline, shot: group.cover, fill: true)
+                            WorkspaceThumbnail(pipeline: pipeline, shot: group.cover, fill: true, onFailure: session.failedCover)
                                 .frame(width: itemWidth - 16, height: compact ? 48 : 78)
                                 .clipShape(RoundedRectangle(cornerRadius: 5))
                             HStack(spacing: 8) {
