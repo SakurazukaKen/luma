@@ -67,6 +67,10 @@ final class SemanticIndex {
     static func temporaryPoseEpoch(on shot: Shot, in directory: URL, access: AnalysisAccess) throws -> Int64 {
         guard access.allows(shot) else { throw fault("当前副本已排除 AI 分析或已删除") }
         guard !RecycledCopies(directory: directory).visible([shot]).isEmpty else { throw PhotoInputIssue.deleted }
+        return try browsingEpoch(in: directory, access: access)
+    }
+
+    static func browsingEpoch(in directory: URL, access: AnalysisAccess) throws -> Int64 {
         let index = try exists(in: directory) ? SemanticIndex(reading: directory) : nil
         guard try index?.policyToken() == access.token else { throw fault("请先核对共享 AI 授权") }
         return try index?.analysisGeneration() ?? 0

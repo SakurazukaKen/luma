@@ -31,7 +31,11 @@ for (i, file) in ["A.JPG", "B.JPG"].enumerated() {
     box(R(x: 0, y: 0, width: 180, height: 40), NSColor(rgb: 0x213640))
     box(R(x: 107, y: 53, width: 38, height: 38), NSColor(rgb: 0xffdfac), 19)
     NSGraphicsContext.restoreGraphicsState()
-    try test.representation(using: .jpeg, properties: [:])!.write(to: day.appendingPathComponent(file))
+    let jpeg = CGImageDestinationCreateWithURL(day.appendingPathComponent(file) as CFURL, "public.jpeg" as CFString, 1, nil)!
+    CGImageDestinationAddImage(jpeg, test.cgImage!, [kCGImagePropertyExifDictionary: [
+        kCGImagePropertyExifDateTimeOriginal: "2026:05:07 09:10:0\(i)"
+    ]] as CFDictionary)
+    precondition(CGImageDestinationFinalize(jpeg))
 }
 let db = try Ratings(dir(tmp).appendingPathComponent(UUID().uuidString).appendingPathComponent("ratings.sqlite"))
 let shots = assemble([["260507", "A.JPG", "B.JPG"]], root: base.path).map { $0.identified(nil) }
@@ -216,7 +220,7 @@ precondition(blocked.groups == nil && !blocked.issue.isEmpty && browser.current?
 key(53, "")
 browser.showPhotoSets()
 let denied = try loadedSets()
-precondition(denied.groups?.isEmpty == true && browser.list.count == 2)
+precondition(denied.groups?.first?.photos.map(\.cacheID) == order && browser.list.count == 2)
 key(53, "")
 browser.localAIExcluded = []
 browser.showPhotoSets()
@@ -236,13 +240,13 @@ browser.searchField.stringValue = ""
 searchDraft?.draft = SearchDraft(PhotoSearch(include: [.filename("B.JPG")]))
 searchDraft?.parse(applyNow: true, grouped: true)
 let filtered = try loadedSets()
-precondition(filtered.groups?.first?.photos.map(\.main) == ["B.JPG"] && browser.list.count == 1)
+precondition(filtered.groups?.first?.photos.map(\.cacheID) == order && browser.list.count == 1)
 key(53, "")
 browser.searchField.stringValue = "四星以上，背景枫叶"
 searchDraft?.draft = SearchDraft(PhotoSearch())
 browser.applySearch(PhotoSearch())
 key(124, "")
-print("PASS · 套图按当前排名展开，Esc 逐层返回，严格筛选与 AI 排除生效，选片仍用完整结果")
+print("PASS · 按单日套图浏览，搜索与 AI 排除保留整套人工标注，Esc 逐层返回")
 let left = try db.savePerson(Occurrence(frame: frame, box: [0.05,0.2,0.4,0.9], role: .secondary), on: shots[0])
 let photoIndex = try SemanticIndex(directory: db.directory)
 for shot in shots where scratch != tmp {
