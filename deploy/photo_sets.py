@@ -19,6 +19,7 @@ def install(db):
         CREATE TABLE IF NOT EXISTS public.photo_set_heads (
             entity text PRIMARY KEY, record jsonb NOT NULL, corrected bigint, moved boolean NOT NULL
         );
+        ALTER TABLE public.photo_set_heads ADD COLUMN IF NOT EXISTS choice uuid;
         CREATE INDEX IF NOT EXISTS photo_set_members ON public.photo_set_heads ((record #>> '{value,setID}'));
         REVOKE ALL ON public.photo_set_events,public.photo_set_heads FROM PUBLIC
     """)
@@ -35,7 +36,9 @@ def set_id(value):
 def valid(edit):
     try:
         if (not isinstance(edit, dict)
-                or set(edit) - {"id", "at", "offset", "base", "moved", "after", "undoOf", "following"}
+                or set(edit) - {"id", "at", "offset", "base", "moved", "after", "undoOf", "automatic", "following"}
+                or type(edit.get("automatic", False)) is not bool
+                or (edit.get("automatic") and (edit["moved"] or "undoOf" in edit))
                 or not identifier(edit["id"]) or "at" not in edit or not ratings.valid_clock(edit)
                 or ("undoOf" in edit and not identifier(edit["undoOf"]))
                 or set(edit["after"]) - {"members", "sets", "links"}):
@@ -70,7 +73,7 @@ def valid(edit):
         for record in (*members.values(), *sets.values()):
             if (not isinstance(record, dict) or set(record) - {"version", "value"}
                     or record["version"] != edit["id"]
-                    or "value" not in record and "undoOf" not in edit):
+                    or "value" not in record and "undoOf" not in edit and not edit.get("automatic")):
                 return False
         for record in members.values():
             if "value" not in record:
@@ -82,6 +85,8 @@ def valid(edit):
                 return False
         for record in sets.values():
             if "value" not in record:
+                if "undoOf" not in edit:
+                    return False
                 continue
             value = record["value"]
             if (set(value) - {"cover", "locked"} or type(value["locked"]) is not bool
@@ -158,6 +163,19 @@ def carry_edits(db, edit, current, accepted):
                 accepted[key] = after[key]
 
 
+def newer_choice(db, key, observed, corrected):
+    # Membership changes also advance a set's version. Only a competing
+    # manual choice can win on time, even across an intervening move.
+    if corrected is None:
+        return False
+    return db.execute("""
+        SELECT 1 FROM public.photo_set_heads h
+        JOIN public.photo_set_events choice ON choice.id=h.choice
+        LEFT JOIN public.photo_set_events seen ON seen.id=%s AND seen.records->'sets' ? h.entity
+        WHERE h.entity=%s AND choice.corrected>%s AND (seen.seq IS NULL OR choice.seq>seen.seq)
+    """, (observed, key, corrected)).fetchone() is not None
+
+
 def merge(db, edit, current, corrected):
     after = edit["after"]
     moved = set(edit["moved"])
@@ -170,9 +188,10 @@ def merge(db, edit, current, corrected):
         if key in current:
             head, time, explicit = current[key]
             if key not in moved:
-                # Undo may have restored automatic placement. The next
-                # gesture can retain that member again after seeing the undo.
-                if "value" not in head and edit["base"].get(key) == head["version"]:
+                # A versioned absence after undo/purge permits a new pin
+                # only when the editing Mac actually saw that absence.
+                observed_empty = "value" not in head and edit["base"].get(key) == head["version"]
+                if observed_empty or (edit.get("automatic") and "value" not in record):
                     patch["members"][key] = record
                 continue
             # An observed head always loses, even across a clock rollback.
@@ -204,7 +223,18 @@ def merge(db, edit, current, corrected):
         prior = groups.get(key, {}).get("value", {})
         proposed = after["sets"].get(key, {}).get("value", {})
         valid = {p for p, r in members.items() if r.get("value", {}).get("setID") == key}
-        cover = next((c for c in (prior.get("cover"), proposed.get("cover")) if c in valid), None)
+        if edit.get("automatic"):
+            cover = proposed.get("cover") if key in after["sets"] else prior.get("cover")
+            if cover is not None and cover not in valid:
+                return dict(members={}, sets={})
+        elif not moved:
+            # A cover choice cannot move the photo back from a concurrent
+            # split or merge, or remove protection on the destination.
+            cover = proposed.get("cover")
+            if cover not in valid or newer_choice(db, key, edit["base"].get(key), corrected):
+                return dict(members={}, sets={})
+        else:
+            cover = next((c for c in (prior.get("cover"), proposed.get("cover")) if c in valid), None)
         value = dict(locked=prior.get("locked", False) or proposed.get("locked", False))
         if cover:
             value["cover"] = cover
@@ -212,6 +242,7 @@ def merge(db, edit, current, corrected):
             patch["sets"][key] = dict(version=edit["id"], value=value)
 
     return patch
+
 
 def merge_link(db, edit, corrected):
     # Links and placements on the same digest have independent version histories.
@@ -238,6 +269,18 @@ def merge_link(db, edit, corrected):
     return edit["after"]
 
 
+def verified_purges(db, photos):
+    # The live identity index cannot match a deleted last copy. Require
+    # actual purge receipts and no recoverable or live primary on the NAS.
+    return {photo for photo, in db.execute("""
+        SELECT split_part(frame,'.',1) AS photo FROM public.ai_deletions d
+        WHERE action <> 'restore' AND split_part(frame,'.',1)=ANY(%s)
+          AND NOT EXISTS (SELECT FROM public.nas_groups g
+                          WHERE g.state='ready' AND g.photo=split_part(d.frame,'.',1))
+        GROUP BY 1 HAVING bool_and(action='purge')
+    """, (list(photos),))}
+
+
 def submit(db, actor, edit, stamp, sent_at):
     if not valid(edit):
         return "invalid"
@@ -245,8 +288,11 @@ def submit(db, actor, edit, stamp, sent_at):
     if prior:
         return prior[1] if prior[0] == edit else "collision"
     after = edit["after"]
-    photos = sorted(set(after["members"]) | {v["value"]["cover"] for v in after["sets"].values()
-                                             if "cover" in v.get("value", {})})
+    purged = {p for p, r in after["members"].items() if edit.get("automatic") and "value" not in r}
+    if purged and verified_purges(db, purged) != purged:
+        return "unavailable"
+    covers = {v["value"]["cover"] for v in after["sets"].values() if "cover" in v.get("value", {})}
+    photos = sorted((after["members"].keys() - purged) | covers)
     if "links" in after:
         photo, record = next(iter(after["links"].items()))
         photos = sorted([photo, record["value"]["source"]])
@@ -265,18 +311,20 @@ def submit(db, actor, edit, stamp, sent_at):
     current = {key: (record, time, moved) for key, record, time, moved in db.execute("""
         SELECT entity,record,corrected,moved FROM public.photo_set_heads WHERE entity=ANY(%s)
     """, (list(keys),))}
-    reversible = edit["base"] == {k: row[0]["version"] for k, row in current.items()}
+    # Repairs and undo replace exactly the versions seen on the Mac.
+    # A stale repair is re-elected from the next merged catalog.
+    matches = edit["base"] == {k: row[0]["version"] for k, row in current.items()}
+    conditional = edit.get("automatic") or "undoOf" in edit
+    reversible = matches and not conditional
     status = "accepted"
     if "links" in after:
         reversible = False
         patch = merge_link(db, edit, corrected)
+    elif conditional and (not matches or ("undoOf" in edit and not inverse_matches(db, edit, current))):
+        status = "stale"
+        patch = dict(members={}, sets={})
     elif "undoOf" in edit:
-        if reversible and inverse_matches(db, edit, current):
-            patch = after
-        else:
-            status = "stale"
-            patch = dict(members={}, sets={})
-        reversible = False
+        patch = after
     else:
         patch = merge(db, edit, current, corrected)
 
@@ -284,12 +332,16 @@ def submit(db, actor, edit, stamp, sent_at):
     for kind, records in patch.items():
         if kind == "links":
             records = {"link:" + photo: record for photo, record in records.items()}
+        choice = edit["id"] if kind == "sets" and not moved and not edit.get("automatic") else None
         db.execute("""
-            INSERT INTO public.photo_set_heads(entity,record,corrected,moved)
-            SELECT key,value,%s,key=ANY(%s::text[]) FROM jsonb_each(%s)
+            INSERT INTO public.photo_set_heads AS h(entity,record,corrected,moved,choice)
+            SELECT key,value,%s,key=ANY(%s::text[]),%s FROM jsonb_each(%s)
             ON CONFLICT(entity) DO UPDATE SET record=excluded.record,
-              corrected=excluded.corrected, moved=excluded.moved
-        """, (corrected, list(moved), Jsonb(records)))
+              corrected=excluded.corrected, moved=excluded.moved,
+              choice=CASE WHEN excluded.choice IS NULL
+                            AND h.record #>> '{value,cover}'=excluded.record #>> '{value,cover}'
+                          THEN h.choice ELSE excluded.choice END
+        """, (corrected, list(moved), choice, Jsonb(records)))
     db.execute("""
         INSERT INTO public.photo_set_events(id,edit,corrected,records,status,reversible) VALUES(%s,%s,%s,%s,%s,%s)
     """, (edit["id"], Jsonb(edit), corrected, Jsonb(patch), status, reversible))

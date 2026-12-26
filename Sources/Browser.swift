@@ -315,7 +315,7 @@ final class Browser: NSView {
     weak var guidedPreview: PosePhotoBridge?
     var photoPoseGeneration = UUID() { didSet { guidedPreview?.recheckPresentation() } }
     var inspection: PhotographyInspection?
-    var editOriginal: Shot?
+    var editOriginal: (photo: Shot, library: String)?
     var markedDates: Set<String> { unified ? markedLocal.union(markedRemote) : onMac ? markedLocal : markedRemote }
     var markedLocal = Set<String>(), markedRemote = Set<String>()
     var folderRows = [(R, DateRow)]()

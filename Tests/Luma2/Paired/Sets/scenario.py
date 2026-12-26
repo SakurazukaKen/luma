@@ -1,5 +1,7 @@
 """Two independent Mac homes, invitations and clocks on one disposable NAS."""
 import asyncio
+import base64
+import hashlib
 import json
 import os
 from types import SimpleNamespace
@@ -73,6 +75,13 @@ async def paired_sets(work, tls, invitation, binary, mode):
                     break
             if expected:
                 assert line[3:] == expected, (line, expected)
+            return line[3:]
+
+        async def restart(name, expected):
+            peers[name].stdin.close()
+            assert await peers[name].wait() == 0
+            await start(name)
+            await run(name, "sync", expected)
 
         try:
             await start("A")
@@ -81,9 +90,19 @@ async def paired_sets(work, tls, invitation, binary, mode):
             await run("B", "sync", "1=1234 5=56 7=78")
             if mode == "--links":
                 from Sets.links import linked_sets
-                await linked_sets(run, work, peers, start, edits, lock)
+                await linked_sets(run, work, restart, edits, lock)
+                assert not set(operations).intersection({"semantic.publish", "faces.publish", "surface.publish"})
                 return
             operations.clear()
+            # After undoing its first pin, the same photo may be selected
+            # again. Undo it again to leave the group open to suggestions.
+            for _ in range(2):
+                await run("A", "cover 4", "4=1234 5=56 7=78")
+                await run("A", "sync-open", "4=1234 5=56 7=78")
+                await run("B", "sync", "4=1234 5=56 7=78")
+                await run("A", "undo", "1=1234 5=56 7=78")
+                for name in ("A", "B"):
+                    await run(name, "sync", "1=1234 5=56 7=78")
             await run("B", "move 2 7", "1=134 7=278 5=56")
             await run("A", "move 1 5", "5=156 2=234 7=78")
             await run("A", "sync")
@@ -145,10 +164,7 @@ async def paired_sets(work, tls, invitation, binary, mode):
                 assert devices.dispatch(bad)["result"]["state"] == "changed"
             await run("A", "sync-open", "3=13 7=24789 6=6 -=5")
             for name in ("A", "B"):
-                peers[name].stdin.close()
-                assert await peers[name].wait() == 0
-                await start(name)
-                await run(name, "sync", "3=13 7=24789 6=6 -=5")
+                await restart(name, "3=13 7=24789 6=6 -=5")
             # Identical corrected times use the NAS order. A consecutive
             # change is newer even when that Mac's clock goes backwards.
             clocks.extend([123_000, 123_000, 100_000, None, 99_000])
@@ -164,9 +180,121 @@ async def paired_sets(work, tls, invitation, binary, mode):
             await run("A", "sync")
             await run("B", "sync", "3=13 7=2478 6=69 -=5")
             await run("A", "sync", "3=13 7=2478 6=69 -=5")
+            merged = await split_and_cover(run, clocks, edits, lock)
+            await recycle_covers(run, originals, edits, lock)
+            for name in ("A", "B"):
+                await restart(name, "3=1239 4=468 -=57")
+                await run(name, "ids", merged)
+                await run(name, "adjusted", "129 46 5")
             assert not clocks
             assert not set(operations).intersection({"semantic.publish", "faces.publish", "surface.publish"})
         finally:
             for client in peers.values():
                 client.stdin.close()
                 await client.wait()
+
+
+async def split_and_cover(run, clocks, edits, lock):
+    # Merging protects the destination without overriding a concurrent
+    # choice of cover there. The source is no longer visible.
+    await run("A", "merge 6 7", "3=13 7=246789 -=5")
+    merged = await run("A", "ids")
+    await run("B", "cover 8", "3=13 8=2478 6=69 -=5")
+    await run("A", "sync")
+    await run("B", "sync", "3=13 8=246789 -=5")
+    await run("A", "sync", "3=13 8=246789 -=5")
+    # Concurrent choices use corrected gesture time. The later choice
+    # reaches the NAS first. Equal / uncertain clocks use receipt order.
+    for earlier, later, winner in ((90_000, 100_000, "4"), (110_000, 110_000, "2"), (None, 120_000, "2")):
+        clocks.extend([later, earlier])
+        await run("A", "cover 2")
+        await run("B", "cover 4")
+        await run("B", "sync")
+        for name in ("A", "B"):
+            await run(name, "sync", f"3=13 {winner}=246789 -=5")
+    clocks.append(50_000)
+    await run("A", "cover 8")  # successor after clock rollback
+    for name in ("A", "B"):
+        await run(name, "sync", "3=13 8=246789 -=5")
+
+    # Undoing a choice on an already protected member restores its
+    # predecessor as a new decision on both Macs.
+    await run("A", "cover 9")
+    await run("A", "undo", "3=13 8=246789 -=5")
+    for name in ("A", "B"):
+        await run(name, "sync", "3=13 8=246789 -=5")
+
+    # Splitting names a new stable set. A later move steals its intended
+    # cover. Both Macs independently elect the five-star remaining member.
+    await run("A", "split 247", "3=13 2=247 8=689 -=5")
+    split_ids = await run("A", "ids")
+    await run("B", "rate 7 5")
+    await run("B", "move 2 3")
+    await run("A", "sync")
+    split = edits[-1]
+    await run("B", "sync", "3=123 7=47 8=689 -=5")
+    await run("A", "sync", "3=123 7=47 8=689 -=5")
+    # B's delayed repair has a higher clock than the new manual choice,
+    # but was made against an obsolete version. Retry the original split.
+    clocks.extend([100_000, 110_000, 120_000])
+    await run("A", "cover 4")
+    await run("A", "sync", "3=123 4=47 8=689 -=5")
+    async with lock:
+        assert devices.dispatch(split)["result"]["status"] == "accepted"
+    for name in ("B", "A"):
+        await run(name, "sync", "3=123 4=47 8=689 -=5")
+        await run(name, "ids", split_ids)
+
+    # A subsequent change to the destination's cover invalidates the
+    # complete merge inverse, including both moved members and the source.
+    await run("A", "merge 4 8")
+    await run("A", "sync-open", "3=123 8=46789 -=5")
+    await run("B", "cover 6")
+    await run("B", "sync", "3=123 6=46789 -=5")
+    await run("A", "undo", "3=123 4=47 8=689 -=5")
+    for name in ("A", "B"):
+        await run(name, "sync", "3=123 6=46789 -=5")
+
+    # Only 7 has a cached preview on this Mac. Editing another member
+    # while offline must not publish that fallback.
+    await run("B", "offline 37", "3=123 7=46789 -=5")
+    await run("B", "move 9 3")
+    for name in ("B", "A"):
+        await run(name, "sync", "3=1239 6=4678 -=5")
+    return merged
+
+
+async def recycle_covers(run, originals, edits, lock):
+    record = dict(id=str(uuid.uuid4()), location="6", files=["6.jpg"],
+                  frame=base64.b64encode(hashlib.sha256((originals / "6.jpg").read_bytes()).digest()).decode())
+
+    async def change(action, **kwargs):
+        async with lock:
+            payload = dict(records=[dict(record, action=action, **kwargs)])
+            assert "result" in devices.dispatch(dict(edits[-1], op="protection.sync", payload=payload))
+            assert ingest.scan(originals) and ingest.scan(originals, settle=0)
+
+    # One Mac elects a permanent replacement and syncs it. The other Mac
+    # does not reconnect until the old cover has been restored.
+    await change("soft")
+    await run("A", "sync", "3=1239 7=478 -=5")
+    await run("A", "sync", "3=1239 7=478 -=5")
+    await change("restore")
+    for name in ("B", "A"):
+        await run(name, "sync", "3=1239 7=4678 -=5")
+
+    # Purge a different cover. A later import of the very same bytes is
+    # a new copy and cannot recover either membership or cover protection.
+    old = originals / "7.jpg"
+    data = old.read_bytes()
+    record = dict(id=str(uuid.uuid4()), location="7", files=["7.jpg"],
+                  frame=base64.b64encode(hashlib.sha256(data).digest()).decode())
+    await change("purge", purgedAt=1_700_000_000)
+    await run("A", "sync", "3=1239 4=468 -=5")
+    await run("A", "sync", "3=1239 4=468 -=5")
+    async with lock:
+        old.rename(originals.parent / "purged.jpg")
+        old.write_bytes(data)
+        assert ingest.scan(originals) and ingest.scan(originals, settle=0)
+    for name in ("B", "A"):
+        await run(name, "sync", "3=1239 4=468 -=57")

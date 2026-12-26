@@ -85,6 +85,9 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
                 let groups = try db.photoSetCatalog(local + source, matching: ranked, libraryID: libraryID,
                                                     access: access, flag: flag, previews: previews)
                 let catalog = try db.selectingCovers(in: groups, libraryID: libraryID, using: ratings, flag: flag)
+                if catalog.records.sets != groups.records.sets || catalog.records.members != groups.records.members {
+                    DispatchQueue.main.async { [weak self] in self?.browser?.scheduleRatingCheck() }
+                }
                 return (catalog, PhotoSetWall(catalog, focusing: original), epoch, revision)
             }
             DispatchQueue.main.async {

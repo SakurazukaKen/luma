@@ -116,12 +116,12 @@ extension Browser {
         case .split, .undo:
             try db.identities.record(event)
             history.removeAll { $0.shot.id == shot.id }
-            if editOriginal?.id == shot.id { editOriginal = nil }
+            if editOriginal?.photo.id == shot.id { editOriginal = nil }
         case .link(let edit, let source, _), .unlink(let edit, let source):
             let linked: Bool
             if case .link = action { linked = true } else { linked = false }
             let library = photoSetLibraryID
-            let previous = try db.photoSetLinks(library)[edit]
+            let previous = try db.photoSetLink(library, edit: edit)
             var change = PhotoSetOperation(moved: [], offset: db.identities.clockOffset)
             if let previous { change.before.links = [edit: previous] }
             let value = PhotoSetLink(source: source, linked: linked)
@@ -221,9 +221,18 @@ extension Browser {
         return try db.identities.corrections.sources(in: library, links: db.photoSetLinks(library))
     }
 
+    func editSourceID(_ shot: Shot) throws -> String? {
+        let library = photoSetLibraryID, key = db.identity(shot)
+        if let record = try db.photoSetLink(library, edit: key) {
+            return record.value?.linked == true ? record.value?.source : nil
+        }
+        let corrections = db.identities.corrections
+        return corrections.allowsLegacyLinks(in: library) ? corrections.links[key]?.source : nil
+    }
+
     func editSource(_ shot: Shot) -> Shot? {
-        guard let source = try? editSources()[db.identity(shot)] else { return nil }
-        return combined.photos.first { db.identity($0) == source }
+        guard let source = try? editSourceID(shot) else { return nil }
+        return visibleSetMembers(combined.copies(source)).first
     }
 
     func linkEdit(_ shot: Shot, to original: Shot) throws {
@@ -243,7 +252,7 @@ extension Browser {
 
     func unlinkEdit(_ shot: Shot) throws {
         let edit = db.identity(shot)
-        guard let source = try editSources()[edit] else { throw fault("没有关联的原片") }
+        guard let source = try editSourceID(shot) else { throw fault("没有关联的原片") }
         try correct(shot, .unlink(edit: edit, source: source))
     }
 }

@@ -8,7 +8,7 @@ import devices
 import ingest
 
 
-async def linked_sets(run, work, peers, start, edits, lock):
+async def linked_sets(run, work, restart, edits, lock):
     originals = work / "originals"
     unchanged = {path: path.read_bytes() for path in originals.glob("*.jpg")}
     await run("A", "move 1 5", "5=156 2=234 7=78")
@@ -62,10 +62,7 @@ async def linked_sets(run, work, peers, start, edits, lock):
     await run("B", "move 3 2", "5=156 2=234 7=7 -=8")
     await run("B", "sync")
     for name in ("A", "B"):
-        peers[name].stdin.close()
-        assert await peers[name].wait() == 0
-        await start(name)
-        await run(name, "sync", "5=156 2=234 7=7 -=8")
+        await restart(name, "5=156 2=234 7=7 -=8")
         await run(name, "inspect 8", "3 5")
         await run(name, "inspect 3", "- 2")
 
