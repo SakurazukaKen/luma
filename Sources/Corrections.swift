@@ -132,7 +132,7 @@ extension Browser {
                 try db.commitPhotoSet(change, library: library, correction: insert)
             }
             scheduleRatingCheck()
-            ((setPicker?.covers.tool ?? workspace?.tool) as? PhotoSetSession)?.reloadMembership()
+            photoSetSession?.reloadMembership()
             needsDisplay = true
             return
         default:

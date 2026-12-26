@@ -193,8 +193,7 @@ final class Browser: NSView {
                 oldValue?.revoked != sharedCheckpoint?.revoked ||
                 oldValue?.protected != sharedCheckpoint?.protected ||
                 previousAI != sharedAIExcluded {
-                let sets = (setPicker?.covers.tool ?? workspace?.tool) as? PhotoSetSession
-                sets?.checkAccess()
+                photoSetSession?.checkAccess()
                 peopleAccessChanged()
             }
             #else
@@ -922,7 +921,7 @@ final class Browser: NSView {
         return edit
     }
     func rate(_ v: Int, advance: Bool = false) {
-        guard let s = current else { return }
+        guard canEditSetSelection, let s = current else { return }
         selectingPhotos()
         let old = db.value(s)
         if old != v || db.conflict(s) != nil || (v == 0 && db.rating(s).choices.isEmpty) {
@@ -980,7 +979,7 @@ final class Browser: NSView {
         needsDisplay = true
     }
     func undo() {
-        guard let entry = history.last, setPicker?.canUndo(in: self) != false else {
+        guard canEditSetSelection, let entry = history.last, setPicker?.canUndo(in: self) != false else {
             toast("没有可撤销的评分或整理记录")
             return
         }

@@ -152,7 +152,7 @@ extension Browser {
                         pendingRatingCheck = false
                         pollPairedLibrary()
                     } else if let paired, !denied && !retry {
-                        if watch || watchPeople { watchRatings(paired, root: path, people: watchPeople, sets: watchSets) }
+                        if watch || watchPeople || watchSets { watchRatings(paired, root: path, people: watchPeople, sets: watchSets) }
                         if !eventsOnly && !flag.value && (watch || !early.isEmpty) {
                             transfers.earlyFrames = early
                             receiveRatedOriginals(uploads: uploads)

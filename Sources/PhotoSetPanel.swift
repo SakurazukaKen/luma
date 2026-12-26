@@ -8,7 +8,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     private let original: String?
     private var epoch: Int64?
     private var restoring = false
-    private var refreshOnReturn = false
+    private var revision: Int64?
     private var previewOnline = false
     private var checkingPreviews = false
     private let flag = StopFlag()
@@ -50,13 +50,20 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     }
 
     func load() {
-        guard let browser, valid else { invalidate(); return }
+        guard let browser else { return }
+        let picking = browser.setPicker?.id
+        guard picking == nil ? valid : authorized else { invalidate(clearSelection: true); return }
         let url = browser.db.url, ratings = RatingSnapshot(browser.db)
         let previews = PhotoSetPreviews(pipeline: browser.pipe, stamp: browser.pipe.epoch, online: browser.online)
         let query = browser.semanticQuery == nil ? nil : browser.resultCounts.setQuery
-        let canExpand = browser.hasPhotoSetStarFilter && (browser.semanticQuery == nil || query != nil)
+        let canExpand = picking == nil && browser.hasPhotoSetStarFilter && (browser.semanticQuery == nil || query != nil)
         let scope = canExpand ? SearchScope(browser, withoutStars: true) : nil
-        let candidates = scope == nil ? browser.list : browser.selectionPhotos
+        let candidates: [Shot]
+        if picking != nil, let catalog {
+            // The hidden wall still belongs to the entry search, even if the
+            // picker currently has no hits or a nested tool covers it.
+            candidates = catalog.allGroups.flatMap(\.photos).filter { catalog.matched.contains(browser.db.identity($0)) }
+        } else { candidates = scope == nil ? browser.list : browser.selectionPhotos }
         let priorHits = query == nil ? [] : browser.list
         let local = browser.singlePhoto ? [] : browser.combined.local.photos
         #if LUMA2
@@ -92,14 +99,15 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
             }
             DispatchQueue.main.async {
                 guard let self, !flag.value else { return }
-                if self.browser?.setPicker?.covers.tool === self { return }
-                guard self.valid else { self.invalidate(); return }
+                guard let browser = self.browser, browser.setPicker?.id == picking else { return }
+                guard picking == nil ? self.valid : self.authorized else { self.invalidate(clearSelection: true); return }
                 do {
                     let (catalog, wall, epoch, revision) = try work.get()
                     guard try self.browser?.db.photoSetRevision(libraryID) == revision else {
                         self.load()
                         return
                     }
+                    self.revision = revision
                     self.epoch = epoch
                     self.previewOnline = previews.online
                     if self.catalog == nil {
@@ -117,6 +125,10 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
                             let visible = Set(self.organizer?.current.photos.map(\.cacheID) ?? [])
                             self.organizer?.selected = previous.selected.intersection(visible)
                         }
+                    }
+                    if let picking {
+                        browser.setPicker?.photos = catalog.allGroups.first { $0.id == picking }?.photos ?? []
+                        browser.rebuild(browser.current?.id, at: browser.index, preserveView: true)
                     }
                     self.checkAccess()
                 } catch { self.issue = error.localizedDescription }
@@ -154,19 +166,33 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
 
     private func invalidate(clearSelection: Bool = false) {
         guard !flag.value else { return }
+        stop()
         if clearSelection, let browser {
-            if browser.setPicker?.covers.tool === self { browser.revealSetList()?.restoreView(in: browser) }
+            let picker = browser.setPicker?.covers.tool === self ? browser.revealSetList() : nil
+            picker?.restoreView(in: browser)
             browser.pendingSearch?.stop()
             browser.pendingSearch = nil
-            browser.list = browser.photoSetLibraryID == libraryID ? browser.visibleSetMembers(browser.list) : []
+            let sameLibrary = browser.photoSetLibraryID == libraryID
+            browser.list = sameLibrary && picker == nil ? browser.visibleSetMembers(browser.list) : []
             browser.resultCounts = SearchCounts()
             #if LUMA2
             browser.checkedPhotos = []
             #endif
             browser.updateInspector()
             browser.needsDisplay = true
+            // Never expose the picker's wider membership as ordinary search
+            // results. A revoked source cannot supply even the entry hits.
+            if sameLibrary, picker != nil, browser.photoSetSourceAllowed {
+                browser.rebuild { [weak browser] in
+                    guard let browser else { return }
+                    let allowed = browser.visibleSetMembers(browser.list)
+                    if allowed.count != browser.list.count {
+                        browser.list = allowed
+                        browser.select(browser.index, reset: true)
+                    }
+                }
+            }
         }
-        stop()
         history.removeAll()
         catalog = nil
         organizer = nil
@@ -190,17 +216,28 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
 
     func resume() {
         restoring = false
-        guard let browser, browser.workspace?.tool === self else { return }
+        guard !flag.value, let browser, browser.workspace?.tool === self else { return }
         results = browser.resultGeneration
         checkAccess()
-        if refreshOnReturn { refreshOnReturn = false; load() }
+        if !flag.value && revision == nil { load() }
+    }
+
+    // A second window can commit just before a rating, undo or batch apply,
+    // before the sync callback has had a chance to narrow the selection.
+    func checkMembership() -> Bool {
+        checkAccess()
+        guard let browser, !flag.value, let revision else { return false }
+        if (try? browser.db.photoSetRevision(libraryID)) == revision { return true }
+        try? refreshSharedSets(libraryID)
+        return false
     }
 
     func refreshSharedSets(_ library: String) throws {
         guard let browser, library == libraryID, let catalog else { return }
+        let current = try browser.db.photoSetRevision(library)
         let updated = try browser.db.photoSetRecords(library)
         guard updated.members != catalog.records.members || updated.sets != catalog.records.sets ||
-              updated.links != catalog.records.links else { return }
+              updated.links != catalog.records.links else { revision = current; return }
         reloadMembership()
     }
 
@@ -208,8 +245,16 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         // Undo snapshots contain whole days. Never restore a day captured
         // before an edit link changed or another Mac organized the set.
         history.removeAll()
-        if browser?.setPicker?.covers.tool === self { refreshOnReturn = true }
-        else if valid { load() }
+        revision = nil
+        if let browser, browser.setPicker?.covers.tool === self {
+            // Do not let a stale batch, selection or undo survive the gap
+            // before the refreshed, authorized members are available.
+            browser.setPicker?.photos = []
+            browser.list = []
+            browser.resultCounts = SearchCounts()
+            browser.select(0, reset: true)
+            load()
+        } else if valid { load() }
     }
 
     func checkAccess() {
@@ -343,6 +388,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         guard valid, !restoring, let browser, let catalog, let organizer else { return }
         do {
             try browser.db.commitPhotoSet(operation, library: libraryID)
+            revision = revision.map { $0 + 1 }
             browser.scheduleRatingCheck()
             history.append(PhotoSetUndo(operation, from: organizer.current, catalog: catalog))
             if history.count > 50 { history.removeFirst() }
@@ -357,6 +403,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         do {
             let (updated, inverse) = try entry.restoring(catalog, offset: browser.db.identities.clockOffset)
             try browser.db.commitPhotoSet(inverse, library: libraryID)
+            revision = revision.map { $0 + 1 }
             browser.scheduleRatingCheck()
             history.removeLast()
             display(updated, selecting: organizer?.day.date == entry.day ? entry.group : organizer?.current.id)
@@ -388,12 +435,12 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     }
 
     func activate(_ i: Int) {
-        guard organizer == nil, !restoring, let browser, browser.workspace?.tool === self else { return }
+        guard organizer == nil, !restoring, revision != nil, let browser, browser.workspace?.tool === self else { return }
         checkAccess()
         guard let groups, groups.indices.contains(i) else { return }
         let group = groups[i]
         coverIndex = i
-        browser.pickPhotoSet(group.photos, title: group.name + "  ·  " + (group.day ?? "日期未知"))
+        browser.pickPhotoSet(group)
     }
 
     func leave() {

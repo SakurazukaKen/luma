@@ -24,7 +24,7 @@ final class BatchSession: ObservableObject, WorkspaceTool {
 
     private func scope() throws -> Browser {
         guard let browser, browser.workspace?.tool === self, browser.scanning == nil,
-              !browser.macLoading, !browser.searching,
+              !browser.macLoading, !browser.searching, browser.canEditSetSelection,
               Set(browser.batchSelection.map(\.cacheID)) == Set(shots.map(\.cacheID))
         else { throw fault("筛选范围已变化，请重新打开批量修改") }
         return browser

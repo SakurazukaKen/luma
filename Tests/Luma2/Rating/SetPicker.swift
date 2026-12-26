@@ -94,6 +94,7 @@ func checkSetPicker(in temporary: URL) throws {
     expect(browser.current?.id == second.id && browser.list.count == 2 && browser.filter == .four,
            "撤销清分后定位到原来照片，仍使用套内星级条件")
     browser.undo()
+    browser.rate(5)
     key(53)
     expect(browser.grid && browser.workspace == nil, "套内单张按 Esc 返回网格")
     key(53)
@@ -102,6 +103,8 @@ func checkSetPicker(in temporary: URL) throws {
     key(36)
     expect(browser.workspace == nil && browser.grid && browser.list.map(\.stem) == ["D"] &&
            browser.filter == .all && browser.batchSelection.isEmpty, "键盘确认另一套不继承筛选与勾选")
+    browser.undo()
+    expect(db.value(first) == 5, "进入另一套后不能撤销上一套未撤销的改分")
     browser.setFilter(.unrated)
     browser.showPhotoSets()
     expect(browser.workspace?.tool === sets && sets.coverIndex != red, "从无命中结果返回另一套封面")
@@ -121,5 +124,55 @@ func checkSetPicker(in temporary: URL) throws {
            "图库刷新后移出的成员不再可见或可批量修改，清除筛选不会让它重新出现")
     key(53)
     key(53)
+    browser.library = [a, b, c, d]
+    browser.recount()
+    browser.applySearch(PhotoSearch())
+    let active = try covers()
+    active.activate(red)
+    browser.selectAll(nil)
+    browser.batchEdit()
+    guard let oldBatch = browser.workspace?.tool as? BatchSession else { throw TestError("未打开套内预览") }
+    oldBatch.stars = 2
+    oldBatch.preview()
+    let peer = try Browser(Ratings(db.url))
+    peer.root = browser.root
+    peer.library = browser.library
+    peer.recount()
+    peer.rebuild()
+    peer.showPhotoSets()
+    guard let other = peer.workspace?.tool as? PhotoSetSession else { throw TestError("第二窗口未打开") }
+    let deadline = Date().addingTimeInterval(3)
+    while other.groups == nil && other.issue.isEmpty && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    other.organize(other.days[0])
+    other.toggle(b)
+    other.move(to: other.groups![1].id)
+    try active.refreshSharedSets(active.libraryID)
+    expect((try? oldBatch.apply()) == nil && db.value(b) == 0, "同步移套后旧批量预览不可写入")
+    oldBatch.cancel()
+    while browser.list.count != 2 && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    browser.rebuild()
+    browser.selectAll(nil)
+    expect(Set(browser.batchSelection.map(\.stem)) == ["A", "C"], "刷新后仅能全选本套当前成员")
+    browser.batchEdit()
+    guard let fresh = browser.workspace?.tool as? BatchSession else { throw TestError("未重新打开批量预览") }
+    fresh.stars = 3
+    fresh.preview()
+    try fresh.apply()
+    expect(db.value(a) == 3 && db.value(c) == 3 && db.value(b) == 0, "同步后重新批量改分不影响离套成员")
+    browser.returnToPhotoSets()
+    active.leave()
+    other.leave()
+    browser.applySearch(PhotoSearch(include: [.filename("A.jpg")]))
+    let interrupted = try covers()
+    interrupted.activate(0)
+    expect(browser.list.count == 2, "进入搜索命中套图显示整套")
+    browser.localAIExcluded.insert(base.path)
+    interrupted.checkAccess()
+    interrupted.leave()
+    waitForPhotos(browser)
+    browser.selectAll(nil)
+    expect(browser.batchSelection.map(\.stem) == ["A"], "授权变化打断套内选片后普通全选仍仅含原搜索命中")
     print("PASS · 封面直达标准选片，筛选、换片、批量、撤销与返回保留各自范围")
 }

@@ -162,8 +162,7 @@ extension Browser {
             db.owner {
                 guard !flag.value, (try? db.photoSetCursor(library)) != prior else { return }
                 needsDisplay = true
-                let session = (workspace?.tool ?? setPicker?.covers.tool) as? PhotoSetSession
-                try? session?.refreshSharedSets(library)
+                try? photoSetSession?.refreshSharedSets(library)
             }
         }
         do {

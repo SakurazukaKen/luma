@@ -2,7 +2,8 @@ import AppKit
 
 struct PhotoSetPicker {
     let covers: Workspace
-    let photos: [Shot]
+    let id: String
+    var photos: [Shot]
     let title: String
     let root: String
     private let undoStart: Int
@@ -17,10 +18,11 @@ struct PhotoSetPicker {
     private let checked: Set<String>
     #endif
 
-    init(_ browser: Browser, covers: Workspace, photos: [Shot], title: String) {
+    init(_ browser: Browser, covers: Workspace, group: SemanticPhotoSet) {
         self.covers = covers
-        self.photos = photos
-        self.title = title
+        id = group.id
+        photos = group.photos
+        title = group.name + "  ·  " + (group.day ?? "日期未知")
         root = browser.root
         undoStart = browser.history.count
         selected = browser.current?.id
@@ -76,10 +78,18 @@ struct PhotoSetPicker {
 }
 
 extension Browser {
-    func pickPhotoSet(_ photos: [Shot], title: String) {
+    var photoSetSession: PhotoSetSession? {
+        (setPicker?.covers.tool as? PhotoSetSession) ?? (workspace?.tool as? PhotoSetSession)
+    }
+
+    var canEditSetSelection: Bool {
+        setPicker == nil || photoSetSession?.checkMembership() == true
+    }
+
+    func pickPhotoSet(_ group: SemanticPhotoSet) {
         guard let covers = workspace else { return }
         // Keep the actual cover scroll view mounted for the return trip.
-        setPicker = PhotoSetPicker(self, covers: covers, photos: photos, title: title)
+        setPicker = PhotoSetPicker(self, covers: covers, group: group)
         covers.content.isHidden = true
         workspace = nil
         window?.makeFirstResponder(self)
