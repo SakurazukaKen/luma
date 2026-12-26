@@ -1,5 +1,6 @@
 import AppKit
 import ImageIO
+import SQLite3
 
 func checkSemanticPhotoSets(_ base: URL) throws {
     _ = NSApplication.shared
@@ -22,7 +23,7 @@ func checkSemanticPhotoSets(_ base: URL) throws {
     }
 
     func browse(_ photos: [Shot], matching search: PhotoSearch = PhotoSearch(), local: [Shot] = [],
-                excluded: Set<String> = [], root: String? = nil) throws -> [SemanticPhotoSet] {
+                excluded: Set<String> = [], root: String? = nil, startup: String? = nil) throws -> [SemanticPhotoSet] {
         let browser = try Browser(Ratings(db.url))
         browser.root = root ?? base.path
         browser.mac.photos = local
@@ -32,13 +33,19 @@ func checkSemanticPhotoSets(_ base: URL) throws {
         browser.applySearch(search)
         let deadline = Date().addingTimeInterval(3)
         while browser.searching && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        let start = ProcessInfo.processInfo.systemUptime
         browser.showPhotoSets()
         guard let session = browser.workspace?.tool as? PhotoSetSession else { throw fault("套图未打开") }
         defer { session.leave() }
         while session.groups == nil && session.issue.isEmpty && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.001))
         }
         guard let groups = session.catalog?.groups else { throw fault("套图未加载 · " + session.issue) }
+        if let startup {
+            let duration = (ProcessInfo.processInfo.systemUptime - start) * 1_000
+            print(String(format: "套图 · %@ · %d 张 · 首屏可操作 %.1f ms", startup, photos.count, duration))
+        }
+        guard !browser.semantic.computing, browser.semanticTask == nil else { throw fault("浏览套图不得触发模型任务") }
         return groups
     }
 
@@ -130,6 +137,53 @@ func checkSemanticPhotoSets(_ base: URL) throws {
     }
     let first = try cached(1,[1,0]), mid = try cached(2,[0.8,0.6]), last = try cached(3,[0,1])
     let missing = try cached(4,nil), later = try cached(5,[1,0],minute: 32)
+    func scene(_ components: [Float]) -> SemanticVector {
+        var bytes = components.withUnsafeBytes { Data($0) }
+        bytes.append(Data(count: SemanticEncoder.bytes - bytes.count))
+        return SemanticVector(profile: .gemma560, bytes: bytes)
+    }
+    // No people or outfit edits. A returns after B's turn. The other person's
+    // whole-frame vectors even match A's studio pictures exactly.
+    let studio = [first, try cached(8, [1,0])]
+    let garden = try [cached(9, [1,0], minute: 9), cached(10, [1,0], minute: 9)]
+    let guest = try [cached(11, [0,1], minute: 12), cached(12, [0,1], minute: 12), cached(13, [0,1], minute: 12)]
+    let back = [later, try cached(14, [1,0], minute: 32)]
+    let white = try [cached(15, [1,0], minute: 40), cached(16, [1,0], minute: 40), cached(17, [1,0], minute: 40)]
+    let red = studio + garden + back
+    let shoot = red + guest + white
+    var views = [String: SemanticVector]()
+    for shot in studio + guest + back { views[shot.frameVersion!] = scene([1,0,0]) }
+    for shot in garden { views[shot.frameVersion!] = scene([0.9, sqrt(0.19), 0]) }
+    for shot in white { views[shot.frameVersion!] = scene([0,0,1]) }
+    try seedOldFrames(base, images: views)
+    let suggestions = try browse(shoot.reversed())
+    guard suggestions.filter({ !$0.isPending }).map({ $0.photos.map(\.id) }) ==
+          [red, guest, white].map({ $0.map(\.id) }), try db.people(on: back[0]).isEmpty else {
+        throw fault("仅凭已有人脸和整图索引，换景后红裙归回，穿插的乙与甲换白裙各自成套，不写入人物确认")
+    }
+
+    // The earliest clear face is a plausible match to both subjects. It
+    // must not become an anchor capable of joining the two sets.
+    let rival = try cached(0, [sqrt(0.5), sqrt(0.5)])
+    try seedOldFrames(base, images: [rival.frameVersion!: scene([1,0,0])])
+    let competing = try browse([rival] + shoot)
+    guard competing.filter(\.isPending).flatMap(\.photos).map(\.id) == [rival.id],
+          competing.filter({ !$0.isPending }).map({ $0.photos.map(\.id) }) ==
+            [red, guest, white].map({ $0.map(\.id) }) else {
+        throw fault("最早的清晰人脸同时接近甲乙，须待整理，不得作为中间人脸串联不同主体")
+    }
+
+    let noHat = try cached(18, [1,0], minute: 8)
+    let noCoat = try cached(19, [1,0], minute: 8)
+    try seedOldFrames(base, images: [noHat.frameVersion!: scene([0.83, sqrt(1 - 0.83 * 0.83), 0]),
+                                     noCoat.frameVersion!: scene([0.92, sqrt(1 - 0.92 * 0.92), 0])])
+    let changes = try browse(studio + [noHat, noCoat] + back)
+    guard changes.count == 1, !changes[0].isPending,
+          changes[0].photos.map(\.id) == (studio + [noHat, noCoat] + back).map(\.id),
+          let typical = changes[0].evidence[first.cacheID], let edge = changes[0].evidence[noHat.cacheID],
+          typical.basis == .direct, typical.quality > 0, typical.representativeness > edge.representativeness else {
+        throw fault("同段内摘帽、脱外搭不凭单张画面变化拆套，保留主体清晰度和在整套中的代表性")
+    }
     func pair(_ directory: String, raw: Data, jpg: Shot) throws -> Shot {
         let folder = base.appendingPathComponent(directory)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -228,6 +282,8 @@ func checkSemanticPhotoSets(_ base: URL) throws {
     }
 
     let near = try cached(7,[1,0])
+    try seedOldFrames(base, images: [near.frameVersion!: scene([1,0,0])])
+    guard try browse([near,first]).first?.isPending == false else { throw fault("拆分前应有直接人脸建议") }
     let selected = try db.faceReview([near], access: access).groups[0].members
     try db.correctFaces(selected, action: .split, access: access)
     guard try !browse([near,first]).contains(where: { !$0.isPending && $0.photos.count == 2 })
@@ -238,4 +294,105 @@ func checkSemanticPhotoSets(_ base: URL) throws {
                                model: other.id.uuidString, look: "造型一", session: "场次甲"), on: two)
     guard try browse([two,single]).filter(\.isPending).flatMap(\.photos).map(\.id) == [two.id]
     else { throw fault("多人照不能靠其中一个人物的标注与单人照合并") }
+
+    var restricted = guest[0]
+    restricted.inheritedAIExclusion = true
+    _ = try index.origins([restricted])
+    let blocked = try browse(guest)
+    guard blocked.first(where: \.isPending)?.photos.map(\.id) == [guest[0].id],
+          blocked.first(where: \.isPending)?.evidence[guest[0].cacheID]?.basis == .missing,
+          blocked.first(where: { !$0.isPending })?.photos.count == 2 else {
+        throw fault("索引仍记录副本继承排除时不能使用旧建议，仍可在待整理浏览")
+    }
+    restricted.inheritedAIExclusion = false
+    _ = try index.origins([restricted])
+    guard try browse(guest).first?.photos.count == 3 else { throw fault("重新核验副本后可使用已有结果") }
+
+    let edgePerson = try cached(20, [1,0], minute: 40)
+    try seedOldFrames(base, images: [edgePerson.frameVersion!: scene([0,0,1])])
+    _ = try db.savePerson(.init(frame: db.annotationFrame(edgePerson)!, box: [0.85,0.85,1,1], role: .primary,
+                                model: other.id.uuidString, look: "白裙"), on: edgePerson)
+    let separate = try browse([edgePerson] + white)
+    guard separate.map({ $0.photos.count }) == [3, 1] else {
+        throw fault("标注人物框以外的人脸不能代表这个模特，不能据此把同场的甲合并到乙的白裙")
+    }
+
+    func confirm(_ shot: Shot, _ model: PeopleEdit, _ outfit: String) throws {
+        _ = try db.savePerson(.init(frame: db.annotationFrame(shot)!, box: [0,0,1,1], role: .primary,
+                                    model: model.id.uuidString, look: outfit), on: shot)
+    }
+    try confirm(studio[0], person, "红裙")
+    let assisted = try browse(red + white)
+    guard assisted.count == 2, assisted[0].photos.map(\.id) == red.map(\.id),
+          assisted[0].evidence[first.cacheID]?.basis == .annotation,
+          assisted[0].evidence[first.cacheID]?.quality ?? 0 > 0,
+          assisted[0].evidence[later.cacheID]?.basis == .direct, try db.people(on: later).isEmpty else {
+        throw fault("人工确认的红裙可与直接命中的红裙同套，建议不得变成人工标注")
+    }
+
+    try confirm(studio[1], other, "红裙")
+    let disputedFaces = try browse(red)
+    guard disputedFaces.filter({ !$0.isPending }).map({ $0.photos.map(\.id) }) == [[studio[0].id], [studio[1].id]],
+          let unresolved = disputedFaces.first(where: \.isPending),
+          unresolved.photos.map(\.id) == (garden + back).map(\.id),
+          unresolved.evidence[later.cacheID]?.basis == .conflict else {
+        throw fault("两位人工确认的不同模特人脸很接近时，不能强行把其余画面归给一方")
+    }
+
+    try confirm(back[0], person, "红色西装")
+    let disputedLooks = try browse([studio[0], back[0], back[1], garden[1]])
+    guard disputedLooks.filter({ !$0.isPending }).count == 2,
+          disputedLooks.first(where: \.isPending)?.photos.map(\.id) == [garden[1].id, back[1].id] else {
+        throw fault("同色不同款人工主服装不能互相覆盖，近似两套的画面待整理")
+    }
+
+    // The shared inventory and matching mirror are available, but there is
+    // no mounted original, preview, worker or model at the shared root.
+    let root = base.path + "/未挂载"
+    let offline = guest.map { shot -> Shot in
+        let proof = PhotoEvidence(digest: shot.evidence!.digest, stamp: nil, changeSeconds: -1, changeNanos: -1,
+                                  capture: shot.capture)
+        var item = Shot(folder: root, stem: shot.stem, files: shot.files, raw: nil, jpg: shot.jpg,
+                        id: root + "/" + shot.stem, format: shot.format, date: shot.date, evidence: proof, sharedRevision: 1)
+        item.sharedDigests = [shot.jpg!: proof.digest]
+        return item
+    }
+    try index.remove(.semantic, sources: Set(guest.compactMap(\.frameVersion)))
+    let page = ProtectionPage(epoch: 1, token: "paired", folders: [], history: [:], cleared: 0, deletions: [])
+    let grant = SharedProtection(root: root, service: "nas", page: page, pending: false)
+    try JSONEncoder().encode(grant).write(to: SharedLibrary(db.url).policyURL)
+    try index.commitPolicy(page.token, epoch: page.epoch)
+    let mirror = MirrorState(service: grant.service, root: root, profile: index.profile.remoteID,
+                             policy: page.token, folders: [], cursor: "1", complete: true)
+    let rows = offline.map { MirrorPage.Row(location: $0.stem, frame: $0.frameVersion, vector: scene([1,0,0]).bytes) }
+    let delta = MirrorPage(token: page.token, profile: mirror.profile, reset: true, complete: true, cursor: "1", rows: rows)
+    try index.apply(delta, state: mirror, replacing: nil,
+                    allowed: Dictionary(uniqueKeysWithValues: offline.map { ($0.id, $0.frameVersion!) }))
+    let sharedSets = try browse(offline, root: root, startup: "冷启动")
+    guard sharedSets.count == 1, !sharedSets[0].isPending, sharedSets[0].photos.count == 3,
+          !fm.fileExists(atPath: root) else { throw fault("离线时仍可浏览获准的共享人脸和整图建议，无需原片") }
+
+    let reopened = try browse(offline, root: root, startup: "热启动")
+    guard reopened.first?.id == sharedSets.first?.id else { throw fault("重开套图应保留同一标识") }
+    try index.remove(.face, sources: [offline[0].frameVersion!])
+    let cleaned = try browse(offline, root: root)
+    guard cleaned.first(where: \.isPending)?.photos.map(\.id) == [offline[0].id],
+          cleaned.first(where: { !$0.isPending })?.id == sharedSets.first?.id,
+          cleaned.first(where: { !$0.isPending })?.photos.count == 2 else {
+        throw fault("清理首张人脸结果后不能展示旧建议，其余直接命中仍在原套")
+    }
+}
+
+func seedOldFrames(_ base: URL, images: [String: SemanticVector]) throws {
+    var handle: OpaquePointer?
+    defer { sqlite3_close(handle) }
+    let url = base.appendingPathComponent(SemanticIndex.namespace + ".sqlite")
+    guard sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
+        throw fault("无法打开旧索引样本")
+    }
+    for (key, vector) in images {
+        let hex = vector.bytes.map { String(format: "%02x", $0) }.joined()
+        let sql = "INSERT INTO image_eg2_560 VALUES('\(key)',X'\(hex)'); INSERT INTO frame_eg2_560 VALUES('\(key)','\(key)',X'00')"
+        guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else { throw fault("旧索引样本写入失败") }
+    }
 }

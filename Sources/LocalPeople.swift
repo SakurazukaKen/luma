@@ -111,6 +111,30 @@ final class LocalPeople: PeopleDirectory {
         var seeds: [String: String]? // Opaque member IDs only. Older choices have no explicit seed.
     }
 
+    // Reuse only explicit face decisions in photo sets. An automatic NAS
+    // group, its name or cover is never a confirmed model identity.
+    static func photoSetReview(in db: Ratings, access: AnalysisAccess) throws
+        -> (_ annotation: String, _ source: String, _ payload: Data) -> (allowed: Bool, group: String?) {
+        guard sqlite3_table_column_metadata(db.db, "main", "local_people", nil, nil, nil, nil, nil, nil) == SQLITE_OK,
+              let saved = try db.payloads(Choices.self, "SELECT payload FROM local_people").first
+        else { return { _, _, _ in (true, nil) } }
+        return { annotation, source, payload in
+            if let journal = saved.exchange, journal.received.contains(source),
+               journal.service != access.shared?.service || journal.review.contains(source) ||
+                journal.decisionReview?.contains(source) == true { return (false, nil) }
+            guard let pinned = saved.placements?[hashName(annotation + "|" + source)] else { return (true, nil) }
+            guard let frame = try? JSONDecoder().decode(FaceFrame.self, from: payload),
+                  frame.source == source, frame.model == FaceDetection.version,
+                  frame.detections.count == 1, let face = frame.detections.first,
+                  pinned == [hashName(String(describing: face.box))] else { return (false, nil) }
+            let member = hashName(identityPrefix + hashName(annotation + String(describing: face.box)) + source)
+            guard let group = saved.groups[member], saved.ignoredMembers?.contains(member) != true,
+                  saved.ignoredGroups?.contains(group) != true,
+                  saved.exchange?.corrections[member]?.isEmpty != false else { return (false, nil) }
+            return (true, group)
+        }
+    }
+
     private let library: PeopleLibrary
     private let db: Ratings
     private let index: SemanticIndex

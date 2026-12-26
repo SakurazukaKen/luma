@@ -69,5 +69,57 @@ func checkPhotoSetPages(_ temporary: URL, jpeg: Data) throws {
     let revoked = try open()
     guard revoked.groups?.isEmpty == true else { throw fault("不能经旧分页记录展示已撤销授权的照片") }
     revoked.leave()
+    try checkPhotoSetPeople(temporary.appendingPathComponent("套图与人脸组"), jpeg: jpeg)
     print("PASS · 不同分页均可回到整套已核验成员")
+}
+
+private func checkPhotoSetPeople(_ root: URL, jpeg: Data) throws {
+    let root = root.path.hasPrefix("/private/tmp/") ? dir(String(root.path.dropFirst(8))) : root
+    let db = try Ratings(root.appendingPathComponent("ratings.sqlite"))
+    let index = try SemanticIndex(directory: root)
+    let flag = StopFlag(), access = AnalysisAccess(folders: [])
+    let photos = try (1...3).map { i -> Shot in
+        let name = "guest-\(i).jpg"
+        try (jpeg + Data([UInt8(i)])).write(to: root.appendingPathComponent(name))
+        var shot = assemble([["", name]], root: root.path)[0].identified(nil)
+        shot.evidence?.capture = Capture(captured: "2025:10:06 10:00:0\(i)")
+        try db.index([shot], receipts: [:])
+        var vector = [Float](repeating: 0, count: 512)
+        vector[0] = 1
+        let face = FaceDetection(box: [0.1,0.1,0.5,0.5], eyes: [[0.2,0.2],[0.4,0.2]], confidence: 0.94, vector: vector)
+        try index.analyzeFaces(shot, access: access, detect: { _ in [face] }, authorized: { true })
+        return shot
+    }
+    let path = root.appendingPathComponent(SemanticIndex.namespace + ".sqlite").path
+    try db.peopleSQL("ATTACH DATABASE ? AS features", [path])
+    let bytes = "0000803f" + String(repeating: "00", count: SemanticEncoder.bytes - 4)
+    try db.peopleSQL("INSERT INTO features.image_eg2_560 VALUES('view',X'\(bytes)')")
+    for photo in photos {
+        try db.peopleSQL("INSERT INTO features.frame_eg2_560 VALUES(?,'view',X'00')", [photo.frameVersion])
+    }
+    try db.peopleSQL("DETACH DATABASE features")
+    let browser = Browser(db)
+    browser.root = root.path
+    browser.library = photos
+    browser.recount()
+    browser.applySearch(PhotoSearch())
+    waitForPhotos(browser)
+    func browse() throws -> [SemanticPhotoSet] {
+        browser.showPhotoSets()
+        guard let session = browser.workspace?.tool as? PhotoSetSession else { throw fault("套图未打开") }
+        defer { session.leave() }
+        let deadline = Date().addingTimeInterval(3)
+        while session.groups == nil && session.issue.isEmpty && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        guard let groups = session.catalog?.groups else { throw fault("套图未加载 · " + session.issue) }
+        return groups.filter { !$0.isPending }
+    }
+    guard try browse().first?.photos.count == 3 else { throw fault("三张直接命中应可浏览同一自动套图") }
+    let people = try LocalPeople(library: PeopleLibrary(url: db.url, root: root.path, checkpoint: nil,
+        photos: photos, corrections: db.identities.corrections, access: access, exclusions: []), flag: flag)
+    let groups = try people.list(q: "", offset: 0, limit: 20, version: nil, flag: flag)
+    guard let group = groups.rows.first else { throw fault("未找到直接命中的人脸组") }
+    _ = try people.change(.visibility(group: group.id, members: nil, ignored: true), version: groups.version, flag: flag)
+    guard try browse().isEmpty else { throw fault("在人物中忽略的人脸组不得继续用于套图") }
 }
