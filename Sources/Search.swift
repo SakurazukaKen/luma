@@ -802,7 +802,7 @@ extension Browser {
             #endif
             afterSelection?()
             if let requester, requester === searchSession, workspace == nil {
-                showPhotoSets()
+                showPhotoSets(.search)
             }
             if let resume, result.selected == nil {
                 toast(scopePhotos.contains { db.identity($0) == resume } ?

@@ -29,7 +29,7 @@ func checkPhotoSetOrganizer(_ temporary: URL, jpeg: Data) throws {
         browser.recount()
         browser.applySearch(search)
         waitForPhotos(browser)
-        let session = try openPhotoSets(in: browser)
+        let session = try openPhotoSets(in: browser, entry: .search)
         guard !session.days.isEmpty else { throw fault("未显示日期线 · " + session.issue) }
         return (browser, session)
     }

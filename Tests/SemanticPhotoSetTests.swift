@@ -34,7 +34,7 @@ func checkSemanticPhotoSets(_ base: URL) throws {
         let deadline = Date().addingTimeInterval(3)
         while browser.searching && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
         let start = ProcessInfo.processInfo.systemUptime
-        let session = try openPhotoSets(in: browser)
+        let session = try openPhotoSets(in: browser, entry: search == PhotoSearch() ? .library : .search)
         defer { session.leave() }
         guard let groups = session.catalog?.groups else { throw fault("套图未加载 · " + session.issue) }
         if let startup {

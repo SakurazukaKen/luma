@@ -34,8 +34,8 @@ func checkConcurrentPhotoSearch(_ db: Ratings, photos: [Shot], library: String) 
 
 // An empty wall is a valid result. Each scenario decides whether a day or
 // particular group is required after the session has finished loading.
-func openPhotoSets(in browser: Browser) throws -> PhotoSetSession {
-    browser.showPhotoSets()
+func openPhotoSets(in browser: Browser, entry: PhotoSetSession.Entry = .library) throws -> PhotoSetSession {
+    browser.showPhotoSets(entry)
     guard let session = browser.workspace?.tool as? PhotoSetSession else { throw fault("套图入口未打开") }
     let deadline = Date().addingTimeInterval(3)
     while session.groups == nil && session.issue.isEmpty && Date() < deadline {

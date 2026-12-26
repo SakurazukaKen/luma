@@ -159,7 +159,7 @@ func checkSetPicker(in temporary: URL) throws {
     active.leave()
     other.leave()
     browser.applySearch(PhotoSearch(include: [.filename("A.jpg")]))
-    let interrupted = try covers()
+    let interrupted = try openPhotoSets(in: browser, entry: .search)
     interrupted.activate(0)
     expect(browser.list.count == 2, "进入搜索命中套图显示整套")
     browser.localAIExcluded.insert(base.path)

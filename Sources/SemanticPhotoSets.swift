@@ -192,7 +192,8 @@ extension Occurrence {
 }
 
 extension Ratings {
-    func photoSetCatalog(_ photos: [Shot], matching hits: [Shot], libraryID: String,
+    // nil lists every eligible member. An empty search must still match none.
+    func photoSetCatalog(_ photos: [Shot], matching hits: [Shot]?, libraryID: String,
                          access: AnalysisAccess, flag: StopFlag, previews: PhotoSetPreviews? = nil,
                          preparing: PhotoSetPreparation? = nil) throws -> PhotoSetCatalog {
         try flag.checkpoint()
@@ -206,7 +207,7 @@ extension Ratings {
         try peopleSQL("BEGIN DEFERRED")
         defer { _ = try? peopleSQL("ROLLBACK") }
 
-        let selected = Set(hits.map(\.cacheID))
+        let selected = hits.map { Set($0.map(\.cacheID)) }
         var copies = [String: [Shot]](), matched = Set<String>()
         let trash = RecycledCopies(directory: directory)
         for shot in trash.visible(photos) {
@@ -214,7 +215,7 @@ extension Ratings {
             guard access.visible(shot), !isRecyclePath(shot.folder) else { continue }
             let key = identity(shot)
             copies[key, default: []].append(shot)
-            if selected.contains(shot.cacheID) { matched.insert(key) }
+            if selected?.contains(shot.cacheID) == true { matched.insert(key) }
         }
 
         func approved(_ edit: PeopleEdit) throws -> Bool {
@@ -255,6 +256,7 @@ extension Ratings {
                     group.contains { annotationFrame($0).map(annotated.contains) == true })
             }
         }
+        if selected == nil { matched = Set(copies.keys) }
         var unavailable = Set<String>()
         var members = try copies.map { key, copies -> PhotoSetMember in
             try flag.checkpoint()

@@ -30,8 +30,10 @@ func checkPreparedPhotoSets(_ temporary: URL, jpeg: Data) throws {
         var photos = [Shot]()
         for i in 1...4 {
             let name = "\(i).jpg"
-            try (jpeg + Data([UInt8(i)])).write(to: dir.appendingPathComponent(name))
-            var shot = assemble([["", name]], root: dir.path)[0].identified(nil)
+            let folder = dir.appendingPathComponent(i == 4 ? "new" : "indexed")
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            try (jpeg + Data([UInt8(i)])).write(to: folder.appendingPathComponent(name))
+            var shot = assemble([["", name]], root: folder.path)[0].identified(nil)
             shot.evidence?.capture = Capture(captured: "2026:07:01 12:00:0\(i)")
             try db.index([shot], receipts: [:])
             try index.analyzeFaces(shot, access: .init(folders: []), detect: { _ in [face] }, authorized: { true })
@@ -87,6 +89,36 @@ func checkPreparedPhotoSets(_ temporary: URL, jpeg: Data) throws {
         guard result.groups.count == 1, let group = result.groups.first, group.photos.count == 3,
               group.cover.stem == "2", group.suggestedCover == db.identity(photos[1]),
               try db.photoSetRevision(scope) == 0 else { throw fault("未提取特征的第四张不应参与分套，高星封面应跨设备固定") }
+        let page = ProtectionPage(epoch: 1, token: token, folders: [], history: [:], cleared: 0, deletions: [])
+        let policy = SharedProtection(root: dir.path, service: service, page: page, pending: false)
+        try JSONEncoder().encode(policy).write(to: SharedLibrary(db.url).policyURL)
+        try db.identities.prepareSharing([], legacy: [:])
+        try db.identities.selectRatingService(service)
+        try db.identities.calibrate(library, offset: 0)
+        let browser = Browser(db)
+        browser.root = dir.path
+        browser.sharedCheckpoint = state
+        browser.online = true
+        browser.unified = true
+        browser.library = photos
+        browser.recount()
+        let folder = browser.folderTree.locations.paths(photos[3])[0]
+        browser.folderPath = folder
+        browser.rebuild()
+        waitForPhotos(browser)
+        expect(browser.list.map(\.id) == [photos[3].id], "上次浏览的目录中只有未提取搜索特征的照片")
+        let wall = try openPhotoSets(in: browser)
+        expect(wall.visible == 3 && wall.groups?.first?.cover.id == photos[1].id,
+               "从未索引的目录打开顶部套图，应显示其他目录已同步的封面")
+        wall.activate(0)
+        expect(browser.grid && browser.list.count == 3, "套内选片不受外层未索引目录限制")
+        browser.returnToPhotoSets()
+        waitForPhotos(browser)
+        wall.leave()
+        expect(browser.folderPath == folder && browser.current?.id == photos[3].id, "退出套图恢复原目录")
+        let scoped = try openPhotoSets(in: browser, entry: .search)
+        expect(scoped.days.isEmpty, "按套图检索不应展示搜索范围外的照片")
+        scoped.leave()
         if mac == "B" {
             var pin = PhotoSetOperation(moved: [], offset: nil)
             pin.chooseCover(db.identity(photos[0]), for: group, in: result.records)

@@ -27,9 +27,9 @@ func checkPhotoSetWall(_ temporary: URL, jpeg: Data) throws {
     browser.library = [blue, later, red]
     browser.recount()
     try checkConcurrentPhotoSearch(db, photos: browser.library, library: browser.photoSetLibraryID)
-    func open() throws -> PhotoSetSession {
+    func open(_ entry: PhotoSetSession.Entry = .library) throws -> PhotoSetSession {
         waitForPhotos(browser)
-        return try openPhotoSets(in: browser)
+        return try openPhotoSets(in: browser, entry: entry)
     }
     let search = PhotoSearch(include: [.filename("红一.jpg"), .stars(4, nil)], exclude: [.stars(0, 0)])
     browser.applySearch(search)
@@ -37,7 +37,7 @@ func checkPhotoSetWall(_ temporary: URL, jpeg: Data) throws {
     expect(browser.list.isEmpty, "入口的星级条件应无命中")
     browser.transfers.active = UUID()
     browser.copying = StopFlag()
-    let filtered = try open()
+    let filtered = try open(.search)
     let unchanged = browser.list
     browser.list = unchanged
     browser.sharedSync = StopFlag()
@@ -59,7 +59,8 @@ func checkPhotoSetWall(_ temporary: URL, jpeg: Data) throws {
     expect(browser.list.isEmpty && browser.filter == .five && browser.photoSearch == search, "退出保留原先的星级筛选和搜索")
 
     let night = try photo("夜", "2025:10:07 00:00:00")
-    let uncertain = try photo("待整理", "2025:10:08 15:00:28", look: "")
+    var uncertain = try photo("待整理", "2025:10:08 15:00:28", look: "")
+    uncertain.date = "251008"
     let undated = try photo("未知", nil)
     browser.library = [blue, uncertain, red, undated, night, later]
     browser.recount()
@@ -94,6 +95,23 @@ func checkPhotoSetWall(_ temporary: URL, jpeg: Data) throws {
     browser.returnToPhotoSets()
     wall.leave()
 
+    // Enter through the toolbar while browsing a date with no cover.
+    // The folder selection must survive the round trip, not scope the wall.
+    browser.unified = true
+    browser.day = uncertain.cullingDay
+    browser.rebuild()
+    waitForPhotos(browser)
+    expect(browser.list.map(\.id) == [uncertain.id], "入口只显示未成套的当天照片")
+    let entire = try openPhotoSets(in: browser)
+    expect(entire.days.count == 4 && entire.groups?.count == 3, "顶部套图跨日期显示全库封面")
+    entire.activate(1)
+    expect(browser.grid && browser.list.map(\.id) == [red.id, later.id], "从另一日的封面进入完整标准选片")
+    browser.returnToPhotoSets()
+    waitForPhotos(browser)
+    expect(entire.groups?.count == 3 && entire.coverIndex == 1, "返回封面不沿用临时日期限制")
+    entire.leave()
+    expect(browser.day == uncertain.cullingDay && browser.current?.id == uncertain.id, "返回选片保留原来的日期和照片")
+
     let inventory = browser.library
     browser = try Browser(Ratings(db.url))
     browser.root = base.path
@@ -126,7 +144,7 @@ func checkPhotoSetWall(_ temporary: URL, jpeg: Data) throws {
     expanded.leave()
 
     browser.applySearch(PhotoSearch(include: [.model("秋日")]))
-    let personSearch = try open()
+    let personSearch = try open(.search)
     personSearch.activate(0)
     browser.returnToPhotoSets()
     expect(browser.searching, "返回时重新应用异步搜索")
@@ -156,7 +174,7 @@ func checkPhotoSetWall(_ temporary: URL, jpeg: Data) throws {
     }
     try db.peopleSQL("DETACH DATABASE features")
     browser.applySearch(PhotoSearch(include: [.stars(5,5)]), semantic: .pending)
-    let pending = try open()
+    let pending = try open(.search)
     expect(pending.groups?.map(\.cover.stem) == ["连拍4", "夜", "红二"], "解除星级条件时保留未分析语义条件")
     pending.leave()
     browser.applySearch(PhotoSearch())

@@ -1,6 +1,8 @@
 import SwiftUI
 
 final class PhotoSetSession: ObservableObject, WorkspaceTool {
+    enum Entry { case library, search }
+    let entry: Entry
     private weak var browser: Browser?
     private let access: AnalysisAccess
     private let analysis: UUID
@@ -32,8 +34,9 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     let libraryID: String
     private let sourceAllowed: Bool
 
-    init(_ browser: Browser) throws {
+    init(_ browser: Browser, entry: Entry) throws {
         self.browser = browser
+        self.entry = entry
         libraryID = browser.photoSetLibraryID
         sourceAllowed = browser.photoSetSourceAllowed
         analysis = browser.manualReadGeneration
@@ -60,11 +63,16 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         guard picking == nil ? valid : authorized else { invalidate(clearSelection: true); return }
         let url = browser.db.url, ratings = RatingSnapshot(browser.db)
         let previews = PhotoSetPreviews(browser, failed: failedPreviews)
-        let query = browser.semanticQuery == nil ? nil : browser.resultCounts.setQuery
-        let canExpand = picking == nil && browser.hasPhotoSetStarFilter && (browser.semanticQuery == nil || query != nil)
+        // The toolbar opens the entire authorized library. Only an explicit
+        // grouped search uses hits from the underlying photo browser.
+        let allSets = entry == .library && !browser.singlePhoto
+        let query = allSets || browser.semanticQuery == nil ? nil : browser.resultCounts.setQuery
+        let canExpand = !allSets && picking == nil && browser.hasPhotoSetStarFilter && (browser.semanticQuery == nil || query != nil)
         let scope = canExpand ? SearchScope(browser, withoutStars: true) : nil
         let candidates: [Shot]
-        if picking != nil, let catalog {
+        if allSets {
+            candidates = []
+        } else if picking != nil, let catalog {
             // The hidden wall still belongs to the entry search, even if the
             // picker currently has no hits or a nested tool covers it.
             candidates = catalog.allGroups.flatMap(\.photos).filter { catalog.matched.contains(browser.db.identity($0)) }
@@ -91,8 +99,9 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
                 let index = try SemanticIndex(directory: db.directory)
                 let epoch = try index.analysisGeneration()
                 let changed = try index.resultChanges()
-                let ranked: [Shot]
-                if let scope {
+                let ranked: [Shot]?
+                if allSets { ranked = nil }
+                else if let scope {
                     // A remote match can precede the local mirror. Keep it too.
                     ranked = try scope.photoSetMatches(candidates, query: query, url: url,
                                                        access: access, flag: flag) + priorHits
@@ -663,7 +672,7 @@ private struct PhotoSetPanel: View {
         let count = wall.days.filter { $0.date != nil }.count
         let pending = wall.days.reduce(0) { $0 + $1.pending }
         return HStack(alignment: .firstTextBaseline) {
-            Text("全部套图").font(.system(size: 26, weight: .semibold))
+            Text(session.entry == .library ? "全部套图" : "搜索结果").font(.system(size: 26, weight: .semibold))
             Button("撤销", systemImage: "arrow.uturn.backward", action: session.undo)
                 .disabled(!session.canUndo).help("撤销上次调整 ⌘Z")
             Spacer()
@@ -712,8 +721,13 @@ private struct PhotoSetPanel: View {
         VStack(spacing: 0) {
             if let wall = session.wall {
                 if wall.days.isEmpty {
-                    ContentUnavailableView("没有可显示的套图", systemImage: "square.stack",
-                        description: Text("当前范围没有可浏览的照片。"))
+                    if session.entry == .search {
+                        ContentUnavailableView("没有匹配的套图", systemImage: "square.stack",
+                            description: Text("请调整搜索条件，或从顶部「套图」查看全部套图。"))
+                    } else {
+                        ContentUnavailableView("暂无套图", systemImage: "square.stack",
+                            description: Text("有可用的搜索特征后，照片会按拍摄日自动整理。"))
+                    }
                 } else {
                     grid(wall)
                         .opacity(session.organizer == nil ? 1 : 0)
@@ -749,11 +763,11 @@ private struct PhotoSetPanel: View {
 extension Browser {
     fileprivate var hasPhotoSetStarFilter: Bool { filter.usesRating || photoSearch.usesRating }
 
-    func showPhotoSets() {
+    func showPhotoSets(_ entry: PhotoSetSession.Entry = .library) {
         if setPicker != nil { returnToPhotoSets(); return }
         guard !searching, !transfers.busy, !clearingAnalysis else { toast("请等待当前任务完成"); return }
         do {
-            let session = try PhotoSetSession(self)
+            let session = try PhotoSetSession(self, entry: entry)
             openWorkspace("按套图浏览", tool: session, PhotoSetPanel(pipeline: pipe, session: session))
             session.load()
         } catch { toast(error.localizedDescription) }
