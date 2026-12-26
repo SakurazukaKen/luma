@@ -218,16 +218,34 @@ func checkPhotoSetOrganizer(_ temporary: URL, jpeg: Data) throws {
     var portrait = [Float](repeating: 0, count: 512)
     portrait[0] = 1
     let face = FaceDetection(box: [0.1,0.1,0.5,0.5], eyes: [[0.2,0.2],[0.4,0.2]], confidence: 0.95, vector: portrait)
-    for shot in automatic {
+    let october = try (0..<4).map { try photo("补拍\($0)", $0, day: 16) }
+    for shot in automatic + october {
         try index.analyzeFaces(shot, access: AnalysisAccess(folders: []), detect: { _ in [face] }, authorized: { true })
     }
     try db.peopleSQL("ATTACH DATABASE ? AS features", [base.appendingPathComponent(SemanticIndex.namespace + ".sqlite").path])
     let featureBytes = "0000803f" + String(repeating: "00", count: SemanticEncoder.bytes - 4)
     try db.peopleSQL("INSERT INTO features.image_eg2_560 VALUES('view',X'\(featureBytes)')")
-    for shot in automatic + [closeUp] {
+    for shot in automatic + october + [closeUp] {
         try db.peopleSQL("INSERT INTO features.frame_eg2_560 VALUES(?,'view',X'00')", [shot.frameVersion])
     }
     try db.peopleSQL("DETACH DATABASE features")
+    inventory = Array(october.dropFirst())
+    let (maker, hand) = try open()
+    hand.organize(hand.days[0])
+    hand.preview(october[2])
+    hand.setCover()
+    let pinned = hand.groups!.first!.id
+    hand.leave()
+    inventory = [try photo("空段", 6, day: 16)]
+    let (emptyClient, empty) = try open()
+    empty.leave()
+    inventory = october
+    let (receiver, received) = try open()
+    expect(received.groups?.map(\.id) == [pinned] && received.groups?.first?.photos.count == 4 &&
+           received.groups?.first?.cover.id == october[2].id && maker.workspace == nil &&
+           emptyClient.workspace == nil && receiver.setPicker == nil,
+           "手选主图后重新打开并加入拍得更早的成员，整套沿用标识且不孤立手选封面")
+    received.leave()
     inventory = [automatic[0], closeUp, automatic[1]]
     let (zoomClient, zoom) = try open()
     zoom.organize(zoom.days[0])

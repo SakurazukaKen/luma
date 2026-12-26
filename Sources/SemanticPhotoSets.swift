@@ -231,13 +231,25 @@ extension Ratings {
         // After a restart the first direct hit used for an automatic ID may
         // change. Only retained members can point to the prior set. A moved
         // photo is never evidence for suggesting its new destination.
-        var retained = [String: Set<String>]()
+        var retained = [String: Set<String>](), successors = [String: Set<String>]()
         for member in members where !records.members.isEmpty {
             guard let placement = records.members[member.identity]?.value, placement.day == member.day, !placement.adjusted,
-                  let locked = placement.setID, records.sets[locked]?.value?.locked == true,
+                  let prior = placement.setID, let protection = records.sets[prior]?.value,
+                  protection.locked || (prior.hasPrefix("auto:") && protection.cover == member.identity),
                   let guess = suggestions[member.identity], guess.basis == .direct,
                   let id = guess.setID, id.hasPrefix("auto:") else { continue }
-            retained[id, default: []].insert(locked)
+            retained[id, default: []].insert(prior)
+            successors[prior, default: []].insert(id)
+        }
+        // A cover-only pin is also a durable direct member. Reuse its ID
+        // only for a unique successor, never collapse two current groups.
+        let reserved = Set(suggestions.values.compactMap(\.setID))
+        var aliases = [String: String]()
+        for (id, candidates) in retained where candidates.count == 1 {
+            guard let prior = candidates.first, records.sets[prior]?.value?.locked == false,
+                  successors[prior]?.count == 1, !reserved.contains(prior),
+                  records.sets[id]?.value == nil else { continue }
+            aliases[id] = prior
         }
         var slots = [String: Int](), groups = [SemanticPhotoSet](), matching = Set<String>()
         for member in members {
@@ -245,13 +257,15 @@ extension Ratings {
             let subject = member.follows ?? member.identity
             var evidence = member.review ?? suggestions[subject] ?? PhotoSetEvidence()
             let manual = records.members[subject]?.value
+            if let id = evidence.setID, let prior = aliases[id] { evidence.setID = prior }
             var placement = evidence.setID, recommendation: String?
             if let manual {
                 placement = manual.day == member.day ? manual.setID : nil
             } else if let proposed = placement, records.sets[proposed]?.value?.locked == true {
                 recommendation = proposed
                 placement = nil
-            } else if let proposed = placement, let alternatives = retained[proposed] {
+            } else if let proposed = placement, let alternatives = retained[proposed],
+                      alternatives.contains(where: { records.sets[$0]?.value?.locked == true }) {
                 if alternatives.count == 1 { recommendation = alternatives.first }
                 placement = nil
             }
