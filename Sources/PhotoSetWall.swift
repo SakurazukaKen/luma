@@ -44,7 +44,11 @@ struct PhotoSetWall {
 
 extension SemanticPhotoSet {
     func automaticCover(using ratings: RatingSnapshot) -> Shot? {
-        photos.max { (ratings.knownStars($0) ?? 0) < (ratings.knownStars($1) ?? 0) }
+        func rank(_ shot: Shot) -> (Int, Float, Float) {
+            let observation = evidence[shot.cacheID]
+            return (ratings.knownStars(shot) ?? 0, observation?.quality ?? 0, observation?.representativeness ?? 0)
+        }
+        return photos.max { rank($0) < rank($1) }
     }
 }
 

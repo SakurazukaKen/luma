@@ -444,6 +444,58 @@ final class SemanticIndex {
         }
     }
 
+    struct SetFeatures {
+        let faces, vector: Data?
+    }
+
+    // A single prepared lookup for both existing results. Shared inventory
+    // entries use their granted mirror, never an open of the mounted path.
+    // Local entries require stamped proof for every displayed file. In
+    // particular, do not invoke poseStamps' fallback hash for unstamped files.
+    func withSetFeatures(access: AnalysisAccess,
+                         _ visit: ((Shot) throws -> SetFeatures?) throws -> Void) throws {
+        let start = try revision()
+        guard start.policy == access.token else { throw fault("套图检索授权已变化") }
+        let state = try mirrorState()
+        let mirrored = state?.complete == true && state?.service == access.shared?.service &&
+            state?.root == access.shared?.root && state?.policy == access.token && state?.profile == profile.remoteID
+        let sql = """
+            SELECT (SELECT payload FROM face_frame WHERE source=?1),
+                   CASE WHEN ?3 THEN (SELECT vector FROM \(mirror) WHERE source=?1 AND path=?2)
+                        ELSE (SELECT vector FROM \(frames) JOIN \(images) USING(pixel) WHERE source=?1) END
+            WHERE NOT EXISTS (SELECT 1 FROM restricted_origin WHERE path=?2)
+            """
+        try statement(sql) { q in
+            try visit { shot in
+                guard access.allows(shot), let source = shot.frameVersion else { return nil }
+                let shared = shot.sharedRevision != nil
+                if shared {
+                    guard mirrored, let root = access.shared?.root, shot.id.hasPrefix(root + "/"),
+                          (shot.sharedRevision ?? 0) > 0, let primary = shot.photoName,
+                          let expected = shot.sharedDigests?[primary], shot.evidence?.digest == expected,
+                          !shot.paired || shot.jpg.flatMap({ shot.sharedDigests?[$0] }) != nil else { return nil }
+                } else {
+                    guard shot.sharedDigests == nil, shot.evidence?.stamp != nil,
+                          !shot.paired || shot.jpg.flatMap({ shot.evidence?.companions?[$0]?.stamp }) != nil
+                    else { return nil }
+                    if let root = access.shared?.root, shot.id.range(of: root + "/", options: [.caseInsensitive, .anchored]) != nil {
+                        return nil
+                    }
+                }
+                sqlite3_reset(q)
+                try check(sqlite3_bind_text(q, 2, shot.id, -1, transient) == SQLITE_OK)
+                try check(sqlite3_bind_int(q, 3, shared ? 1 : 0) == SQLITE_OK)
+                guard try row(q, source), sqlite3_column_type(q, 0) != SQLITE_NULL || sqlite3_column_type(q, 1) != SQLITE_NULL,
+                      shared || (try? access.stamps(shot)) != nil else { return nil }
+                func bytes(_ column: Int32) -> Data? {
+                    sqlite3_column_blob(q, column).map { Data(bytes: $0, count: Int(sqlite3_column_bytes(q, column))) }
+                }
+                return SetFeatures(faces: bytes(0), vector: bytes(1))
+            }
+        }
+        guard try revision().permits(start) else { throw fault("套图分析索引已变化，请重试") }
+    }
+
     func reference(_ shot: Shot, access: AnalysisAccess) throws -> SemanticVector {
         guard access.allows(shot), try policyToken() == access.token,
               let source = shot.frameVersion else { throw fault("参考照片已删除或不允许分析") }

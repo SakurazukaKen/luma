@@ -1,7 +1,8 @@
 import AppKit
 
 func checkPhotoSetWall(_ temporary: URL, jpeg: Data) throws {
-    let base = temporary.appendingPathComponent("跨日封面")
+    let root = temporary.path.hasPrefix("/private/tmp/") ? dir(String(temporary.path.dropFirst(8))) : temporary
+    let base = root.appendingPathComponent("跨日封面")
     let db = try Ratings(base.appendingPathComponent("ratings.sqlite"))
     let model = try db.saveProfile(ModelProfile(cn: "秋日"))
     func photo(_ name: String, _ moment: String?, look: String = "红裙", stars: Int = 0) throws -> Shot {
@@ -131,11 +132,21 @@ func checkPhotoSetWall(_ temporary: URL, jpeg: Data) throws {
     personSearch.leave()
     browser.applySearch(PhotoSearch())
 
+    let portraits = try (0..<3).map {
+        try photo("同星\($0)", "2025:10:10 08:20:0\($0)", stars: 4)
+    }
     let path = base.appendingPathComponent(SemanticIndex.namespace + ".sqlite").path
     try db.peopleSQL("ATTACH DATABASE ? AS features", [path])
     let vector = "0000803f" + String(repeating: "00", count: SemanticEncoder.bytes - 4)
     try db.peopleSQL("INSERT INTO features.image_eg2_560 VALUES('view',X'\(vector)')")
     try db.peopleSQL("INSERT INTO features.frame_eg2_560 VALUES(?,'view',X'00')", [blue.frameVersion])
+    let edge: [Float] = [0.9, sqrt(0.19)]
+    let atypical = edge.withUnsafeBytes { $0.map { String(format: "%02x", $0) }.joined() }
+        + String(repeating: "00", count: SemanticEncoder.bytes - 8)
+    try db.peopleSQL("INSERT INTO features.image_eg2_560 VALUES('edge',X'\(atypical)')")
+    for (offset, shot) in portraits.enumerated() {
+        try db.peopleSQL("INSERT INTO features.frame_eg2_560 VALUES(?,?,X'00')", [shot.frameVersion, offset == 0 ? "edge" : "view"])
+    }
     try db.peopleSQL("DETACH DATABASE features")
     browser.applySearch(PhotoSearch(include: [.stars(5,5)]), semantic: .pending)
     let pending = try open()
@@ -143,7 +154,16 @@ func checkPhotoSetWall(_ temporary: URL, jpeg: Data) throws {
     pending.leave()
     browser.applySearch(PhotoSearch())
 
-    browser.sharedCheckpoint = LibraryCheckpoint(root: base.path, cursor: "1", total: inventory.count + series.count,
+    browser = try Browser(Ratings(db.url))
+    browser.root = base.path
+    browser.library = portraits
+    browser.recount()
+    browser.rebuild()
+    let typical = try open()
+    expect(typical.groups?.first?.cover.id == portraits[1].id, "同星且清晰度相同时按画面代表性选主图")
+    typical.leave()
+
+    browser.sharedCheckpoint = LibraryCheckpoint(root: base.path, cursor: "1", total: portraits.count,
                                                   complete: true, lastSync: nil, excluded: [], aiExcluded: [],
                                                   ratingService: "套图撤权")
     let shared = try open()
@@ -153,4 +173,5 @@ func checkPhotoSetWall(_ temporary: URL, jpeg: Data) throws {
     expect(browser.current == nil && browser.batchSelection.isEmpty && shared.catalog == nil && shared.groups == nil,
            "套内选片时撤权应立即清除选片、勾选和隐藏封面")
     shared.leave()
+    print("PASS · 跨日封面、分散取样、评分冲突、定位、搜索与撤权")
 }

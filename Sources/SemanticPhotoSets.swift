@@ -1,11 +1,23 @@
 import Foundation
 
+enum PhotoSetBasis {
+    case annotation, direct, missing, conflict
+}
+
+struct PhotoSetEvidence {
+    var setID: String?
+    var basis: PhotoSetBasis = .missing
+    var quality: Float = 0
+    var representativeness: Float = 0
+}
+
 struct SemanticPhotoSet: Identifiable {
     let id: String
     let day: String?
     var photos: [Shot]
     let isPending: Bool
     var isFaceSuggestion = false
+    var evidence = [String: PhotoSetEvidence]()
     var number = 0
     var name: String { isPending ? "待整理" : String(format: "套图 %02d", number) }
     private(set) var coverPhoto: Shot?
@@ -50,17 +62,14 @@ struct PhotoSetMember {
     let day: String?
     let people: [PeopleEdit]? // nil means unresolved conflict, [] means no annotations.
     var shot: Shot { copies[0] }
-
-    func confirmedSetID(in libraryID: String) -> String? {
-        guard let day, let people else { return nil }
-        let owners = people.compactMap(\.person).filter(\.role.isSubject)
-        guard owners.count == 1, let owner = owners.first, !owner.model.isEmpty,
-              let outfit = owner.photoSetOutfit else { return nil }
-        return hashName([libraryID, day, owner.model, outfit].joined(separator: "\0"))
-    }
 }
 
 extension Occurrence {
+    func photoSetID(in libraryID: String, day: String) -> String? {
+        guard !model.isEmpty, let outfit = photoSetOutfit else { return nil }
+        return hashName([libraryID, day, model, outfit].joined(separator: "\0"))
+    }
+
     var photoSetOutfit: String? {
         if let costume = cos?.costume, !costume.isEmpty { return "costume:" + costume }
         let label = look.trimmingCharacters(in: .whitespaces)
@@ -127,17 +136,22 @@ extension Ratings {
             return (a.shot.capture?.captured ?? "~", a.identity) < (b.shot.capture?.captured ?? "~", b.identity)
         }
 
+        let suggestions = try PhotoSetSuggestions.evaluate(members, libraryID: libraryID, db: self, index: index,
+                                                           access: access, flag: flag)
         var slots = [String: Int](), groups = [SemanticPhotoSet](), matching = Set<String>()
         for member in members {
             try flag.checkpoint()
-            let confirmed = member.confirmedSetID(in: libraryID)
-            let id = confirmed ?? "pending:" + libraryID + ":" + (member.day ?? "")
+            let evidence = suggestions[member.identity] ?? PhotoSetEvidence()
+            let id = evidence.setID ?? "pending:" + libraryID + ":" + (member.day ?? "")
             if matched.contains(member.identity) { matching.insert(id) }
-            if let slot = slots[id] { groups[slot].photos.append(member.shot) }
-            else {
-                slots[id] = groups.count
-                groups.append(SemanticPhotoSet(id: id, day: member.day, photos: [member.shot], isPending: confirmed == nil))
+            let slot = slots[id] ?? groups.count
+            if slot == groups.count {
+                slots[id] = slot
+                groups.append(SemanticPhotoSet(id: id, day: member.day, photos: [], isPending: evidence.setID == nil))
             }
+            groups[slot].photos.append(member.shot)
+            groups[slot].evidence[member.shot.cacheID] = evidence
+            if evidence.basis == .direct { groups[slot].isFaceSuggestion = true }
         }
         try flag.checkpoint()
         guard try revision == payloads(Int64.self, "PRAGMA data_version"),
