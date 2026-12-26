@@ -10,6 +10,7 @@ extension PhotoSetCatalog {
         let sourceCover = source.cover.cacheID, targetCover = target.coverPhoto?.cacheID
         for shot in source.photos where selected.contains(shot.cacheID) {
             target.photos.append(shot)
+            if source.unavailable.remove(shot.cacheID) != nil { target.unavailable.insert(shot.cacheID) }
             target.adjusted.insert(shot.cacheID)
             source.adjusted.remove(shot.cacheID)
             source.recommendations.removeValue(forKey: shot.cacheID)
@@ -21,9 +22,15 @@ extension PhotoSetCatalog {
                 (b.capture?.captured ?? "~", ratings.corrections.identity(b))
         }
         target.photos.sort(by: earlier)
+        let moved = operation.moved
         func updateCover(_ set: inout SemanticPhotoSet, keeping id: String?) {
             guard !set.isPending else { return }
-            if let cover = set.photos.first(where: { $0.cacheID == id }) ?? set.automaticCover(using: ratings) {
+            let existing = set.photos.first { $0.cacheID == id && !set.unavailable.contains($0.cacheID) }
+            let chosen = existing ?? set.automaticCover(using: ratings)
+            if set.photos.isEmpty || set.coverIdentity.map(moved.contains) ?? true {
+                set.coverIdentity = chosen.map(ratings.corrections.identity)
+            }
+            if let cover = chosen {
                 set.displayCover(cover)
             }
         }

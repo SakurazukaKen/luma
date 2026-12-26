@@ -27,6 +27,7 @@ struct PhotoSetOperation: Codable {
     let at: Int64
     let offset: Int64?
     let moved: Set<String> // Other members merely retain the observed membership.
+    var automatic: Bool? // Conditional repair. Never compete with a newer manual cover.
     var before = PhotoSetRecords()
     var after = PhotoSetRecords()
 
@@ -38,11 +39,21 @@ struct PhotoSetOperation: Codable {
         self.moved = moved
     }
 
+    mutating func chooseCover(_ photo: String, for group: SemanticPhotoSet, in records: PhotoSetRecords) {
+        let previous = records.sets[group.id]
+        let protection = PhotoSetProtection(cover: photo, locked: previous?.value?.locked ?? false)
+        before.sets[group.id] = previous
+        after.sets[group.id] = PhotoSetRevision(version: id, value: protection)
+        let member = records.members[photo]
+        let placement = PhotoSetPlacement(day: group.day, adjusted: member?.value?.adjusted ?? false, setID: group.id)
+        before.members[photo] = member
+        after.members[photo] = PhotoSetRevision(version: id, value: placement)
+    }
+
     mutating func protect(_ group: SemanticPhotoSet, in records: PhotoSetRecords, db: Ratings) {
         if !group.isPending {
             before.sets[group.id] = records.sets[group.id]
-            let cover = group.photos.isEmpty ? nil : db.identity(group.cover)
-            let value = PhotoSetProtection(cover: cover, locked: true)
+            let value = PhotoSetProtection(cover: group.coverIdentity, locked: true)
             after.sets[group.id] = PhotoSetRevision(version: id, value: value)
         }
         for shot in group.photos {

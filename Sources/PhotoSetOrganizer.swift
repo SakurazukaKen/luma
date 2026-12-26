@@ -9,6 +9,13 @@ struct PhotoSetOrganizer {
     var previewIndex: Int?
     var viewing: Shot? { previewIndex.map { current.photos[$0] } }
 
+    var coverCandidate: Shot? {
+        guard !current.isPending else { return nil }
+        if let viewing { return viewing }
+        guard selected.count == 1 else { return nil }
+        return current.photos.first { selected.contains($0.cacheID) }
+    }
+
     var recommendedTarget: SemanticPhotoSet? {
         guard current.isPending, let first = selected.first, let id = current.recommendations[first],
               selected.allSatisfy({ current.recommendations[$0] == id }) else { return nil }
@@ -99,6 +106,9 @@ struct PhotoSetOrganizerPanel: View {
             } else {
                 Text("\(organizer.selected.count) 张").fontWeight(.semibold).foregroundStyle(tint)
                 Button("取消", action: session.clearSelection)
+                if organizer.coverCandidate != nil {
+                    Button("设为封面", action: session.setCover)
+                }
                 if let target = organizer.recommendedTarget {
                     Button("接受建议 · " + target.name, action: session.acceptRecommendation).foregroundStyle(tint)
                 }
@@ -191,6 +201,7 @@ struct PhotoSetOrganizerPanel: View {
                     Button { session.stepPreview(1) } label: { Image(systemName: "arrow.right") }
                     Text(basis(shot)).foregroundStyle(tint)
                     Spacer()
+                    if !organizer.current.isPending { Button("设为封面", action: session.setCover) }
                     Button(organizer.selected.contains(shot.cacheID) ? "取消选择" : "选中调整") { session.toggle(shot) }
                     Button("关闭", action: session.closePreview)
                 }
