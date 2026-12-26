@@ -110,8 +110,13 @@ func checkSemanticPhotoSets(_ base: URL) throws {
     // No confirmed person. Compare cached clear faces against a fixed anchor in capture order.
     // a→b and b→c are similar but a→c is not. The middle photo must not bridge two people.
     let index = try SemanticIndex(directory: base)
-    func cached(_ id: Int, _ direction: [Float]?, minute: Int = 0) throws -> Shot {
-        let name = "frame-\(id).jpg"
+    func detected(_ direction: [Float], at x: Double, confidence: Double = 0.98) -> FaceDetection {
+        let vector = direction + [Float](repeating: 0, count: FaceDetection.dimensions - direction.count)
+        return FaceDetection(box: [x,0.1,x+0.2,0.3], eyes: [[x+0.05,0.2],[x+0.15,0.2]],
+                             confidence: confidence, vector: vector)
+    }
+    func cached(_ id: Int, _ direction: [Float]?, minute: Int = 0, faces: [FaceDetection] = []) throws -> Shot {
+        let name = "frame-\(minute)-\(id).jpg"
         let bits = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 128,
                              space: CGColorSpaceCreateDeviceRGB(),
                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
@@ -126,12 +131,9 @@ func checkSemanticPhotoSets(_ base: URL) throws {
         precondition(CGImageDestinationFinalize(out))
         let shot = assemble([["", name]], root: base.path)[0].identified(nil)
         try db.index([shot], receipts: [:])
-        if let direction {
-            var vector = [Float](repeating: 0, count: 512)
-            vector[0] = direction[0]; vector[1] = direction[1]
-            let face = FaceDetection(box: [0.1,0.1,0.8,0.8], eyes: [[0.2,0.2],[0.6,0.2]],
-                                     confidence: 0.98, vector: vector)
-            try index.analyzeFaces(shot, access: access, detect: { _ in [face] }, authorized: { true })
+        let people = direction.map { [detected($0, at: 0.1)] } ?? faces
+        if !people.isEmpty {
+            try index.analyzeFaces(shot, access: access, detect: { _ in people }, authorized: { true })
         }
         return shot
     }
@@ -294,6 +296,209 @@ func checkSemanticPhotoSets(_ base: URL) throws {
                                model: other.id.uuidString, look: "造型一", session: "场次甲"), on: two)
     guard try browse([two,single]).filter(\.isPending).flatMap(\.photos).map(\.id) == [two.id]
     else { throw fault("多人照不能靠其中一个人物的标注与单人照合并") }
+
+    // Keep the same participants and their individual outfits when they
+    // exchange positions. A bystander or an ignored person is not a subject.
+    let third = try db.saveProfile(ModelProfile(cn: "拍摄对象丙"))
+    func portrait(_ name: String, _ members: [(PeopleEdit, String, Occurrence.Role)]) throws -> Shot {
+        let proof = PhotoEvidence(digest: name, stamp: nil, changeSeconds: -1, changeNanos: -1,
+                                  capture: Capture(captured: "2025:10:06 14:00:00"))
+        let shot = Shot(folder: base.path, stem: name, files: [name+".jpg"], raw: nil, jpg: name+".jpg",
+                        id: base.path+"/"+name, format: "JPG", date: "20251006", evidence: proof, sharedRevision: 1)
+        try db.index([shot], receipts: [:])
+        for (position, member) in members.enumerated() {
+            let x = Double(position) * 0.3
+            _ = try db.savePerson(.init(frame: db.annotationFrame(shot)!, box: [x,0,x+0.3,1], role: member.2,
+                                    model: member.0.id.uuidString, look: member.1), on: shot)
+        }
+        return shot
+    }
+    let together = try portrait("duo1", [(person, "红", .primary), (other, "蓝", .secondary), (third, "", .background)])
+    let swapped = try portrait("duo2", [(other, "蓝", .primary), (person, "红", .secondary), (third, "", .ignored)])
+    let solo = try portrait("solo", [(person, "红", .primary), (other, "蓝", .background)])
+    let pairSets = try browse([swapped, solo, together])
+    guard pairSets.count == 2, pairSets.allSatisfy({ !$0.isPending }),
+          pairSets.contains(where: { Set($0.photos.map(\.id)) == [together.id, swapped.id] && $0.photos.count == 2 }),
+          pairSets.contains(where: { $0.photos.map(\.id) == [solo.id] }) else {
+        throw fault("反复同框的甲乙交换站位仍独立成套，忽略背景及已忽略的人物，不重复计入单人套")
+    }
+
+    let replacement = try portrait("substitute", [(person, "红", .primary), (third, "蓝", .secondary)])
+    let changedLook = try portrait("costume", [(other, "红", .primary), (person, "蓝", .secondary)])
+    let obscured = try portrait("obscured", [(person, "红", .primary), (other, "", .secondary)])
+    let hiddenLook = try portrait("obscured-again", [(other, "", .primary), (person, "红", .secondary)])
+    let duplicate = try portrait("duplicate", [(person, "红", .primary), (person, "蓝", .secondary)])
+    let uncertain = [replacement, changedLook, obscured, hiddenLook, duplicate]
+    let mixed = try browse(uncertain + [solo, swapped, together])
+    guard mixed.count == 3, mixed.flatMap(\.photos).count == 8,
+          let review = mixed.first(where: \.isPending),
+          Set(review.photos.map(\.id)) == Set(uncertain.map(\.id)),
+          review.evidence[duplicate.cacheID]?.basis == .conflict,
+          mixed.contains(where: { $0.photos.map(\.id) == [solo.id] }),
+          mixed.contains(where: { Set($0.photos.map(\.id)) == [together.id, swapped.id] }) else {
+        throw fault("换人、互换服装、两次遮挡同一人或重复指认同一模特均应待整理，不能与合照、单人套重复")
+    }
+
+    // The two direct single-person takes support each participant's outfit
+    // independently. The same faces much later have no such corroboration.
+    func duo(_ id: Int, _ left: [Float], _ right: [Float], minute: Int = 23) throws -> Shot {
+        try cached(id, nil, minute: minute, faces: [detected(left, at: 0.1), detected(right, at: 0.6)])
+    }
+    let singlesA = try [cached(21, [1,0], minute: 23), cached(22, [1,0], minute: 23)]
+    let singlesB = try [cached(25, [0,1], minute: 23), cached(26, [0,1], minute: 23)]
+    let firstPair = try cached(23, nil, minute: 23, faces: [
+        detected([1,0], at: 0.1, confidence: 0.8), detected([0,1], at: 0.6)
+    ])
+    let both = [firstPair, try duo(24, [0,1], [1,0])]
+    let otherPair = try duo(27, [1,0], [0,0,1])
+    let unclear = try duo(28, [1,0], [sqrt(0.5),sqrt(0.5)])
+    let distant = try [duo(29, [0,1], [1,0], minute: 58), duo(30, [1,0], [0,1], minute: 58)]
+    let unverified = [otherPair, unclear] + distant
+    let portraits = singlesA + both + singlesB + unverified
+    try seedOldFrames(base, images: Dictionary(uniqueKeysWithValues: portraits.map { ($0.frameVersion!, scene([1,0,0])) }))
+    let automatic = try browse(portraits.reversed())
+    guard automatic.filter({ !$0.isPending }).map({ $0.photos.map(\.id) }) ==
+            [singlesA, both, singlesB].map({ $0.map(\.id) }),
+          automatic.first(where: \.isPending)?.photos.map(\.id) == unverified.map(\.id),
+          automatic.flatMap(\.photos).count == portraits.count, try db.people(on: both[0]).isEmpty else {
+        throw fault("每人均有连续单人照支持的合照可交换站位，缺一人、竞争或只有相同整图均待整理")
+    }
+
+    guard automatic.first(where: { $0.photos.first?.id == firstPair.id })?.cover.id == both[1].id else {
+        throw fault("同星合照封面优先所有拍摄主体都清晰的画面")
+    }
+
+    let nearEdge = try duo(18, [1,0], [0,1], minute: 24)
+    let centered = try duo(19, [0,1], [1,0], minute: 24)
+    let similar = try duo(20, [1,0], [0,1], minute: 24)
+    try seedOldFrames(base, images: [nearEdge.frameVersion!: scene([0.9,sqrt(0.19),0]),
+                                     centered.frameVersion!: scene([1,0,0]), similar.frameVersion!: scene([1,0,0])])
+    let equallyClear = try browse(singlesA + singlesB + [nearEdge, centered, similar])
+    guard equallyClear.first(where: { $0.photos.first?.id == nearEdge.id })?.cover.id == centered.id else {
+        throw fault("多人都清晰时，合照封面优先选整套有代表性的照片")
+    }
+
+    // Review just the extra face. The clear, unlabelled subject should
+    // still match the single set. A second unreviewed face cannot be lost
+    // merely because the first has a saved outfit.
+    let passerBy = try duo(31, [1,0], [0,1])
+    let ignored = try duo(32, [1,0], [0,1])
+    let partial = try duo(33, [1,0], [0,0,1])
+    try seedOldFrames(base, images: Dictionary(uniqueKeysWithValues: [passerBy, ignored, partial].map {
+        ($0.frameVersion!, scene([1,0,0]))
+    }))
+    for (shot, role) in [(passerBy, Occurrence.Role.background), (ignored, .ignored)] {
+        _ = try db.savePerson(.init(frame: db.annotationFrame(shot)!, box: [0.5,0,1,1], role: role), on: shot)
+    }
+    _ = try db.savePerson(.init(frame: db.annotationFrame(partial)!, box: [0,0,0.4,1], role: .primary,
+                                model: person.id.uuidString, look: "红"), on: partial)
+    let extras = try browse(singlesA + [passerBy, ignored, partial])
+    guard extras.filter({ !$0.isPending }).map({ $0.photos.map(\.id) }) ==
+            [(singlesA + [passerBy, ignored]).map(\.id)],
+          extras.first(where: \.isPending)?.photos.map(\.id) == [partial.id] else {
+        throw fault("已标背景及忽略人物不影响主体匹配，另有未核实人脸的偶发合照不能计入单人套")
+    }
+
+    // Existing whole-frame features can support a back view with no
+    // detection result and a close-up with a weak face in between direct hits.
+    let before = try cached(34, [1,0], minute: 25)
+    let backView = try cached(35, nil, minute: 25)
+    let detail = try cached(36, nil, minute: 25, faces: [detected([1,0], at: 0.1, confidence: 0.6)])
+    let after = try cached(37, [1,0], minute: 25)
+    let take = [before, backView, detail, after]
+    try seedOldFrames(base, images: Dictionary(uniqueKeysWithValues: take.map { ($0.frameVersion!, scene([1,0,0])) }))
+    let included = try browse(take.reversed())
+    guard included.count == 1, !included[0].isPending, included[0].photos.map(\.id) == take.map(\.id),
+          try db.people(on: backView).isEmpty, try db.people(on: detail).isEmpty else {
+        throw fault("只有连续整图特征的背影和弱人脸特写，有前后多张直接命中时跟随归套且不生成标注")
+    }
+
+    let sources = [before, after].map(db.identity)
+    for member in [backView, detail] {
+        guard let explanation = included[0].evidence[member.cacheID], explanation.basis == .neighbors,
+              explanation.supportingIdentities == sources else {
+            throw fault("补入的每张照片都须能核对原始直接命中，不能用另一张补入照片作为依据")
+        }
+    }
+
+    let rivalDetail = try cached(38, nil, minute: 25, faces: [detected([0,1], at: 0.1, confidence: 0.65)])
+    let close = try cached(39, [1,0], minute: 25)
+    let rivalSingle = try cached(40, [0,1], minute: 25)
+    let rivalEnd = try cached(41, [0,1], minute: 25)
+    let atChange = try cached(42, nil, minute: 25)
+    let newScene = try cached(43, nil, minute: 25)
+    let final = try cached(44, [0,1], minute: 25)
+    let sceneEnd = try cached(45, [0,1], minute: 25)
+    let competition = [after, rivalDetail, close, rivalSingle, rivalEnd, atChange, newScene, final, sceneEnd]
+    var added = Dictionary(uniqueKeysWithValues: competition.dropFirst().map { ($0.frameVersion!, scene([1,0,0])) })
+    added[newScene.frameVersion!] = scene([0,0,1])
+    try seedOldFrames(base, images: added)
+    let challenged = try browse(competition)
+    guard challenged.filter({ !$0.isPending }).map({ $0.photos.map(\.id) }) ==
+            [[after, close], [rivalSingle, rivalEnd, final, sceneEnd]].map({ $0.map(\.id) }),
+          challenged.first(where: \.isPending)?.photos.map(\.id) == [rivalDetail, atChange, newScene].map(\.id) else {
+        throw fault("前后同套也不能吸收有相反人脸证据的特写，画面中断的弱证据不连续补入")
+    }
+
+    let ambiguous = try cached(46, nil, minute: 25, faces: [detected([sqrt(0.5),sqrt(0.5)], at: 0.1, confidence: 0.5)])
+    let lastRival = try cached(47, [0,1], minute: 25)
+    let transition = try cached(48, nil, minute: 25)
+    let firstReturn = try cached(49, [1,0], minute: 25)
+    let lastReturn = try cached(50, [1,0], minute: 25)
+    let chain = try (51...53).map { try cached($0, nil, minute: 25) }
+    let finish = try cached(54, [1,0], minute: 25)
+    let interleaved = [ambiguous, lastRival, transition, firstReturn, lastReturn] + chain + [finish]
+    try seedOldFrames(base, images: Dictionary(uniqueKeysWithValues: interleaved.map { ($0.frameVersion!, scene([1,0,0])) }))
+    let contested = try browse([final, sceneEnd] + interleaved)
+    guard contested.filter({ !$0.isPending }).map({ $0.photos.map(\.id) }) ==
+            [[final, sceneEnd, lastRival], [firstReturn, lastReturn, finish]].map({ $0.map(\.id) }),
+          contested.first(where: \.isPending)?.photos.map(\.id) == ([ambiguous, transition] + chain).map(\.id),
+          contested.flatMap(\.photos).count == interleaved.count + 2 else {
+        throw fault("近邻两套竞争、换人间的背影和连续多张无脸照片不可在相同场景中串联归套")
+    }
+
+    let ignoredMember = try db.faceReview([otherPair], access: access).groups.flatMap(\.members).filter {
+        $0.detection.box[0] > 0.5
+    }
+    try db.correctFaces(ignoredMember, action: .ignore, access: access)
+    guard try browse(singlesA + [otherPair]).first?.photos.map(\.id) == (singlesA + [otherPair]).map(\.id) else {
+        throw fault("按区域忽略额外人脸后，套图仍应识别同框主体")
+    }
+    try db.undoFaceCorrection()
+    guard try browse(singlesA + [otherPair]).first(where: \.isPending)?.photos.map(\.id) == [otherPair.id] else {
+        throw fault("撤销人脸忽略后须重评同框组合")
+    }
+
+    let disputedDetail = try browse(guest + [before, ambiguous, firstReturn])
+    guard disputedDetail.first(where: \.isPending)?.photos.map(\.id) == [ambiguous.id] else {
+        throw fault("弱人脸同时接近当天两位模特时，即使前后都拍甲也不能归到甲")
+    }
+
+    let singlesC = try [cached(55, [0,0,1], minute: 55), cached(56, [0,0,1], minute: 55)]
+    let ambiguousParticipant: [Float] = [0, sqrt(0.5), sqrt(0.5)]
+    let disputedPair = try [duo(57, [1,0], ambiguousParticipant), duo(58, ambiguousParticipant, [1,0])]
+    try seedOldFrames(base, images: Dictionary(uniqueKeysWithValues: (singlesC + disputedPair).map {
+        ($0.frameVersion!, scene([1,0,0]))
+    }))
+    let disputedGroup = try browse(singlesA + singlesB + singlesC + both + disputedPair)
+    guard disputedGroup.first(where: \.isPending)?.photos.map(\.id) == disputedPair.map(\.id),
+          disputedGroup.filter({ !$0.isPending }).map({ $0.photos.map(\.id) }) ==
+              [singlesA, both, singlesB, singlesC].map({ $0.map(\.id) }) else {
+        throw fault("合照中一人同时接近当天不同拍摄段的两位主体，不能靠邻近的单人套认人")
+    }
+
+    // Both details resemble the endpoints, yet there is a cut between
+    // the two details. Neither one can establish continuity for the other.
+    let panLeft = try cached(9, nil, minute: 26)
+    let panRight = try cached(10, nil, minute: 26)
+    let endTake = try cached(11, [1,0], minute: 26)
+    try seedOldFrames(base, images: [panLeft.frameVersion!: scene([0.9,sqrt(0.19),0]),
+                                     panRight.frameVersion!: scene([0.9,-sqrt(0.19),0]),
+                                     endTake.frameVersion!: scene([1,0,0])])
+    let interrupted = try browse([finish, panLeft, panRight, endTake])
+    guard interrupted.first(where: \.isPending)?.photos.map(\.id) == [panLeft.id, panRight.id] else {
+        throw fault("相邻两张弱证据之间换了画面，即使各自接近前后主体照片也应留待整理")
+    }
 
     var restricted = guest[0]
     restricted.inheritedAIExclusion = true

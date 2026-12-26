@@ -1,7 +1,7 @@
 import Foundation
 
 enum PhotoSetBasis {
-    case annotation, direct, missing, conflict
+    case annotation, direct, neighbors, missing, conflict
 }
 
 struct PhotoSetEvidence {
@@ -9,6 +9,7 @@ struct PhotoSetEvidence {
     var basis: PhotoSetBasis = .missing
     var quality: Float = 0
     var representativeness: Float = 0
+    var supportingIdentities = [String]()
 }
 
 struct SemanticPhotoSet: Identifiable {
