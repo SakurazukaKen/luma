@@ -1,0 +1,28 @@
+<body data-prototype="expression">
+<header class="mast">
+ <div class="logo"><svg viewBox="0 0 32 32" width="27" height="27" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M16 3 28 10v13L16 30 4 23V10Z M4 10l12 7 12-7 M16 17v13 M10 6l12 7v7"/></svg><h1>照片转白模</h1><span>表情原型</span></div>
+ <div class="tools"><!--picker--><select id="sample" aria-label="模拟照片"><option value="0">样片 01 · 微笑</option><option value="1">样片 02 · 回看</option></select></div>
+</header>
+<div id="playground">
+ <section id="stage">
+  <canvas id="model" aria-label="白模，拖动旋转，双击复位"></canvas>
+  <div class="corner"><div class="caption"><i></i><b id="source"></b></div><span id="status"></span></div>
+  <div id="zoom"><button data-zoom="1.14" aria-label="放大">＋</button><button data-zoom=".8772" aria-label="缩小">−</button></div>
+  <div class="orbit"><button data-view="0">正面</button><button data-view=".64">斜侧</button><button data-view="1.57">侧面</button><button id="home">复位</button></div>
+  <span id="degrees"></span>
+ </section>
+ <aside id="inspector">
+   <div class="heading"><h2>表情</h2><div id="undo"><button id="original">恢复识别</button><button id="neutral">回中性</button></div></div>
+   <div id="presetbox"><div class="presets" id="presets"></div><button id="save">＋ 另存</button></div>
+   <div id="adjust">
+    <div id="modes"><nav id="groups"><button>眼睛</button><button>眉毛</button><button>嘴部</button></nav><nav id="sides" aria-label="按人物自身左右"><button>联动</button><button>左侧</button><button>右侧</button></nav></div>
+    <div id="sliders"></div>
+    <button id="more" aria-expanded="false">展开精调　⌄</button>
+   </div>
+   <div id="legend"><span><i></i> 模拟识别值</span><button id="replay">模拟延迟返回</button><button id="show">全部数值</button></div>
+ </aside>
+</div>
+<div id="rail"><span>拖动旋转 · 滚轮或双指缩放</span><span>本机试用 · 预设仅本次有效</span></div>
+<nav id="switcher" aria-label="切换原型布局"><button id="prev" aria-label="上个布局">‹</button><strong id="variant"></strong><button id="next" aria-label="下个布局">›</button></nav>
+<dialog id="saveBox"><form method="dialog"><h2>另存表情预设</h2><p>只保存表情。本次试用可跨样片套用，关闭即清除。</p><input id="name" placeholder="预设名称" maxlength="16" autocomplete="off"><nav><button value="cancel" type="button" id="cancel">取消</button><button value="save" id="confirm">另存</button></nav></form></dialog>
+<dialog id="info"><form method="dialog"><h2>表情参数</h2><p>以人物自身为准。括号内为模拟识别值。</p><div id="values"></div><nav><button>关闭</button></nav></form></dialog>
