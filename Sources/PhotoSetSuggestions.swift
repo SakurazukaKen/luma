@@ -265,8 +265,22 @@ struct PhotoSetSuggestions {
             combinations[id, default: []].append(i)
         }
         for (id, portraits) in combinations where portraits.count > 1 {
+            var sample: Sample?
+            for i in portraits where !frames[i].vector.isEmpty {
+                if sample == nil { sample = Sample(frames[i].vector) }
+                else { sample?.add(frames[i].vector) }
+            }
+            let center = sample?.center
             for i in portraits {
-                evidence[i] = PhotoSetEvidence(setID: id, basis: frames[i].owners.isEmpty ? .direct : .annotation)
+                try flag.checkpoint()
+                let faces = frames[i].foreground, owners = frames[i].owners
+                let clear = faces.count >= owners.count && faces.allSatisfy(Frame.clear)
+                let quality = clear ? Float(faces.map(\.confidence).min() ?? 0) : 0
+                evidence[i] = PhotoSetEvidence(setID: id, basis: owners.isEmpty ? .direct : .annotation,
+                                               quality: quality)
+                if let center, !frames[i].vector.isEmpty {
+                    evidence[i].representativeness = vDSP.dot(frames[i].vector, center)
+                }
             }
         }
     }
@@ -294,7 +308,8 @@ struct PhotoSetSuggestions {
                 let frame = frames[i]
                 guard evidence[i].basis == .missing, frame.people?.isEmpty == true,
                       frame.faces.count <= 1, frame.face == nil, frame.faceGroup == nil,
-                      continuous(left, i), continuous(i, right) else { return false }
+                      continuous(left, i), continuous(i, right),
+                      i == gap.lowerBound || continuous(i - 1, i) else { return false }
                 guard let weak = frame.faces.first else { return true }
                 guard let before = frames[left].face, let after = frames[right].face,
                       let subject = subjects.subject(for: weak.vector),

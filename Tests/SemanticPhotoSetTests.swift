@@ -116,7 +116,7 @@ func checkSemanticPhotoSets(_ base: URL) throws {
                              confidence: confidence, vector: vector)
     }
     func cached(_ id: Int, _ direction: [Float]?, minute: Int = 0, faces: [FaceDetection] = []) throws -> Shot {
-        let name = "frame-\(id).jpg"
+        let name = "frame-\(minute)-\(id).jpg"
         let bits = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 128,
                              space: CGColorSpaceCreateDeviceRGB(),
                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
@@ -346,7 +346,10 @@ func checkSemanticPhotoSets(_ base: URL) throws {
     }
     let singlesA = try [cached(21, [1,0], minute: 23), cached(22, [1,0], minute: 23)]
     let singlesB = try [cached(25, [0,1], minute: 23), cached(26, [0,1], minute: 23)]
-    let both = try [duo(23, [1,0], [0,1]), duo(24, [0,1], [1,0])]
+    let firstPair = try cached(23, nil, minute: 23, faces: [
+        detected([1,0], at: 0.1, confidence: 0.8), detected([0,1], at: 0.6)
+    ])
+    let both = [firstPair, try duo(24, [0,1], [1,0])]
     let otherPair = try duo(27, [1,0], [0,0,1])
     let unclear = try duo(28, [1,0], [sqrt(0.5),sqrt(0.5)])
     let distant = try [duo(29, [0,1], [1,0], minute: 58), duo(30, [1,0], [0,1], minute: 58)]
@@ -359,6 +362,20 @@ func checkSemanticPhotoSets(_ base: URL) throws {
           automatic.first(where: \.isPending)?.photos.map(\.id) == unverified.map(\.id),
           automatic.flatMap(\.photos).count == portraits.count, try db.people(on: both[0]).isEmpty else {
         throw fault("每人均有连续单人照支持的合照可交换站位，缺一人、竞争或只有相同整图均待整理")
+    }
+
+    guard automatic.first(where: { $0.photos.first?.id == firstPair.id })?.cover.id == both[1].id else {
+        throw fault("同星合照封面优先所有拍摄主体都清晰的画面")
+    }
+
+    let nearEdge = try duo(18, [1,0], [0,1], minute: 24)
+    let centered = try duo(19, [0,1], [1,0], minute: 24)
+    let similar = try duo(20, [1,0], [0,1], minute: 24)
+    try seedOldFrames(base, images: [nearEdge.frameVersion!: scene([0.9,sqrt(0.19),0]),
+                                     centered.frameVersion!: scene([1,0,0]), similar.frameVersion!: scene([1,0,0])])
+    let equallyClear = try browse(singlesA + singlesB + [nearEdge, centered, similar])
+    guard equallyClear.first(where: { $0.photos.first?.id == nearEdge.id })?.cover.id == centered.id else {
+        throw fault("多人都清晰时，合照封面优先选整套有代表性的照片")
     }
 
     // Review just the extra face. The clear, unlabelled subject should
@@ -468,6 +485,19 @@ func checkSemanticPhotoSets(_ base: URL) throws {
           disputedGroup.filter({ !$0.isPending }).map({ $0.photos.map(\.id) }) ==
               [singlesA, both, singlesB, singlesC].map({ $0.map(\.id) }) else {
         throw fault("合照中一人同时接近当天不同拍摄段的两位主体，不能靠邻近的单人套认人")
+    }
+
+    // Both details resemble the endpoints, yet there is a cut between
+    // the two details. Neither one can establish continuity for the other.
+    let panLeft = try cached(9, nil, minute: 26)
+    let panRight = try cached(10, nil, minute: 26)
+    let endTake = try cached(11, [1,0], minute: 26)
+    try seedOldFrames(base, images: [panLeft.frameVersion!: scene([0.9,sqrt(0.19),0]),
+                                     panRight.frameVersion!: scene([0.9,-sqrt(0.19),0]),
+                                     endTake.frameVersion!: scene([1,0,0])])
+    let interrupted = try browse([finish, panLeft, panRight, endTake])
+    guard interrupted.first(where: \.isPending)?.photos.map(\.id) == [panLeft.id, panRight.id] else {
+        throw fault("相邻两张弱证据之间换了画面，即使各自接近前后主体照片也应留待整理")
     }
 
     var restricted = guest[0]
