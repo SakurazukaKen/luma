@@ -2,6 +2,7 @@ import Foundation
 
 enum PhotoSetBasis {
     case annotation, direct, neighbors, missing, conflict
+    case linked, editDateConflict, possibleEdit, ambiguousEdit
 }
 
 struct PhotoSetEvidence {
@@ -69,9 +70,69 @@ extension Browser {
 struct PhotoSetMember {
     let identity: String
     let copies: [Shot]
-    let day: String?
+    var day: String?
+    var follows: String?
+    var review: PhotoSetEvidence?
     let people: [PeopleEdit]? // nil means unresolved conflict, [] means no annotations.
     var shot: Shot { copies[0] }
+}
+
+extension PhotoSetMember {
+    // A crop may point to a retouch, itself linked to an original. Use the
+    // first independent placement, keeping the immediate link for review.
+    mutating func resolveOriginal(_ links: [String: String], visible: [String: [Shot]], records: PhotoSetRecords) {
+        if let manual = records.members[identity]?.value, manual.adjusted {
+            day = day ?? manual.day
+            return
+        }
+        guard let source = links[identity] else { return }
+        var current = identity, visited: Set<String> = [identity]
+        var dates = Set(copies.compactMap(\.indexedCaptureDay))
+        var originalDay: String?
+        while records.members[current]?.value?.adjusted != true, let next = links[current] {
+            guard visited.insert(next).inserted, let originals = visible[next] else {
+                review = PhotoSetEvidence(basis: .missing)
+                return
+            }
+            let days = Set(originals.compactMap(\.indexedCaptureDay))
+            originalDay = days.first ?? records.members[next]?.value?.day
+            dates.formUnion(days)
+            if let originalDay { dates.insert(originalDay) }
+            guard dates.count <= 1 else {
+                review = PhotoSetEvidence(basis: .editDateConflict, supportingIdentities: [source])
+                return
+            }
+            current = next
+        }
+        follows = current
+        day = originalDay
+    }
+
+    // Name matching is a review aid only. Never treat another undated
+    // export, a known edit or a second copy as proof of an original.
+    static func suggestOriginals(in members: inout [Self], excluding links: [String: String]) {
+        let sources = Dictionary(grouping: members.filter {
+            links[$0.identity] == nil && ($0.day != nil || $0.shot.raw != nil)
+        }) { $0.shot.stem.lowercased() }
+        let suffixes: Set<String> = ["edit", "edited", "crop", "retouch", "精修", "裁切", "修图"]
+        for i in members.indices {
+            let member = members[i]
+            guard links[member.identity] == nil, member.shot.raw == nil, member.people?.isEmpty == true else { continue }
+            var stem = member.shot.stem.lowercased()
+            if let index = stem.lastIndex(where: { "-_ ".contains($0) }),
+               suffixes.contains(String(stem[stem.index(after: index)...])) {
+                stem = String(stem[..<index])
+            }
+            guard let matches = sources[stem] else { continue }
+            let candidates = matches.filter {
+                $0.identity != member.identity && ($0.shot.raw != nil || $0.people?.isEmpty == false ||
+                    member.day == nil || stem != member.shot.stem.lowercased())
+            }.map(\.identity).sorted()
+            guard !candidates.isEmpty else { continue }
+            members[i].review = PhotoSetEvidence(basis: candidates.count > 1 ? .ambiguousEdit : .possibleEdit,
+                                                supportingIdentities: Array(candidates.prefix(4)))
+        }
+    }
 }
 
 extension Occurrence {
@@ -137,8 +198,10 @@ extension Ratings {
             return displayed
         }
 
+        let records = try photoSetRecords(libraryID)
+        let links = identities.corrections.links.mapValues(\.source)
         var unavailable = Set<String>()
-        let members = try copies.map { key, copies -> PhotoSetMember in
+        var members = try copies.map { key, copies -> PhotoSetMember in
             try flag.checkpoint()
             var copies = copies
             if let previews {
@@ -148,14 +211,19 @@ extension Ratings {
             let days = Set(copies.compactMap(\.indexedCaptureDay))
             return try PhotoSetMember(identity: key, copies: copies, day: days.count == 1 ? days.first : nil,
                                       people: annotations(copies))
-        }.sorted { a, b in
+        }
+        for i in members.indices {
+            members[i].resolveOriginal(links, visible: copies, records: records)
+        }
+        PhotoSetMember.suggestOriginals(in: &members, excluding: links)
+        members.sort { a, b in
             if a.day != b.day { return (a.day ?? "") > (b.day ?? "") }
             return (a.shot.capture?.captured ?? "~", a.identity) < (b.shot.capture?.captured ?? "~", b.identity)
         }
 
-        let suggestions = try PhotoSetSuggestions.evaluate(members, libraryID: libraryID, db: self, index: index,
+        let independent = members.filter { $0.follows == nil && $0.review == nil }
+        let suggestions = try PhotoSetSuggestions.evaluate(independent, libraryID: libraryID, db: self, index: index,
                                                            access: access, flag: flag)
-        let records = try photoSetRecords(libraryID)
         // After a restart the first direct hit used for an automatic ID may
         // change. Only retained members can point to the prior set. A moved
         // photo is never evidence for suggesting its new destination.
@@ -170,8 +238,9 @@ extension Ratings {
         var slots = [String: Int](), groups = [SemanticPhotoSet](), matching = Set<String>()
         for member in members {
             try flag.checkpoint()
-            let evidence = suggestions[member.identity] ?? PhotoSetEvidence()
-            let manual = records.members[member.identity]?.value
+            let subject = member.follows ?? member.identity
+            var evidence = member.review ?? suggestions[subject] ?? PhotoSetEvidence()
+            let manual = records.members[subject]?.value
             var placement = evidence.setID, recommendation: String?
             if let manual {
                 placement = manual.day == member.day ? manual.setID : nil
@@ -181,6 +250,10 @@ extension Ratings {
             } else if let proposed = placement, let alternatives = retained[proposed] {
                 if alternatives.count == 1 { recommendation = alternatives.first }
                 placement = nil
+            }
+            if member.follows != nil, let source = links[member.identity] {
+                evidence = PhotoSetEvidence(setID: placement, basis: .linked, supportingIdentities: [source])
+                recommendation = nil
             }
             let id = placement ?? "pending:" + libraryID + ":" + (member.day ?? "")
             if matched.contains(member.identity) { matching.insert(id) }
@@ -193,7 +266,7 @@ extension Ratings {
             if unavailable.contains(member.identity) { groups[slot].unavailable.insert(member.shot.cacheID) }
             groups[slot].evidence[member.shot.cacheID] = evidence
             if let recommendation { groups[slot].recommendations[member.shot.cacheID] = recommendation }
-            if manual?.adjusted == true { groups[slot].adjusted.insert(member.shot.cacheID) }
+            if member.follows == nil, manual?.adjusted == true { groups[slot].adjusted.insert(member.shot.cacheID) }
             if evidence.basis == .direct { groups[slot].isFaceSuggestion = true }
         }
         try flag.checkpoint()

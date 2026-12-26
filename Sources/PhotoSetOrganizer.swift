@@ -139,6 +139,10 @@ struct PhotoSetOrganizerPanel: View {
         case .annotation: return "人工标注"
         case .direct: return "人脸与画面"
         case .neighbors: return "前后照片推断"
+        case .linked: return "跟随原片"
+        case .editDateConflict: return "拍摄日冲突，请核对原片"
+        case .possibleEdit: return "可能是成片，请核对原片"
+        case .ambiguousEdit: return "多个可能原片，请核对"
         case .conflict: return "线索冲突"
         default: return "线索不足"
         }
@@ -159,7 +163,7 @@ struct PhotoSetOrganizerPanel: View {
                 }
                 .overlay(alignment: .bottomLeading) {
                     let explain = organizer.current.isPending || organizer.current.adjusted.contains(shot.cacheID)
-                        || organizer.current.evidence[shot.cacheID]?.basis == .neighbors
+                        || organizer.current.evidence[shot.cacheID]?.supportingIdentities.isEmpty == false
                     Text(explain ? basis(shot) : time(shot)).font(.system(size: 11)).foregroundStyle(.white)
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 5)).padding(5)

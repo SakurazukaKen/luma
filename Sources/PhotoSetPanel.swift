@@ -8,6 +8,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     private let original: String?
     private var epoch: Int64?
     private var restoring = false
+    private var refreshOnReturn = false
     private var previewOnline = false
     private var checkingPreviews = false
     private let flag = StopFlag()
@@ -186,6 +187,13 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         guard let browser, browser.workspace?.tool === self else { return }
         results = browser.resultGeneration
         checkAccess()
+        if refreshOnReturn { refreshOnReturn = false; load() }
+    }
+
+    func linksChanged() {
+        history.removeAll()
+        if browser?.setPicker?.covers.tool === self { refreshOnReturn = true }
+        else if valid { load() }
     }
 
     func checkAccess() {
@@ -218,8 +226,9 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     var previewReferences: [Shot] {
         guard let browser, let organizer, let photo = organizer.viewing,
               !organizer.current.adjusted.contains(photo.cacheID),
-              let evidence = organizer.current.evidence[photo.cacheID], evidence.basis == .neighbors else { return [] }
-        let visible = organizer.groups.flatMap(\.photos)
+              let evidence = organizer.current.evidence[photo.cacheID],
+              !evidence.supportingIdentities.isEmpty else { return [] }
+        let visible = (catalog?.allGroups ?? []).flatMap(\.photos)
         return evidence.supportingIdentities.compactMap { id in visible.first { browser.db.identity($0) == id } }
     }
 
@@ -279,13 +288,13 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
                 SemanticPhotoSet(id: "pending:" + libraryID + ":" + organizer.day.id,
                                  day: source.day, photos: [], isPending: true)
         }
-        let moved = Set(source.photos.filter { organizer.selected.contains($0.cacheID) }.map(browser.db.identity))
-        var operation = PhotoSetOperation(moved: moved, offset: browser.db.identities.clockOffset)
-        let updated = catalog.moving(from: source, to: destination, selected: organizer.selected,
+        let moved = source.movingSelection(organizer.selected, db: browser.db)
+        var operation = PhotoSetOperation(moved: moved.manual, offset: browser.db.identities.clockOffset)
+        let updated = catalog.moving(from: source, to: destination, selected: moved.photos,
                                      db: browser.db, operation: &operation)
-        let focus = organizer.selected.count == source.photos.count ? destination.id : source.id
+        let focus = moved.photos.count == source.photos.count ? destination.id : source.id
         let name = updated.allGroups.first(where: { $0.id == destination.id })?.name ?? destination.name
-        commit(operation, updated: updated, selecting: focus, message: "\(moved.count) 张已移入" + name)
+        commit(operation, updated: updated, selecting: focus, message: "\(moved.photos.count) 张已移入" + name)
     }
 
     private func notify(_ message: String) {
