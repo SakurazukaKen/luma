@@ -8,6 +8,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     private let original: String?
     private var epoch: Int64?
     private var restoring = false
+    private var refreshOnReturn = false
     private var previewOnline = false
     private var checkingPreviews = false
     private let flag = StopFlag()
@@ -109,6 +110,9 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
                             self.organizer?.selected = previous.selected
                             self.organizer?.anchor = previous.anchor
                             self.organizer?.previewIndex = previous.previewIndex
+                        } else if let previous, self.organizer?.current.id == previous.current.id {
+                            let visible = Set(self.organizer?.current.photos.map(\.cacheID) ?? [])
+                            self.organizer?.selected = previous.selected.intersection(visible)
                         }
                     }
                     self.checkAccess()
@@ -186,6 +190,18 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         guard let browser, browser.workspace?.tool === self else { return }
         results = browser.resultGeneration
         checkAccess()
+        if refreshOnReturn { refreshOnReturn = false; load() }
+    }
+
+    func refreshSharedSets(_ library: String) throws {
+        guard let browser, library == libraryID, let catalog else { return }
+        let updated = try browser.db.photoSetRecords(library)
+        guard updated.members != catalog.records.members || updated.sets != catalog.records.sets else { return }
+        // Undo snapshots contain whole days. Never restore a pre-sync day
+        // over membership or cover decisions another Mac just made.
+        history.removeAll()
+        if browser.setPicker?.covers.tool === self { refreshOnReturn = true }
+        else if valid { load() }
     }
 
     func checkAccess() {
@@ -318,6 +334,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         guard valid, !restoring, let browser, let catalog, let organizer else { return }
         do {
             try browser.db.commitPhotoSet(operation, library: libraryID)
+            browser.scheduleRatingCheck()
             history.append(PhotoSetUndo(operation, from: organizer.current, catalog: catalog))
             if history.count > 50 { history.removeFirst() }
             display(updated, selecting: id)
@@ -331,6 +348,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         do {
             let (updated, inverse) = try entry.restoring(catalog, offset: browser.db.identities.clockOffset)
             try browser.db.commitPhotoSet(inverse, library: libraryID)
+            browser.scheduleRatingCheck()
             history.removeLast()
             display(updated, selecting: organizer?.day.date == entry.day ? entry.group : organizer?.current.id)
             notify((entry.day ?? "日期未知") + " 已撤销上次调整")

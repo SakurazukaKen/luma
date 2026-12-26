@@ -60,7 +60,9 @@ extension Browser {
     }
 
     var photoSetLibraryID: String {
-        if let service = sharedCheckpoint?.ratingService { return "shared:" + service }
+        if let service = sharedCheckpoint?.ratingService, let id = db.identities.ratingLibrary {
+            return Ratings.sharedSetLibrary(service: service, id: id)
+        }
         return "local:" + hashName(db.url.path + "\0" + root)
     }
 }

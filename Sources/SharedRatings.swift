@@ -104,6 +104,13 @@ extension Browser {
             try validate()
             refresh = try receiveSharedRatings(page, after: cursor) || refresh
         })
+        if let snapshot = try SharedLibrary(db.url).snapshot(root: path) {
+            let photos = db.owner { Set(snapshot.photos.compactMap(db.identities.corrections.sharedDigest)) }
+            try syncPhotoSets(device, snapshot: snapshot, photos: photos, flag: flag) {
+                guard try credential() == device else { throw DeviceFailure.credential }
+                try db.owner(validate)
+            }
+        }
         try DispatchQueue.main.sync {
             try validate()
             sharedRatingMessage = Date().formatted(date: .omitted, time: .shortened) + " 已核对"
@@ -258,6 +265,9 @@ extension Browser {
                 guard protection != nil, !flag.value else { throw error }
                 deferred.append(name + " · " + error.localizedDescription)
             }
+        }
+        if mode != .off {
+            try exchange("套图") { try syncPhotoSets(device, snapshot: snapshot, photos: photos, flag: flag) }
         }
         try exchange("人物标注") { try db.exchangePeople(device, frames: frames, flag: flag) }
         try exchange("智能相册") { try db.exchangeViews(device, photos: photos, flag: flag) }

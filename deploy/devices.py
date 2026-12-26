@@ -20,6 +20,7 @@ from device_client import PREFIX, LIMIT
 from server import database, device_invitation, device_list, revoke_device
 import ingest
 import ratings
+import photo_sets
 import people
 import views
 import poses
@@ -132,6 +133,7 @@ def initialize(context=None):
         publish(db, pin)
         ingest.install(db)
         ratings.install(db)
+        photo_sets.install(db)
         people.install(db)
         views.install(db)
         poses.install(db)
@@ -251,6 +253,7 @@ handlers = {
             "faces.apply": face_groups.apply,
             "library.sync": ingest.sync, "library.thumbnails": thumbnails, "ratings.sync": sync_ratings,
             "ratings.match": ratings.match, "ratings.watch": ratings.watch,
+            "sets.sync": photo_sets.sync,
             "ratings.check": ratings.check, "people.sync": people.sync, "cos.sync": people.cos_sync,
             "views.sync": views.sync, "poses.sync": poses.sync,
             "surface.publish": surface_store.publish,
