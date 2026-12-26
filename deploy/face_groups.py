@@ -119,7 +119,7 @@ def valid(data, *, native=False):
     optional = set()
     if native:
         required.update(("token", "inventory"))
-    if action == "history":
+    if action in ("history", "references"):
         optional.add("version")
     elif action != "list":
         required.add("version")
@@ -170,12 +170,31 @@ def valid(data, *, native=False):
             and data.get("mode", "all") in ("all", "any"))
 
 
+def directory_access(db, device, payload):
+    """The Mac must have a completed grant, but unrelated imports can be newer.
+
+    Directory reads resolve current visible copies on the server. Neither a
+    claimed path nor an inventory revision supplied by the client is used.
+    """
+    if not protection.check(db, device, payload)["current"]:
+        return dict(state="changed")
+    if not db.execute("""
+        SELECT 1 FROM public.mac_cursors WHERE device=%s AND token::text=%s
+          AND revision=horizon AND checked=horizon
+    """, (device, payload["inventory"])).fetchone():
+        return dict(state="inventory")
+
+
 def mac(db, device, payload):
     if not valid(payload, native=True):
         return dict(state="invalid")
-    if error := dispatch_jobs.mac_authorization(db, device, payload):
+    authorize = directory_access if payload["action"] in PAGES else dispatch_jobs.mac_authorization
+    if error := authorize(db, device, payload):
         return error
-    return request(db, payload, native=True, device=device)
+    result = request(db, payload, native=True, device=device)
+    if payload["action"] == "list" and result["state"] == "ok":
+        result["liveReferences"] = True
+    return result
 
 
 def keys(digest, detections):

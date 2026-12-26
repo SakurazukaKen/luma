@@ -165,6 +165,22 @@ assert Image.open(BytesIO(base64.b64decode(tile["jpeg"]))).size == (384, 384)
 assert mac()["version"] == before
 assert ingest.scan(root) and mac()["version"] == before
 print("PASS metadata-only change keeps face reads and portrait crops on the same inventory")
+with database() as db:
+    owner = db.execute("SELECT id FROM public.devices WHERE name='owner'").fetchone()[0]
+    # A different photo changes the global revision, not this face.
+    db.execute("UPDATE public.nas_groups SET revision=DEFAULT WHERE location='empty'")
+    assert not protection.current_inventory(db, owner, auth["inventory"])
+    page = face_groups.mac(db, owner, dict(auth, action="list"))
+    assert page["liveReferences"] and page["groups"][0]["id"] == A
+    refs = face_groups.mac(db, owner, dict(auth, action="references", groups=[A]))
+    assert refs["groups"][0]["id"] == A
+    matches = face_groups.mac(db, owner, dict(auth, action="search", groups=[A], version=refs["version"]))
+    assert matches["total"] == 1 and matches["matches"][0]["frame"] == group["cover"]["frame"]
+    assert portrait_id in renditions.portraits(db, owner, payload)["tiles"]
+    assert face_groups.mac(db, owner, dict(auth, action="rename", group=A, name="not written",
+                                           version=refs["version"])) == dict(state="inventory")
+    db.rollback()
+print("PASS live directory, portraits and ID search during imports, writes still require a current inventory")
 submit("b", a)
 submit("c", b)
 # A query resembles only the discarded seed. Use real merge history,

@@ -23,6 +23,15 @@ def install(db):
         CREATE INDEX IF NOT EXISTS photo_set_members ON public.photo_set_heads ((record #>> '{value,setID}'));
         REVOKE ALL ON public.photo_set_events,public.photo_set_heads FROM PUBLIC
     """)
+    if not db.execute("SELECT to_regnamespace('luma_ai')").fetchone()[0]:
+        return
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS luma_ai.photo_set_suggestions (
+            day date NOT NULL, signature text NOT NULL, payload jsonb NOT NULL,
+            created timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(day, signature)
+        );
+        REVOKE ALL ON luma_ai.photo_set_suggestions FROM PUBLIC
+    """)
 
 
 def identifier(value):
@@ -383,3 +392,91 @@ def sync(db, actor, payload):
         events.append(dict(id=str(key).upper(), records=patch))
     return dict(library=library, events=events, reset=row is None, complete=complete, status=status,
                 cursor=events[-1]["id"] if events else str(cursor).upper() if row else None)
+
+
+# Disposable, content-addressed results. No names, paths, feature bytes or
+# edits. A device whose inputs lag behind can never replace a newer day.
+def valid_suggestion(day):
+    if not isinstance(day, dict) or set(day) != {"day", "signature", "frames", "decisions", "covers"}:
+        return False
+    frames, decisions, covers = day["frames"], day["decisions"], day["covers"]
+    if (not isinstance(frames, list) or not 0 < len(frames) <= 15000 or not isinstance(decisions, dict)
+            or not isinstance(covers, dict) or len(decisions) != len(frames)):
+        return False
+    photos = set()
+    for frame in frames:
+        if not isinstance(frame, str):
+            return False
+        parts = frame.split(".")
+        if len(parts) > 2 or not all(map(ratings._digest, parts)):
+            return False
+        photos.add(parts[0])
+    if photos != decisions.keys():
+        return False
+    grouped = set()
+    for row in decisions.values():
+        if (not isinstance(row, dict)
+                or row.keys() - {"basis", "setID", "quality", "representativeness", "supportingIdentities"}
+                or row.get("basis") not in ("annotation", "direct", "neighbors", "missing", "conflict", "possibleEdit")
+                or any(type(row.get(k)) not in (float, int) or not -2 <= row[k] <= 2
+                       for k in ("quality", "representativeness"))
+                or not isinstance(row.get("supportingIdentities"), list)
+                or not all(isinstance(p, str) and p in photos for p in row["supportingIdentities"])):
+            return False
+        if "setID" in row:
+            if not set_id(row["setID"]) or row["basis"] not in ("annotation", "direct", "neighbors"):
+                return False
+            grouped.add(row["setID"])
+    return (covers.keys() == grouped and all(isinstance(p, str) and p in photos and decisions[p].get("setID") == key
+                                              for key, p in covers.items()))
+
+
+def suggestions(db, actor, payload):
+    import jobs
+    if payload.get("library") != ratings.library(db):
+        return dict(state="wrong-library")
+    if not protection.check(db, actor, payload)["current"]:
+        return dict(state="changed")
+    if not jobs.serving(db, jobs.GEMMA_PROFILE):
+        return dict(state="disabled")
+    if not protection.current_inventory(db, actor, payload.get("inventory")):
+        return dict(state="inventory")
+    if payload.get("manifest") is True:
+        return dict(state="ok", signatures=[s for s, in db.execute(
+            "SELECT signature FROM luma_ai.photo_set_suggestions")])
+    day, signature = payload.get("day"), payload.get("signature")
+    try:
+        if (date.fromisoformat(day).isoformat() != day or not isinstance(signature, str)
+                or not re.fullmatch("[0-9a-f]{32}", signature)):
+            return dict(state="invalid")
+    except (TypeError, ValueError):
+        return dict(state="invalid")
+    value = payload.get("result")
+    if value is not None and (not valid_suggestion(value) or value["day"] != day or value["signature"] != signature):
+        return dict(state="invalid")
+    saved = db.execute("SELECT payload FROM luma_ai.photo_set_suggestions WHERE day=%s AND signature=%s",
+                       (day, signature)).fetchone()
+    if not saved and not value:
+        return dict(state="missing")
+    result = saved[0] if saved else value
+    frames = set(result["frames"])
+    available = {row[0] for row in db.execute(f"""
+        SELECT DISTINCT frame FROM ({jobs.visible(jobs.GEMMA_PROFILE)}) v WHERE frame=ANY(%s::text[])
+        """, (list(frames),))}
+    if available != frames:
+        return dict(state="inventory")
+    if not saved:
+        # Serialization is per day. A simultaneous first writer fixes the
+        # same cover for both clients, even if their local ratings differ.
+        inserted = db.execute("""
+            INSERT INTO luma_ai.photo_set_suggestions(day,signature,payload)
+            VALUES(%s,%s,%s) ON CONFLICT DO NOTHING RETURNING signature
+        """, (day, signature, Jsonb(value))).fetchone()
+        if not inserted:
+            return dict(state="retry")
+        db.execute("""
+            DELETE FROM luma_ai.photo_set_suggestions WHERE day=%s AND signature IN
+              (SELECT signature FROM luma_ai.photo_set_suggestions WHERE day=%s ORDER BY created DESC OFFSET 3)
+        """, (day, day))
+        return dict(state="ok", accepted=True)
+    return dict(state="ok", result=result)

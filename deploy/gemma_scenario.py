@@ -23,6 +23,7 @@ import devices
 import ingest
 import jobs
 import people
+import photo_sets
 import protection
 import ratings
 from server import database
@@ -54,6 +55,7 @@ with database() as db:
     ingest.install(db)
     ratings.install(db)
     people.install(db)
+    photo_sets.install(db)
     db.execute("""
         CREATE TABLE public.devices(id uuid DEFAULT gen_random_uuid(), name text, role text,
             revoked timestamptz, digest text, last_seen timestamptz, worker_seen timestamptz, joined_epoch bigint DEFAULT 0);
@@ -111,6 +113,33 @@ large = call("mac", "semantic.sync", **dict(auth, profile=LARGE), cursor=delta["
 assert large == dict(state="incompatible")
 assert not call("mac", "semantic.sync", **auth, cursor=delta["cursor"])["reset"]
 print("PASS the current mirror rejects a retired cursor request")
+
+
+with database() as db:
+    library = ratings.library(db)
+def suggest(**extra):
+    return call("mac", "sets.suggestions", **dict(dict(auth, library=library), **extra))
+assert call("mac", "protection.check", token=auth["token"], capabilities=True)["setSuggestions"] == 1
+assert suggest(manifest=True) == dict(state="ok", signatures=[])
+assert suggest(manifest=True, token="stale") == dict(state="changed")
+assert suggest(manifest=True, inventory="expired") == dict(state="inventory")
+assert suggest(library="other", manifest=True) == dict(state="wrong-library")
+key = dict(day="2026-01-02", signature="a" * 32)
+def auto_result(frame):
+    group = "auto:" + "e" * 32
+    return dict(**key, frames=[frame], covers={group: frame}, decisions={
+        frame: dict(basis="direct", setID=group, quality=0.9, representativeness=1, supportingIdentities=[])})
+result = auto_result(lease["frame"])
+assert suggest(**key, result=dict(result, path="secret")) == dict(state="invalid")
+assert suggest(**key, result=auto_result(groups["b"]["files"][0]["sha256"])) == dict(state="inventory")
+assert suggest(**key, result=result) == dict(state="ok", accepted=True)
+assert suggest(**key, result=result) == dict(state="ok", result=result)
+assert suggest(manifest=True)["signatures"] == [key["signature"]]
+assert suggest(**key) == dict(state="ok", result=result)
+with database() as db:
+    assert db.execute("SELECT count(*) FROM public.photo_set_events").fetchone() == (0,)
+print("PASS indexed day suggestions round-trip independently of manual decisions")
+
 
 async def search(**params):
     from unittest.mock import MagicMock, AsyncMock

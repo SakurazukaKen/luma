@@ -326,7 +326,6 @@ class PortraitQueue:
 
 
 def portraits(db, device, payload):
-    import dispatch_jobs
     import face_groups
 
     ids = payload.get("members")
@@ -337,7 +336,7 @@ def portraits(db, device, payload):
             or not all(isinstance(payload[k], str) and 0 < len(payload[k]) <= 256
                        and payload[k].isascii() and payload[k].isprintable() for k in ("token", "inventory"))):
         return {"state": "invalid"}
-    if error := dispatch_jobs.mac_authorization(db, device, payload):
+    if error := face_groups.directory_access(db, device, payload):
         return error
     try:
         face_groups.snapshot(db)

@@ -264,7 +264,7 @@ handlers = {
             "faces.apply": face_groups.apply,
             "library.sync": ingest.sync, "library.thumbnails": thumbnails, "ratings.sync": sync_ratings,
             "ratings.match": ratings.match, "ratings.watch": ratings.watch,
-            "sets.sync": photo_sets.sync,
+            "sets.sync": photo_sets.sync, "sets.suggestions": photo_sets.suggestions,
             "ratings.check": ratings.check, "people.sync": people.sync, "cos.sync": people.cos_sync,
             "views.sync": views.sync, "poses.sync": poses.sync,
             "surface.publish": surface_store.publish,

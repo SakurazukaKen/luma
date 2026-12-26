@@ -64,6 +64,8 @@ def expire(db, now=None):
 def advance(db, previous, blocked=None, clearing=None):
     db.execute("INSERT INTO public.ai_policy(epoch,blocked,clearing) VALUES (%s,%s,%s)",
                (previous + 1, blocked, clearing))
+    if db.execute("SELECT to_regclass('luma_ai.photo_set_suggestions')").fetchone()[0]:
+        db.execute("DELETE FROM luma_ai.photo_set_suggestions")
     # The original restore-compatible store is tied to a single file path.
     if db.execute("SELECT to_regclass('luma_ai.results_v1')").fetchone()[0]:
         if clearing:
@@ -289,6 +291,8 @@ def check(db, device, payload):
             reply["gemmaPublish"] = 1
             reply["gemmaManifest"] = 1
             reply["gemmaPriority"] = 1
+            if db.execute("SELECT to_regclass('luma_ai.photo_set_suggestions')").fetchone()[0]:
+                reply["setSuggestions"] = 1
     return reply
 
 
