@@ -42,6 +42,18 @@ struct ProtectionPage: Codable {
     var invalidGemma: [String: Int]?
     var restored: [SharedRemoval]?
     var stamp: [String: Any] { ["token": token, "epoch": epoch] }
+
+    // Several versions or copies can have the same primary. Even one
+    // recoverable deletion keeps its membership until the final purge.
+    var purgedPhotos: Set<String> {
+        var purged = Set<String>(), recoverable = Set<String>()
+        for record in deletions {
+            let photo = FrameDigests(stored: record.frame).primary
+            if record.action == "purge" { purged.insert(photo) }
+            else { recoverable.insert(photo) }
+        }
+        return purged.subtracting(recoverable)
+    }
 }
 
 // Independent of replaceable inventory snapshots and vector databases. A
@@ -90,6 +102,7 @@ struct SharedProtection: Codable {
         for folder in rules { folders.insert(folder == "." ? root : root + "/" + folder) }
         #endif
         var policy = AnalysisAccess(folders: folders, token: quarantineToken ?? page.token, shared: shared, device: device)
+        policy.purgedPhotos = page.purgedPhotos
         for record in page.deletions {
             let path = root + "/" + record.location
             let existing = policy.deleted[path]?[record.frame] ?? 0

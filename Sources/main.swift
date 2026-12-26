@@ -286,11 +286,15 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if sender.tag == 82 { return PoseWindow.shared.show(from: window, db: b.db) }
         guard !PoseWindow.shared.isPresenting else { return }
         if sender.tag == 93 { b.toggleTasks(); return }
+        if b.setPicker?.blocks(sender) == true { return }
         if b.workspace != nil {
             if sender.tag == 7, let editor = window.firstResponder as? NSTextView, editor.isEditable {
                 editor.undoManager?.undo()
                 return
             }
+            if sender.tag == 7, let sets = b.workspace?.tool as? PhotoSetSession { sets.undo(); return }
+            // Cover browsing must not send edits to the hidden search result.
+            if b.workspace?.tool is PhotoSetSession, [5, 25, 54].contains(sender.tag) { return }
             b.closeWorkspace()
         }
         switch sender.tag {

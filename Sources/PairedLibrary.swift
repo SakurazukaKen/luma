@@ -35,7 +35,7 @@ extension Browser {
 
     // Only an invalidation travels over the long poll. Read all actual
     // changes via the protected sync path, including after a wake or re-pair.
-    private func watchRatings(_ device: MacRatingDevice, root path: String, people: Bool) {
+    private func watchRatings(_ device: MacRatingDevice, root path: String, people: Bool, sets: Bool) {
         guard !watchingRatings, !singlePhoto, root == path, sharedCheckpoint?.revoked != true,
               sharedCheckpoint?.ratingMode != .off, let library = db.identities.ratingLibrary else { return }
         let peer = ratingPeer, url = db.url
@@ -43,6 +43,7 @@ extension Browser {
         guard !paused || manual else { return }
         let stream: RatingStream = paused ? .marks : manual ? .all : .stars
         let cursor = try? db.identities.ratingCursor(stream: stream)
+        let setsCursor = try? db.photoSetCursor(photoSetLibraryID)
         watchingRatings = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let changed: Bool?
@@ -51,6 +52,7 @@ extension Browser {
                 var request = ["library": library.uuidString.lowercased()]
                 request["cursor"] = cursor?.uuidString
                 if stream != .all { request["scope"] = stream.rawValue }
+                if manual && sets { request["sets"] = setsCursor?.uuidString ?? "" }
                 if manual && people { request["people"] = try SyncJournal(url).peopleCheckpoint().cursor ?? "" }
                 changed = try device.call("ratings.watch", request)["changed"] as? Bool
             } catch DeviceFailure.unauthorized { changed = true }
@@ -63,7 +65,7 @@ extension Browser {
                     if self.checkingProtection { self.pendingRatingCheck = true }
                     else { self.pollPairedLibrary() }
                 } else {
-                    self.watchRatings(device, root: path, people: people)
+                    self.watchRatings(device, root: path, people: people, sets: sets)
                 }
             }
         }
@@ -117,7 +119,7 @@ extension Browser {
         DispatchQueue.global(qos: .utility).async { [self] in
             var message = "", retry = false, denied = false
             var paired: MacRatingDevice?
-            var watch = false, watchPeople = false
+            var watch = false, watchPeople = false, watchSets = false
             var reconciled: String?
             var archives = [String: Set<UUID>]()
             var early = Set<String>()
@@ -160,7 +162,7 @@ extension Browser {
                         pendingRatingCheck = false
                         pollPairedLibrary()
                     } else if let paired, !denied && !retry {
-                        if watch || watchPeople { watchRatings(paired, root: path, people: watchPeople) }
+                        if watch || watchPeople || watchSets { watchRatings(paired, root: path, people: watchPeople, sets: watchSets) }
                         if !eventsOnly && !flag.value && (watch || !early.isEmpty) {
                             transfers.earlyFrames = early
                             receiveRatedOriginals(uploads: uploads)
@@ -307,6 +309,7 @@ extension Browser {
                 if !deferred.isEmpty { message = deferred.joined(separator: " · ") }
                 let ratingPaused = db.owner { holds.holds(.ratings) }
                 watch = mode == .automatic && !ratingPaused
+                watchSets = mode == .automatic && !deferred.contains { $0.hasPrefix("套图") }
                 watchPeople = mode == .automatic && db.owner { !holds.holds(.manual) } && !deferred.contains { $0.hasPrefix("人物标注") }
                 try flag.checkpoint()
                 if eventsOnly {

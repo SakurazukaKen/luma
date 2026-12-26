@@ -1,139 +1,331 @@
 import Foundation
 
-// Each member retains its own place in the filtered search result. A gallery
-// cover does not give the other members its similarity score or evidence.
-struct SemanticPhotoSet: Identifiable {
-    fileprivate(set) var photos: [Shot]
-    let isFaceSuggestion: Bool
-    var cover: Shot { photos[0] }
-    var id: String { cover.cacheID }
+enum PhotoSetBasis {
+    case annotation, direct, neighbors, missing, conflict
+    case linked, editDateConflict, possibleEdit, ambiguousEdit
+
+    var needsReview: Bool { self == .editDateConflict || self == .ambiguousEdit }
 }
 
-private struct SetSubject: Hashable {
-    let model, session, look, work, character, costume: String
-    let hair, clothing, backgrounds: Set<String>
+struct PhotoSetEvidence {
+    var setID: String?
+    var basis: PhotoSetBasis = .missing
+    var quality: Float = 0
+    var representativeness: Float = 0
+    var supportingIdentities = [String]()
+}
 
-    init?(_ person: Occurrence, backgrounds: Set<String>) {
-        guard !person.model.isEmpty, !person.session.isEmpty else { return nil }
-        self.backgrounds = backgrounds
-        model = person.model
-        session = person.session
-        look = person.look
-        work = person.cos?.work ?? ""
-        character = person.cos?.character ?? ""
-        costume = person.cos?.costume ?? ""
-        hair = Set((person.colors?.hair ?? []).map(ManualColors.key))
-        clothing = Set((person.colors?.clothing ?? []).map(ManualColors.key))
+struct SemanticPhotoSet: Identifiable {
+    let id: String
+    let day: String?
+    var photos: [Shot]
+    let isPending: Bool
+    var isFaceSuggestion = false
+    var evidence = [String: PhotoSetEvidence]()
+    var recommendations = [String: String]()
+    var adjusted = Set<String>()
+    var unavailable = Set<String>()
+    var number = 0
+    var name: String { isPending ? "待整理" : String(format: "套图 %02d", number) }
+    // An offline card may show a different photo. Only this identity may
+    // travel with a membership edit to the shared library.
+    var coverIdentity: String?
+    private(set) var coverPhoto: Shot?
+    private(set) var previews = [Shot]()
+    var cover: Shot { coverPhoto ?? photos[0] }
+
+    mutating func displayCover(_ shot: Shot?) {
+        coverPhoto = shot
+        guard let shot else { previews = []; return }
+        let others = photos.filter { $0.id != shot.id && !unavailable.contains($0.cacheID) }
+        // Round to the nearest third, including the first and last frame.
+        previews = others.count <= 4 ? others : (0...3).map { others[($0 * (others.count - 1) + 1) / 3] }
+    }
+}
+
+// Filtering chooses which cards to show. The day organizer can still reach
+// every browsable photo, including members outside the current folder.
+struct PhotoSetCatalog {
+    var allGroups: [SemanticPhotoSet]
+    var matching: Set<String>
+    let matched: Set<String>
+    var records: PhotoSetRecords
+    var removals = PhotoSetRemovals()
+    var groups: [SemanticPhotoSet] { allGroups.filter { matching.contains($0.id) } }
+}
+
+extension Browser {
+    var photoSetSourceAllowed: Bool {
+        #if LUMA2
+        if let state = sharedCheckpoint { return state.root == root && state.revoked != true }
+        #endif
+        return true
+    }
+
+    var photoSetLibraryID: String {
+        if let service = sharedCheckpoint?.ratingService, let id = db.identities.ratingLibrary {
+            return Ratings.sharedSetLibrary(service: service, id: id)
+        }
+        return Ratings.localSetLibrary(url: db.url, root: root)
     }
 }
 
 extension Ratings {
-    // Pass all hits after strict filtering and before paging. Preserve their original order.
-    func semanticPhotoSets(_ ranked: [Shot], access: AnalysisAccess,
-                           flag: StopFlag = StopFlag()) throws -> [SemanticPhotoSet] {
+    static func localSetLibrary(url: URL, root: String) -> String {
+        "local:" + hashName(url.path + "\0" + root)
+    }
+}
+
+// One entry per photo identity. Keep the individual copies for checking
+// authorization and frame versions independently of the displayed copy.
+struct PhotoSetMember {
+    let identity: String
+    let copies: [Shot]
+    var day: String?
+    var follows: String?
+    var review: PhotoSetEvidence?
+    let people: [PeopleEdit]? // nil means unresolved conflict, [] means no annotations.
+    var shot: Shot { copies[0] }
+}
+
+extension PhotoSetMember {
+    // A crop may point to a retouch, itself linked to an original. Use the
+    // first independent placement, keeping the immediate link for review.
+    mutating func resolveOriginal(_ links: [String: String], visible: [String: [Shot]], records: PhotoSetRecords) {
+        let manual = records.members[identity]?.value
+        if manual?.adjusted == true { day = day ?? manual?.day }
+        guard let source = links[identity] else { return }
+        var current = identity, visited: Set<String> = [identity]
+        var dates = Set(copies.compactMap(\.indexedCaptureDay))
+        while let next = links[current], current == identity || records.members[current]?.value?.adjusted != true {
+            guard visited.insert(next).inserted, let originals = visible[next] else {
+                review = PhotoSetEvidence(basis: .missing)
+                return
+            }
+            let days = Set(originals.compactMap(\.indexedCaptureDay))
+            let originalDay = days.first ?? records.members[next]?.value?.day
+            dates.formUnion(days)
+            if let originalDay { dates.insert(originalDay) }
+            guard dates.count <= 1 else {
+                review = PhotoSetEvidence(basis: .editDateConflict, supportingIdentities: [source])
+                return
+            }
+            current = next
+        }
+        guard manual?.adjusted != true else { return }
+        follows = current
+        day = dates.first
+    }
+
+    // Name matching is a review aid only. Never treat another undated
+    // export, a known edit or a second copy as proof of an original.
+    static func suggestOriginals(in members: inout [Self], excluding links: [String: String]) {
+        let sources = Dictionary(grouping: members.filter {
+            links[$0.identity] == nil && ($0.day != nil || $0.shot.raw != nil)
+        }) { $0.shot.stem.lowercased() }
+        let suffixes: Set<String> = ["edit", "edited", "crop", "retouch", "精修", "裁切", "修图"]
+        for i in members.indices {
+            let member = members[i]
+            guard links[member.identity] == nil, member.shot.raw == nil, member.people?.isEmpty == true else { continue }
+            var stem = member.shot.stem.lowercased()
+            if let index = stem.lastIndex(where: { "-_ ".contains($0) }),
+               suffixes.contains(String(stem[stem.index(after: index)...])) {
+                stem = String(stem[..<index])
+            }
+            guard let matches = sources[stem] else { continue }
+            let candidates = matches.filter {
+                $0.identity != member.identity && ($0.shot.raw != nil || $0.people?.isEmpty == false ||
+                    member.day == nil || stem != member.shot.stem.lowercased())
+            }.map(\.identity).sorted()
+            guard !candidates.isEmpty else { continue }
+            members[i].review = PhotoSetEvidence(basis: candidates.count > 1 ? .ambiguousEdit : .possibleEdit,
+                                                supportingIdentities: Array(candidates.prefix(4)))
+        }
+    }
+}
+
+// Keep the two annotation vocabularies separate. A confirmed costume is
+// usable when no more specific clothing label was recorded for this shot.
+// These are grouping hints only. Neither writes back to the person record.
+enum PhotoSetOutfit: Equatable {
+    case label(String)
+    case costume(String)
+
+    var key: String {
+        switch self {
+        case .label(let text): return "look:" + text
+        case .costume(let id): return "costume:" + id
+        }
+    }
+
+    private static let colors: Set<String> = [
+        "黑", "白", "银", "灰", "金", "棕", "红", "粉", "紫", "蓝", "青", "绿", "黄", "橙", "米", "未知"
+    ]
+
+    init?(_ person: Occurrence) {
+        // The free-form 妆造 field can include separate makeup, hair and
+        // accessory notes. Keep named outfits, discard those notes alone.
+        let labels = person.look.components(separatedBy: CharacterSet(charactersIn: "、，,；;"))
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { item in
+                !item.isEmpty && !Self.colors.contains(ManualColors.key(item)) &&
+                    !["妆容", "发型", "发色", "道具", "外搭"].contains(where: item.hasPrefix) &&
+                    !["妆", "发", "马尾", "帽"].contains(where: item.hasSuffix)
+            }
+        // Several unlabeled notes have no reliable order or primary item.
+        guard labels.count <= 1 else { return nil }
+        if let label = labels.first { self = .label(label) }
+        else if let id = person.cos?.costume, !id.isEmpty { self = .costume(id) }
+        else { return nil }
+    }
+}
+
+extension Occurrence {
+    func photoSetID(in libraryID: String, day: String) -> String? {
+        guard !model.isEmpty, let outfit = photoSetOutfit else { return nil }
+        return hashName([libraryID, day, model, outfit.key].joined(separator: "\0"))
+    }
+
+    var photoSetOutfit: PhotoSetOutfit? { PhotoSetOutfit(self) }
+}
+
+extension Ratings {
+    func photoSetCatalog(_ photos: [Shot], matching hits: [Shot], libraryID: String,
+                         access: AnalysisAccess, flag: StopFlag, previews: PhotoSetPreviews? = nil) throws -> PhotoSetCatalog {
         try flag.checkpoint()
         let index = try SemanticIndex(directory: directory)
         let epoch = try index.analysisGeneration()
         let revision = try payloads(Int64.self, "PRAGMA data_version")
         guard try index.policyToken() == access.token else { throw fault("套图检索授权已变化") }
+
+        let selected = Set(hits.map(\.cacheID))
+        var copies = [String: [Shot]](), matched = Set<String>()
+        let trash = RecycledCopies(directory: directory)
+        for shot in trash.visible(photos) {
+            try flag.checkpoint()
+            guard access.visible(shot), !isRecyclePath(shot.folder) else { continue }
+            let key = identity(shot)
+            copies[key, default: []].append(shot)
+            if selected.contains(shot.cacheID) { matched.insert(key) }
+        }
+
         func approved(_ edit: PeopleEdit) throws -> Bool {
             try peopleConflict(edit) == nil && !peopleNeedsReview(edit)
         }
         let models = Set(try profiles().filter(approved).map { $0.id.uuidString })
         let annotated = Set(try payloads(String.self,
             "SELECT DISTINCT json_quote(frame) FROM people_current WHERE frame IS NOT NULL"))
-        let indexedFaces = try index.faceSources(flag: flag)
-        let ratings = RatingSnapshot(self)
-        let corrections = try faceCorrections().regions
-        let clock = DateFormatter()
-        clock.locale = Locale(identifier: "en_US_POSIX")
-        clock.timeZone = TimeZone(secondsFromGMT: 0)
-        clock.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        func annotations(_ copies: [Shot]) throws -> [PeopleEdit]? {
+            var examined = Set<String>(), displayed = [PeopleEdit]()
+            var subjects: [String]?
+            for (offset, shot) in copies.enumerated() {
+                guard let frame = annotationFrame(shot), annotated.contains(frame),
+                      examined.insert(frame).inserted else { continue }
+                let edits = try people(on: shot)
+                guard try edits.allSatisfy(approved) else { return nil }
+                let owners = edits.compactMap(\.person).filter(\.role.isSubject)
+                guard owners.allSatisfy({ $0.model.isEmpty || models.contains($0.model) }) else { return nil }
+                let labels = owners.map { $0.model + "\0" + ($0.photoSetOutfit?.key ?? "") }.sorted()
+                if let subjects, labels != subjects { return nil }
+                subjects = labels
+                // Never transport regions across different rendered frames.
+                if offset == 0 { displayed = edits }
+            }
+            return displayed
+        }
 
-        var seen = Set<String>()
-        var photos = [Shot]()
-        var firstCopy = [String: Int](), copies = [Int: Int]()
-        var subjects = [SetSubject: Int]()
-        var assignments = [Int]()
-        var candidates = [(offset: Int, time: Date, face: FaceDetection, frame: String, scene: Set<String>)]()
-        for shot in RecycledCopies(directory: directory).visible(ranked) {
+        let records = try photoSetRecords(libraryID)
+        let links = identities.corrections.sources(in: libraryID, links: records.links ?? [:])
+        var unavailable = Set<String>()
+        var members = try copies.map { key, copies -> PhotoSetMember in
             try flag.checkpoint()
-            guard access.allows(shot), !isRecyclePath(shot.folder), seen.insert(shot.id).inserted else { continue }
-            let offset = photos.count
-            photos.append(shot)
-            assignments.append(offset)
-            guard let frame = annotationFrame(shot) else { continue }
-            if let first = firstCopy[frame] {
-                copies[offset] = first
-                continue
+            var copies = copies
+            if let previews {
+                if let i = copies.firstIndex(where: { previews.available($0) }) { copies.swapAt(0, i) }
+                else { unavailable.insert(key) }
             }
-            firstCopy[frame] = offset
-            let hasEdits = annotated.contains(frame)
-            guard hasEdits || shot.frameVersion.map(indexedFaces.contains) == true else { continue }
-            let scene = SceneMarks(ratings, on: shot)
-            guard !scene.backgroundConflict else { continue }
-            let edits = hasEdits ? try people(on: shot) : []
-            let owners = edits.compactMap(\.person).filter(\.role.isSubject)
-            if owners.count == 1, let key = SetSubject(owners[0], backgrounds: scene.backgrounds),
-               models.contains(key.model), try edits.allSatisfy(approved) {
-                if let first = subjects[key] { assignments[offset] = first }
-                else { subjects[key] = offset }
-            } else if !hasEdits, corrections[frame] == nil,
-                      // Never re-hash unstamped files just to display suggested groups.
-                      shot.evidence?.stamp != nil,
-                      !shot.paired || shot.jpg.flatMap({ shot.evidence?.companions?[$0]?.stamp }) != nil,
-                      let time = shot.capture?.captured.flatMap(clock.date),
-                      let detections = try index.faceFrame(on: shot, access: access)?.detections,
-                      detections.count == 1, let face = detections.first,
-                      FaceMember(shot: shot, frame: frame, detection: face, edit: nil).clear {
-                candidates.append((offset, time, face, frame, scene.backgrounds))
-            }
+            let days = Set(copies.compactMap(\.indexedCaptureDay))
+            return try PhotoSetMember(identity: key, copies: copies, day: days.count == 1 ? days.first : nil,
+                                      people: annotations(copies))
+        }
+        for i in members.indices {
+            members[i].resolveOriginal(links, visible: copies, records: records)
+        }
+        PhotoSetMember.suggestOriginals(in: &members, excluding: links)
+        members.sort { a, b in
+            if a.day != b.day { return (a.day ?? "") > (b.day ?? "") }
+            return (a.shot.capture?.captured ?? "~", a.identity) < (b.shot.capture?.captured ?? "~", b.identity)
         }
 
-        // Unknown faces are suggestions, never edits. Keep the fixed representative and
-        // ambiguity checks of FaceReview, bounded to a single local time window.
-        candidates.sort {
-            let a = photos[$0.offset], b = photos[$1.offset]
-            return (a.folder, $0.time, a.id) < (b.folder, $1.time, b.id)
+        let independent = members.filter { $0.follows == nil && $0.review == nil }
+        let suggestions = try PhotoSetSuggestions.evaluate(independent, libraryID: libraryID, db: self, index: index,
+                                                           access: access, flag: flag)
+        // After a restart the first direct hit used for an automatic ID may
+        // change. Only retained members can point to the prior set. A moved
+        // photo is never evidence for suggesting its new destination.
+        var retained = [String: Set<String>](), successors = [String: Set<String>]()
+        for member in members where !records.members.isEmpty {
+            guard let placement = records.members[member.identity]?.value, placement.day == member.day, !placement.adjusted,
+                  let prior = placement.setID, let protection = records.sets[prior]?.value,
+                  protection.locked || (prior.hasPrefix("auto:") && protection.cover == member.identity),
+                  let guess = suggestions[member.identity], guess.basis == .direct,
+                  let id = guess.setID, id.hasPrefix("auto:") else { continue }
+            retained[id, default: []].insert(prior)
+            successors[prior, default: []].insert(id)
         }
-        var reviews = [Set<String>: FaceReview]()
-        var start: Date?, folder: String?
-        var suggested = Set<Int>()
-        var offsets = [String: Int]()
-        for item in candidates {
+        // A cover-only pin is also a durable direct member. Reuse its ID
+        // only for a unique successor, never collapse two current groups.
+        let reserved = Set(suggestions.values.compactMap(\.setID))
+        var aliases = [String: String]()
+        for (id, candidates) in retained where candidates.count == 1 {
+            guard let prior = candidates.first, records.sets[prior]?.value?.locked == false,
+                  successors[prior]?.count == 1, !reserved.contains(prior),
+                  records.sets[id]?.value == nil else { continue }
+            aliases[id] = prior
+        }
+        var slots = [String: Int](), groups = [SemanticPhotoSet](), matching = Set<String>()
+        for member in members {
             try flag.checkpoint()
-            let shot = photos[item.offset]
-            if folder != shot.folder || item.time.timeIntervalSince(start ?? .distantPast) > 900 {
-                start = item.time
-                folder = shot.folder
-                reviews.removeAll()
+            let subject = member.follows ?? member.identity
+            var evidence = member.review ?? suggestions[subject] ?? PhotoSetEvidence()
+            let manual = records.members[subject]?.value
+            if let id = evidence.setID, let prior = aliases[id] { evidence.setID = prior }
+            var placement = evidence.setID, recommendation: String?
+            if let manual {
+                placement = manual.day == member.day ? manual.setID : nil
+            } else if let proposed = placement, records.sets[proposed]?.value?.locked == true {
+                recommendation = proposed
+                placement = nil
+            } else if let proposed = placement, let alternatives = retained[proposed],
+                      alternatives.contains(where: { records.sets[$0]?.value?.locked == true }) {
+                if alternatives.count == 1 { recommendation = alternatives.first }
+                placement = nil
             }
-            offsets[shot.id] = item.offset
-            reviews[item.scene, default: FaceReview()].add([item.face], on: shot, frame: item.frame, people: [])
-            if let group = reviews[item.scene]?.groups.first(where: { $0.members.last?.shot.id == shot.id }),
-               let anchor = offsets[group.anchor.shot.id] {
-                assignments[item.offset] = anchor
-                if anchor != item.offset { suggested.insert(anchor) }
+            if member.follows != nil, let source = links[member.identity] {
+                evidence = PhotoSetEvidence(setID: placement, basis: .linked, supportingIdentities: [source])
+                recommendation = nil
             }
-        }
-
-        var slots = [Int: Int]()
-        var result = [SemanticPhotoSet]()
-        for (offset, shot) in photos.enumerated() {
-            if offset % 256 == 0 { try flag.checkpoint() }
-            let group = assignments[copies[offset] ?? offset]
-            if let slot = slots[group] { result[slot].photos.append(shot) }
-            else {
-                slots[group] = result.count
-                result.append(.init(photos: [shot], isFaceSuggestion: suggested.contains(group)))
+            let id = placement ?? "pending:" + libraryID + ":" + (member.day ?? "")
+            if matched.contains(member.identity) { matching.insert(id) }
+            let slot = slots[id] ?? groups.count
+            if slot == groups.count {
+                slots[id] = slot
+                groups.append(SemanticPhotoSet(id: id, day: member.day, photos: [], isPending: placement == nil))
             }
+            groups[slot].photos.append(member.shot)
+            if unavailable.contains(member.identity) { groups[slot].unavailable.insert(member.shot.cacheID) }
+            groups[slot].evidence[member.shot.cacheID] = evidence
+            if let recommendation { groups[slot].recommendations[member.shot.cacheID] = recommendation }
+            if member.follows == nil, manual?.adjusted == true { groups[slot].adjusted.insert(member.shot.cacheID) }
+            if evidence.basis == .direct { groups[slot].isFaceSuggestion = true }
         }
         try flag.checkpoint()
         guard try revision == payloads(Int64.self, "PRAGMA data_version"),
-              RecycledCopies(directory: directory).visible(photos).count == photos.count,
+              RecycledCopies(directory: directory).visible(members.map(\.shot)).count == members.count,
               try index.policyToken() == access.token, try index.analysisGeneration() == epoch else {
             throw fault("标注、分析或授权已变化，请重新检索")
         }
-        return result
+        let removals = PhotoSetRemovals(trash: trash, access: access, visible: copies.keys, corrections: identities.corrections)
+        return PhotoSetCatalog(allGroups: groups, matching: matching, matched: matched, records: records, removals: removals)
     }
 }

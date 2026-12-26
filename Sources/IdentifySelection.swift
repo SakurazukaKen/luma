@@ -151,6 +151,9 @@ extension Browser {
         try db.index(Array(verified.values), receipts: photoReceipts(transfers.jobs))
         func resolved(_ shot: Shot) -> Shot { verified[shot.cacheID] ?? shot }
         library = library.map(resolved)
+        if let page = loadedSource {
+            loadedSource?.folder.photos = page.folder.photos.map(resolved)
+        }
         mac.photos = mac.photos.map(resolved)
         byDate = Dictionary(grouping: library, by: \.date)
         macDays = Dictionary(grouping: mac.photos, by: \.date)

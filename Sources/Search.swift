@@ -8,6 +8,11 @@ enum PhotoRule: Codable, Equatable {
     case day(String?, String?), stars(Int?, Int?)
     case focalLength(Double?, Double?), equivalent(Double?, Double?)
 
+    var isRating: Bool {
+        if case .stars = self { return true }
+        return false
+    }
+
     var isDate: Bool {
         if case .day = self { return true }
         return false
@@ -89,8 +94,13 @@ struct PhotoSearch: Codable, Equatable {
         return "\(include.count + exclude.count) 项筛选条件"
     }
 
-    var usesRating: Bool {
-        (include + exclude).contains { if case .stars = $0 { return true }; return false }
+    var usesRating: Bool { (include + exclude).contains(where: \.isRating) }
+
+    var withoutStars: Self {
+        var copy = self
+        copy.include.removeAll(where: \.isRating)
+        copy.exclude.removeAll(where: \.isRating)
+        return copy
     }
 
     var usesScene: Bool {
@@ -206,6 +216,7 @@ struct SearchCounts {
     var localSearch = false
     #endif
     var choices: RatingChoices?
+    var setQuery: PhotoSetQuery?
 
     mutating func remove(_ shot: Shot, from scope: SearchScope) {
         if !scope.available(shot) { offline -= 1 }
@@ -483,6 +494,7 @@ extension SearchScope {
                 throw fault("检索已取消")
             }
             result.counts.encoding = "已改用普通文字"
+            result.counts.setQuery = .text(text)
             return result
         }
         var result = try semanticResults(source, access: access, index: index, vector: encoded.vector, keep: keep, flag: flag)
@@ -538,17 +550,18 @@ extension SearchScope {
             #endif
             result.counts.eligible = hits.eligible
             result.counts.coverage = hits.coverage
+            result.counts.setQuery = .indexed(index.profile, vector)
             return result
         }
     }
 
-    init(_ browser: Browser, preserveSelection: Bool = false) {
+    init(_ browser: Browser, preserveSelection: Bool = false, withoutStars: Bool = false) {
         ratings = RatingSnapshot(browser.db)
         excluded = browser.effectiveExclusions
         unified = browser.combinesCopies
         connected = browser.onMac || browser.online
         self.preserveSelection = preserveSelection && connected
-        filter = browser.filter
+        filter = withoutStars && browser.filter.usesRating ? .all : browser.filter
         locationFilter = browser.locationFilter
         catalogUnknown = browser.mac.catalog == nil && filter.requiresCatalog
         countChoices = browser.day != nil || locationFilter != .all || (unified && !browser.unified)
@@ -561,13 +574,32 @@ extension SearchScope {
             (browser.sharedCheckpoint?.complete ?? browser.online))
         #if LUMA2
         if !browser.folderPath.isEmpty { countChoices = true }
-        faceCopies = browser.peopleFilter.map { $0.matches?.cacheIDs ?? [] }
+        if browser.setPicker == nil { faceCopies = browser.peopleFilter.map { $0.matches?.cacheIDs ?? [] } }
         observedSource = browser.observedSourceIdentities
         if browser.loadedSource?.firstScreen == true { sourceKnown = false }
         #endif
-        search = browser.photoSearch
-        order = browser.searchOrder
+        let rules = browser.setPicker == nil ? browser.photoSearch : PhotoSearch()
+        search = withoutStars ? rules.withoutStars : rules
+        order = browser.setPicker == nil ? browser.searchOrder : nil
         sharedRoot = browser.root
+    }
+
+    // Removing stars must preserve the submitted semantic constraint without
+    // submitting a new request to a model or paired device.
+    func photoSetMatches(_ candidates: [Shot], query: PhotoSetQuery?, url: URL,
+                         access: AnalysisAccess, flag: StopFlag) throws -> [Shot] {
+        var local = self
+        if case let .candidates(people) = query { local.people = people }
+        else { local = try withPeople(from: url, flag: flag) }
+        if case let .indexed(profile, vector) = query {
+            let index = try SemanticIndex(directory: url.deletingLastPathComponent(), profile: profile)
+            return try local.semanticResults(candidates, access: access, index: index, vector: vector,
+                                             keep: nil, flag: flag).photos
+        }
+        #if LUMA2
+        if case let .text(text) = query { local.fallbackText = .text(text) }
+        #endif
+        return local.run(candidates, keep: nil, flag: flag, access: query == nil ? nil : access, merge: false)?.photos ?? []
     }
 
     func withPeople(from url: URL, flag: StopFlag = StopFlag()) throws -> Self {
@@ -637,6 +669,13 @@ extension Browser {
                  preserveView: Bool = false, afterSelection: (() -> Void)? = nil) {
         let requester = grouped ? searchSession : nil
         pendingSearch?.stop()
+        if let setPicker, setPicker.root != root { discardSetPicker() }
+        if let setPicker {
+            pendingSearch = nil
+            filterSet(setPicker, keeping: requested, at: fallback, preserveView: preserveView)
+            afterSelection?()
+            return
+        }
         let flag = StopFlag()
         pendingSearch = flag
         #if LUMA2
@@ -762,7 +801,7 @@ extension Browser {
             select(result.selected ?? fallback, reset: true)
             #endif
             afterSelection?()
-            if let requester, requester === searchSession, workspace == nil, !list.isEmpty {
+            if let requester, requester === searchSession, workspace == nil {
                 showPhotoSets()
             }
             if let resume, result.selected == nil {
@@ -836,6 +875,9 @@ extension Browser {
                         }
                         guard let hits = local.run(source, keep: keep, flag: flag, access: access) else { return }
                         result = hits
+                        if scope.filter.usesRating || scope.search.usesRating, let people = local.people {
+                            result.counts.setQuery = .candidates(people)
+                        }
                     } else {
                         var local = try scope.withPeople(from: url, flag: flag)
                         let index = try service.settings == nil ? SemanticIndex(directory: service.directory) : service.activeIndex()

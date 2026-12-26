@@ -76,7 +76,7 @@ extension Browser {
     func filterOptions(locationsOnly: Bool = false) -> NSMenu {
         let menu = NSMenu()
         #if !LUMA_PREVIEW
-        if !singlePhoto {
+        if canFilterByLocation {
             for option in LocationFilter.allCases {
                 #if LUMA2
                 if root.isEmpty && option == .sourceOnly { continue }
@@ -92,6 +92,7 @@ extension Browser {
         }
         #endif
         for f in Filter.allCases {
+            if setPicker?.allows(f) == false { continue }
             if f == .done { continue }
             #if LUMA_PREVIEW
             if f.usesBackupState || f.requiresCatalog { continue }

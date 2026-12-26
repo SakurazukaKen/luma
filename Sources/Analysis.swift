@@ -108,6 +108,7 @@ enum PhotoInputIssue: LocalizedError {
 struct AnalysisAccess: Equatable {
     let folders: Set<String>
     var deleted = [String: [String: Int]]()
+    var purgedPhotos = Set<String>()
     var token: String?
     var shared: SharedRead?
     var device: MacDevice?

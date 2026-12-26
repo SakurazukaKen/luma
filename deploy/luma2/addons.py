@@ -23,7 +23,7 @@ SERVER = """
     compose.yaml standalone.yaml web.yaml surface.yaml gemma.yaml Caddyfile env.example init.sh restore.sh
     path_disk.py path_plan.py path_tasks.py
     ai_paths.py analysis_admin.py archives.py comparison.py device_client.py devices.py backup_verify.py gallery.py ingest.py renditions.py
-    job_input.py job_results.py jobs.py dispatch_jobs.py face_groups.py face_regroup.py face_history.py rated_jobs.py mirror.py people.py poses.py protection.py query_cpu.py ratings.py
+    job_input.py job_results.py jobs.py dispatch_jobs.py face_groups.py face_regroup.py face_history.py rated_jobs.py mirror.py people.py photo_sets.py poses.py protection.py query_cpu.py ratings.py
     restore.py retrieval.py scheduler.py server.py surface.py surface_store.py views.py webapp.py
     unraid/render.py unraid/bootstrap.sh unraid/admin.py
 """.split()

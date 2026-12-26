@@ -78,6 +78,11 @@ func waitForPhotos(_ browser: Browser = browser) {
 let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 8, bitsPerSample: 8,
     samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
 let jpeg = image.representation(using: .jpeg, properties: [:])!
+try checkPhotoSetLinks(temporary, jpeg: jpeg)
+try checkPhotoSetOrganizer(temporary, jpeg: jpeg)
+try checkPhotoSetCovers(temporary, jpeg: jpeg)
+try checkPhotoSetWall(temporary, jpeg: jpeg)
+try checkPhotoSetPages(temporary, jpeg: jpeg)
 try testUnverifiedNAS(temporary)
 try testLocalBackfill(temporary, jpeg: jpeg)
 try testRatedUpload(temporary, image: image.cgImage!)
@@ -109,6 +114,7 @@ try checkFolderTree(temporary, jpeg: jpeg)
 try testGemmaSearch(temporary, jpeg: jpeg)
 try checkSmartAlbums(in: temporary, image: image.cgImage!)
 try testBrowseRatings(in: temporary)
+try checkSetPicker(in: temporary)
 testPreviewCacheID(in: temporary)
 
 let photos = temporary.appendingPathComponent("样片", isDirectory: true)

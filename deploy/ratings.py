@@ -267,8 +267,12 @@ def watch(db, actor, payload):
             SELECT (SELECT upper(id::text) FROM public.rating_events {predicate} ORDER BY revision DESC LIMIT 1),
                    (SELECT upper(version::text) FROM public.people_events ORDER BY seq DESC LIMIT 1)
         """).fetchone()
+        sets_changed = False
+        if "sets" in payload and stream != "stars":
+            row = db.execute("SELECT upper(id::text) FROM public.photo_set_events ORDER BY seq DESC LIMIT 1").fetchone()
+            sets_changed = payload["sets"] != (row[0] if row else "")
         db.commit()
-        if payload.get("cursor") != rating or (payload.get("people", person) or None) != person:
+        if sets_changed or payload.get("cursor") != rating or (payload.get("people", person) or None) != person:
             return {"changed": True}
         remaining = deadline - time.monotonic()
         if remaining <= 0:

@@ -294,6 +294,16 @@ class Archives(unittest.TestCase):
                           if line.startswith(b"COPY ") for name in line.split()[1:-1]}
                 self.assertIn(b"surface_store.py", copied, dockerfile)
 
+    def test_device_service_modules_reach_the_docker_build_context(self):
+        with tarfile.open(self.out / "unraid-server-web.tar.gz") as kit:
+            rules = kit.extractfile("deploy/.dockerignore").read().splitlines()
+            copied = {name for line in kit.extractfile("deploy/Dockerfile").read().splitlines()
+                      if line.startswith(b"COPY ") for name in line.split()[1:-1]}
+            self.assertIn(b"photo_sets.py", copied)
+            for name in copied:
+                self.assertIn("deploy/" + name.decode(), kit.getnames())
+                self.assertIn(b"!" + name, rules)
+
     def test_server_contains_only_committed_compose_inputs_and_a_verifiable_manifest(self):
         with tarfile.open(self.out / "unraid-server-web.tar.gz") as kit:
             self.assertCountEqual(kit.getnames(), server_inputs() | {"SHA256SUMS", "README.md", "REVISION"})

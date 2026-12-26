@@ -24,6 +24,7 @@ extension Browser {
     var showInfo: Bool { infoOpen && !grid && current != nil }
     var inspectorWidth: CGFloat {
         guard let inspectorMode, inspectorMode != .info || showInfo else { return 0 }
+        if setPicker != nil && inspectorView?.isHidden == true { return 0 }
         return bounds.width < 1200 ? 320 : 332
     }
     var inspector: R {

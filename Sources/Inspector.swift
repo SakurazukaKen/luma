@@ -176,9 +176,8 @@ extension Browser {
             if shot.evidence != nil {
                 section("照片身份")
                 button(row(28), "clock.arrow.circlepath", "关联依据与历史…") { [unowned self] in showEvidence(shot) }
-                if let link = db.identities.corrections.links[db.identity(shot)] {
-                    wrapped("成片 · 原片关联时的位置", color: sub)
-                    wrapped(link.path)
+                if (try? editSourceID(shot)) != nil {
+                    wrapped("成片 · 已关联原片", color: sub)
                     button(row(28), "arrow.uturn.backward", "在全部照片中打开原片") { [unowned self] in
                         guard let original = editSource(shot) else { toast("当前图库中找不到原片"); return }
                         showUnifiedLibrary()
@@ -187,7 +186,8 @@ extension Browser {
                     button(row(28), "link.badge.minus", "解除成片关联") { [unowned self] in
                         saveCorrection("已解除关联，评分保留") { try unlinkEdit(shot) }
                     }
-                } else if let original = editOriginal {
+                } else if let chosen = editOriginal, chosen.library == photoSetLibraryID {
+                    let original = chosen.photo
                     wrapped("已选原片 · " + original.path(original.main), color: sub)
                     if db.identity(shot) != db.identity(original) {
                         button(row(28), "link", "关联为这张原片的成片") { [unowned self] in
@@ -200,7 +200,7 @@ extension Browser {
                     button(row(28), "xmark", "取消选择原片") { [unowned self] in editOriginal = nil; needsDisplay = true }
                 } else {
                     button(row(28), "pin", "选作原片，再去选择成片") { [unowned self] in
-                        editOriginal = shot
+                        editOriginal = (shot, photoSetLibraryID)
                         toast("请在成片的照片信息栏完成关联")
                     }
                 }

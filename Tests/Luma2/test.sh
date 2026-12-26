@@ -20,5 +20,5 @@ for file in Sources/*.swift; do
     if [[ "$file" != Sources/main.swift ]]; then sources+=("$file"); fi
 done
 sh Tests/build-isolated.sh "$work/check" -j2 -swift-version 5 -target arm64-apple-macosx14.0 -D LUMA2 -whole-module-optimization -Onone \
-    "${sources[@]}" Tests/Luma2/Rating/*.swift Tests/Luma2/main.swift
+    "${sources[@]}" Tests/PhotoSetTestSupport.swift Tests/Luma2/Rating/*.swift Tests/Luma2/main.swift
 "$work/check"

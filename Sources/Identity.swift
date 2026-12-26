@@ -135,8 +135,8 @@ final class PhotoIdentities {
     }
     #endif
 
-    func record(_ event: PhotoCorrection) throws {
-        try insert(event, sequence: corrections.events.count + 1)
+    func record(_ event: PhotoCorrection, transaction: (_ insert: () throws -> Void) throws -> Void = { try $0() }) throws {
+        try transaction { try insert(event, sequence: corrections.events.count + 1) }
         corrections.apply(event)
     }
 
@@ -167,7 +167,7 @@ final class PhotoIdentities {
             """)
     }
 
-    init(_ handle: OpaquePointer) throws {
+    init(_ handle: OpaquePointer, url: URL) throws {
         db = handle
         guard sqlite3_table_column_metadata(db, nil, "photo_copy", nil, nil, nil, nil, nil, nil) == SQLITE_OK else { return }
         ready = true
@@ -182,6 +182,7 @@ final class PhotoIdentities {
             let data = Data(bytes: sqlite3_column_blob(q, 0), count: Int(sqlite3_column_bytes(q, 0)))
             corrections.apply(try JSONDecoder().decode(PhotoCorrection.self, from: data))
         }
+        if !corrections.links.isEmpty { try bindLegacyLinks(url: url) }
         try rows("SELECT payload FROM rating_change WHERE active=1 ORDER BY id") { q in
             publish(try decode(q))
         }
@@ -203,6 +204,41 @@ final class PhotoIdentities {
         try rows("SELECT digest, stars FROM photo_rating WHERE stars BETWEEN 0 AND 5") { q in
             ratings[String(cString: sqlite3_column_text(q, 0))] = Int(sqlite3_column_int(q, 1))
         }
+    }
+
+    // Earlier versions only recorded a local correction. Remember the
+    // upgrade library once, without enqueueing those records for upload.
+    private func bindLegacyLinks(url: URL) throws {
+        try execute("CREATE TABLE IF NOT EXISTS photo_link_owner(id INTEGER PRIMARY KEY, library TEXT NOT NULL)")
+        func load() throws {
+            try rows("SELECT library FROM photo_link_owner WHERE id=1") {
+                corrections.legacyLibrary = String(cString: sqlite3_column_text($0, 0))
+            }
+        }
+        try load()
+        if let owner = corrections.legacyLibrary, owner != "local" { return }
+        var owner = "unscoped"
+        if corrections.legacyLibrary == nil, let id = ratingLibrary, let service = try ratingService() {
+            owner = Ratings.sharedSetLibrary(service: service, id: id)
+        } else {
+            // Old journals lack a library ID. Bind only when the configured
+            // source accounts for both paths. Never guess from matching digests.
+            let root = LibrarySettings().source
+            if !root.isEmpty, root != "/", corrections.events.allSatisfy({ event in
+                guard event.library == nil, case let .link(_, _, source) = event.action else { return true }
+                return event.copy.path.hasPrefix(root + "/") && source.hasPrefix(root + "/")
+            }) {
+                owner = Ratings.localSetLibrary(url: url, root: root)
+            }
+        }
+        try statement("""
+            INSERT INTO photo_link_owner VALUES(1,?)
+            ON CONFLICT(id) DO UPDATE SET library=excluded.library WHERE library='local'
+            """) { q in
+            sqlite3_bind_text(q, 1, owner, -1, transient)
+            try check(sqlite3_step(q) == SQLITE_DONE)
+        }
+        try load()
     }
 
     private func check(_ ok: Bool) throws {

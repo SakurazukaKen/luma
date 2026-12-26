@@ -18,6 +18,7 @@
 !job_input.py
 !job_results.py
 !ratings.py
+!photo_sets.py
 !people.py
 !poses.py
 !views.py

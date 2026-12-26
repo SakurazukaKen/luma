@@ -168,17 +168,3 @@ func checkSemanticRank(_ base: URL) throws {
     guard (try? run(positive)) == nil else { throw fault("旧授权仍可查询") }
     print("PASS · exact semantic order, alternate copies, scoped pending, replacement, policy, clear and cancellation")
 }
-
-private func seedOldFrames(_ base: URL, images: [String: SemanticVector]) throws {
-    var handle: OpaquePointer?
-    defer { sqlite3_close(handle) }
-    let url = base.appendingPathComponent(SemanticIndex.namespace + ".sqlite")
-    guard sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
-        throw fault("无法打开旧索引样本")
-    }
-    for (key, vector) in images {
-        let hex = vector.bytes.map { String(format: "%02x", $0) }.joined()
-        let sql = "INSERT INTO image_eg2_560 VALUES('\(key)',X'\(hex)'); INSERT INTO frame_eg2_560 VALUES('\(key)','\(key)',X'00')"
-        guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else { throw fault("旧索引样本写入失败") }
-    }
-}

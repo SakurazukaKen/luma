@@ -60,10 +60,10 @@ extension Browser {
         page.tool?.stop()
         page.content.removeFromSuperview()
         #if LUMA2
-        searchPanel?.isHidden = false
+        searchPanel?.isHidden = setPicker != nil
         #endif
-        searchField.isHidden = false
-        inspectorView?.isHidden = inspectorMode == .tasks
+        searchField.isHidden = setPicker != nil
+        inspectorView?.isHidden = setPicker != nil || inspectorMode == .tasks
         needsLayout = true
         needsDisplay = true
         if !forSelection && page.editsPeople {
@@ -74,8 +74,11 @@ extension Browser {
 
     func drawWorkspaceHeader(_ page: Workspace) {
         box(R(x: 0, y: 0, width: bounds.width, height: 54), bar)
-        button(R(x: 85, y: 11, width: 108, height: 32), "chevron.left", "返回选片") { [unowned self] in
-            closeWorkspace()
+        let sets = page.tool as? PhotoSetSession
+        let organizing = sets?.organizer != nil
+        button(R(x: 85, y: 11, width: 116, height: 32), "chevron.left", organizing ? "返回套图列表" : "返回选片") { [unowned self] in
+            if organizing { sets?.backToWall() }
+            else { closeWorkspace() }
         }
         label(page.title, R(x: 204, y: 0, width: bounds.width - 408, height: 54), 15, ink, .semibold, .center)
         label("Esc  返回", R(x: bounds.width - 150, y: 0, width: 126, height: 54), 12, dim, .medium, .right)
@@ -88,8 +91,13 @@ extension Browser {
 private actor WorkspaceTileReader {
     static let shared = WorkspaceTileReader()
 
-    func thumbnail(_ shot: Shot) -> CGImage? {
+    func thumbnail(_ shot: Shot, stamp: String) -> CGImage? {
         guard !Task.isCancelled else { return nil }
+        for quality in [Quality.tile, .view] {
+            let url = Request(shot: shot, quality: quality).cacheURL(stamp)
+            if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+               let thumbnail = decode(source, 480) { return thumbnail }
+        }
         return render(Request(shot: shot, quality: .tile))
     }
 }
@@ -97,18 +105,29 @@ private actor WorkspaceTileReader {
 struct WorkspaceThumbnail: View {
     let pipeline: Pipeline
     let shot: Shot
+    var fill = false
+    var onFailure: ((Shot) -> Void)?
     @State private var image: NSImage?
 
     var body: some View {
         ZStack {
             Color(nsColor: bg)
-            if let image { Image(nsImage: image).resizable().scaledToFit() }
+            if let image, fill {
+                GeometryReader { geometry in
+                    let size = geometry.size
+                    let scale = max(size.width / image.size.width, size.height / image.size.height)
+                    let width = image.size.width * scale, height = image.size.height * scale
+                    Image(nsImage: image).resizable().frame(width: width, height: height)
+                        .offset(x: (size.width - width) * 0.5, y: (size.height - height) * 0.34)
+                }
+            } else if let image { Image(nsImage: image).resizable().scaledToFit() }
             else { Image(systemName: "photo").foregroundStyle(.secondary) }
-        }.clipShape(RoundedRectangle(cornerRadius: 5)).task(id: shot.cacheID) {
+        }.clipShape(RoundedRectangle(cornerRadius: fill ? 0 : 5)).task(id: shot.cacheID) {
             image = pipeline.get(shot, .tile) ?? pipeline.get(shot, .view)
-            if image == nil, let tile = await WorkspaceTileReader.shared.thumbnail(shot), !Task.isCancelled {
+            if image == nil, let tile = await WorkspaceTileReader.shared.thumbnail(shot, stamp: pipeline.epoch), !Task.isCancelled {
                 image = NSImage(cgImage: tile, size: .zero)
             }
+            if image == nil && !Task.isCancelled { onFailure?(shot) }
         }
     }
 }

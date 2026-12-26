@@ -113,6 +113,39 @@ final class LocalPeople: PeopleDirectory {
         var seeds: [String: String]? // Opaque member IDs only. Older choices have no explicit seed.
     }
 
+    // Reuse only explicit face decisions in photo sets. An automatic NAS
+    // group, its name or cover is never a confirmed model identity.
+    static func photoSetReview(in db: Ratings, access: AnalysisAccess) throws
+        -> (_ annotation: String, _ source: String, _ payload: Data?) -> PhotoSetSuggestions.FaceChoices? {
+        guard sqlite3_table_column_metadata(db.db, "main", "local_people", nil, nil, nil, nil, nil, nil) == SQLITE_OK,
+              let saved = try db.payloads(Choices.self, "SELECT payload FROM local_people").first
+        else { return { _, _, _ in .init() } }
+        return { annotation, source, payload in
+            if let journal = saved.exchange, journal.received.contains(source),
+               journal.service != access.shared?.service || journal.review.contains(source) ||
+                journal.decisionReview?.contains(source) == true { return nil }
+            var choices = PhotoSetSuggestions.FaceChoices()
+            guard let pinned = saved.placements?[hashName(annotation + "|" + source)] else { return choices }
+            guard let payload, let frame = try? JSONDecoder().decode(FaceFrame.self, from: payload),
+                  frame.source == source, frame.model == FaceDetection.version,
+                  FaceDetection.validFrame(frame.detections) else { return nil }
+            let located = frame.detections.filter { pinned.contains(hashName(String(describing: $0.box))) }
+            guard located.count == pinned.count, Set(located.map(\.box)).count == pinned.count else { return nil }
+            for face in located {
+                let member = hashName(identityPrefix + hashName(annotation + String(describing: face.box)) + source)
+                guard let group = saved.groups[member], saved.exchange?.corrections[member]?.isEmpty != false else { return nil }
+                if saved.ignoredMembers?.contains(member) == true || saved.ignoredGroups?.contains(group) == true {
+                    choices.ignored.insert(face.box)
+                } else {
+                    choices.group = group
+                }
+            }
+            // A single explicit placement cannot label another face.
+            if choices.group != nil, frame.detections.count - choices.ignored.count != 1 { return nil }
+            return choices
+        }
+    }
+
     private let library: PeopleLibrary
     private let db: Ratings
     private let index: SemanticIndex

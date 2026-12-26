@@ -376,7 +376,7 @@ final class Pipeline {
     var infoUnavailable: Bool { metadata.unavailable }
     var photoInfo: PhotoInfo? { metadata.fields }
     var source = ""
-    private var epoch: String {
+    var epoch: String {
         prefs.string(forKey: "epoch." + hashName(source)) ?? prefs.string(forKey: "epoch") ?? "v1"
     }
     var changed: (() -> Void)?
