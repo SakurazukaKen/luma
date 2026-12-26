@@ -9,6 +9,8 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     private var epoch: Int64?
     private var restoring = false
     private var refreshOnReturn = false
+    private var previewOnline = false
+    private var checkingPreviews = false
     private let flag = StopFlag()
     @Published private(set) var organizer: PhotoSetOrganizer?
     var organizing: PhotoSetDay? { organizer?.day }
@@ -50,6 +52,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     func load() {
         guard let browser, valid else { invalidate(); return }
         let url = browser.db.url, ratings = RatingSnapshot(browser.db)
+        let previews = PhotoSetPreviews(pipeline: browser.pipe, stamp: browser.pipe.epoch, online: browser.online)
         let query = browser.semanticQuery == nil ? nil : browser.resultCounts.setQuery
         let canExpand = browser.hasPhotoSetStarFilter && (browser.semanticQuery == nil || query != nil)
         let scope = canExpand ? SearchScope(browser, withoutStars: true) : nil
@@ -80,12 +83,13 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
                 } else { ranked = candidates }
                 let revision = try db.photoSetRevision(libraryID)
                 let groups = try db.photoSetCatalog(local + source, matching: ranked, libraryID: libraryID,
-                                                    access: access, flag: flag)
+                                                    access: access, flag: flag, previews: previews)
                 let catalog = try db.selectingCovers(in: groups, libraryID: libraryID, using: ratings, flag: flag)
                 return (catalog, PhotoSetWall(catalog, focusing: original), epoch, revision)
             }
             DispatchQueue.main.async {
                 guard let self, !flag.value else { return }
+                if self.browser?.setPicker?.covers.tool === self { return }
                 guard self.valid else { self.invalidate(); return }
                 do {
                     let (catalog, wall, epoch, revision) = try work.get()
@@ -94,17 +98,22 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
                         return
                     }
                     self.epoch = epoch
-                    if self.catalog != nil {
-                        let prior = self.organizer
-                        self.display(catalog, selecting: prior?.current.id)
-                        if let prior, self.organizer?.current.id == prior.current.id {
-                            let visible = Set(self.organizer?.current.photos.map(\.cacheID) ?? [])
-                            self.organizer?.selected = prior.selected.intersection(visible)
-                        }
-                    } else {
+                    self.previewOnline = previews.online
+                    if self.catalog == nil {
                         self.catalog = catalog
                         self.coverIndex = wall.focus
                         self.wall = wall
+                    } else {
+                        let previous = self.organizer
+                        self.display(catalog, selecting: previous?.current.id)
+                        if let previous, previous.current.photos.map(\.cacheID) == self.organizer?.current.photos.map(\.cacheID) {
+                            self.organizer?.selected = previous.selected
+                            self.organizer?.anchor = previous.anchor
+                            self.organizer?.previewIndex = previous.previewIndex
+                        } else if let previous, self.organizer?.current.id == previous.current.id {
+                            let visible = Set(self.organizer?.current.photos.map(\.cacheID) ?? [])
+                            self.organizer?.selected = previous.selected.intersection(visible)
+                        }
                     }
                     self.checkAccess()
                 } catch { self.issue = error.localizedDescription }
@@ -113,6 +122,32 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     }
 
     func stop() { flag.stop() }
+
+    // Retry missing covers on the existing access timer, off the main
+    // thread. Read the current library decision when a preview arrives.
+    func refreshCovers() {
+        checkAccess()
+        guard valid, !restoring, !checkingPreviews, let browser, let catalog else { return }
+        if previewOnline != browser.online { load(); return }
+        let missing = catalog.allGroups.filter { !$0.isPending && !$0.unavailable.isEmpty }
+        guard !missing.isEmpty else { return }
+        checkingPreviews = true
+        let previews = PhotoSetPreviews(pipeline: browser.pipe, stamp: browser.pipe.epoch, online: browser.online)
+        let corrections = browser.db.identities.corrections
+        browser.semantic.queries.async { [weak self, flag] in
+            let recovered = missing.contains { group in
+                !flag.value && group.photos.contains {
+                    group.unavailable.contains($0.cacheID) &&
+                    (group.coverIdentity == nil || corrections.identity($0) == group.coverIdentity) && previews.available($0)
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.checkingPreviews = false
+                if recovered && self.valid && !self.restoring { self.load() }
+            }
+        }
+    }
 
     private func invalidate(clearSelection: Bool = false) {
         guard !flag.value else { return }
@@ -228,6 +263,21 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
 
     func acceptRecommendation() {
         if let target = organizer?.recommendedTarget { move(to: target.id) }
+    }
+
+    func setCover() {
+        checkAccess()
+        guard valid, !restoring, let browser, let organizer, let shot = organizer.coverCandidate,
+              var updated = catalog, let index = updated.allGroups.firstIndex(where: { $0.id == organizer.current.id })
+        else { return }
+        var operation = PhotoSetOperation(moved: [], offset: browser.db.identities.clockOffset)
+        let identity = browser.db.identity(shot)
+        operation.chooseCover(identity, for: organizer.current, in: updated.records)
+        updated.records.members.merge(operation.after.members) { _, new in new }
+        updated.records.sets.merge(operation.after.sets) { _, new in new }
+        updated.allGroups[index].coverIdentity = identity
+        if !organizer.current.unavailable.contains(shot.cacheID) { updated.allGroups[index].displayCover(shot) }
+        commit(operation, updated: updated, selecting: organizer.current.id, message: "已更换封面")
     }
 
     func move(to id: String?) {
@@ -537,7 +587,7 @@ private struct PhotoSetPanel: View {
             }
         }
         .onExitCommand(perform: session.escape)
-        .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in session.checkAccess() }
+        .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in session.refreshCovers() }
     }
 }
 

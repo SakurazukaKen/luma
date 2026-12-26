@@ -21,15 +21,19 @@ struct SemanticPhotoSet: Identifiable {
     var evidence = [String: PhotoSetEvidence]()
     var recommendations = [String: String]()
     var adjusted = Set<String>()
+    var unavailable = Set<String>()
     var number = 0
     var name: String { isPending ? "待整理" : String(format: "套图 %02d", number) }
+    // An offline card may show a different photo. Only this identity may
+    // travel with a membership edit to the shared library.
+    var coverIdentity: String?
     private(set) var coverPhoto: Shot?
     private(set) var previews = [Shot]()
     var cover: Shot { coverPhoto ?? photos[0] }
 
     mutating func displayCover(_ shot: Shot) {
         coverPhoto = shot
-        let others = photos.filter { $0.id != shot.id }
+        let others = photos.filter { $0.id != shot.id && !unavailable.contains($0.cacheID) }
         // Round to the nearest third, including the first and last frame.
         previews = others.count <= 4 ? others : (0...3).map { others[($0 * (others.count - 1) + 1) / 3] }
     }
@@ -42,6 +46,7 @@ struct PhotoSetCatalog {
     var matching: Set<String>
     let matched: Set<String>
     var records: PhotoSetRecords
+    var removals = PhotoSetRemovals()
     var groups: [SemanticPhotoSet] { allGroups.filter { matching.contains($0.id) } }
 }
 
@@ -91,7 +96,7 @@ extension Ratings {
     }
 
     func photoSetCatalog(_ photos: [Shot], matching hits: [Shot], libraryID: String,
-                         access: AnalysisAccess, flag: StopFlag) throws -> PhotoSetCatalog {
+                         access: AnalysisAccess, flag: StopFlag, previews: PhotoSetPreviews? = nil) throws -> PhotoSetCatalog {
         try flag.checkpoint()
         let index = try SemanticIndex(directory: directory)
         let epoch = try index.analysisGeneration()
@@ -100,7 +105,8 @@ extension Ratings {
 
         let selected = Set(hits.map(\.cacheID))
         var copies = [String: [Shot]](), matched = Set<String>()
-        for shot in RecycledCopies(directory: directory).visible(photos) {
+        let trash = RecycledCopies(directory: directory)
+        for shot in trash.visible(photos) {
             try flag.checkpoint()
             guard access.visible(shot), !isRecyclePath(shot.folder) else { continue }
             let key = identity(shot)
@@ -133,8 +139,14 @@ extension Ratings {
             return displayed
         }
 
+        var unavailable = Set<String>()
         let members = try copies.map { key, copies -> PhotoSetMember in
             try flag.checkpoint()
+            var copies = copies
+            if let previews {
+                if let i = copies.firstIndex(where: previews.available) { copies.swapAt(0, i) }
+                else { unavailable.insert(key) }
+            }
             let days = Set(copies.compactMap(\.indexedCaptureDay))
             return try PhotoSetMember(identity: key, copies: copies, day: days.count == 1 ? days.first : nil,
                                       people: annotations(copies))
@@ -180,6 +192,7 @@ extension Ratings {
                 groups.append(SemanticPhotoSet(id: id, day: member.day, photos: [], isPending: placement == nil))
             }
             groups[slot].photos.append(member.shot)
+            if unavailable.contains(member.identity) { groups[slot].unavailable.insert(member.shot.cacheID) }
             groups[slot].evidence[member.shot.cacheID] = evidence
             if let recommendation { groups[slot].recommendations[member.shot.cacheID] = recommendation }
             if manual?.adjusted == true { groups[slot].adjusted.insert(member.shot.cacheID) }
@@ -191,6 +204,7 @@ extension Ratings {
               try index.policyToken() == access.token, try index.analysisGeneration() == epoch else {
             throw fault("标注、分析或授权已变化，请重新检索")
         }
-        return PhotoSetCatalog(allGroups: groups, matching: matching, matched: matched, records: records)
+        let removals = PhotoSetRemovals(trash: trash, access: access, visible: copies.keys, corrections: identities.corrections)
+        return PhotoSetCatalog(allGroups: groups, matching: matching, matched: matched, records: records, removals: removals)
     }
 }

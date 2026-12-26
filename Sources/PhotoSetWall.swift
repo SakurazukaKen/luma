@@ -1,4 +1,64 @@
 import Foundation
+import ImageIO
+
+// Shared file paths may be unmounted. Check the local caches for their
+// exact frame without contacting the NAS or decoding an original.
+struct PhotoSetPreviews {
+    let pipeline: Pipeline
+    let stamp: String
+    let online: Bool
+
+    func available(_ shot: Shot) -> Bool {
+        if shot.sharedRevision != nil || shot.sharedDigests != nil {
+            if online { return true }
+        } else if fm.isReadableFile(atPath: shot.path(shot.jpg ?? shot.main)) ||
+                    (shot.paired && fm.isReadableFile(atPath: shot.path(shot.main))) {
+            return true
+        }
+        if pipeline.get(shot, .tile) != nil || pipeline.get(shot, .view) != nil { return true }
+        return [Quality.tile, .view].contains {
+            let url = Request(shot: shot, quality: $0).cacheURL(stamp)
+            guard let image = CGImageSourceCreateWithURL(url as CFURL, nil) else { return false }
+            return CGImageSourceGetCount(image) > 0 && CGImageSourceGetStatus(image) == .statusComplete
+        }
+    }
+}
+
+// Only a verified removal is evidence of loss. A missing volume, a partial
+// listing or a filtered view must not retire a cover. An archive's retained
+// copy counts even when its mount is absent, until it too is removed.
+struct PhotoSetRemovals {
+    var hidden = Set<String>()
+    var purged = Set<String>()
+
+    init() {}
+
+    init(trash: RecycledCopies, access: AnalysisAccess, visible: Dictionary<String, [Shot]>.Keys,
+         corrections: PhotoCorrections) {
+        guard !trash.records.isEmpty || !access.deleted.isEmpty else { return }
+        var removed = Set<PhotoCopy>(), retained = Set<PhotoCopy>(), recoverable = Set<PhotoCopy>()
+        func key(_ path: String, _ frame: FrameDigests) -> PhotoCopy {
+            PhotoCopy(path: path, digest: frame.primary)
+        }
+        for entry in trash.records where entry.pathBatch == nil {
+            let copies = recycledFrames(entry.members).map(key)
+            removed.formUnion(copies)
+            if entry.purgedAt == nil { recoverable.formUnion(copies) }
+            retained.formUnion(recycledFrames(entry.retained).map(key))
+        }
+        for (path, frames) in access.deleted {
+            for frame in frames.keys {
+                let copy = key(path, FrameDigests(stored: frame))
+                if removed.insert(copy).inserted { recoverable.insert(copy) }
+            }
+        }
+        func identity(_ copy: PhotoCopy) -> String { corrections.detached[copy] ?? copy.digest }
+        hidden = Set(removed.map(identity))
+        hidden.subtract(retained.subtracting(removed).map(identity))
+        hidden.subtract(visible)
+        purged = hidden.subtracting(recoverable.map(identity))
+    }
+}
 
 enum PhotoSetQuery {
     case indexed(SemanticProfile, SemanticVector?)
@@ -48,7 +108,7 @@ extension SemanticPhotoSet {
             let observation = evidence[shot.cacheID]
             return (ratings.knownStars(shot) ?? 0, observation?.quality ?? 0, observation?.representativeness ?? 0)
         }
-        return photos.max { rank($0) < rank($1) }
+        return photos.lazy.filter { !unavailable.contains($0.cacheID) }.max { rank($0) < rank($1) }
     }
 }
 
@@ -69,27 +129,70 @@ extension Ratings {
             """, [libraryID])
         let saved = Dictionary(uniqueKeysWithValues: rows.map { ($0[0], $0[1]) })
         var initial = [String: String]()
+        var repair = PhotoSetOperation(moved: [], offset: identities.clockOffset)
+        repair.automatic = true
         var sets = catalog.allGroups
         var ordinals = [String: Int]()
         for i in sets.indices where !sets[i].isPending {
             try flag.checkpoint()
-            let set = sets[i], prior = catalog.records.sets[set.id]?.value?.cover ?? saved[set.id]
+            let set = sets[i], protection = catalog.records.sets[set.id]?.value
+            let prior = protection == nil ? saved[set.id] : protection?.cover
+            let existing = prior.flatMap { photo in
+                set.photos.first { !set.unavailable.contains($0.cacheID) && ratings.corrections.identity($0) == photo }
+            }
             ordinals[set.day ?? "", default: 0] += 1
             sets[i].number = ordinals[set.day ?? ""]!
-            let existing = prior.flatMap { photo in set.photos.first { ratings.corrections.identity($0) == photo } }
+            sets[i].coverIdentity = prior
+            // An authorized offline index remains browsable even when none
+            // of its members have a preview yet. Do not elect a placeholder.
             guard let chosen = existing ?? set.automaticCover(using: ratings) else { continue }
+            let photo = ratings.corrections.identity(chosen)
+            let replace = prior.map { catalog.removals.hidden.contains($0) } ?? true
+            sets[i].coverIdentity = replace ? photo : prior
             sets[i].displayCover(chosen)
-            if prior == nil { initial[set.id] = ratings.corrections.identity(chosen) }
+            if replace {
+                if protection != nil { repair.chooseCover(photo, for: set, in: catalog.records) }
+                else { initial[set.id] = photo }
+            }
         }
-        if !initial.isEmpty {
+        for photo in catalog.removals.purged {
+            if let member = catalog.records.members[photo], member.value != nil {
+                repair.before.members[photo] = member
+                repair.after.members[photo] = PhotoSetRevision(version: repair.id, value: nil)
+            }
+        }
+        // A hidden set has no candidate. Clear only the permanently removed
+        // identity and keep any remaining protection for a later restore.
+        for (id, record) in catalog.records.sets where repair.after.sets[id] == nil {
+            guard let value = record.value, let cover = value.cover, catalog.removals.purged.contains(cover) else { continue }
+            repair.before.sets[id] = record
+            let replacement = PhotoSetProtection(cover: nil, locked: value.locked)
+            repair.after.sets[id] = PhotoSetRevision(version: repair.id, value: replacement)
+        }
+        if !repair.after.sets.isEmpty || !repair.after.members.isEmpty {
+            try flag.checkpoint()
+            try commitPhotoSet(repair, library: libraryID)
+        }
+        let discarded = saved.filter { catalog.removals.purged.contains($0.value) && initial[$0.key] == nil }
+        if !initial.isEmpty || !discarded.isEmpty {
             try peopleTransaction {
+                for (id, old) in discarded {
+                    try peopleSQL("DELETE FROM photo_set_cover WHERE library=? AND set_id=? AND photo=?", [libraryID, id, old])
+                }
                 for (id, photo) in initial {
                     try flag.checkpoint()
-                    try payloads(String.self, "INSERT OR IGNORE INTO photo_set_cover VALUES(?,?,?)", [libraryID, id, photo])
+                    if let old = saved[id] {
+                        try peopleSQL("UPDATE photo_set_cover SET photo=? WHERE library=? AND set_id=? AND photo=?",
+                                      [photo, libraryID, id, old])
+                    } else {
+                        try peopleSQL("INSERT OR IGNORE INTO photo_set_cover VALUES(?,?,?)", [libraryID, id, photo])
+                    }
                 }
             }
         }
         var result = catalog
+        result.records.members.merge(repair.after.members) { _, new in new }
+        result.records.sets.merge(repair.after.sets) { _, new in new }
         result.allGroups = sets
         return result
     }

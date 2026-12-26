@@ -91,12 +91,13 @@ extension Browser {
 private actor WorkspaceTileReader {
     static let shared = WorkspaceTileReader()
 
-    func thumbnail(_ shot: Shot) -> CGImage? {
+    func thumbnail(_ shot: Shot, stamp: String) -> CGImage? {
         guard !Task.isCancelled else { return nil }
-        #if LUMA2
-        if let frame = shot.frameVersion, let source = CGImageSourceCreateWithURL(OfflineThumbnails.file(frame) as CFURL, nil),
-           let thumbnail = decode(source, 480) { return thumbnail }
-        #endif
+        for quality in [Quality.tile, .view] {
+            let url = Request(shot: shot, quality: quality).cacheURL(stamp)
+            if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+               let thumbnail = decode(source, 480) { return thumbnail }
+        }
         return render(Request(shot: shot, quality: .tile))
     }
 }
@@ -122,7 +123,7 @@ struct WorkspaceThumbnail: View {
             else { Image(systemName: "photo").foregroundStyle(.secondary) }
         }.clipShape(RoundedRectangle(cornerRadius: fill ? 0 : 5)).task(id: shot.cacheID) {
             image = pipeline.get(shot, .tile) ?? pipeline.get(shot, .view)
-            if image == nil, let tile = await WorkspaceTileReader.shared.thumbnail(shot), !Task.isCancelled {
+            if image == nil, let tile = await WorkspaceTileReader.shared.thumbnail(shot, stamp: pipeline.epoch), !Task.isCancelled {
                 image = NSImage(cgImage: tile, size: .zero)
             }
         }

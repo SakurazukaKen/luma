@@ -175,6 +175,43 @@ func checkSemanticPhotoSets(_ base: URL) throws {
         throw fault("最早的清晰人脸同时接近甲乙，须待整理，不得作为中间人脸串联不同主体")
     }
 
+    // A profile seen first has little in common with any single front view.
+    // The different angles together identify the subject, including on return.
+    let angles = try (1...8).map { id -> Shot in
+        var face = [Float](repeating: 0, count: 10)
+        face[0] = id == 1 ? 0.60 : 0.73
+        face[id + 1] = sqrt(1 - face[0] * face[0])
+        return try cached(id, face, minute: id < 5 ? 4 : 20)
+    }
+    try seedOldFrames(base, images: Dictionary(uniqueKeysWithValues: angles.map { ($0.frameVersion!, scene([1,0,0])) }))
+    let poses = try browse(angles + guest)
+    guard poses.count == 2, poses.allSatisfy({ !$0.isPending }),
+          poses.map({ $0.photos.map(\.id) }) == [angles, guest].map({ $0.map(\.id) }) else {
+        throw fault("同装不同角度的多张正脸可共同支持侧脸，穿插的其他主体仍独立成套 · \(poses.map { $0.photos.count })")
+    }
+
+    let reverseAngles = try (2...8).map { id -> Shot in
+        var face = [Float](repeating: 0, count: 20)
+        face[1] = 0.73
+        face[id + 10] = sqrt(1 - face[1] * face[1])
+        return try cached(id, face, minute: 7)
+    }
+    try seedOldFrames(base, images: Dictionary(uniqueKeysWithValues: reverseAngles.map { ($0.frameVersion!, scene([1,0,0])) }))
+    let lookalikes = try browse([rival] + angles + reverseAngles)
+    guard lookalikes.first(where: \.isPending)?.photos.map(\.id) == [rival.id],
+          lookalikes.filter({ !$0.isPending }).map({ $0.photos.map(\.id) }) ==
+            [angles, reverseAngles].map({ $0.map(\.id) }) else {
+        throw fault("第一张人脸与两人都相近，即使没有重复角度也不能串联合并两位主体")
+    }
+
+    let profile = try cached(15, [0.48,0,-sqrt(1 - 0.48 * 0.48)], minute: 20)
+    try seedOldFrames(base, images: [profile.frameVersion!: scene([1,0,0])])
+    let corroborated = try browse(angles + [profile])
+    guard corroborated.count == 1, corroborated.first?.photos.map(\.id) == (angles + [profile]).map(\.id),
+          try browse([first, later, profile]).first(where: \.isPending)?.photos.map(\.id) == [profile.id] else {
+        throw fault("只有多个不同角度共同支持时才可接纳较偏的侧脸，不能靠重复的单一角度放宽判断")
+    }
+
     let noHat = try cached(18, [1,0], minute: 8)
     let noCoat = try cached(19, [1,0], minute: 8)
     try seedOldFrames(base, images: [noHat.frameVersion!: scene([0.83, sqrt(1 - 0.83 * 0.83), 0]),
@@ -399,6 +436,20 @@ func checkSemanticPhotoSets(_ base: URL) throws {
         throw fault("已标背景及忽略人物不影响主体匹配，另有未核实人脸的偶发合照不能计入单人套")
     }
 
+    // The subject fills the frame. A distant passer-by does not turn a
+    // single portrait into a group shot, in either detection order.
+    let small = FaceDetection(box: [0.8,0.1,0.85,0.15], eyes: [[0.81,0.12],[0.84,0.12]],
+                              confidence: 0.96, vector: detected([0,1], at: 0.8).vector)
+    let closer = detected([1,0], at: 0.2)
+    let crowd = try [cached(1, nil, minute: 27, faces: [small, closer]),
+                     cached(2, nil, minute: 27, faces: [closer, small])]
+    try seedOldFrames(base, images: Dictionary(uniqueKeysWithValues: crowd.map { ($0.frameVersion!, scene([1,0,0])) }))
+    let bystanders = try browse(singlesA + [otherPair] + crowd)
+    guard bystanders.first(where: { !$0.isPending })?.photos.map(\.id) == (singlesA + crowd).map(\.id),
+          bystanders.first(where: \.isPending)?.photos.map(\.id) == [otherPair.id] else {
+        throw fault("远景小脸不影响单人套，同框的其他明显人脸仍需核对")
+    }
+
     // Existing whole-frame features can support a back view with no
     // detection result and a close-up with a weak face in between direct hits.
     let before = try cached(34, [1,0], minute: 25)
@@ -418,6 +469,35 @@ func checkSemanticPhotoSets(_ base: URL) throws {
         guard let explanation = included[0].evidence[member.cacheID], explanation.basis == .neighbors,
               explanation.supportingIdentities == sources else {
             throw fault("补入的每张照片都须能核对原始直接命中，不能用另一张补入照片作为依据")
+        }
+    }
+
+    // Only one side has portraits. Each inferred shot must be supported
+    // independently, and a later frame cannot cite the inferred ones.
+    let direct = try [cached(1, [1,0], minute: 28), cached(3, [1,0], minute: 28)]
+    let turn = try cached(5, nil, minute: 28)
+    let side = try cached(10, nil, minute: 28, faces: [detected([1,0], at: 0.1, confidence: 0.62)])
+    let tooLate = try cached(24, nil, minute: 28)
+    for shot in [turn, tooLate] {
+        try index.analyzeFaces(shot, access: access, detect: { _ in [] }, authorized: { true })
+    }
+    let tail = direct + [turn, side, tooLate]
+    try seedOldFrames(base, images: Dictionary(uniqueKeysWithValues: tail.map { ($0.frameVersion!, scene([1,0,0])) }))
+    let trailing = try browse(tail.reversed())
+    guard let directSet = trailing.first(where: { !$0.isPending }),
+          directSet.photos.map(\.id) == tail.dropLast().map(\.id),
+          trailing.first(where: \.isPending)?.photos.map(\.id) == [tooLate.id],
+          [turn, side].allSatisfy({ directSet.evidence[$0.cacheID]?.supportingIdentities == direct.map(db.identity) })
+    else { throw fault("连拍末尾背影与弱人脸可各自得到附近两张直接照片支持，不能继续推断更晚的背影") }
+
+    let loneGuest = try cached(7, [0,1], minute: 28)
+    let cut = try cached(4, nil, minute: 28)
+    try seedOldFrames(base, images: [loneGuest.frameVersion!: scene([1,0,0]), cut.frameVersion!: scene([0,0,1])])
+    for stop in [loneGuest, cut] {
+        let interrupted = try browse(direct + [stop, turn])
+        guard interrupted.first(where: { !$0.isPending })?.photos.map(\.id) == direct.map(\.id),
+              Set(interrupted.first(where: \.isPending)?.photos.map(\.id) ?? []) == [turn.id, stop.id] else {
+            throw fault("另有未成套的主体竞争或画面切换时，背影不应跟随先前连拍")
         }
     }
 

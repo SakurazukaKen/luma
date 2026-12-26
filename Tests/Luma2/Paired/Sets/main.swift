@@ -57,6 +57,9 @@ func reconnect(keepingDay: Bool = false) throws {
         !browser.checkingProtection && !browser.checkingPeopleInventory && browser.scanning == nil &&
             !browser.searching && browser.sharedCheckpoint?.complete == true
     }
+    // Only the generated gallery is mounted. Disconnecting the metadata
+    // transport never makes these local test JPEGs unreadable.
+    browser.online = true
     if browser.sharedRatingMessage.contains("待重试") { throw fault(browser.sharedRatingMessage) }
 }
 

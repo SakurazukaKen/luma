@@ -77,6 +77,7 @@ let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 8
     samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
 let jpeg = image.representation(using: .jpeg, properties: [:])!
 try checkPhotoSetOrganizer(temporary, jpeg: jpeg)
+try checkPhotoSetCovers(temporary, jpeg: jpeg)
 try checkPhotoSetWall(temporary, jpeg: jpeg)
 try checkPhotoSetPages(temporary, jpeg: jpeg)
 try testUnverifiedNAS(temporary)
