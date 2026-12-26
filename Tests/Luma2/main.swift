@@ -47,6 +47,8 @@ print("PASS · 独立应用、数据、缓存和设备凭据，启用正式版�
 
 let temporary = dir(environment["TMPDIR"]!).appendingPathComponent(UUID().uuidString, isDirectory: true)
 try fm.createDirectory(at: temporary, withIntermediateDirectories: true)
+try checkCardReview(temporary.appendingPathComponent("CardReview"))
+try checkArchiveSamples(temporary.appendingPathComponent("ArchiveSamples"))
 let catalog = temporary.appendingPathComponent("指定.lrcat")
 let other = temporary.appendingPathComponent("其他.lrcat")
 try Data().write(to: catalog)

@@ -3,6 +3,35 @@ import Foundation
 import Network
 import Security
 
+#if LUMA2
+// A watch can stay open for seconds by design. Only short interactive calls
+// should compete with bulk SMB traffic. Never replay a device operation.
+final class NASWorkload {
+    static let shared = NASWorkload()
+    private let lock = NSLock()
+    private var transfers = 0, interactive = 0
+    var transferring: Bool { lock.withLock { transfers > 0 } }
+    var shouldYield: Bool { lock.withLock { interactive > 0 } }
+
+    func startTransfer() { lock.withLock { transfers += 1 } }
+    func endTransfer() { lock.withLock { transfers -= 1 } }
+
+    func request<T>(_ operation: String, send: (Int) throws -> T) rethrows -> T {
+        if operation == "backup.verifyBatch" { return try send(60) }
+        // Polling can span every page of a large library. Keep its longer
+        // network timeout without treating the entire poll as a user gesture.
+        let timeout = transferring ? 24 : 12
+        if ["status", "protection.check", "jobs.overview", "ratings.sync"].contains(operation) {
+            return try send(timeout)
+        }
+        guard operation == "faces.groups" || operation == "faces.portraits" else { return try send(12) }
+        lock.withLock { interactive += 1 }
+        defer { lock.withLock { interactive -= 1 } }
+        return try send(timeout)
+    }
+}
+#endif
+
 enum DeviceFailure: LocalizedError {
     case code, workerCode, identity, incompatible, connection, unauthorized, forbidden, credential
     case localNetworkDenied
@@ -80,7 +109,13 @@ struct MacDevice: Codable, Equatable {
         var bytes = Data("LUMA1 ".utf8)
         bytes.append(try JSONSerialization.data(withJSONObject: request))
         bytes.append(10)
+        #if LUMA2
+        let data = try NASWorkload.shared.request(operation) { seconds in
+            try DeviceExchange(seconds: seconds).send(bytes, to: self, pin: pin)
+        }
+        #else
         let data = try DeviceExchange().send(bytes, to: self, pin: pin)
+        #endif
         guard let response = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { throw DeviceFailure.incompatible }
         switch response["error"] as? String {
@@ -96,7 +131,8 @@ struct MacDevice: Codable, Equatable {
 /// Network.framework may resume a waiting connection when the user grants access.
 struct DeviceRequest {
     enum Action: Equatable { case wait, send, fail(DeviceFailure) }
-    let deadline = DispatchTime.now() + 12
+    let deadline: DispatchTime
+    init(seconds: Int = 12) { deadline = .now() + .seconds(seconds) }
     private var submitted = false
     private var waitingFailure = DeviceFailure.connection
 
@@ -139,7 +175,8 @@ private final class DeviceExchange {
     private var response = Data()
     // The timeout runs off the callback queue and must never wait for that queue to drain.
     private let requestLock = NSLock()
-    private var request = DeviceRequest()
+    private var request: DeviceRequest
+    init(seconds: Int = 12) { request = DeviceRequest(seconds: seconds) }
     private let limit = 4 * 1024 * 1024
 
     private func finish(_ value: Result<Data, Error>) {

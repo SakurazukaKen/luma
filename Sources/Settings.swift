@@ -286,11 +286,15 @@ extension Browser {
     func startLibrary() {
         transfers.refresh()
         #if LUMA2
+        #if !LUMA_TESTING
+        watchCards()
+        #endif
         if singlePhoto {
             pipe.source = root
             load(checkShared: false)
             return
         }
+        transfers.syncBin()
         let hasLocal = !LibrarySettings().localRoots.isEmpty || Lightroom.selectedCatalog() != nil
         if root.isEmpty && !hasLocal {
             status = "等待选择"
@@ -336,33 +340,42 @@ extension Browser {
     #endif
 
     #if LUMA2
-    // Only on launch. Local photos and the cached index are already loading.
-    private func mountStartupShare() {
-        let settings = LibrarySettings(), path = root, generation = macGeneration
-        guard settings.browseByFolder, settings.source == path, let share = settings.share,
-              let name = share.path.split(separator: "/").first, let opening = scanning else { return }
+    // Both startup and in-flight recovery use only the configured share and
+    // saved system credentials. Never mount over a folder, link or other disk.
+    static func mountConfiguredShare(_ path: String, cancelled: @escaping () -> Bool,
+                                     completion: @escaping (Bool) -> Void) {
+        let settings = LibrarySettings()
+        guard settings.source == path, let share = settings.share,
+              let name = share.path.split(separator: "/").first else { completion(false); return }
         let volume = "/Volumes/" + name
         guard path == volume || path.hasPrefix(volume + "/"),
-              !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { return }
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            // Never mount over an existing volume, local folder or symbolic link.
+              !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { completion(false); return }
+        DispatchQueue.global(qos: .utility).async {
             var info = stat()
-            guard lstat(volume, &info) != 0, errno == ENOENT, !opening.value else { return }
+            guard lstat(volume, &info) != 0, errno == ENOENT, !cancelled() else { completion(false); return }
             let options = NSMutableDictionary()
             options[kNAUIOptionKey] = kNAUIOptionNoUI
             var request: AsyncRequestID?
-            NetFSMountURLAsync(share as CFURL, nil, nil, nil, options, nil, &request, .global(qos: .utility)) {
+            let result = NetFSMountURLAsync(share as CFURL, nil, nil, nil, options, nil, &request, .global(qos: .utility)) {
                 status, _, points in
-                guard status == 0, (points as? [String])?.contains(volume) == true,
-                      BrowseDirectory.smbVolume(path), access(path, R_OK) == 0 else { return }
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, root == path, macGeneration == generation, !singlePhoto,
-                          LibrarySettings().share == share, !online, !onMac, !opening.value,
-                          scanning == nil || scanning === opening, copying == nil, !transfers.busy,
-                          sharedSync == nil, resultSync == nil else { return }
-                    if sharedCheckpoint != nil { sharedSourceConnected() }
-                    else { load(afterMount: true) }
-                }
+                completion(status == 0 && (points as? [String])?.contains(volume) == true &&
+                           BrowseDirectory.smbVolume(path) && access(path, R_OK) == 0 && LibrarySettings().share == share)
+            }
+            if result != 0 { completion(false) }
+        }
+    }
+
+    private func mountStartupShare() {
+        let path = root, generation = macGeneration
+        guard LibrarySettings().browseByFolder, let opening = scanning else { return }
+        Self.mountConfiguredShare(path, cancelled: { opening.value }) { [weak self] connected in
+            guard connected else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, root == path, macGeneration == generation, !singlePhoto,
+                      !online, !onMac, !opening.value, scanning == nil || scanning === opening,
+                      copying == nil, !transfers.busy, sharedSync == nil, resultSync == nil else { return }
+                if sharedCheckpoint != nil { sharedSourceConnected() }
+                else { load(afterMount: true) }
             }
         }
     }

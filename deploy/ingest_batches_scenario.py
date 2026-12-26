@@ -213,6 +213,31 @@ with TemporaryDirectory() as tmp:
     assert [g["location"] for g in restored["groups"] if g["state"] == "missing"] == ["260101/old"]
     print("PASS · volume replacement rolls back the interrupted batch and defers missing until success")
 
+    # A Mac publishes a new receipt using atomic rename while we enumerate.
+    # Two changes in succession must defer the scan, not disconnect the NAS.
+    original_listing = ingest.listing
+    def publish_during_scan(fd, folder):
+        result = original_listing(fd, folder)
+        if not folder:
+            before = os.fstat(fd).st_mtime_ns
+            temp = root / ".uploading"
+            temp.write_bytes(b"{}")
+            temp.replace(root / ".luma-transfer-test")
+            # tmpfs can coalesce both renames into the same clock tick.
+            os.utime(fd, ns=(before, before + 1_000_000_000))
+        return result
+    with patch.object(ingest, "listing", publish_during_scan):
+        try:
+            ingest.scan(root, automatic=True)
+        except ingest.ScanBusy:
+            pass
+        else:
+            raise AssertionError("Expected an incomplete scan")
+    after_busy, busy_status = inventory()
+    assert after_busy == restored and busy_status["lastSuccess"] == report["lastSuccess"]
+    (root / ".luma-transfer-test").unlink()
+    print("PASS · concurrent receipt publication keeps the verified volume online")
+
     # A Mac removal can arrive before the file is moved. Once reconfirmed,
     # that same deleted copy must remain hidden and keep its revision.
     copy = recent / "IMG33.ARW"

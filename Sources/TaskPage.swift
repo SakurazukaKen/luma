@@ -10,6 +10,24 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
     @Published private(set) var matrix: TaskMatrix?
     @Published var previewPhoto: String?
     @Published private(set) var showingNodes = false
+    let bin = BinSelection()
+    var showingBin: Bool {
+        category == .files && transferTab == .bin && matrix == nil && !showingNodes && dispatch == nil && !showPaths
+    }
+    @Published var transferTab: TransferTab = .queues
+    @Published var category: TaskCategory?
+    @Published var issues = false
+    @Published var showPaths = false
+
+    func showTransfers(history: Bool = false) {
+        showOverview()
+        showPaths = false
+        if dispatch != nil { browser?.closeNASDispatch() }
+        issues = false
+        category = .files
+        transferTab = history ? .history : .queues
+        update(force: true)
+    }
 
     func showNodes() {
         showOverview()
@@ -43,6 +61,7 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
     }
 
     func handle(_ event: NSEvent) -> Bool {
+        if showingBin, let browser { return bin.handle(event, in: browser.transfers.trash) }
         if previewPhoto != nil {
             switch event.keyCode {
             case 53: previewPhoto = nil
@@ -114,11 +133,21 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
         update()
         refresh()
         localTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.update() }
-        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.refresh() }
+        timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            // The transfer panel has its own live progress. Don't pull the
+            // full remote AI queue on every tick while looking at files.
+            if category == .files && matrix == nil && !showingNodes && dispatch == nil &&
+                browser?.transfers.active != nil && Date().timeIntervalSince(lastRefresh) < 30 { return }
+            refresh()
+        }
     }
+
+    private var lastRefresh = Date.distantPast
 
     func refresh() {
         guard let browser, !browser.singlePhoto, flag == nil, !sending else { return }
+        lastRefresh = Date()
         let paired = browser.ratingPeer, request = StopFlag()
         flag = request
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -169,9 +198,8 @@ final class TaskWorkspace: ObservableObject, WorkspaceTool {
 
 struct TaskPage: View {
     @ObservedObject var page: TaskWorkspace
-    @State private var category: TaskCategory?
-    @State private var issues = false
-    @State private var showPaths = false
+    private var category: TaskCategory? { page.category }
+    private var issues: Bool { page.issues }
     private var overview: TaskOverview { page.overview }
 
     private func destination(_ text: String, _ icon: String, count: Int? = nil, selected: Bool = false,
@@ -193,10 +221,16 @@ struct TaskPage: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 5) {
             destination("队列总览", "square.grid.2x2", count: overview.tasks.count - overview.completed,
-                        selected: category == nil && !issues) { category = nil; issues = false }
+                        selected: category == nil && !issues) { page.category = nil; page.issues = false }
             destination("待处理", "exclamationmark.circle", count: overview.issues,
-                        selected: issues) { category = nil; issues = true }
-            destination("传输记录与回收站", "clock") { page.browser?.transfers.show() }
+                        selected: issues) { page.category = nil; page.issues = true }
+            destination("文件传输", "arrow.left.arrow.right", selected: category == .files && page.transferTab != .bin) {
+                page.showTransfers()
+            }
+            destination("回收站", "trash", selected: page.showingBin) {
+                page.showTransfers()
+                page.transferTab = .bin
+            }
             if page.browser?.singlePhoto == false {
                 destination("提前执行分析…", "forward.fill") { page.browser?.showEarlyAnalysis() }
                 destination("计算节点", "cpu") { page.showNodes() }
@@ -204,12 +238,12 @@ struct TaskPage: View {
             }
             Divider().padding(.vertical, 8)
             Text("队列分类").font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12)
-            ForEach(TaskCategory.allCases, id: \.self) { group in
+            ForEach(TaskCategory.allCases.filter { $0 != .files }, id: \.self) { group in
                 let count = overview.tasks.lazy.filter { $0.queue.category == group && $0.state != .completed }.count
                 destination(group.rawValue, TaskQueue.allCases.first { $0.category == group }!.icon,
                             count: count, selected: category == group) {
-                    category = group
-                    issues = false
+                    page.category = group
+                    page.issues = false
                 }
             }
             Spacer()
@@ -244,11 +278,19 @@ struct TaskPage: View {
         let visible = overview.cards(in: group, issuesOnly: issues)
         return Group {
             if (category == nil || category == group) && !visible.isEmpty {
-                Text(group.rawValue).font(.title3.bold()).padding(.top, 6)
+                if group == .files {
+                    if category != .files {
+                        HStack {
+                            Text(group.rawValue).font(.title3.bold())
+                            Spacer()
+                            Button("传输管理") { page.showTransfers(history: true) }
+                        }
+                    }
+                } else { Text(group.rawValue).font(.title3.bold()).padding(.top, 6) }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 318), spacing: 14)], spacing: 14) {
                     ForEach(visible, id: \.self) { queue in
                         QueueCard(page: page, queue: queue, items: overview.queues[queue] ?? [], browser: page.browser,
-                                  openPhotos: { page.showPhotos(queue) }, openPaths: { showPaths = true })
+                                  openPhotos: { page.showPhotos(queue) }, openPaths: { page.showPaths = true })
                     }
                 }
             }
@@ -276,14 +318,26 @@ struct TaskPage: View {
     }
 
     var body: some View {
-        if showPaths {
-            PathPlanView(preview: page.paths) { showPaths = false }
+        if page.showPaths {
+            PathPlanView(preview: page.paths) { page.showPaths = false }
         } else if let session = page.dispatch {
             NASDispatchPanel(session: session, rated: session.rated) { page.browser?.closeNASDispatch() }
                 .frame(maxWidth: 680)
         } else {
             // Keep the overview mounted, including its exact scroll offset and filters.
-            HStack(spacing: 0) { sidebar; Divider(); content }
+            HStack(spacing: 0) {
+                sidebar
+                Divider()
+                if category == .files, let browser = page.browser {
+                    if page.transferTab == .bin {
+                        BinGallery(model: browser.transfers, selection: page.bin)
+                    } else {
+                        ManagerView(model: browser.transfers,
+                                    queues: AnyView(ScrollView { cards(.files).padding(14) }),
+                                    selectedTab: $page.transferTab)
+                    }
+                } else { content }
+            }
                 .opacity(page.matrix == nil && !page.showingNodes ? 1 : 0)
                 .allowsHitTesting(page.matrix == nil && !page.showingNodes)
                 .accessibilityHidden(page.matrix != nil || page.showingNodes)
@@ -318,18 +372,24 @@ private struct QueueCard: View {
             items.first { $0.state != .completed } ?? items.first
     }
 
+    private var transfer: Manager? {
+        if queue == .archive, browser?.transfers.active == nil, browser?.transfers.archiving == true { return browser?.transfers }
+        guard queue.category == .files, let manager = browser?.transfers,
+              let active = manager.active, items.contains(where: { $0.transferID == active }) else { return nil }
+        return manager
+    }
+
     private var detail: String {
+        if let transfer { return transfer.details }
         guard let item = prominent else { return "暂无任务" }
-        if queue.category == .files, let manager = browser?.transfers,
-           let active = manager.active, items.contains(where: { $0.id.hasPrefix(active.uuidString) }) {
-            return manager.status + "\n" + manager.details
-        }
         return [item.node ?? "", item.detail].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     @ViewBuilder private var controls: some View {
         if queue == .paths {
             Button("整理预览", action: openPaths)
+        } else if queue == .archive, let browser, browser.transfers.archiving {
+            Button("停止回收") { browser.transfers.archiveSlot?.flag.stop() }
         } else if queue.category == .files, let browser, let active = browser.transfers.active,
            items.contains(where: { $0.id.hasPrefix(active.uuidString) }) {
             Button("停止") { browser.copying?.stop() }
@@ -347,18 +407,25 @@ private struct QueueCard: View {
         let progress = queue == .paths ? page.paths.progress : nil
         let count = progress?.total ?? items.count
         let completed = progress?.processed ?? tally.completed
-        let percent = Double(completed) / Double(max(1, count))
+        let running = transfer
+        let archive = queue == .archive ? browser?.transfers.archiveSlot : nil
+        let percent = archive?.fraction ?? running?.fraction ?? (Double(completed) / Double(max(1, count)))
+        let state = running.map { $0.paused ? "已暂停" : $0.archiveWaiting ? "等待网络" : "运行中" } ?? prominent?.state.title ?? "空闲"
         let color: Color = tally.issues > 0 ? .red : tally.paused > 0 ? .orange : Color(nsColor: accent)
         VStack(alignment: .leading, spacing: 11) {
             HStack {
                 Label(queue.title, systemImage: queue.icon).font(.headline)
                 Spacer()
-                Text(page.paused(queue) ? "队列已暂停" : prominent?.state.title ?? "空闲").foregroundStyle(items.isEmpty ? Color.secondary : color)
+                Text(page.paused(queue) ? "队列已暂停" : state).foregroundStyle(items.isEmpty ? Color.secondary : color)
                     .font(.callout.weight(.medium))
             }
             HStack(alignment: .firstTextBaseline, spacing: 5) {
-                Text("\(completed)").font(.title2.bold())
-                Text("/ \(count) " + (progress != nil ? "组已处理" : queue.category == .files ? "组已核验" : "项完成")).foregroundStyle(.secondary)
+                if let running {
+                    Text(running.status).font(.headline).minimumScaleFactor(0.75)
+                } else {
+                    Text("\(completed)").font(.title2.bold())
+                    Text("/ \(count) " + (progress != nil ? "组已处理" : queue.category == .files ? "组已核验（含历史）" : "项完成")).foregroundStyle(.secondary)
+                }
                 Spacer()
                 Text("\(Int(percent * 100))%")
             }
@@ -367,7 +434,7 @@ private struct QueueCard: View {
                     .overlay(alignment: .leading) {
                         Capsule().fill(color).frame(width: area.size.width * percent)
                     }
-            }.frame(height: 6).accessibilityLabel("完成进度").accessibilityValue("\(Int(percent * 100))%")
+            }.frame(height: 6).accessibilityLabel(running == nil ? "完成进度" : "当前阶段进度").accessibilityValue("\(Int(percent * 100))%")
             Text(detail).font(.callout).foregroundStyle(.secondary)
                 .lineLimit(queue.category == .files ? 4 : 2).help(detail)
             Spacer(minLength: 0)

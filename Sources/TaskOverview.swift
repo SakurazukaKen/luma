@@ -6,7 +6,7 @@ enum TaskCategory: String, CaseIterable {
 }
 
 enum TaskQueue: String, CaseIterable, Decodable {
-    case card, upload, download, historical
+    case card, upload, download, historical, archive
     case ratings, manual, people, semanticSync
     case scan, metadata, thumbnail, preview
     case pose, gemma, face, cluster
@@ -17,6 +17,7 @@ enum TaskQueue: String, CaseIterable, Decodable {
         case .card: return (.files, "存储卡导入", "sdcard")
         case .upload: return (.files, "同步至 NAS", "arrow.up.circle")
         case .download: return (.files, "同步至 Mac", "arrow.down.circle")
+        case .archive: return (.files, "回收本机副本", "trash")
         case .historical: return (.files, "历史补齐", "clock.arrow.circlepath")
         case .ratings: return (.sync, "评分同步", "star")
         case .manual: return (.sync, "人工修改同步", "pencil")

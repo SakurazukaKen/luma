@@ -210,7 +210,12 @@ func checkFolderTree(_ parent: URL, jpeg: Data) throws {
     mouse(.leftMouseDown, at: star3)
     expect(view.accessibilityLabel()!.contains("3 星及以上") && view.list.count == 1, "点击星级设置下限，不改变已提交结果")
     paint()
-    mouse(.leftMouseDown, at: NSPoint(x: 182, y: 165))
+    // The storage-card entry shifts the tag list below the search button.
+    guard let firstTag = view.hits.map(\.0).first(where: {
+        $0.minY > view.searchEntry.maxY && $0.maxX < view.sidebar &&
+            $0.width == view.sidebar - 28 && $0.height == 23
+    }) else { throw fault("未找到左栏搜索标签") }
+    mouse(.leftMouseDown, at: NSPoint(x: firstTag.maxX - 13, y: firstTag.midY))
     expect(!view.accessibilityLabel()!.contains("文件名 jpg") && view.list.count == 1 &&
            view.accessibilityLabel()!.contains("排除 文件名 A.jpg"), "逐项移除左栏标签不提交")
     print("PASS · 搜索窗拖动、星级切换、整组提交与撤销草稿")

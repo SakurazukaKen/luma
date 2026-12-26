@@ -353,11 +353,17 @@ extension Browser: NSViewToolTipOwner {
         return mac.photos.isEmpty ? "所选文件夹" : "本地与所选文件夹"
     }
     #endif
+    var recycleSelectionWidth: CGFloat {
+        #if LUMA2
+        if !singlePhoto && !checkedPhotos.isEmpty { return compactTools ? 38 : 101 }
+        #endif
+        return 0
+    }
     var transferWidth: CGFloat {
         #if LUMA_PREVIEW
         return 0
         #else
-        return compactTools ? 40 : 116
+        return (compactTools ? 40 : 116) + recycleSelectionWidth
         #endif
     }
     var taskButton: R {
@@ -494,17 +500,29 @@ extension Browser: NSViewToolTipOwner {
             if convertingPose { cancelPhotoPose() } else { showPhotoPose() }
         }
         #if !LUMA_PREVIEW
-        let send = R(x: tools, y: 13, width: transferWidth - 1, height: 32)
+        #if LUMA2
+        if recycleSelectionWidth > 0 {
+            button(R(x: tools, y: 13, width: recycleSelectionWidth - 2, height: 32),
+                   "trash", compactTools ? "" : "回收所选…") { [unowned self] in archiveChecked() }
+        }
+        #endif
+        let send = R(x: tools + recycleSelectionWidth, y: 13, width: transferWidth - recycleSelectionWidth - 1, height: 32)
         if send.contains(hover) { box(send, over, 8) }
+        #if LUMA2
+        let manage = transfers.busy || (singlePhoto && copying != nil)
+        #else
+        let manage = copying != nil
+        #endif
+        let queue = !manage && transfers.hasQueue
         icon(
-            copying == nil ? (singlePhoto ? "folder" : backingUpSelection ? "square.and.arrow.up" : "square.and.arrow.down") : "list.bullet",
+            manage ? "list.bullet" : queue ? "text.badge.plus" : singlePhoto ? "folder" : backingUpSelection ? "square.and.arrow.up" : "square.and.arrow.down",
             R(x: send.minX + 4, y: 13, width: 29, height: 32),
             13, sub, .semibold)
         label(
-            compactTools ? "" : copying == nil ? (singlePhoto ? "打开…" : backingUpSelection ? "同步到 NAS…" : "拷到 Mac…") : "传输管理", R(x: send.minX + 35, y: 13, width: 80, height: 32),
+            compactTools ? "" : manage ? "传输管理" : queue ? "加入队列…" : singlePhoto ? "打开…" : backingUpSelection ? "同步到 NAS…" : "拷到 Mac…", R(x: send.minX + 35, y: 13, width: 80, height: 32),
             12, ink, .medium)
         hit(send) { [unowned self] in
-            if copying != nil {
+            if manage {
                 transfers.show()
             } else if singlePhoto {
                 source()

@@ -164,9 +164,7 @@ extension Browser {
         dest.lineBreakMode = .byTruncatingMiddle
         v.addSubview(dest)
         a.accessoryView = v
-        a.addButton(withTitle: "开始拷贝")
-        a.addButton(withTitle: "取消")
-        guard a.runModal() == .alertFirstButtonReturn else { return }
+        guard confirmTransfer(a, start: "开始拷贝") else { return }
         let queue = v.queue
         if queue.isEmpty {
             alert("没有需要拷贝的照片", "请检查星级范围和跳过选项。")

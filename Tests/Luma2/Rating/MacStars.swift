@@ -17,6 +17,12 @@ final class StarPeer: MacRatingDevice {
     var showTasks = false
     let library = UUID().uuidString.lowercased()
     var groups = [[String: Any]]()
+    var archiveRoot: URL?
+    var archiveCurrent = true
+    var archiveOnline = true
+    var archiveLegacy = false
+    var archiveCalls = 0
+    var archiveChanges = [String: String]()
     var history = [[String: Any]]()
     var sent = [[String: Any]]()
     var requestedInventory = false
@@ -33,6 +39,28 @@ final class StarPeer: MacRatingDevice {
     }
 
     func call(_ operation: String, _ payload: [String: Any]) throws -> [String: Any] {
+        if let root = archiveRoot, operation == "archive.cached" || operation == "archive.samples", let keys = payload["locations"] as? [String] {
+            if archiveLegacy && operation == "archive.cached" { throw DeviceFailure.forbidden }
+            archiveCalls += 1
+            guard archiveOnline else { throw DeviceFailure.connection }
+            var hits = [String: [String: [String: Any]]]()
+            for group in groups {
+                guard let key = group["location"] as? String, keys.contains(key),
+                      let files = group["files"] as? [[String: String]] else { continue }
+                for member in files {
+                    guard let path = member["path"], let digest = member["sha256"] else { continue }
+                    let url = root.appendingPathComponent(path)
+                    guard let stamp = try? FileStamp.read(url), let sample = try? fileSample(url, stamp: stamp) else { continue }
+                    hits[key, default: [:]][path] = ["size": stamp.size, "sha256": digest,
+                        "sample": archiveChanges[path] ?? sample.base64EncodedString(),
+                        "version": ["10","27",String(stamp.size),"1234567890","456"]]
+                }
+            }
+            return ["state":"ok", "groups":hits, "missing":[String]()]
+        }
+        if archiveRoot != nil && operation == "protection.check" && payload["checkInventory"] != nil {
+            return ["current": true, "inventoryCurrent": archiveCurrent]
+        }
         if operation == "status", smbHost != nil { smbChecks += 1; return ["smbRoot": smbRoot] }
         if operation == "ratings.watch" {
             watched?(payload)

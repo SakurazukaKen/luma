@@ -53,7 +53,7 @@ func decode(_ src: CGImageSource, _ maxSide: Int, _ orientation: Int = 0) -> CGI
     }
     return cg
 }
-private func compress(_ cg: CGImage, _ quality: Double) -> Data? {
+func compressPreview(_ cg: CGImage, _ quality: Double) -> Data? {
     let out = NSMutableData()
     guard let dest = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else { return nil }
     CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
@@ -767,7 +767,7 @@ final class Pipeline {
                                 (q == .tile ? tiles : q == .detail ? details : previews).setObject(
                                     ns, forKey: key as NSString, cost: pic.bytesPerRow * pic.height)
                                 if !hit && q != .detail {
-                                    store(url, thumbnail: q == .tile) { compress(pic, q == .tile ? 0.8 : 0.92) }
+                                    store(url, thumbnail: q == .tile) { compressPreview(pic, q == .tile ? 0.8 : 0.92) }
                                 }
                             } else {
                                 failures[key] = Date()
@@ -825,7 +825,7 @@ extension Pipeline {
                     #if LUMA2
                     guard PreviewBudget.canStore() else { missed += 1; return }
                     #endif
-                    guard let pic = render(req), !stop.value, let data = compress(pic, 0.92) else {
+                    guard let pic = render(req), !stop.value, let data = compressPreview(pic, 0.92) else {
                         missed += 1
                         return
                     }
@@ -880,7 +880,7 @@ extension Pipeline {
                     while !flag.value && priority.wait(timeout: .now() + 0.1) == .timedOut {}
                     guard !flag.value else { return }
                     autoreleasepool {
-                        guard let tile = render(request), !flag.value, let data = compress(tile, 0.8) else { return }
+                        guard let tile = render(request), !flag.value, let data = compressPreview(tile, 0.8) else { return }
                         try? data.write(to: url, options: .atomic)
                     }
                 }

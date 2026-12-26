@@ -149,6 +149,7 @@ func testAutomaticReception(_ base: URL) throws {
     let choices = client.transferReview().ratedReleases
     expect(choices.count == 1, "已评分的整组副本可主动归档")
     let first = client
+    peer.archiveRoot = source
     var archived: Result<Int, Error>?
     DispatchQueue.global().async {
         let result = Result { try first.release(choices, device: peer, catalog: nil,
@@ -157,6 +158,7 @@ func testAutomaticReception(_ base: URL) throws {
     }
     let timeout = Date().addingTimeInterval(5)
     while archived == nil && Date() < timeout { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    peer.archiveRoot = nil
     expect(try archived?.get() == 1 && !fm.fileExists(atPath: raw.path), "主动归档仅回收本机副本")
     client = try Browser(Ratings(root.appendingPathComponent("A.sqlite")))
     client.ratingPeer = { peer }

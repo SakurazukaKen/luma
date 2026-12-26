@@ -47,6 +47,27 @@ func extendIndex(_ root: String, receipts: [BackupReceipt]) throws {
 }
 
 extension Browser {
+    func confirmTransfer(_ alert: NSAlert, start: String) -> Bool {
+        alert.addButton(withTitle: transfers.hasQueue ? "加入队列" : start)
+        alert.addButton(withTitle: "取消")
+        #if LUMA2
+        let checked = Set(batchSelection.map(\.cacheID))
+        if backingUpSelection || !checked.isEmpty {
+            let recycle = alert.addButton(withTitle: "回收勾选的未评分 Mac 副本…")
+            recycle.isEnabled = !checked.isEmpty && copying == nil && !transfers.busy
+            recycle.toolTip = "仅回收当前结果中勾选且已核验的未评分 Mac 副本，与传输范围无关。请等待传输结束。"
+        }
+        let action = alert.runModal()
+        if action == .alertThirdButtonReturn {
+            guard checked == Set(batchSelection.map(\.cacheID)) else { toast("勾选已变化，请重新选择"); return false }
+            archiveChecked()
+        }
+        return action == .alertFirstButtonReturn
+        #else
+        return alert.runModal() == .alertFirstButtonReturn
+        #endif
+    }
+
     func backupDialog() {
         guard !singlePhoto else { toast("备份前请用 ⌘O 选择 NAS 照片文件夹"); return }
         guard !root.isEmpty else { settings(); return }
@@ -120,9 +141,7 @@ extension Browser {
         accessory.addSubview(view)
         accessory.addSubview(options)
         a.accessoryView = accessory
-        a.addButton(withTitle: "开始同步")
-        a.addButton(withTitle: "取消")
-        guard a.runModal() == .alertFirstButtonReturn else { return }
+        guard confirmTransfer(a, start: "开始同步") else { return }
         guard choices.indices.contains(picker.indexOfSelectedItem) else { toast("请选择同步范围"); return }
         let queue = groups[picker.indexOfSelectedItem].photos.map(item)
         if picker.indexOfSelectedItem == 0 {

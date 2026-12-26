@@ -229,7 +229,7 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add(library, "拷到 Mac 或同步到 NAS…", "e", 5, [.command, .shift])
         add(library, "从存储卡导入…", "i", 23, [.command, .shift])
         #if LUMA2
-        add(library, "传输管理器与回收站…", "", 24)
+        add(library, "文件传输与回收站…", "", 24)
         #else
         add(library, "传输管理器与回收站…", "t", 24)
         #endif
@@ -274,6 +274,8 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func act(_ sender: NSMenuItem) {
         let b = browser!
         #if LUMA2
+        if (b.workspace?.tool as? TaskWorkspace)?.showingBin == true,
+           [5, 7, 25, 54].contains(sender.tag) { return }
         if sender.tag == 169 { b.showEarlyAnalysis(); return }
         switch sender.tag {
         case 1, 3, 7...14, 18, 20, 22, 54, 70, 72, 77, 78, 86, 87, 91, 92, 94, 159, 160, 163:

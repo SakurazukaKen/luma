@@ -269,7 +269,7 @@ struct LibrarySettings {
         store.set(true, forKey: "checkedOriginalSource")
         store.set(true, forKey: "previousCopiesDisabled")
         store.removeObject(forKey: "macRatingGrant")
-        for key in ["selectedPhoto", "browseByFolder", "ratingSyncCatalog", "ratingSyncMode", "disableRatedDownloads", "minimumFreeGB", "previewGB"] { store.removeObject(forKey: key) }
+        for key in ["selectedPhoto", "browseByFolder", "recycleCatalog", "ratingSyncCatalog", "ratingSyncMode", "disableRatedDownloads", "minimumFreeGB", "previewGB"] { store.removeObject(forKey: key) }
         #endif
         for key in ["root", "target", "extraRoots", "sourceName", "smbAddress", "excludedFolders", "ratingCatalog"] {
             store.removeObject(forKey: key)

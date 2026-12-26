@@ -19,6 +19,7 @@ import psycopg
 from device_client import PREFIX, LIMIT
 from server import database, device_invitation, device_list, revoke_device
 import ingest
+import backup_verify
 import ratings
 import people
 import views
@@ -238,7 +239,11 @@ def thumbnails(db, device, payload):
 
 # Explicitly opt each role in. Never route by URL, name lookup or client claims.
 handlers = {
-    "mac": {"status": status, "protection.sync": protection.sync, "protection.check": protection.check,
+    "mac": {"archive.cached": backup_verify.cached_samples,
+            "archive.samples": backup_verify.samples,
+            "backup.verify": partial(backup_verify.verify, extensions=ingest.MEMBERS),
+            "backup.verifyBatch": partial(backup_verify.verify_batch, extensions=ingest.MEMBERS),
+            "status": status, "protection.sync": protection.sync, "protection.check": protection.check,
             "protection.clear": protection.clear, "protection.ack": protection.ack,
             "protection.status": protection.status,
             "semantic.sync": mirror.sync, "semantic.search": mirror.search,

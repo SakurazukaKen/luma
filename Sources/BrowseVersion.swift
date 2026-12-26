@@ -129,8 +129,13 @@ struct BrowseVersion: Codable, Equatable {
               let live = shot.browsed(nil).browseVersion else { return nil }
         if self == live && self == read { return read }
         guard shot.sharedDigests == nil, shot.sharedRevision == nil,
-              sameFiles(as: live), sameFiles(as: read), onSMB(shot.folder),
+              sameFiles(as: live), sameFiles(as: read),
               priorFrame == nil || priorFrame == shot.frameVersion else { return nil }
+        // A fresh full read already matched the previous RAW and JPEG hashes.
+        // If both members stayed stable throughout that read, a ctime change
+        // before it began costs no second pass, on either APFS or SMB.
+        if priorFrame != nil, read.primary == live.primary, read.jpeg == live.jpeg { return read }
+        guard onSMB(shot.folder) else { return nil }
         let matchesListing = sameSMBRead(as: live) && sameSMBRead(as: read)
         if !matchesListing || !read.sameSMBRead(as: live) {
             guard matchesListing || priorFrame != nil,

@@ -653,8 +653,8 @@ try fm.setAttributes([.posixPermissions: 0o400], ofItemAtPath: cameraFile.path)
 let verifiedAgain = try? settled.identifiedForAction(onSMB: { _ in true }, previous: ratedSnapshot)
 expect(verifiedAgain?.frameVersion == expectedFrame.frameVersion &&
        (try? settled.identifiedForAction(onSMB: { _ in true })) == nil &&
-       (try? settled.identifiedForAction(previous: ratedSnapshot)) == nil,
-       "SMB 的真实时间再变只在两份内容与既有核验记录都一致时可确认，本机仍拒绝")
+       (try? settled.identifiedForAction(previous: ratedSnapshot))?.frameVersion == expectedFrame.frameVersion,
+       "SMB 与本机仅属性变化时，完整读回匹配已有摘要才确认")
 print("PASS · 重开有记录的 SMB 原片后重新核对完整画面")
 
 // One changed byte in the padding is enough to invalidate the exact

@@ -39,6 +39,8 @@ def install(db):
             next_check timestamptz, last_success timestamptz, checked bigint NOT NULL DEFAULT 0,
             ready bigint, settling bigint, transferring bigint);
         INSERT INTO public.nas_scan(singleton) VALUES (true) ON CONFLICT DO NOTHING;
+        CREATE TABLE IF NOT EXISTS public.file_samples_v1(
+            path text PRIMARY KEY, sha256 text NOT NULL, stamp jsonb NOT NULL, sample text NOT NULL);
         CREATE TABLE IF NOT EXISTS public.nas_groups(
             location text PRIMARY KEY, state text NOT NULL, stamps jsonb NOT NULL,
             observed double precision NOT NULL, files jsonb NOT NULL, revision bigserial UNIQUE);
@@ -532,7 +534,15 @@ def walk(db, root, identity, full, settle, automatic):
                 db.rollback()
                 # Keep prior commits but rebuild this folder's membership and
                 # checked count from scratch. Unchanged ready rows need no hash.
-                checked, dirs = observe(db, fd, folder, full, settle, automatic, checked, attached)
+                try:
+                    checked, dirs = observe(db, fd, folder, full, settle, automatic, checked, attached)
+                except (Changed, FileNotFoundError) as error:
+                    # A busy directory is not a lost mount. Never publish
+                    # missing rows from this partial pass. A detached parent
+                    # still raises OSError and takes the volume offline.
+                    db.rollback()
+                    attached()
+                    raise ScanBusy("Folder still changing during scan") from error
             for child in dirs:
                 visit(child, folder + child + "/", fd, attached)
         finally:

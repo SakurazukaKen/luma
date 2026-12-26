@@ -7,12 +7,23 @@ func volumeDevice(_ folder: URL) throws -> Int32 {
 }
 
 func cardIdentity(_ volume: URL) -> String? {
-    guard let v = try? volume.resourceValues(forKeys: [.volumeIsRemovableKey, .volumeIsEjectableKey,
-        .volumeIsLocalKey, .volumeUUIDStringKey, .volumeURLKey]),
-        v.volumeIsLocal == true, v.volumeIsRemovable == true || v.volumeIsEjectable == true,
-        volume.path == v.volume?.path, volume.path.hasPrefix("/Volumes/"),
-        let dev = try? volumeDevice(volume), (try? volumeDevice(volume.appendingPathComponent("DCIM"))) == dev
-    else { return nil }
+    try? checkedCardIdentity(volume)
+}
+
+func checkedCardIdentity(_ volume: URL) throws -> String {
+    let v = try volume.resourceValues(forKeys: [.volumeIsRemovableKey, .volumeIsEjectableKey,
+        .volumeIsLocalKey, .volumeIsInternalKey, .volumeUUIDStringKey, .volumeURLKey])
+    guard v.volumeIsLocal == true, volume.path == v.volume?.path, volume.path.hasPrefix("/Volumes/"),
+          v.volumeIsInternal == false || v.volumeIsRemovable == true || v.volumeIsEjectable == true
+    else { throw fault("请选择本地外置卷的根目录") }
+    let dev = try volumeDevice(volume)
+    let dcim = volume.appendingPathComponent("DCIM", isDirectory: true)
+    var info = stat()
+    guard lstat(dcim.path, &info) == 0 else {
+        if errno == ENOENT { throw fault("卷根目录没有 DCIM 文件夹") }
+        throw fault("无法访问 DCIM · " + String(cString: strerror(errno)))
+    }
+    guard info.st_mode & S_IFMT == S_IFDIR, info.st_dev == dev else { throw fault("DCIM 必须是同一卷上的真实文件夹") }
     return v.volumeUUIDString ?? "mount-\(dev)"
 }
 
@@ -27,6 +38,7 @@ struct TransferVolumes {
     }
     var writableNAS: (String) throws -> URL = requireNAS
     #if LUMA2
+    var readback: BackupReadback?
     var mount: (String) -> OriginalMount? = OriginalMount.read
     var available: (URL) -> Int64? = RatedDownloads.available
     #endif
@@ -36,8 +48,16 @@ struct TransferVolumes {
 }
 
 func checkCard(_ source: String, _ id: String?, _ volumes: TransferVolumes = TransferVolumes()) throws {
-    let volume = dir(source).deletingLastPathComponent()
-    guard source == volume.path + "/DCIM", let id, volumes.identifyCard(volume) == id else {
+    let parent = dir(source).deletingLastPathComponent()
+    let sony = source.hasSuffix("/M4ROOT/CLIP")
+    let volume = sony ? parent.deletingLastPathComponent() : parent
+    guard let id, volumes.identifyCard(volume) == id else {
+        throw fault("请连接原存储卡，再重试")
+    }
+    if sony {
+        let device = try volumeDevice(volume)
+        guard try volumeDevice(parent) == device, try volumeDevice(dir(source)) == device else { throw fault("视频目录不在原卡上") }
+    } else if source != volume.path + "/DCIM" {
         throw fault("请连接原存储卡，再重试")
     }
 }
@@ -61,6 +81,10 @@ extension Browser {
         enqueue(job)
     }
 
+    #if LUMA2
+    func watchCards() { cardPanel.watch() }
+    func findCards(manual: Bool) { cardPanel.open() }
+    #else
     func watchCards() {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(cardMounted(_:)),
             name: NSWorkspace.didMountNotification, object: nil)
@@ -99,6 +123,7 @@ extension Browser {
             } catch { DispatchQueue.main.async { self.alert("无法读取存储卡", error.localizedDescription) } }
         }
     }
+    #endif
 }
 
 // The two optional decisions apply only to this batch. Leaving them unset

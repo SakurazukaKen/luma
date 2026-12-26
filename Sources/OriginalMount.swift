@@ -29,7 +29,8 @@ enum OriginalMount: Equatable {
         task.standardOutput = output
         do { try task.run() } catch { return nil }
         let timeout = DispatchWorkItem { if task.isRunning { task.terminate() } }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3, execute: timeout)
+        let seconds = NASWorkload.shared.transferring ? 8 : 3
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .seconds(seconds), execute: timeout)
         defer { timeout.cancel() }
         let data = output.fileHandleForReading.readDataToEndOfFile()
         task.waitUntilExit()

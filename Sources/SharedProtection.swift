@@ -12,9 +12,9 @@ struct SharedRemoval: Codable {
 
     var key: String { id.uuidString + "/" + action + "/" + location }
 
-    static func local(directory: URL, root: String) -> [Self] {
+    static func local(directory: URL, root: String, recycled: RecycledCopies? = nil) -> [Self] {
         let restored = BinEntry.history(in: directory.appendingPathComponent("Recycle/Restored"))
-        let records = RecycledCopies(directory: directory).records
+        let records = (recycled ?? RecycledCopies(directory: directory)).records
         let restoredIDs = Set(restored.map(\.id))
         return (restored + records).flatMap { entry -> [Self] in
             guard entry.pathBatch == nil else { return [] }
@@ -66,8 +66,8 @@ struct SharedProtection: Codable {
         Set(records.map(\.key))
     }
 
-    func hasLocalChanges(directory: URL) -> Bool {
-        let local = SharedRemoval.local(directory: directory, root: root)
+    func hasLocalChanges(directory: URL, recycled: RecycledCopies? = nil) -> Bool {
+        let local = SharedRemoval.local(directory: directory, root: root, recycled: recycled)
         return !Self.keys(local).isSubset(of: localHistory)
     }
 

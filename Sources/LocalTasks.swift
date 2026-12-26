@@ -12,6 +12,12 @@ extension Browser {
         if scanning != nil || macLoading || (sharedSync != nil && sharedSync !== resultSync) {
             add(.scan, job)
         }
+        if transfers.archiving {
+            let held = (transfers.archiveSlot?.flag ?? copying)?.isPaused == true
+            tasks.append(GalleryTask(id: "local:archive", queue: .archive,
+                                     state: held ? .held : transfers.archiveWaiting ? .network : .active,
+                                     node: "Mac", detail: transfers.archiveSlot?.detail ?? transfers.details))
+        }
         if warming != nil { add(.preview, warmStatus) }
         if localThumbnails != nil { add(.thumbnail, "生成本机缩略图") }
         if !offlineThumbnails.progress.isEmpty {

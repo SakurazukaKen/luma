@@ -65,6 +65,7 @@ final class Browser: NSView {
     var target = importRoot(prefs.string(forKey: "target"))
     #endif
     #if LUMA2
+    lazy var cardPanel = CardPanel(self)
     var singlePhoto = LibrarySettings().singlePhoto
     var sourceSidebar = SourceSidebar()
     var folderTree = FolderTree()
@@ -1100,6 +1101,12 @@ final class Browser: NSView {
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         #if LUMA2
+        if let page = workspace?.tool as? TaskWorkspace, page.showingBin,
+           event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command,
+           event.charactersIgnoringModifiers == "a" {
+            page.bin.selectAll(transfers.trash)
+            return true
+        }
         if workspace == nil, event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command,
            event.charactersIgnoringModifiers == "f" {
             if !event.isARepeat { search() }

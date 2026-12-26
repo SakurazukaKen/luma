@@ -1,6 +1,7 @@
 *
 !server.py
 !devices.py
+!backup_verify.py
 !device_client.py
 !ingest.py
 !renditions.py

@@ -362,6 +362,40 @@ extension AnalysisAccess {
 }
 #endif
 
+#if LUMA2
+// Per reader, never persisted. On metadata drift only the affected member
+// is read, via the same pinned handle that passed the access policy.
+final class FrameValidation {
+    private var verified = [String: (BrowseVersion.Member, String)]()
+    private(set) var bytesRead: Int64 = 0
+
+    func check(_ shot: Shot, access: AnalysisAccess, flag: StopFlag? = nil) throws {
+        try flag?.checkpoint()
+        _ = try access.stamps(shot) { name, handle, info in
+            let path = shot.path(name)
+            guard let live = BrowseVersion.Member(info),
+                  let prior = name == shot.photoName ? shot.evidence : shot.evidence?.companions?[name],
+                  live.stamp == prior.stamp else { throw PhotoInputIssue.unverified }
+            if live.matches(prior) { return }
+            if let last = verified[path], last.0 == live, last.1 == prior.digest { return }
+            var hash = SHA256()
+            var size: Int64 = 0
+            while let block = try handle.read(upToCount: 2 * 1024 * 1024), !block.isEmpty {
+                try flag?.checkpoint()
+                hash.update(data: block)
+                size += Int64(block.count)
+                bytesRead += Int64(block.count)
+            }
+            var end = stat(), current = stat()
+            guard size == live.stamp.size, Data(hash.finalize()).base64EncodedString() == prior.digest,
+                  fstat(handle.fileDescriptor, &end) == 0, BrowseVersion.Member(end) == live,
+                  lstat(path, &current) == 0, BrowseVersion.Member(current) == live else { throw PhotoInputIssue.changed }
+            verified[path] = (live, prior.digest)
+        }
+    }
+}
+#endif
+
 // A mounted original may lack reliable change times. During the initial
 // full verification retain only block digests. Recheck the header (EXIF)
 // and rotate through the rest without rereading a large RAW on every tick.

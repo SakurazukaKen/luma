@@ -11,7 +11,7 @@ extension BatchInput {
 
     // Resolve ownership before creating a pending marker or adding any member
     // to a partial group. The write and readback passes still recheck every file.
-    func planned(in folder: URL, traffic: Traffic?) throws -> BatchInput {
+    func planned(in folder: URL, traffic: Traffic?, backup: Bool, pending: inout TransferReceipt?) throws -> BatchInput {
         let primary = photo.main
         let target = folder.appendingPathComponent(primary, isDirectory: false)
         var st = stat()
@@ -32,12 +32,25 @@ extension BatchInput {
         }
         let marker = folder.appendingPathComponent(TransferReceipt.name(photo.stem))
         let prior = try TransferReceipt.read(marker)
+        #if LUMA2
+        // A pending group cannot be renamed on mismatch. If every member
+        // exists, compare once in readback rather than hashing both originals
+        // here and again in write/verify. No member may be added on this path.
+        if backup, !photo.isVideo, let prior, !prior.complete, Set(prior.files) == Set(photo.files),
+           prior.files.allSatisfy({ (try? FileStamp.read(folder.appendingPathComponent($0))) != nil }) {
+            pending = prior
+            return self
+        }
+        #endif
         // A known matching digest only rules out choosing a different stem.
         // It never allows us to skip either pass of this transfer.
         let expected = photo.sharedDigests?[primary] ?? photo.evidence?.digest
         if let expected, expected == prior?.sha256[primary]?.base64EncodedString() { return self }
         guard let traffic else { throw TransferDestination.NeedsComparison() }
         let source = try streamHash(file(photo.path(primary)), traffic: traffic)
+        // The receipt only decides the name. The verify pass must still read
+        // the current destination, even if its stamp has not changed.
+        if prior?.sha256[primary] == source { return self }
         let existing = try streamHash(target, traffic: traffic)
         guard source != existing else { return self }
         guard prior?.complete != false, prior?.sha256[primary].map({ $0 == existing }) ?? true else {
@@ -62,15 +75,17 @@ struct TransferDestination {
     let item: BatchInput
     let folder: URL
     var reuseOnly = false
+    var pending: TransferReceipt?
 
     struct NeedsComparison: Error {}
 
-    static func plan(_ item: BatchInput, base: URL, local: [Shot], checkFolder: ((URL) throws -> Void)? = nil,
+    static func plan(_ item: BatchInput, base: URL, local: [Shot], backup: Bool = false, checkFolder: ((URL) throws -> Void)? = nil,
                      traffic: Traffic? = nil) throws -> Self {
         let source = item.photo
         let standard = try StagedGroup.directory(item, base: base, checkFolder: checkFolder)
-        let planned = try item.planned(in: standard, traffic: traffic)
-        let result = Self(item: planned, folder: standard)
+        var pending: TransferReceipt?
+        let planned = try item.planned(in: standard, traffic: traffic, backup: backup, pending: &pending)
+        let result = Self(item: planned, folder: standard, pending: pending)
         guard !local.isEmpty else { return result }
         // Prefer repairing the canonical copy to having two partial groups.
         for name in source.files where fm.fileExists(atPath: standard.appendingPathComponent(planned.destinationName(name)).path) {

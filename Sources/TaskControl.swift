@@ -68,6 +68,9 @@ extension TransferJob {
 extension Browser {
     func canStart(_ job: TransferJob) -> Bool {
         guard !effectiveExclusions.excludesAutomatic(job) else { return false }
+        // A crash can land between the last group checkpoint and job commit.
+        if job.route == .backup, job.requestedGroups?.isEmpty == true, !job.items.isEmpty,
+           job.proofs.count == job.items.count { return !holds.holds(job.taskQueue) }
         return !holds.holds(job.taskQueue) && job.items.contains {
             job.requestedGroups?.contains($0.photo.id) != false &&
                 !holds.holds(job.taskQueue, id: job.groupKey($0.photo.id))

@@ -38,7 +38,9 @@ final class PinnedFile {
         try requireLiveLibrary()
         try check(stamp)
         guard renameatx_np(fd, name, other.fd, other.name, UInt32(RENAME_EXCL)) == 0 else {
-            throw fault("无法移动，目标可能已存在 · " + other.url.path)
+            let code = errno
+            if code == EEXIST { throw fault("目标已存在 · " + other.url.path) }
+            throw fault("无法移动 · " + String(cString: strerror(code)) + " · " + url.path)
         }
     }
     func remove(_ stamp: FileStamp) throws {
@@ -53,11 +55,37 @@ struct BinMember: Codable, Equatable {
     let original: URL
     let stamp: FileStamp
     let digest: Data
+    #if LUMA2
+    // Use only immediately before BinEntry.store's full digest verification.
+    // Never update a committed receipt or authorize purge from metadata.
+    func reboundForArchive(moving: Bool) throws -> Self {
+        var info = stat()
+        guard lstat(original.path, &info) == 0 else { throw fault("无法读取 " + original.path) }
+        // Check the entire source group before hashing either copy. A
+        // retained NAS member can be read-only and still be valid.
+        if moving && info.st_flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE) != 0 {
+            throw fault("Mac 文件已锁定，整组留在原位 · " + original.path)
+        }
+        let live = try FileStamp(info)
+        guard live.canRehash(from: stamp) else { throw fault("文件身份不符 · " + original.path) }
+        return Self(sharedRevision: sharedRevision, original: original, stamp: live, digest: digest)
+    }
+    #endif
+
     func location(_ id: UUID) -> URL {
         original.deletingLastPathComponent().appendingPathComponent(".luma-trash/\(id)", isDirectory: true)
             .appendingPathComponent(original.lastPathComponent, isDirectory: false)
     }
     func verify(at url: URL) throws { try PinnedFile(url, allowVideo: true).verify(stamp, digest) }
+
+    // A journal retry still requires a full read. An index-only receipt
+    // carries a Linux identity, so bind a live SMB version for that read.
+    func forFullReadback() throws -> Self {
+        guard stamp.nasChange != nil else { return self }
+        let current = try FileStamp.read(original)
+        guard current.size == stamp.size else { throw fault("NAS 文件大小已变更") }
+        return Self(original: original, stamp: current, digest: digest)
+    }
 }
 
 extension Shot {
@@ -88,8 +116,11 @@ struct BinEntry: Codable, Equatable {
         let version: Set<UUID>
     }
     var archivedRating: ArchivedRating?
+    var origin: String {
+        pathBatch != nil ? "路径整理" : retained.isEmpty ? "删除照片" : "已回收 Mac 副本 · 归档时已核验 NAS"
+    }
     var title: String {
-        (pathBatch != nil ? "路径整理" : retained.isEmpty ? "删除照片" : "归档 · 仅 Mac") + "   " + (members.first?.original.lastPathComponent ?? "")
+        origin + "   " + (members.first?.original.lastPathComponent ?? "")
             + "   ·   \(members.count) 个文件"
     }
     static func deletion(_ photos: [Shot], expected: [String: BinMember]) throws -> Self {
@@ -117,6 +148,24 @@ struct BinEntry: Codable, Equatable {
         return now > deadline
     }
     var expired: Bool { eligible(at: Date()) }
+    // Only a Mac-only archive has matching retained NAS members. A path
+    // reorganisation can also retain files, but is never an early purge.
+    func canReviewEarly(nasRoot: String) -> Bool {
+        #if LUMA2
+        guard nasRoot.hasPrefix("/"), nasRoot != "/", pathBatch == nil,
+              !members.isEmpty, members.count == retained.count,
+              Set(retained.map { $0.original.path }).count == retained.count else { return false }
+        return zip(members, retained).allSatisfy { local, copy in
+            local.original.deletingLastPathComponent() == members[0].original.deletingLastPathComponent() &&
+            copy.original.deletingLastPathComponent() == retained[0].original.deletingLastPathComponent() &&
+            !local.original.path.hasPrefix(nasRoot + "/") && copy.original.path.hasPrefix(nasRoot + "/") &&
+            !isRecyclePath(copy.original.path) && local.digest == copy.digest &&
+            local.original.pathExtension.lowercased() == copy.original.pathExtension.lowercased()
+        }
+        #else
+        return false
+        #endif
+    }
     static var directory: URL { support.appendingPathComponent("Recycle") }
     static func history(in directory: URL = directory) -> [Self] {
         ((try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []).compactMap { url -> Self? in
@@ -137,18 +186,29 @@ struct BinEntry: Codable, Equatable {
         let saved = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
         guard self == saved else { throw fault("回收记录已变更，请重新打开回收站") }
     }
-    func store(in directory: URL = directory, beforeMove: () throws -> Void = {},
+    func store(in directory: URL = directory, verification: ArchiveVerification? = nil, beforeMove: () throws -> Void = {},
                afterMove: () throws -> Void = {}) throws {
         try requireLiveLibrary()
         try validate()
-        for member in members { try member.verify(at: member.original) }
-        for member in retained { try member.verify(at: member.original) }
+        #if LUMA2
+        let fast = try verification?.verify(self, trash: false) == true
+        #else
+        let fast = false
+        #endif
+        if !fast {
+            for member in members { try member.verify(at: member.original) }
+            for member in retained { try member.forFullReadback().verify(at: member.original) }
+        }
         try beforeMove()
-        let groups = Dictionary(grouping: members + retained) { $0.original.deletingLastPathComponent() }
+        let groups = Dictionary(grouping: fast ? members : members + retained) { $0.original.deletingLastPathComponent() }
         for (folder, group) in groups {
             try checkMembers(in: folder, stem: group[0].original.deletingPathExtension().lastPathComponent,
-                             expected: group.map { $0.original.lastPathComponent })
+                             expected: group.map { $0.original.lastPathComponent },
+                             listing: verification?.directories.listing(folder.path))
         }
+        #if LUMA2
+        try verification?.requireCurrent(self, trash: false)
+        #endif
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         try JSONEncoder().encode(self).write(to: manifest(directory), options: .withoutOverwriting)
         var done = [BinMember]()
@@ -164,6 +224,7 @@ struct BinEntry: Codable, Equatable {
                 done.append(member)
             }
             try afterMove()
+            verification?.directories.changed(members[0].original.deletingLastPathComponent().path)
         } catch {
             var rollback = true
             for member in done.reversed() {
@@ -204,10 +265,21 @@ struct BinEntry: Codable, Equatable {
         try finish(directory)
     }
 
-    func purge(allowLastCopy: Bool, in directory: URL = directory, clock: () -> Date = Date.init) throws {
+    func purge(allowLastCopy: Bool, in directory: URL = directory, clock: () -> Date = Date.init,
+               nasRoot: String = "", volumes: TransferVolumes = TransferVolumes(),
+               verification: ArchiveVerification? = nil) throws {
         try requireLiveLibrary()
         try requireManifest(in: directory)
-        guard eligible(at: clock()), !retained.isEmpty || allowLastCopy else { throw fault("保留期未满或未确认最后一份副本") }
+        let early = !eligible(at: clock())
+        guard (!early || canReviewEarly(nasRoot: nasRoot)), !retained.isEmpty || allowLastCopy else {
+            throw fault("保留期未满或未确认最后一份副本")
+        }
+        #if LUMA2
+        let archive = verification?.root == nasRoot && canReviewEarly(nasRoot: nasRoot) ? verification : nil
+        // Expiry and a different currently configured root must never
+        // turn a Mac archive into an unguarded full-read cleanup.
+        if pathBatch == nil && !retained.isEmpty && archive == nil { throw ArchiveSyncRequired() }
+        #endif
         let deleted = directory.appendingPathComponent("Deleted")
         let journal = directory.appendingPathComponent(id.uuidString + ".purge")
         if let saved = try? JSONDecoder().decode(Self.self, from: Data(contentsOf: manifest(deleted))),
@@ -227,6 +299,12 @@ struct BinEntry: Codable, Equatable {
             guard value.entry == self, members.indices.contains(value.index) else { throw fault("清理进度异常") }
             prior = value
         } else { prior = nil }
+        #if LUMA2
+        try archive?.checkMount(self, volumes: volumes, full: prior != nil)
+        let fast = prior == nil && archive != nil
+        #else
+        let fast = false
+        #endif
         var next = 0
         for (i, member) in members.enumerated() {
             let file = try PinnedFile(member.location(id), allowVideo: true)
@@ -239,10 +317,21 @@ struct BinEntry: Codable, Equatable {
                 }
                 guard i == prior.index else { throw fault("已清理位置被占用") }
             }
-            try file.verify(member.stamp, member.digest)
+            if fast { try file.check(member.stamp) }
+            else { try file.verify(member.stamp, member.digest) }
         }
         if next < members.count {
-            for member in retained { try member.verify(at: member.original) }
+            let live = fast ? retained : try retained.map { try $0.forFullReadback() }
+            if !fast { for member in live { try member.verify(at: member.original) } }
+            if !fast && early {
+                let folder = retained[0].original.deletingLastPathComponent()
+                let stem = retained[0].original.deletingPathExtension().lastPathComponent
+                try checkMembers(in: folder, stem: stem, expected: retained.map { $0.original.lastPathComponent },
+                                 listing: verification?.directories.listing(folder.path))
+                let marker = folder.appendingPathComponent(TransferReceipt.name(stem))
+                guard try TransferReceipt.read(marker)?.complete != false else { throw fault("NAS 副本尚未完成校验") }
+                for member in live { try PinnedFile(member.original).check(member.stamp) }
+            }
         }
         try requireManifest(in: directory)
         try fm.createDirectory(at: deleted, withIntermediateDirectories: true)
@@ -252,6 +341,9 @@ struct BinEntry: Codable, Equatable {
         // If power failed exactly between unlink and recording completion,
         // count from the first verified absence, never from a pending intent.
         record.purgedAt = prior?.completed ?? clock()
+        #if LUMA2
+        if next < members.count { try archive?.requireCurrent(self, trash: true, alreadyRemoved: next) }
+        #endif
         for i in next..<members.count {
             var progress = Progress(entry: self, index: i)
             try JSONEncoder().encode(progress).write(to: journal, options: .atomic)
@@ -305,7 +397,7 @@ extension TransferJob {
     }
     func removeCardSources(volumes: TransferVolumes = TransferVolumes(), records: URL? = nil) throws {
         try requireLiveLibrary()
-        guard complete, route == .card, !cleared else { throw fault("导入未全部完成或已经清卡") }
+        guard complete, route == .card, !cleared, source.hasSuffix("/DCIM") else { throw fault("导入未全部完成或已经清卡") }
         let record = records?.appendingPathComponent(url.lastPathComponent) ?? url
         _ = try FileStamp.read(record)
         let saved = try JSONDecoder().decode(Self.self, from: Data(contentsOf: record))
@@ -322,6 +414,11 @@ extension TransferJob {
             guard s.folder == source || s.folder.hasPrefix(source + "/"),
                   dir(s.folder).standardizedFileURL.path == s.folder else { throw fault("文件超出存储卡范围") }
             for proof in try verifiedMembers(s) {
+                #if LUMA2
+                guard volumes.mount(proof.destination.deletingLastPathComponent().path) == .local else {
+                    throw fault("请先确认导入到 Mac 的本机副本")
+                }
+                #endif
                 guard proof.original.device == device, destinations.insert(proof.destination.path).inserted,
                       try volumes.outsideCard(device, proof.destination) else { throw fault("卡外副本无效") }
                 try PinnedFile(proof.source, allowVideo: s.isVideo).verify(proof.original, proof.digest)

@@ -76,28 +76,6 @@ struct FaceExchange: Codable {
     }
 }
 
-struct SharedAnalysisScope {
-    let photos: [Shot]
-    let corrections: PhotoCorrections
-    let exclusions: Set<String>
-    private let generation: UUID
-    private let root: String
-
-    init(_ browser: Browser) {
-        photos = browser.mac.photos
-        corrections = browser.db.identities.corrections
-        exclusions = browser.localAIExcluded
-        generation = browser.macGeneration
-        root = browser.root
-    }
-
-    func matches(_ browser: Browser, root expected: String) -> Bool {
-        root == expected && browser.root == root && browser.macGeneration == generation &&
-            browser.localAIExcluded == exclusions && !browser.clearingAnalysis &&
-            browser.db.identities.corrections.events.count == corrections.events.count
-    }
-}
-
 extension Browser {
     func exchangeFaces(_ store: SharedLibrary, device: LibraryDevice, snapshot: SharedSnapshot,
                        policy: SharedProtection, flag: StopFlag, editsOnly: Bool = false) throws {

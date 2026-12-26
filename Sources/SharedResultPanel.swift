@@ -142,6 +142,7 @@ extension Browser {
             throw SharedResultFailure.inventory
         }
         let scope = db.owner { SharedAnalysisScope(self) }
+        let checkpoint = ExchangeCheckpoint(library, peer: device, snapshot: snapshot, policy: policy)
         let transfer = SharedResults(directory: library.policyURL.deletingLastPathComponent(), snapshot: snapshot,
                                      policy: policy, local: scope.photos, corrections: scope.corrections, exclusions: scope.exclusions,
                                      inventory: library.inventory)
@@ -152,8 +153,9 @@ extension Browser {
             guard DispatchQueue.main.sync(execute: {
                 scope.matches(self, root: state.root) && !self.clearingPoseCache && self.copying == nil &&
                 (following ? self.sharedSync === flag || self.pairedSync === flag : (self.resultSync === flag && (self.sharedSync == nil || self.sharedSync === flag)))
-            }), let current = try library.checkpoint(), current.cursor == state.cursor,
-                !following || !selection.meshes || current.resultSelection?.meshes == true,
+            }) else { throw SharedResultFailure.inventory }
+            let current = try checkpoint.check()
+            guard !following || !selection.meshes || current.resultSelection?.meshes == true,
                 Set(LibrarySettings().aiExclusions) == scope.exclusions else { throw SharedResultFailure.inventory }
         }
         if selection.gemma {
@@ -162,7 +164,7 @@ extension Browser {
         defer { db.owner { if indexSync === flag { indexSync = nil } } }
         do {
             let report = try transfer.run(selection, service: device.serviceID, flag: flag, following: following,
-                                          verifyLegacy: verifyLegacy, check: verify, call: device.call) { update in
+                                          verifyLegacy: verifyLegacy, check: verify, call: checkpoint.call) { update in
                 let message = update.progress(selection)
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }

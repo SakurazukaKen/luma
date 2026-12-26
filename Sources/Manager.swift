@@ -13,11 +13,19 @@ final class Manager: ObservableObject {
     @Published var trash = [BinEntry]()
     @Published var selected: UUID?
     @Published var busy = false
+    @Published var archiving = false
+    @Published var archiveWaiting = false
+    @Published var archiveIssues = [String]()
     var retries = [UUID: Int]()
     private var recovery: DispatchWorkItem?
     var volumes = TransferVolumes()
 
     #if LUMA2
+    @Published var pendingCleanup = [PendingCleanup]()
+    @Published var binCatalogStatus = ""
+    @Published var binChecking = false
+    var binRequest: UUID?
+    var archiveSlot: ArchiveReservation?
     var activePhoto = ""
     var verifiedPhotos = [String: String]()
     var groupErrors = [String: ImportConflict]()
@@ -36,6 +44,13 @@ final class Manager: ObservableObject {
     }
     #endif
     var current: TransferJob? { jobs.first { $0.id == selected } }
+    var hasQueue: Bool {
+        #if LUMA2
+        return active != nil || archiving || !waiting.isEmpty
+        #else
+        return false
+        #endif
+    }
     init(_ browser: Browser) { self.browser = browser }
     func label(_ job: TransferJob) -> String {
         if job.id == active { return paused ? "已暂停" : "执行中" }
@@ -46,6 +61,10 @@ final class Manager: ObservableObject {
         return job.complete ? "已校验" : "待重试"
     }
     func show() {
+        #if LUMA2
+        if !(browser.workspace?.tool is TaskWorkspace) { browser.toggleTasks() }
+        (browser.workspace?.tool as? TaskWorkspace)?.showTransfers(history: true)
+        #else
         if window == nil {
             let w = NSWindow(contentRect: R(x: 0, y: 0, width: 720, height: 530),
                              styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
@@ -56,39 +75,85 @@ final class Manager: ObservableObject {
             window = w
         }
         window?.makeKeyAndOrderFront(nil)
+        #endif
     }
-    func refresh() {
+    func refresh(recycled: RecycledCopies? = nil) {
         jobs = TransferJob.history()
-        trash = BinEntry.history()
+        trash = recycled?.records.filter { $0.purgedAt == nil } ?? BinEntry.history()
+        #if LUMA2
+        pendingCleanup = (try? PendingCleanup.remaining(in: trash)) ?? []
+        #endif
         if selected == nil { selected = jobs.first?.id }
         browser.refreshBackupStates()
     }
 }
 
+#if LUMA2
+enum TransferTab: String, CaseIterable {
+    case queues = "队列"
+    case history = "任务与历史"
+    case review = "待处理照片"
+    case bin = "回收站"
+}
+#endif
+
 struct ManagerView: View {
     @ObservedObject var model: Manager
+    #if LUMA2
+    let queues: AnyView
+    @Binding var selectedTab: TransferTab
+    #endif
     #if LUMA_TESTING
     @State var batch = 32
+    @State var speed = 0
     #else
     @AppStorage("batchGB", store: prefs) var batch = 32
+    #if LUMA2
+    @AppStorage(NASPacing.key, store: prefs) var speed = 0
+    #endif
     #endif
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("传输管理").font(.title2.bold())
+                Text("文件传输").font(.title2.bold())
                 Spacer()
+                #if LUMA2
+                Picker("SMB", selection: $speed) {
+                    ForEach(NASPacing.limits, id: \.self) { value in
+                        Text(value == 0 ? "自动" : "\(value) MB/s")
+                    }
+                }.frame(width: 150)
+                .help("自动时全速传输。打开人脸分组和肖像时临时让出带宽。")
+                #endif
                 Picker("每批", selection: $batch) {
                     ForEach([8,16,32,64,128], id: \.self) { Text("\($0) GB") }
                 }.frame(width: 125)
                 Button("导入存储卡…") { model.browser.findCards(manual: true) }
                 Button("同步到 NAS…") { model.browser.openBackup() }
+                #if LUMA2
+                if !model.browser.checkedPhotos.isEmpty {
+                    Button("回收所选…") { model.browser.archiveChecked() }
+                        .disabled(model.archiving || model.active != nil)
+                }
+                #endif
             }
             GroupBox {
                 VStack(alignment: .leading, spacing: 9) {
                     HStack {
                         Text(model.paused ? "已暂停" : model.status).bold().lineLimit(2)
                         Spacer()
-                        if model.active != nil {
+                        #if LUMA2
+                        if model.busy && model.status == "清理回收站" {
+                            Button("完成当前组后停止") { model.browser.copying?.stop() }
+                        }
+                        Button("回收站 (\(model.trash.count))") { selectedTab = .bin }
+                        #endif
+                        if !model.archiveIssues.isEmpty {
+                            Button("查看跳过明细") {
+                                model.browser.confirm("跳过 \(model.archiveIssues.count) 组", model.archiveIssues.joined(separator: "\n"), nil)
+                            }
+                        }
+                        if model.active != nil || model.archiving {
                             Button(model.paused ? "继续" : "暂停") {
                                 model.browser.copying?.togglePause()
                                 model.paused.toggle()
@@ -98,67 +163,53 @@ struct ManagerView: View {
                     }
                     ProgressView(value: model.fraction)
                     Text(model.details).font(.callout.monospacedDigit()).foregroundStyle(.secondary).lineLimit(3)
-                    if !model.waiting.isEmpty { Text("等待执行   " + model.waiting.map { $0.route.rawValue }.joined(separator: "、")) }
-                }.padding(8)
-            }
-            TabView {
-                VStack(alignment: .leading) {
-                    List(model.jobs, id: \.id, selection: $model.selected) { job in
+                    #if LUMA2
+                    if let slot = model.archiveSlot, slot.parked, model.active != nil {
                         HStack {
-                            if job.id == model.active { Text(job.route.rawValue + "   ·   " + job.date.formatted()) }
-                            else { Text(job.summary) }
+                            Text("回收本机副本 · " + slot.detail).font(.callout)
                             Spacer()
-                            Text(model.label(job)).foregroundStyle(.secondary)
+                            Button("停止回收") { slot.flag.stop() }
                         }
                     }
-                    if let job = model.current {
-                        Text(job.destination).lineLimit(1).truncationMode(.middle)
-                        HStack {
-                            Button("查看明细") {
-                                do { NSWorkspace.shared.open(try job.log()) }
-                                catch { model.browser.alert("无法打开记录", error.localizedDescription) }
-                            }
-                            if !job.complete && job.ratingWithdrawn != true {
-                                Button("重试 / 恢复") {
-                                    #if LUMA2
-                                    if (job.retryCount ?? 0) >= 3 {
-                                        do {
-                                            try model.browser.retryFailed(model.browser.localTasks().filter { $0.transferID == job.id })
-                                        } catch { model.browser.alert("重试失败", error.localizedDescription) }
-                                        return
-                                    }
-                                    #endif
-                                    model.retries[job.id] = nil
-                                    if job.automatic == true && (job.route == .download || job.resumePending == true) {
-                                        #if LUMA2
-                                        if job.route == .download, let id = job.items.first?.photo.evidence?.digest,
-                                           model.rated.requests[id]?.versions == job.ratingVersions {
-                                            model.rated.requests[id]?.ready = model.clock()
-                                        }
-                                        #endif
-                                        model.browser.pollProtection()
-                                    } else { model.browser.retryTransfer(job) }
-                                }
-                            }
-                            if job.route == .card && job.complete && !job.cleared && job.photoGroupCount > 0 {
-                                Button("手动清卡…") { model.browser.clearCard(job) }
-                            }
-                            if job.route == .backup && !job.proofs.isEmpty && job.photoGroupCount > 0 {
-                                Button("回收未评分的 Mac 副本…") {
-                                    model.browser.archive(model.browser.transferReview().releases.filter { $0.job == job.id })
-                                }
-                                Button("已评分照片交给 LrC…") { model.browser.handoff(job) }
-                            }
-                        }.disabled(model.busy || model.active != nil)
+                    #endif
+                    if !model.waiting.isEmpty {
+                        Text("等待执行 \(model.waiting.count) 个任务 · \(model.waiting.reduce(0) { $0 + ($1.requestedGroups?.count ?? $1.items.count) }) 组")
                     }
-                }.padding(10).tabItem { Text("任务与历史") }
+                }.padding(8)
+            }
+            #if LUMA2
+            HStack(spacing: 5) {
+                ForEach(TransferTab.allCases.filter { $0 != .bin }, id: \.self) { tab in
+                    let selected = selectedTab == tab
+                    Button { selectedTab = tab } label: {
+                        Text(tab.rawValue).font(.headline).padding(.horizontal, 16).padding(.vertical, 7)
+                            .foregroundStyle(selected ? Color(nsColor: accent) : Color.primary)
+                            .background(selected ? Color(nsColor: active) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            Group {
+                switch selectedTab {
+                case .queues: queues
+                case .history: history
+                case .review: TransferReviewView(model: model)
+                case .bin: EmptyView() // The bin has its own full-height workspace.
+                }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            #else
+            TabView {
+                history.padding(10).tabItem { Text("任务与历史") }
                 TransferReviewView(model: model).tabItem { Text("待处理照片") }
                 VStack(alignment: .leading) {
                     List(model.trash, id: \.id) { entry in
                         HStack {
                             VStack(alignment: .leading) {
                                 Text(entry.title).lineLimit(1)
-                                Text(entry.date.formatted() + "  ·  " + (entry.expired ? "可清理" : "保留中")).foregroundStyle(.secondary)
+                                Text(entry.date.formatted() + "  ·  " + (entry.expired ? "可清理" :
+                                    entry.canReviewEarly(nasRoot: model.browser.root) ? "可核验 NAS 后清理" : "保留中")).foregroundStyle(.secondary)
                             }
                             Spacer()
                             Button("位置") {
@@ -175,12 +226,93 @@ struct ManagerView: View {
                     }
                 }.padding(10).disabled(model.busy || model.active != nil).tabItem { Text("回收站 (\(model.trash.count))") }
             }
+            #endif
         }.padding(18).frame(minWidth: 700, minHeight: 500)
+    }
+
+    private var history: some View {
+        VStack(alignment: .leading) {
+            List(model.jobs, id: \.id, selection: $model.selected) { job in
+                HStack {
+                    if job.id == model.active { Text(job.route.rawValue + "   ·   " + job.date.formatted()) }
+                    else { Text(job.summary) }
+                    Spacer()
+                    Text(model.label(job)).foregroundStyle(.secondary)
+                }
+            }
+            if let job = model.current {
+                Text(job.destination).lineLimit(1).truncationMode(.middle)
+                HStack {
+                    Button("查看明细") {
+                        do { NSWorkspace.shared.open(try job.log()) }
+                        catch { model.browser.alert("无法打开记录", error.localizedDescription) }
+                    }
+                    if !job.complete && job.ratingWithdrawn != true {
+                        Button("重试 / 恢复") {
+                            #if LUMA2
+                            if (job.retryCount ?? 0) >= 3 {
+                                do {
+                                    try model.browser.retryFailed(model.browser.localTasks().filter { $0.transferID == job.id })
+                                } catch { model.browser.alert("重试失败", error.localizedDescription) }
+                                return
+                            }
+                            #endif
+                            model.retries[job.id] = nil
+                            if job.automatic == true && (job.route == .download || job.resumePending == true) {
+                                #if LUMA2
+                                if job.route == .download, let id = job.items.first?.photo.evidence?.digest,
+                                   model.rated.requests[id]?.versions == job.ratingVersions {
+                                    model.rated.requests[id]?.ready = model.clock()
+                                }
+                                #endif
+                                model.browser.pollProtection()
+                            } else { model.browser.retryTransfer(job) }
+                        }
+                    }
+                    #if LUMA2
+                    if job.route == .card && !job.cleared && job.photoGroupCount > 0 {
+                        Button("查看可清理照片…") { model.browser.cardPanel.open(cleaning: job) }
+                    }
+                    #else
+                    if job.route == .card && job.complete && !job.cleared && job.photoGroupCount > 0 {
+                        Button("手动清卡…") { model.browser.clearCard(job) }
+                    }
+                    #endif
+                    if job.route == .backup && !job.proofs.isEmpty && job.photoGroupCount > 0 {
+                        Button("回收未评分的 Mac 副本…") {
+                            model.browser.archive(model.browser.transferReview().releases.filter { $0.job == job.id })
+                        }
+                        Button("已评分照片交给 LrC…") { model.browser.handoff(job) }
+                    }
+                }.disabled(model.busy || model.active != nil)
+            }
+        }
     }
 }
 
+#if LUMA2
+extension TransferJob {
+    // Only filter new selections. Never rewrite a journal or a scoped retry.
+    mutating func excludeQueued(_ queued: [TransferJob]) -> Int {
+        guard route != .card, automatic != true, requestedGroups == nil else { return 0 }
+        var occupied = Set<String>()
+        for job in queued where job.route == route && job.source == source && job.destination == destination {
+            for item in job.items where job.requestedGroups?.contains(item.photo.id) != false {
+                occupied.insert(item.photo.id)
+            }
+        }
+        let before = items.count
+        items.removeAll { occupied.contains($0.photo.id) }
+        return before - items.count
+    }
+}
+#endif
+
 extension Browser {
     func openBackup() {
+        #if LUMA2
+        if backingUpSelection { backupDialog(); return }
+        #endif
         if !onMac {
             switchLibrary(true)
             func ready() {
@@ -203,7 +335,7 @@ extension Browser {
             if manager.jobs.contains(where: { $0.resumePending == true }) { manager.resumeAfterScan() }
             return
         }
-        for job in manager.jobs.reversed() where job.resumePending == true && job.automatic != true && !job.finished && !job.cleared {
+        for var job in manager.jobs.reversed() where job.resumePending == true && job.automatic != true && !job.finished && !job.cleared {
             guard manager.active != job.id, (job.retryCount ?? 0) < 3, !manager.waiting.contains(where: { $0.id == job.id }),
                   !job.items.contains(where: { mac.previousOnly.contains($0.photo.id) }) else { continue }
             switch job.route {
@@ -211,6 +343,7 @@ extension Browser {
             case .download: guard !root.isEmpty, job.source == root, job.destination == target.path else { continue }
             case .card: guard job.destination == target.path else { continue }
             }
+            job.resumeUnverified()
             manager.waiting.append(job)
         }
         nextTask()
@@ -224,8 +357,17 @@ extension Browser {
             toast(LocalIndex.readOnlyNotice); return
         }
         let m = transfers
-        if m.busy { toast("请等待清理或恢复完成"); return }
+        if m.busy && !m.archiving { toast("请等待清理或恢复完成"); return }
         guard m.active != task.id && !m.waiting.contains(where: { $0.id == task.id }) else { return }
+        #if LUMA2
+        if !task.complete { task.resumeUnverified() }
+        var skipped = 0
+        if m.hasQueue, task.automatic != true, task.route != .card, !m.jobs.contains(where: { $0.id == task.id }) {
+            let running = m.jobs.filter { $0.id == m.active }
+            skipped = task.excludeQueued(running + m.waiting)
+            if task.items.isEmpty { toast("所选照片已在传输或排队中"); return }
+        }
+        #endif
         do { try task.save() } catch {
             if task.automatic == true { m.status = "无法保存任务 · " + error.localizedDescription }
             else { alert("无法保存任务", error.localizedDescription) }
@@ -233,7 +375,13 @@ extension Browser {
         }
         if task.automatic != true {
             m.retries[task.id] = nil
+            #if LUMA2
+            if m.hasQueue && present {
+                toast("已加入队列 \(task.items.count) 组" + (skipped > 0 ? " · 已跳过重复的 \(skipped) 组" : ""))
+            } else if present { m.show() }
+            #else
             if present { m.show() }
+            #endif
         }
         m.waiting.append(task)
         m.jobs.removeAll { $0.id == task.id }
@@ -243,19 +391,11 @@ extension Browser {
 
     func nextTask() {
         let m = transfers
-        guard copying == nil, !m.busy, !m.waiting.isEmpty else { return }
         #if LUMA2
-        guard let index = m.waiting.firstIndex(where: canStart) else { return }
-        let task = m.waiting[index]
-        if task.route != .card, sharedCheckpoint != nil,
-           task.source == root || task.destination == root {
-            guard online, sharedCheckpoint?.revoked != true, sharedSync == nil, pairedSync == nil, pairedRetry == nil else {
-                m.status = online ? "等待共享保护记录" : "等待原片连接"
-                return
-            }
-        }
-        m.waiting.remove(at: index)
+        guard let index = nextRunnableTransfer() else { return }
+        let task = m.waiting.remove(at: index)
         #else
+        guard copying == nil, !m.busy, !m.waiting.isEmpty else { return }
         let task = m.waiting.removeFirst()
         #endif
         let flag = StopFlag()
@@ -273,6 +413,7 @@ extension Browser {
         let limit = Int64([8,16,32,64,128].contains(gb) ? gb : 32) * 1_000_000_000
         let meter = TransferMeter(flag) { title, detail, value in
             DispatchQueue.main.async {
+                guard m.active == task.id else { return }
                 m.status = task.route.rawValue + "   " + title
                 m.details = detail
                 m.fraction = value
@@ -290,6 +431,9 @@ extension Browser {
         meter.parked = { holds.holds(scope, id: task.groupKey($0)) }
         m.activePhoto = ""
         m.verifiedPhotos.removeAll()
+        for item in task.items where task.requestedGroups?.contains(item.photo.id) == false {
+            m.verifiedPhotos[item.photo.id] = task.transferProof(for: item.photo)?.digest.base64EncodedString()
+        }
         m.groupErrors.removeAll()
         meter.progress = { id, proof, error in
             DispatchQueue.main.async {
@@ -302,6 +446,11 @@ extension Browser {
         #endif
         var volumes = m.volumes
         #if LUMA2
+        if task.route == .backup, task.destination == root, let state = sharedCheckpoint,
+           state.root == root, state.revoked != true, let device = try? ratingPeer(),
+           state.ratingService == device.serviceID {
+            volumes.readback = BackupReadback(root: root, device: device)
+        }
         if task.automatic == true {
             volumes.checkAutomaticFolder = { [self] folder in
                 guard db.owner({ !effectiveExclusions.excludesAutomatic(task) && !effectiveExclusions.excludesAutomaticFolder(folder.path) }) else {
@@ -370,6 +519,7 @@ extension Browser {
                         else { throw ImportConflict(message: "星级已变化") }
                     }
                 }, accepted: { item, folder in
+                    if task.route == .card { return }
                     let s = item.photo
                     let dst = folder.path + "/" + item.destinationStem.lowercased()
                     try DispatchQueue.main.sync {
@@ -441,11 +591,13 @@ extension Browser {
                 batchStatus = ""
                 m.active = nil
                 m.paused = false
+                m.fraction = Double(result.proofs.count) / Double(max(1, result.items.count))
                 m.status = (result.complete ? "完成   " : "未全部完成   ") + result.summary
                 m.details = "复用 \(result.reused.count) 组，冲突或跳过 \(result.failures.count) 组。"
                     + (result.failures.values.first ?? "") + message
                 m.refresh()
                 #if LUMA2
+                m.archiveSlot?.returnSlot(self)
                 m.retries[result.id] = result.retryCount
                 if let limit = waitingForSpace, let photo = result.items.first?.photo.evidence?.digest {
                     m.rated.spaceRequired = limit

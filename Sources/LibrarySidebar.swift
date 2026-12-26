@@ -69,7 +69,12 @@ extension Browser {
         button(entry, "magnifyingglass", editing ? "编辑搜索条件" : "搜索全库", editing) { [unowned self] in search() }
         border(entry, NSColor(rgb: editing || entry.contains(hover) ? 0x56877c : 0x34363a), 7)
         shortcut("⌘ F", in: entry)
-        let header = searchSession.map { drawSearchTags($0, at: 126) } ?? 126
+        let card = entry.offsetBy(dx: 0, dy: 40)
+        let name = cardPanel.devices.first?.lastPathComponent
+        button(card, "sdcard", name.map { "存储卡 · " + $0 } ?? "从存储卡导入", name != nil) { [unowned self] in
+            findCards(manual: true)
+        }
+        let header = searchSession.map { drawSearchTags($0, at: 166) } ?? 166
         label("文件夹", R(x: 20, y: header, width: 82, height: 25), 12, sub, .semibold)
         label(query.isEmpty ? "已评分 / 总数" : "命中", R(x: 102, y: header, width: w - 123, height: 25),
               11, dim, .medium, .right)

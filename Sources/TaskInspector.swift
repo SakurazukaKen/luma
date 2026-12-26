@@ -147,7 +147,7 @@ extension Browser {
             item("待重试 · " + job.route.rawValue, job.summary, gold)
             if !m.busy { button(row(28), "arrow.clockwise", "重试此任务") { [unowned self] in retryTransfer(job) } }
         }
-        button(row(30), "list.bullet", "传输记录与回收站") { [unowned self] in transfers.show() }
+        button(row(30), "list.bullet", "文件传输与回收站") { [unowned self] in transfers.show() }
         #endif
         y += 12
         box(row(1), line)

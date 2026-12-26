@@ -506,3 +506,58 @@ extension Shot {
         }
     }
 }
+
+#if LUMA2
+extension SharedLibrary {
+    // Derived data only. No checkpoint/page rewrite or backup of the ratings
+    // database on the archive path. No open transaction during file I/O.
+    func prepareSamples() throws {
+        try execute("CREATE TABLE IF NOT EXISTS file_samples_v1(sha256 TEXT PRIMARY KEY, value BLOB NOT NULL)")
+    }
+
+    func sample(for digest: String) throws -> ArchiveSample? {
+        try read("SELECT value FROM file_samples_v1 WHERE sha256=?", ArchiveSample.self, binding: [digest]).first
+    }
+
+    func samples(for digests: Set<String>) throws -> [String: ArchiveSample] {
+        let keys = Array(digests)
+        var result = [String: ArchiveSample]()
+        for start in stride(from: 0, to: keys.count, by: 512) {
+            let chunk = keys[start..<min(start + 512, keys.count)]
+            let params = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            try statement("SELECT sha256,value FROM file_samples_v1 WHERE sha256 IN (\(params))") { q in
+                for (i, key) in chunk.enumerated() {
+                    try check(sqlite3_bind_text(q, Int32(i + 1), key, -1, transient) == SQLITE_OK)
+                }
+                while true {
+                    let step = sqlite3_step(q)
+                    if step == SQLITE_DONE { break }
+                    try check(step == SQLITE_ROW)
+                    guard let key = sqlite3_column_text(q, 0), let blob = sqlite3_column_blob(q, 1) else { continue }
+                    let data = Data(bytes: blob, count: Int(sqlite3_column_bytes(q, 1)))
+                    result[String(cString: key)] = try decoder.decode(ArchiveSample.self, from: data)
+                }
+            }
+        }
+        return result
+    }
+
+    func saveSamples(_ samples: [String: ArchiveSample]) throws {
+        guard !samples.isEmpty else { return }
+        try execute("BEGIN IMMEDIATE")
+        do {
+            try statement("INSERT OR REPLACE INTO file_samples_v1(value,sha256) VALUES (?,?)") { q in
+                for (digest, sample) in samples {
+                    sqlite3_reset(q)
+                    try check(sqlite3_bind_text(q, 2, digest, -1, transient) == SQLITE_OK)
+                    try write(q, sample)
+                }
+            }
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+}
+#endif

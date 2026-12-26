@@ -71,6 +71,8 @@ stat -c '%u:%g %a' "$R/paths"
 
 ### 渲染和启动
 
+Mac 构建 76 的归档快速比对优先用 NAS 构建 75 的查询接口。旧服务可通过 SMB 核验，须支持 `archive.samples` 和 `protection.check` 的 `checkInventory`。服务需确认当前设备已同步至最新索引版本。已配对 Mac 通过 `archive.cached` 每次查询最多 128 组。服务只查 PostgreSQL 中的在线状态、可用索引、排除规则与 `public.file_samples_v1`。缺少特征时另用 `archive.samples` 每次补采最多 16 组。沿用构建 72 的缓存，无需重新配对或全库重扫。命中时以最近的索引为准，若曾绕过 Luma 改动原片，建议先完成索引同步再清理。
+
 当原片目录在 `/mnt/user/` 下时，渲染器会把后面的共享名和相对目录写入 Server 的 `LUMA_SMB_ROOT`。其他布局请在 Server 上填入实际 SMB 路径，例如 `library/photos`，省略主机和开头的斜杠。Mac 会核对已配对主机名、挂载的共享和原片根目录。无法确认时暂停自动关联和原片写入。
 
 在 Mac 的发行包根目录用 Python 3.9+ 执行。输出位置必须是全新的目录，默认使用 `deploy/web/luma.png`，也可用 `--icon` 指定核验过的同一图标。
