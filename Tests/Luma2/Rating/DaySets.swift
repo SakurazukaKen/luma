@@ -78,7 +78,7 @@ private func checkPhotoSetPeople(_ root: URL, jpeg: Data) throws {
     let db = try Ratings(root.appendingPathComponent("ratings.sqlite"))
     let index = try SemanticIndex(directory: root)
     let flag = StopFlag(), access = AnalysisAccess(folders: [])
-    let photos = try (1...3).map { i -> Shot in
+    let photos = try (1...4).map { i -> Shot in
         let name = "guest-\(i).jpg"
         try (jpeg + Data([UInt8(i)])).write(to: root.appendingPathComponent(name))
         var shot = assemble([["", name]], root: root.path)[0].identified(nil)
@@ -87,7 +87,14 @@ private func checkPhotoSetPeople(_ root: URL, jpeg: Data) throws {
         var vector = [Float](repeating: 0, count: 512)
         vector[0] = 1
         let face = FaceDetection(box: [0.1,0.1,0.5,0.5], eyes: [[0.2,0.2],[0.4,0.2]], confidence: 0.94, vector: vector)
-        try index.analyzeFaces(shot, access: access, detect: { _ in [face] }, authorized: { true })
+        var detections = [face]
+        if i == 4 {
+            vector[0] = 0
+            vector[1] = 1
+            detections.append(FaceDetection(box: [0.6,0.1,0.9,0.5], eyes: [[0.7,0.2],[0.8,0.2]],
+                                            confidence: 0.96, vector: vector))
+        }
+        try index.analyzeFaces(shot, access: access, detect: { _ in detections }, authorized: { true })
         return shot
     }
     let path = root.appendingPathComponent(SemanticIndex.namespace + ".sqlite").path
@@ -119,7 +126,13 @@ private func checkPhotoSetPeople(_ root: URL, jpeg: Data) throws {
     let people = try LocalPeople(library: PeopleLibrary(url: db.url, root: root.path, checkpoint: nil,
         photos: photos, corrections: db.identities.corrections, access: access, exclusions: []), flag: flag)
     let groups = try people.list(q: "", offset: 0, limit: 20, version: nil, flag: flag)
-    guard let group = groups.rows.first else { throw fault("未找到直接命中的人脸组") }
-    _ = try people.change(.visibility(group: group.id, members: nil, ignored: true), version: groups.version, flag: flag)
+    guard let group = groups.rows.first(where: { $0.count == 4 }),
+          let guest = groups.rows.first(where: { $0.count == 1 }) else { throw fault("未找到直接命中的人脸组") }
+    let (next, _) = try people.change(.visibility(group: guest.id, members: nil, ignored: true),
+                                      version: groups.version, flag: flag)
+    guard try browse().first?.photos.map(\.id) == photos.map(\.id) else {
+        throw fault("忽略同框嘉宾后，余下主体仍可归入单人套")
+    }
+    _ = try people.change(.visibility(group: group.id, members: nil, ignored: true), version: next, flag: flag)
     guard try browse().isEmpty else { throw fault("在人物中忽略的人脸组不得继续用于套图") }
 }

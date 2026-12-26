@@ -18,21 +18,32 @@ struct PhotoSetSuggestions {
             return parts.count == 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : nil
         }
 
+        var owners: [Occurrence] { (people ?? []).compactMap(\.person).filter(\.role.isSubject) }
+
         var owner: Occurrence? {
-            let owners = (people ?? []).compactMap(\.person).filter(\.role.isSubject)
-            return owners.count == 1 ? owners.first : nil
+            let subjects = owners
+            return subjects.count == 1 ? subjects.first : nil
+        }
+
+        static func clear(_ face: FaceDetection) -> Bool {
+            face.eyes.count == 2 && face.confidence >= 0.75 && (NormalizedBox(face.box)?.area ?? 0) > 0.0008
+        }
+
+        static func contains(_ person: Occurrence, _ face: FaceDetection) -> Bool {
+            guard let region = NormalizedBox(person.box), let box = NormalizedBox(face.box) else { return false }
+            return region.intersection(box) >= 0.65 * box.area
+        }
+
+        var foreground: [FaceDetection] {
+            guard let people, !people.isEmpty else { return faces }
+            let bystanders = people.compactMap(\.person).filter { !$0.role.isSubject }
+            return faces.filter { face in !bystanders.contains { Self.contains($0, face) } }
         }
 
         var face: FaceDetection? {
-            guard faces.count == 1, let face = faces.first, face.eyes.count == 2,
-                  face.confidence >= 0.75, let box = NormalizedBox(face.box), box.area > 0.0008 else { return nil }
-            if let people, !people.isEmpty {
-                let matched = people.compactMap(\.person).filter { person in
-                    guard let region = NormalizedBox(person.box) else { return false }
-                    return region.intersection(box) >= 0.65 * box.area
-                }
-                guard matched.count == 1, matched[0].role.isSubject else { return nil }
-            }
+            let visible = foreground
+            guard visible.count == 1, let face = visible.first, Self.clear(face) else { return nil }
+            if let owner, !Self.contains(owner, face) { return nil }
             return face
         }
     }
@@ -57,32 +68,47 @@ struct PhotoSetSuggestions {
         var center: [Float] { vDSP.divide(sum, max(0.000001, sqrt(vDSP.dot(sum, sum)))) }
     }
 
-    private func subjects(_ evidence: inout [PhotoSetEvidence]) throws -> [[Int]] {
+    private struct Subjects {
+        var assigned: [Int: String]
+        let centers: [String: [[Float]]]
+
+        func subject(for vector: [Float]) -> String? {
+            var best: Float = 0, second: Float = 0, winner = ""
+            for (id, references) in centers {
+                let score = references.reduce(Float(0)) { max($0, vDSP.dot(vector, $1)) }
+                if score > best { second = best; best = score; winner = id }
+                else { second = max(second, score) }
+            }
+            return best >= 0.50 && best - second >= FaceDetection.minGap ? winner : nil
+        }
+    }
+
+    private func subjects(_ evidence: inout [PhotoSetEvidence]) throws -> Subjects {
         // First pool near-duplicates around fixed seeds. Choose the best
         // supported representatives before considering isolated faces.
         var samples = [Sample](), known = [String: [[Float]]]()
         var candidates = [(Int, [Float])]()
-        var assigned = [String: [Int]]()
+        var assigned = [Int: String]()
         for (i, frame) in frames.enumerated() {
             try flag.checkpoint()
-            guard let people = frame.people else { evidence[i].basis = .conflict; continue }
+            guard frame.people != nil else { evidence[i].basis = .conflict; continue }
+            guard frame.owners.count <= 1, frame.foreground.count <= 1 else { continue }
             let owner = frame.owner
             if let id = owner?.photoSetID(in: libraryID, day: day) {
                 evidence[i] = PhotoSetEvidence(setID: id, basis: .annotation)
             }
-            guard people.isEmpty || owner != nil else { continue }
             let face = frame.face
             evidence[i].quality = Float(face?.confidence ?? 0)
             if let owner, !owner.model.isEmpty {
                 let model = owner.model
                 if let face { known[model, default: []].append(face.vector) }
-                if !frame.vector.isEmpty { assigned[model, default: []].append(i) }
+                if !frame.vector.isEmpty { assigned[i] = model }
                 continue
             }
             guard !frame.vector.isEmpty, let vector = face?.vector else { continue }
             if let group = frame.faceGroup {
                 known["group:" + group, default: []].append(vector)
-                assigned["group:" + group, default: []].append(i)
+                assigned[i] = "group:" + group
                 continue
             }
             candidates.append((i, vector))
@@ -102,19 +128,14 @@ struct PhotoSetSuggestions {
         }
         // Revisit even the earliest seed. No accepted face can shift another
         // person's representative or propagate its own identity to a neighbour.
+        var matches = Subjects(assigned: assigned, centers: centers)
         for (i, vector) in candidates {
             try flag.checkpoint()
-            var best: Float = 0, second: Float = 0, winner = ""
-            for (id, references) in centers {
-                let score = references.reduce(Float(0)) { max($0, vDSP.dot(vector, $1)) }
-                if score > best { second = best; best = score; winner = id }
-                else { second = max(second, score) }
-            }
-            if best >= 0.50 && best - second >= FaceDetection.minGap {
-                assigned[winner, default: []].append(i)
+            if let winner = matches.subject(for: vector) {
+                matches.assigned[i] = winner
             } else { evidence[i].basis = .conflict }
         }
-        return assigned.values.map { $0.sorted() }
+        return matches
     }
 
     private struct Block {
@@ -136,8 +157,7 @@ struct PhotoSetSuggestions {
             let vector = frames[i].vector
             if let previous = blocks.last?.offsets.last, i - previous <= 10,
                frames[previous].owner?.photoSetOutfit == frames[i].owner?.photoSetOutfit,
-               let t = frames[i].seconds, let prior = frames[previous].seconds, t - prior <= 90,
-               vDSP.dot(vector, frames[previous].vector) >= 0.875,
+               continuous(i, previous),
                vDSP.dot(vector, blocks[blocks.count - 1].sample.seed) >= 0.865 {
                 blocks[blocks.count - 1].include(i, vector)
             } else {
@@ -192,10 +212,108 @@ struct PhotoSetSuggestions {
         return groups.map(\.views)
     }
 
+    private func continuous(_ i: Int, _ j: Int) -> Bool {
+        let left = frames[i], right = frames[j]
+        guard let t = left.seconds, let u = right.seconds, abs(t - u) <= 90,
+              !left.vector.isEmpty, !right.vector.isEmpty else { return false }
+        return vDSP.dot(left.vector, right.vector) >= 0.875
+    }
+
+    // A whole-frame vector cannot establish what each person is wearing.
+    // Require independent, repeated single-person views for each face, in
+    // the same short take. Do not use other group shots as references.
+    private func nearbyOutfits(_ i: Int, _ evidence: [PhotoSetEvidence], subjects: Subjects) -> [String]? {
+        let faces = frames[i].foreground
+        guard faces.allSatisfy(Frame.clear) else { return nil }
+        var outfits = [String](), participants = Set<String>()
+        let range = max(0, i - 10)...min(i + 10, frames.count - 1)
+        for face in faces {
+            guard let participant = subjects.subject(for: face.vector),
+                  participants.insert(participant).inserted else { return nil }
+            var matches = [String: Int]()
+            for j in range {
+                guard subjects.assigned[j] == participant, let id = evidence[j].setID, let other = frames[j].face,
+                      face.similarity(other) >= FaceDetection.minCosine, continuous(i, j) else { continue }
+                matches[id, default: 0] += 1
+            }
+            guard matches.count == 1, let (id, count) = matches.first, count >= 2,
+                  !outfits.contains(id) else { return nil }
+            outfits.append(id)
+        }
+        return outfits
+    }
+
+    private func groupPortraits(_ evidence: inout [PhotoSetEvidence], subjects: Subjects) throws {
+        var combinations = [String: [Int]]()
+        for (i, frame) in frames.enumerated() {
+            try flag.checkpoint()
+            let owners = frame.owners
+            let outfits: [String]
+            if owners.count > 1 {
+                guard frame.foreground.count <= owners.count else { continue }
+                outfits = owners.compactMap { $0.photoSetID(in: libraryID, day: day) }
+                guard outfits.count == owners.count else { continue }
+                guard Set(owners.map(\.model)).count == owners.count else {
+                    evidence[i].basis = .conflict
+                    continue
+                }
+            } else if frame.people != nil, owners.isEmpty, frame.foreground.count > 1,
+                      let nearby = nearbyOutfits(i, evidence, subjects: subjects) {
+                outfits = nearby
+            } else { continue }
+            let id = hashName((["portrait"] + outfits.sorted()).joined(separator: "\0"))
+            combinations[id, default: []].append(i)
+        }
+        for (id, portraits) in combinations where portraits.count > 1 {
+            for i in portraits {
+                evidence[i] = PhotoSetEvidence(setID: id, basis: frames[i].owners.isEmpty ? .direct : .annotation)
+            }
+        }
+    }
+
+    // Only bridge a short, uninterrupted take bounded by direct hits.
+    // Walking from anchor to anchor prevents inferred shots becoming anchors.
+    private func fillGaps(_ evidence: inout [PhotoSetEvidence], subjects: Subjects) throws {
+        var previous: Int?
+        for right in frames.indices where evidence[right].setID != nil {
+            try flag.checkpoint()
+            defer { previous = right }
+            guard let left = previous, (2...3).contains(right - left),
+                  let id = evidence[left].setID, continuous(left, right) else { continue }
+            let gap = (left + 1)..<right
+            let nearby = max(0, left - 2)...min(frames.count - 1, right + 2)
+            let competition = evidence[right].setID != id || nearby.contains { j in
+                guard let other = evidence[j].setID, evidence[j].basis != .neighbors else { return false }
+                return other != id && continuous(left, j)
+            }
+            if competition {
+                for i in gap where frames[i].face == nil && continuous(left, i) { evidence[i].basis = .conflict }
+                continue
+            }
+            guard gap.allSatisfy({ i in
+                let frame = frames[i]
+                guard evidence[i].basis == .missing, frame.people?.isEmpty == true,
+                      frame.faces.count <= 1, frame.face == nil, frame.faceGroup == nil,
+                      continuous(left, i), continuous(i, right) else { return false }
+                guard let weak = frame.faces.first else { return true }
+                guard let before = frames[left].face, let after = frames[right].face,
+                      let subject = subjects.subject(for: weak.vector),
+                      subject == subjects.assigned[left], subject == subjects.assigned[right] else { return false }
+                return min(weak.similarity(before), weak.similarity(after)) >= FaceDetection.minCosine
+            }) else { continue }
+            for i in gap {
+                evidence[i] = PhotoSetEvidence(setID: id, basis: .neighbors,
+                    supportingIdentities: [frames[left].identity, frames[right].identity])
+            }
+        }
+    }
+
     func evaluate() throws -> [PhotoSetEvidence] {
         var evidence = [PhotoSetEvidence](repeating: .init(), count: frames.count)
-        for offsets in try subjects(&evidence) {
-            let groups = try outfits(offsets, &evidence)
+        let subjects = try subjects(&evidence)
+        let singles = Dictionary(grouping: subjects.assigned, by: \.value)
+        for members in singles.values {
+            let groups = try outfits(members.map(\.key).sorted(), &evidence)
             // Distinct whole-frame similarity alone is not evidence of
             // a costume change. Require repeated direct subject matches.
             for group in groups where group.offsets.count > 1 {
@@ -212,6 +330,8 @@ struct PhotoSetSuggestions {
                 }
             }
         }
+        try groupPortraits(&evidence, subjects: subjects)
+        try fillGaps(&evidence, subjects: subjects)
         return evidence
     }
 }
@@ -235,7 +355,8 @@ extension PhotoSetSuggestions {
             var votes = [String: Set<String>](), successors = [String: Set<String>]()
             var surviving = [String: Int]()
             for (photo, decision) in current {
-                guard let next = decision.setID, next.hasPrefix("auto:"),
+                guard decision.basis == .direct, decisions[photo]?.basis == .direct,
+                      let next = decision.setID, next.hasPrefix("auto:"),
                       let old = decisions[photo]?.setID, old.hasPrefix("auto:") else { continue }
                 votes[next, default: []].insert(old)
                 successors[old, default: []].insert(next)
@@ -256,18 +377,23 @@ extension PhotoSetSuggestions {
         return cache
     }()
 
+    struct FaceChoices: Hashable {
+        var group: String?
+        var ignored = Set<[Double]>()
+    }
+
     private struct Input {
         let member: PhotoSetMember
         let features: SemanticIndex.SetFeatures?
         let people: [PeopleEdit]?
-        var faceGroup: String?
+        var choices = FaceChoices()
 
         func fingerprint(_ hash: inout Hasher) {
             hash.combine(member.identity)
             hash.combine(member.shot.capture?.captured)
             hash.combine(member.shot.frameVersion)
             hash.combine(people?.map(\.version))
-            hash.combine(faceGroup)
+            hash.combine(choices)
             for bytes in [features?.faces, features?.vector] {
                 hash.combine(bytes?.count)
                 bytes?.withUnsafeBytes { hash.combine(bytes: $0) }
@@ -284,8 +410,22 @@ extension PhotoSetSuggestions {
             if let bytes = features?.vector, profile.validUnitVector(bytes) {
                 vector = bytes.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
             }
+            var edits = people
+            if !choices.ignored.isEmpty {
+                let hidden = faces.filter { choices.ignored.contains($0.box) }
+                faces.removeAll { choices.ignored.contains($0.box) }
+                // Do not transfer a vanished or ambiguous correction, or
+                // reintroduce an ignored subject through a whole-frame match.
+                if Set(hidden.map(\.box)) != choices.ignored || hidden.count != choices.ignored.count || faces.isEmpty {
+                    edits = nil
+                }
+                edits?.removeAll { edit in
+                    guard let person = edit.person else { return false }
+                    return hidden.contains { Frame.contains(person, $0) }
+                }
+            }
             return Frame(identity: member.identity, captured: member.shot.capture?.captured,
-                         faces: faces, vector: vector, people: people, faceGroup: faceGroup)
+                         faces: faces, vector: vector, people: edits, faceGroup: choices.group)
         }
     }
 
@@ -302,9 +442,16 @@ extension PhotoSetSuggestions {
                 let inputs = try offsets.map { i -> Input in
                     try flag.checkpoint()
                     let member = members[i]
-                    if let annotation = db.annotationFrame(member.shot), corrections[annotation] != nil {
-                        return Input(member: member, features: nil,
-                                     people: member.people?.isEmpty == true ? nil : member.people)
+                    let annotation = db.annotationFrame(member.shot)
+                    var choices = FaceChoices()
+                    if let annotation, let regions = corrections[annotation] {
+                        for region in regions {
+                            guard case .ignore = region.action else {
+                                return Input(member: member, features: nil,
+                                             people: member.people?.isEmpty == true ? nil : member.people)
+                            }
+                            choices.ignored.insert(region.box)
+                        }
                     }
                     var features: SemanticIndex.SetFeatures?
                     for shot in member.copies where shot.frameVersion == member.shot.frameVersion {
@@ -313,14 +460,15 @@ extension PhotoSetSuggestions {
                         if found.vector != nil { break }
                     }
                     #if LUMA2
-                    if let payload = features?.faces, let source = member.shot.frameVersion,
-                       let annotation = db.annotationFrame(member.shot) {
-                        let choice = review(annotation, source, payload)
-                        guard choice.allowed else { return Input(member: member, features: nil, people: nil) }
-                        return Input(member: member, features: features, people: member.people, faceGroup: choice.group)
+                    if let source = member.shot.frameVersion, let annotation {
+                        guard let choice = review(annotation, source, features?.faces) else {
+                            return Input(member: member, features: nil, people: nil)
+                        }
+                        choices.ignored.formUnion(choice.ignored)
+                        choices.group = choice.group
                     }
                     #endif
-                    return Input(member: member, features: features, people: member.people)
+                    return Input(member: member, features: features, people: member.people, choices: choices)
                 }
                 var hash = Hasher()
                 for input in inputs { input.fingerprint(&hash) }
