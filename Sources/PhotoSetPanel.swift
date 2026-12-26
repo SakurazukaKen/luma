@@ -264,14 +264,28 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         commit(operation, updated: updated, selecting: organizer.current.id, message: "已更换封面")
     }
 
+    func split() {
+        checkAccess()
+        guard let organizer, organizer.canSplit else { return }
+        let target = SemanticPhotoSet(id: hashName(UUID().uuidString), day: organizer.current.day, photos: [], isPending: false)
+        move(organizer.selected, from: organizer.current, to: target)
+    }
+
+    func merge(into id: String) {
+        checkAccess()
+        guard let organizer, !organizer.current.isPending, organizer.selected.isEmpty,
+              let target = organizer.destinations.first(where: { $0.id == id }) else { return }
+        let source = organizer.current
+        move(Set(source.photos.map(\.cacheID)), from: source, to: target)
+    }
+
     func move(to id: String?) {
         checkAccess()
-        guard valid, !restoring, let browser, let organizer, let catalog, !organizer.selected.isEmpty else { return }
+        guard let organizer, !organizer.selected.isEmpty else { return }
         let source = organizer.current
         let destination: SemanticPhotoSet
         if let id {
-            guard let target = organizer.groups.first(where: { $0.id == id && !$0.isPending }),
-                  source.id != id else { return }
+            guard let target = organizer.destinations.first(where: { $0.id == id }) else { return }
             destination = target
         } else {
             guard !source.isPending else { return }
@@ -279,11 +293,16 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
                 SemanticPhotoSet(id: "pending:" + libraryID + ":" + organizer.day.id,
                                  day: source.day, photos: [], isPending: true)
         }
-        let moved = Set(source.photos.filter { organizer.selected.contains($0.cacheID) }.map(browser.db.identity))
+        move(organizer.selected, from: source, to: destination)
+    }
+
+    private func move(_ selected: Set<String>, from source: SemanticPhotoSet, to destination: SemanticPhotoSet) {
+        guard valid, !restoring, let browser, let catalog else { return }
+        let moved = Set(source.photos.filter { selected.contains($0.cacheID) }.map(browser.db.identity))
         var operation = PhotoSetOperation(moved: moved, offset: browser.db.identities.clockOffset)
-        let updated = catalog.moving(from: source, to: destination, selected: organizer.selected,
+        let updated = catalog.moving(from: source, to: destination, selected: selected,
                                      db: browser.db, operation: &operation)
-        let focus = organizer.selected.count == source.photos.count ? destination.id : source.id
+        let focus = updated.allGroups.contains { $0.id == source.id } ? source.id : destination.id
         let name = updated.allGroups.first(where: { $0.id == destination.id })?.name ?? destination.name
         commit(operation, updated: updated, selecting: focus, message: "\(moved.count) 张已移入" + name)
     }
