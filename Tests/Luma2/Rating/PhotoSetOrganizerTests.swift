@@ -255,4 +255,143 @@ func checkPhotoSetOrganizer(_ temporary: URL, jpeg: Data) throws {
     second.leave()
     expect([firstClient, blankClient, nextClient].allSatisfy { $0.workspace == nil }, "独立重开整理会话")
     print("PASS · 日期线整理、选区、移图、重开和建议、封面补选、连续撤销、冲突与回收")
+
+    let morning = try photo("清晨", 0, stars: 2, day: 13)
+    let noon = try photo("正午", 1, stars: 5, day: 13)
+    inventory = [noon, morning]
+    let (creator, firstSet) = try open()
+    firstSet.organize(firstSet.days[0])
+    expect(firstSet.groups?.isEmpty == true && firstSet.organizer?.current.isPending == true,
+           "只有待整理照片的日期可以直接进入整理")
+    creator.selectAll(nil)
+    firstSet.split()
+    expect(firstSet.organizer?.current.photos.map(\.stem) == ["清晨", "正午"] &&
+           firstSet.organizer?.current.isPending == false && firstSet.organizer?.selected.isEmpty == true,
+           "待整理可以全选建立第一套，移空后直接核对新套")
+    firstSet.backToWall()
+    expect(firstSet.days[0].pending == 0 && firstSet.days[0].total == 2 && firstSet.days[0].cards.count == 1 &&
+           firstSet.groups?.first?.cover.id == noon.id, "首次建套更新日期线，自动选用最高星主图")
+    firstSet.activate(0)
+    expect(creator.setPicker != nil && creator.list.map(\.stem) == ["清晨", "正午"], "点新套封面进入标准选图")
+    creator.returnToPhotoSets()
+    firstSet.undo()
+    expect(firstSet.groups?.isEmpty == true && firstSet.days[0].pending == 2,
+           "整批撤销建套后只保留原日期和待整理照片")
+    firstSet.leave()
+
+    let start = try photo("晨光", 0, "白裙", stars: 2, day: 14)
+    let coat = try photo("外套", 1, "西装", stars: 3, day: 14)
+    let front = try photo("正面", 2, "白裙", stars: 5, day: 14)
+    let back = try photo("背面", 3, "白裙", day: 14)
+    let profile = try photo("侧面", 4, "白裙", stars: 4, day: 14)
+    let hat = try photo("帽子", 5, "衬衫", day: 14)
+    let prior = try photo("前日", 1, "白裙", day: 13)
+    inventory = [hat, start, front, coat, back, profile, prior]
+    let (splitClient, split) = try open()
+    let oldIDs = split.groups!.map(\.id)
+    let originalID = oldIDs[0]
+    split.organize(split.days[0])
+    split.selectAll()
+    split.split()
+    expect(!split.canUndo && split.organizer?.selected.count == 4, "不能将原套全选后拆为新套")
+    split.clearSelection()
+    split.toggle(start)
+    split.toggle(front)
+    split.split()
+    expect(split.organizer?.current.id == originalID && split.organizer?.selected.isEmpty == true &&
+           split.organizer?.groups.map { $0.photos.map(\.stem) } == [["晨光", "正面"], ["外套"], ["背面", "侧面"], ["帽子"]],
+           "拆出部分照片后留在原套，按首拍时间重排，穿插的套图保持原归属")
+    split.backToWall()
+    expect(split.days.map(\.total) == [6, 1] && split.days.map { $0.cards.count } == [4, 1] &&
+           split.groups?.map(\.cover.stem) == ["正面", "外套", "侧面", "帽子", "前日"] &&
+           split.groups?[2].previews.map(\.stem) == ["背面"], "移出封面后两套独立选择最高星主图并刷新预览")
+    let splitID = split.groups![0].id
+    expect(!oldIDs.contains(splitID), "拆出的新套有独立标识")
+    split.activate(0)
+    expect(splitClient.list.map(\.stem) == ["晨光", "正面"], "点拆出套的封面只选新成员")
+    splitClient.returnToPhotoSets()
+    split.undo()
+    expect(split.groups?.map(\.id) == oldIDs && split.groups?.first?.cover.id == front.id &&
+           split.groups?.first?.photos.count == 4, "一次撤销拆分后同时恢复成员、顺序和原封面")
+    split.leave()
+
+    let (mergeClient, merged) = try open()
+    merged.organize(merged.days[0])
+    let coatID = oldIDs[1]
+    merged.merge(into: oldIDs[3])
+    merged.merge(into: originalID)
+    expect(!merged.canUndo && merged.groups?.map(\.id) == oldIDs, "整套合并拒绝跨日和当前套")
+    merged.merge(into: coatID)
+    expect(merged.organizer?.current.id == coatID && merged.organizer?.current.cover.id == coat.id &&
+           merged.organizer?.current.photos.map(\.stem) == ["晨光", "外套", "正面", "背面", "侧面"] &&
+           merged.organizer?.groups.count == 2, "整套合并后直接核对目标套，时间穿插的成员只出现一次，保留目标主图")
+    merged.backToWall()
+    expect(merged.days.map { $0.cards.count } == [2, 1] && merged.groups?.map(\.cover.stem) == ["外套", "帽子", "前日"] &&
+           merged.groups?.first?.previews.map(\.stem) == ["晨光", "正面", "背面", "侧面"],
+           "隐藏移空的原套并更新日期线、主图及预览")
+    merged.activate(0)
+    expect(mergeClient.list.map(\.stem) == ["晨光", "外套", "正面", "背面", "侧面"], "合并后目标封面进入完整选片范围")
+    mergeClient.returnToPhotoSets()
+    merged.organize(merged.days[0])
+    merged.undo()
+    expect(merged.organizer?.current.id == originalID && merged.groups?.map(\.id) == oldIDs &&
+           merged.groups?.map(\.cover.stem) == ["正面", "外套", "帽子", "前日"] &&
+           merged.groups?.map { $0.photos.count } == [4, 1, 1, 1], "撤销合并恢复两套的成员、顺序、封面和当前整理位置")
+    merged.leave()
+
+    let (editor, revised) = try open()
+    revised.organize(revised.days[0])
+    revised.toggle(start)
+    revised.toggle(front)
+    revised.split()
+    let keptID = revised.groups![0].id
+    revised.openGroup(coatID)
+    revised.merge(into: originalID)
+    let sourceBytes = try Data(contentsOf: file(front.path(front.main)))
+    let targetBytes = try Data(contentsOf: file(coat.path(coat.main)))
+    expect(editor.db.value(front) == 5 && editor.db.value(coat) == 3 &&
+           sourceBytes == jpeg + Data("正面".utf8) && targetBytes == jpeg + Data("外套".utf8),
+           "拆分和合并均不改动原片与评分")
+
+    let newSuit = try photo("西服", 7, "西装", day: 14)
+    let newShirt = try photo("短袖", 8, "衬衫", day: 14)
+    inventory += [newSuit, newShirt]
+    let (otherEditor, reopening) = try open()
+    reopening.organize(reopening.days[0])
+    expect(reopening.groups?.map(\.id) == [keptID, originalID, oldIDs[2], oldIDs[3]] &&
+           reopening.groups?.map(\.cover.stem) == ["正面", "侧面", "帽子", "前日"] &&
+           reopening.organizer?.groups.map { $0.photos.map(\.stem) } ==
+           [["晨光", "正面"], ["外套", "背面", "侧面"], ["帽子", "短袖"], ["西服"]],
+           "重开与重评后保留拆合结果，未整理的套仍能自动接收新成员")
+    reopening.openGroup(reopening.organizer!.groups.last!.id)
+    reopening.toggle(newSuit)
+    expect(reopening.organizer?.recommendedTarget?.id == originalID,
+           "原套被合并后，同造型新片只推荐到合并后的目标套")
+    reopening.openGroup(originalID)
+    reopening.toggle(back)
+    reopening.setCover()
+    revised.undo()
+    expect(revised.notice.contains("无法撤销") && otherEditor.setPicker == nil,
+           "其他会话已更换合并目标的封面，整批拒绝过期撤销")
+    reopening.leave()
+    revised.leave()
+    let (lastReader, checked) = try open()
+    expect(checked.groups?.map(\.cover.stem) == ["正面", "背面", "帽子", "前日"] &&
+           checked.groups?[1].photos.map(\.stem) == ["外套", "背面", "侧面"] && lastReader.setPicker == nil,
+           "过期撤销不恢复空套，也不会回滚任何成员或覆盖后选的封面")
+    checked.leave()
+
+    let available = try photo("可见", 0, "晚装", stars: 5, day: 15)
+    let missing = try photo("离线", 1, "晚装", stars: 3, day: 15)
+    try fm.moveItem(at: file(missing.path(missing.main)), to: base.appendingPathComponent("暂时离线"))
+    inventory = [available, missing]
+    let (offlineClient, offline) = try open()
+    offline.organize(offline.days[0])
+    offline.toggle(available)
+    offline.split()
+    expect(offline.groups?.map(\.cover.id) == [available.id, missing.id] &&
+           offline.groups?.last?.previews.isEmpty == true && offlineClient.setPicker == nil,
+           "拆出唯一可展示的照片后，剩余成员暂时离线，原套不再显示已拆出的封面或预览")
+    offline.leave()
+    print("PASS · 待整理建套、拆分、合并、选片范围、整批撤销、重开重评及离线占位")
 }

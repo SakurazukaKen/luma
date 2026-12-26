@@ -110,6 +110,9 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
                             self.organizer?.selected = previous.selected
                             self.organizer?.anchor = previous.anchor
                             self.organizer?.previewIndex = previous.previewIndex
+                        } else if let previous, self.organizer?.current.id == previous.current.id {
+                            let visible = Set(self.organizer?.current.photos.map(\.cacheID) ?? [])
+                            self.organizer?.selected = previous.selected.intersection(visible)
                         }
                     }
                     self.checkAccess()
@@ -190,7 +193,16 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         if refreshOnReturn { refreshOnReturn = false; load() }
     }
 
-    func linksChanged() {
+    func refreshSharedSets(_ library: String) throws {
+        guard let browser, library == libraryID, let catalog else { return }
+        let updated = try browser.db.photoSetRecords(library)
+        guard updated.members != catalog.records.members || updated.sets != catalog.records.sets else { return }
+        reloadMembership()
+    }
+
+    func reloadMembership() {
+        // Undo snapshots contain whole days. Never restore a day captured
+        // before an edit link changed or another Mac organized the set.
         history.removeAll()
         if browser?.setPicker?.covers.tool === self { refreshOnReturn = true }
         else if valid { load() }
@@ -273,14 +285,28 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         commit(operation, updated: updated, selecting: organizer.current.id, message: "已更换封面")
     }
 
+    func split() {
+        checkAccess()
+        guard let organizer, organizer.canSplit else { return }
+        let target = SemanticPhotoSet(id: hashName(UUID().uuidString), day: organizer.current.day, photos: [], isPending: false)
+        move(organizer.selected, from: organizer.current, to: target)
+    }
+
+    func merge(into id: String) {
+        checkAccess()
+        guard let organizer, !organizer.current.isPending, organizer.selected.isEmpty,
+              let target = organizer.destinations.first(where: { $0.id == id }) else { return }
+        let source = organizer.current
+        move(Set(source.photos.map(\.cacheID)), from: source, to: target)
+    }
+
     func move(to id: String?) {
         checkAccess()
-        guard valid, !restoring, let browser, let organizer, let catalog, !organizer.selected.isEmpty else { return }
+        guard let organizer, !organizer.selected.isEmpty else { return }
         let source = organizer.current
         let destination: SemanticPhotoSet
         if let id {
-            guard let target = organizer.groups.first(where: { $0.id == id && !$0.isPending }),
-                  source.id != id else { return }
+            guard let target = organizer.destinations.first(where: { $0.id == id }) else { return }
             destination = target
         } else {
             guard !source.isPending else { return }
@@ -288,11 +314,16 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
                 SemanticPhotoSet(id: "pending:" + libraryID + ":" + organizer.day.id,
                                  day: source.day, photos: [], isPending: true)
         }
-        let moved = source.movingSelection(organizer.selected, db: browser.db)
+        move(organizer.selected, from: source, to: destination)
+    }
+
+    private func move(_ selected: Set<String>, from source: SemanticPhotoSet, to destination: SemanticPhotoSet) {
+        guard valid, !restoring, let browser, let catalog else { return }
+        let moved = source.movingSelection(selected, db: browser.db)
         var operation = PhotoSetOperation(moved: moved.manual, offset: browser.db.identities.clockOffset)
         let updated = catalog.moving(from: source, to: destination, selected: moved.photos,
                                      db: browser.db, operation: &operation)
-        let focus = moved.photos.count == source.photos.count ? destination.id : source.id
+        let focus = updated.allGroups.contains { $0.id == source.id } ? source.id : destination.id
         let name = updated.allGroups.first(where: { $0.id == destination.id })?.name ?? destination.name
         commit(operation, updated: updated, selecting: focus, message: "\(moved.photos.count) 张已移入" + name)
     }
@@ -308,6 +339,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         guard valid, !restoring, let browser, let catalog, let organizer else { return }
         do {
             try browser.db.commitPhotoSet(operation, library: libraryID)
+            browser.scheduleRatingCheck()
             history.append(PhotoSetUndo(operation, from: organizer.current, catalog: catalog))
             if history.count > 50 { history.removeFirst() }
             display(updated, selecting: id)
@@ -321,6 +353,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         do {
             let (updated, inverse) = try entry.restoring(catalog, offset: browser.db.identities.clockOffset)
             try browser.db.commitPhotoSet(inverse, library: libraryID)
+            browser.scheduleRatingCheck()
             history.removeLast()
             display(updated, selecting: organizer?.day.date == entry.day ? entry.group : organizer?.current.id)
             notify((entry.day ?? "日期未知") + " 已撤销上次调整")

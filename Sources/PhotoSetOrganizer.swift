@@ -9,6 +9,14 @@ struct PhotoSetOrganizer {
     var previewIndex: Int?
     var viewing: Shot? { previewIndex.map { current.photos[$0] } }
 
+    var destinations: [SemanticPhotoSet] {
+        groups.filter { !$0.isPending && $0.id != current.id }
+    }
+
+    var canSplit: Bool {
+        !selected.isEmpty && (current.isPending || selected.count < current.photos.count)
+    }
+
     var coverCandidate: Shot? {
         guard !current.isPending else { return nil }
         if let viewing { return viewing }
@@ -37,12 +45,38 @@ struct PhotoSetOrganizer {
     init?(date: String?, catalog: PhotoSetCatalog, selecting id: String? = nil) {
         let photos = catalog.allGroups.filter { $0.day == date }
         let cards = photos.filter { !$0.isPending }
-        let groups = cards + photos.filter(\.isPending)
+        var groups = cards
+        let pending = photos.first(where: \.isPending)
+        if var group = pending {
+            group.redirectRecommendations(among: cards)
+            groups.append(group)
+        }
         guard let current = groups.first(where: { $0.id == id }) ?? groups.first else { return nil }
         self.groups = groups
         self.current = current
-        day = PhotoSetDay(date: date, cards: cards.indices, pending: photos.first(where: \.isPending)?.photos.count ?? 0,
+        day = PhotoSetDay(date: date, cards: cards.indices, pending: pending?.photos.count ?? 0,
                           total: photos.reduce(0) { $0 + $1.photos.count })
+    }
+}
+
+private extension SemanticPhotoSet {
+    // A recommendation may still name a source that was merged away.
+    // Offer a surviving destination only if the day's evidence agrees.
+    mutating func redirectRecommendations(among cards: [SemanticPhotoSet]) {
+        let missing = Set(recommendations.values).subtracting(cards.map(\.id))
+        guard !missing.isEmpty else { return }
+        var targets = [String: Set<String>]()
+        for card in cards {
+            for key in card.adjusted {
+                guard let proposed = card.evidence[key]?.setID, missing.contains(proposed) else { continue }
+                targets[proposed, default: []].insert(card.id)
+            }
+        }
+        recommendations = recommendations.compactMapValues { id in
+            if !missing.contains(id) { return id }
+            guard let matches = targets[id], matches.count == 1 else { return nil }
+            return matches.first
+        }
     }
 }
 
@@ -103,6 +137,14 @@ struct PhotoSetOrganizerPanel: View {
             Button(all ? "取消全选" : "全选", action: all ? session.clearSelection : session.selectAll)
             if organizer.selected.isEmpty {
                 Text("点图放大 · 勾选左上角可调整归属 · Shift 连选").font(.system(size: 12)).foregroundStyle(.secondary)
+                if !organizer.current.isPending && !organizer.destinations.isEmpty {
+                    Spacer()
+                    Menu("整套合并到…") {
+                        ForEach(organizer.destinations) { group in
+                            Button(group.name) { session.merge(into: group.id) }
+                        }
+                    }.fixedSize()
+                }
             } else {
                 Text("\(organizer.selected.count) 张").fontWeight(.semibold).foregroundStyle(tint)
                 Button("取消", action: session.clearSelection)
@@ -112,9 +154,16 @@ struct PhotoSetOrganizerPanel: View {
                 if let target = organizer.recommendedTarget {
                     Button("接受建议 · " + target.name, action: session.acceptRecommendation).foregroundStyle(tint)
                 }
+                if organizer.canSplit {
+                    Button(action: session.split) {
+                        Text(organizer.current.isPending ? "新建套图" : "拆为新套")
+                            .fontWeight(.semibold).foregroundStyle(.black).padding(.horizontal, 12).frame(height: 24)
+                            .background(tint, in: RoundedRectangle(cornerRadius: 6))
+                    }.buttonStyle(.plain)
+                }
                 if !organizer.current.isPending || organizer.groups.count > 1 {
                     Menu("移入…") {
-                        ForEach(organizer.groups.filter { !$0.isPending && $0.id != organizer.current.id }) { group in
+                        ForEach(organizer.destinations) { group in
                             Button(group.name) { session.move(to: group.id) }
                         }
                         if !organizer.current.isPending { Button("待整理") { session.move(to: nil) } }

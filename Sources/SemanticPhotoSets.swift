@@ -32,8 +32,9 @@ struct SemanticPhotoSet: Identifiable {
     private(set) var previews = [Shot]()
     var cover: Shot { coverPhoto ?? photos[0] }
 
-    mutating func displayCover(_ shot: Shot) {
+    mutating func displayCover(_ shot: Shot?) {
         coverPhoto = shot
+        guard let shot else { previews = []; return }
         let others = photos.filter { $0.id != shot.id && !unavailable.contains($0.cacheID) }
         // Round to the nearest third, including the first and last frame.
         previews = others.count <= 4 ? others : (0...3).map { others[($0 * (others.count - 1) + 1) / 3] }
@@ -60,7 +61,9 @@ extension Browser {
     }
 
     var photoSetLibraryID: String {
-        if let service = sharedCheckpoint?.ratingService { return "shared:" + service }
+        if let service = sharedCheckpoint?.ratingService, let id = db.identities.ratingLibrary {
+            return Ratings.sharedSetLibrary(service: service, id: id)
+        }
         return "local:" + hashName(db.url.path + "\0" + root)
     }
 }

@@ -53,9 +53,7 @@ extension PhotoSetCatalog {
             if set.photos.isEmpty || set.coverIdentity.map(moved.contains) ?? true {
                 set.coverIdentity = chosen.map(ratings.corrections.identity)
             }
-            if let cover = chosen {
-                set.displayCover(cover)
-            }
+            set.displayCover(chosen)
         }
         updateCover(&source, keeping: sourceCover)
         updateCover(&target, keeping: targetCover)

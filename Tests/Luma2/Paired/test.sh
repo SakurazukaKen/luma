@@ -2,8 +2,8 @@
 set -eu
 umask 077
 cd "$(dirname "$0")/../../.."
-if [[ $# != 2 || $1 != /* || ! -d "$1/@electric-sql/pglite-socket" || $2 != /* || ! -f "$2" || ! -f "$(dirname "$2")/standard.lumamhr" ]]; then
-    echo 'Usage: bash Tests/Luma2/Paired/test.sh /absolute/node_modules /absolute/standard.lumamesh' >&2
+if [[ $# != 2 || $1 != /* || ! -d "$1/@electric-sql/pglite-socket" || ( $2 != --sets && ( $2 != /* || ! -f "$2" || ! -f "$(dirname "$2")/standard.lumamhr" ) ) ]]; then
+    echo 'Usage: bash Tests/Luma2/Paired/test.sh /absolute/node_modules /absolute/standard.lumamesh|--sets' >&2
     exit 2
 fi
 work=$(mktemp -d /private/tmp/luma-paired.XXXXXXXX)
@@ -16,6 +16,10 @@ umask 077
 work="$PGHOST"
 trap 'rm -rf "$work"' EXIT
 ln -s "$1" "$work/node_modules"
+testcase=Tests/Luma2/Paired
+if [[ $2 == --sets ]]; then
+    testcase="$testcase/Sets"
+else
 mesh="$2"
 rig="$(dirname "$mesh")/standard.lumamhr"
 cp deploy/web/{pose.html,pose.css,pose-model.js,pose.js,pose-export.js} "$work/Pose/"
@@ -32,19 +36,20 @@ for asset in yolox.onnx rtmpose-m.onnx sam-3d-body-vith-body.onnx LICENSE-SAM.tx
     printf '%s' 'test' > "$work/worker/model/$asset"
 done
 python3 -I -B -S Tests/Luma2/Paired/subject.py "$rig" > "$work/worker/model/subject"
-cp Tests/Luma2/Paired/database.mjs "$work/"
 cp Tests/Luma2/Paired/inspect.js "$work/"
+fi
+cp Tests/Luma2/Paired/database.mjs "$work/"
 export CLANG_MODULE_CACHE_PATH="$work/cache" SWIFT_MODULECACHE_PATH="$work/cache"
 sources=()
 for file in Sources/*.swift; do
     if [[ "$file" != Sources/main.swift ]]; then sources+=("$file"); fi
 done
 sh Tests/build-isolated.sh "$work/check" -j2 -swift-version 5 -target arm64-apple-macosx14.0 -D LUMA2 -whole-module-optimization -Onone \
-    "${sources[@]}" Tests/Luma2/Paired/*.swift
+    "${sources[@]}" "$testcase"/*.swift
 node "$work/database.mjs" &
 pg=$!
 trap 'kill "$pg" || true; wait "$pg" || true; rm -rf "$work"' EXIT
 for ((i=0;i<200;i++)); do [[ ! -S "$work/.s.PGSQL.5432" ]] || break; sleep .1; done
 test -S "$work/.s.PGSQL.5432"
-python3 -u -s -B Tests/Luma2/Paired/fixture.py "$work/check"
+python3 -u -s -B Tests/Luma2/Paired/fixture.py "$work/check" "$2"
 RUN
