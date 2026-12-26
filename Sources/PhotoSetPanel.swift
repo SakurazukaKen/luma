@@ -9,7 +9,11 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     private var epoch: Int64?
     private var restoring = false
     private let flag = StopFlag()
-    @Published private(set) var organizing: PhotoSetDay?
+    @Published private(set) var organizer: PhotoSetOrganizer?
+    var organizing: PhotoSetDay? { organizer?.day }
+    private var history = [PhotoSetUndo]()
+    var canUndo: Bool { !history.isEmpty && organizer?.viewing == nil && !restoring }
+    @Published private(set) var notice = ""
     @Published private(set) var wall: PhotoSetWall?
     var groups: [SemanticPhotoSet]? { wall?.groups }
     var days: [PhotoSetDay] { wall?.days ?? [] }
@@ -73,16 +77,21 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
                     ranked = try scope.photoSetMatches(candidates, query: query, url: url,
                                                        access: access, flag: flag) + priorHits
                 } else { ranked = candidates }
+                let revision = try db.photoSetRevision(libraryID)
                 let groups = try db.photoSetCatalog(local + source, matching: ranked, libraryID: libraryID,
                                                     access: access, flag: flag)
                 let catalog = try db.selectingCovers(in: groups, libraryID: libraryID, using: ratings, flag: flag)
-                return (catalog, PhotoSetWall(catalog, focusing: original), epoch)
+                return (catalog, PhotoSetWall(catalog, focusing: original), epoch, revision)
             }
             DispatchQueue.main.async {
                 guard let self, !flag.value else { return }
                 guard self.valid else { self.invalidate(); return }
                 do {
-                    let (catalog, wall, epoch) = try work.get()
+                    let (catalog, wall, epoch, revision) = try work.get()
+                    guard try self.browser?.db.photoSetRevision(libraryID) == revision else {
+                        self.load()
+                        return
+                    }
                     self.catalog = catalog
                     self.epoch = epoch
                     self.coverIndex = wall.focus
@@ -110,8 +119,9 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
             browser.needsDisplay = true
         }
         stop()
+        history.removeAll()
         catalog = nil
-        organizing = nil
+        organizer = nil
         wall = nil
         issue = "检索结果或分析授权已变化，请返回选片后重新打开套图。"
     }
@@ -147,11 +157,128 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     func organize(_ day: PhotoSetDay) {
         guard !restoring, browser?.workspace?.tool === self else { return }
         checkAccess()
-        organizing = days.first { $0.id == day.id }
+        guard let catalog, days.contains(where: { $0.id == day.id }) else { return }
+        organizer = PhotoSetOrganizer(date: day.date, catalog: catalog)
+        browser?.needsDisplay = true
+    }
+
+    func openGroup(_ id: String) {
+        checkAccess()
+        guard let catalog, let organizer, organizer.groups.contains(where: { $0.id == id }) else { return }
+        self.organizer = PhotoSetOrganizer(date: organizer.day.date, catalog: catalog, selecting: id)
+    }
+
+    func preview(_ shot: Shot) {
+        checkAccess()
+        let index = organizer?.current.photos.firstIndex { $0.cacheID == shot.cacheID }
+        organizer?.previewIndex = index
+    }
+
+    func stepPreview(_ delta: Int) {
+        guard let state = organizer, let i = state.previewIndex else { return }
+        let count = state.current.photos.count
+        organizer?.previewIndex = (i + delta + count) % count
+    }
+
+    func closePreview() { organizer?.previewIndex = nil }
+
+    func toggle(_ shot: Shot, extending: Bool = false) {
+        organizer?.toggle(shot, extending: extending)
+    }
+
+    func selectAll() {
+        guard let state = organizer, state.viewing == nil else { return }
+        organizer?.selected = Set(state.current.photos.map(\.cacheID))
+    }
+
+    func clearSelection() {
+        organizer?.selected = []
+        organizer?.anchor = nil
+    }
+
+    func acceptRecommendation() {
+        if let target = organizer?.recommendedTarget { move(to: target.id) }
+    }
+
+    func move(to id: String?) {
+        checkAccess()
+        guard valid, !restoring, let browser, let organizer, let catalog, !organizer.selected.isEmpty else { return }
+        let source = organizer.current
+        let destination: SemanticPhotoSet
+        if let id {
+            guard let target = organizer.groups.first(where: { $0.id == id && !$0.isPending }),
+                  source.id != id else { return }
+            destination = target
+        } else {
+            guard !source.isPending else { return }
+            destination = organizer.groups.first(where: \.isPending) ??
+                SemanticPhotoSet(id: "pending:" + libraryID + ":" + organizer.day.id,
+                                 day: source.day, photos: [], isPending: true)
+        }
+        let moved = Set(source.photos.filter { organizer.selected.contains($0.cacheID) }.map(browser.db.identity))
+        var operation = PhotoSetOperation(moved: moved, offset: browser.db.identities.clockOffset)
+        let updated = catalog.moving(from: source, to: destination, selected: organizer.selected,
+                                     db: browser.db, operation: &operation)
+        let focus = organizer.selected.count == source.photos.count ? destination.id : source.id
+        let name = updated.allGroups.first(where: { $0.id == destination.id })?.name ?? destination.name
+        commit(operation, updated: updated, selecting: focus, message: "\(moved.count) 张已移入" + name)
+    }
+
+    private func notify(_ message: String) {
+        notice = message
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+            if self?.notice == message { self?.notice = "" }
+        }
+    }
+
+    func commit(_ operation: PhotoSetOperation, updated: PhotoSetCatalog, selecting id: String, message: String) {
+        guard valid, !restoring, let browser, let catalog, let organizer else { return }
+        do {
+            try browser.db.commitPhotoSet(operation, library: libraryID)
+            history.append(PhotoSetUndo(operation, from: organizer.current, catalog: catalog))
+            if history.count > 50 { history.removeFirst() }
+            display(updated, selecting: id)
+            notify(message)
+        } catch { notify(error.localizedDescription) }
+    }
+
+    func undo() {
+        checkAccess()
+        guard canUndo, valid, let browser, let catalog, let entry = history.last else { return }
+        do {
+            let (updated, inverse) = try entry.restoring(catalog, offset: browser.db.identities.clockOffset)
+            try browser.db.commitPhotoSet(inverse, library: libraryID)
+            history.removeLast()
+            display(updated, selecting: organizer?.day.date == entry.day ? entry.group : organizer?.current.id)
+            notify((entry.day ?? "日期未知") + " 已撤销上次调整")
+        } catch { notify("无法撤销 · " + error.localizedDescription) }
+    }
+
+    private func display(_ updated: PhotoSetCatalog, selecting id: String?) {
+        let focused = groups.flatMap { $0.indices.contains(coverIndex) ? $0[coverIndex].id : nil }
+        let wall = PhotoSetWall(updated, focusing: original)
+        catalog = updated
+        self.wall = wall
+        coverIndex = wall.groups.firstIndex(where: { $0.id == focused }) ?? wall.focus
+        if let day = organizer?.day {
+            organizer = PhotoSetOrganizer(date: day.date, catalog: updated, selecting: id)
+        }
+    }
+
+    func backToWall() {
+        organizer = nil
+        browser?.needsDisplay = true
+    }
+
+    func escape() {
+        guard let state = organizer else { leave(); return }
+        if state.viewing != nil { closePreview() }
+        else if !state.selected.isEmpty { clearSelection() }
+        else { backToWall() }
     }
 
     func activate(_ i: Int) {
-        guard !restoring, let browser, browser.workspace?.tool === self else { return }
+        guard organizer == nil, !restoring, let browser, browser.workspace?.tool === self else { return }
         checkAccess()
         guard let groups, groups.indices.contains(i) else { return }
         let group = groups[i]
@@ -178,7 +305,12 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
 
     func handle(_ event: NSEvent) -> Bool {
         guard let browser, event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
-        if event.keyCode == 53 { leave(); return true }
+        if event.keyCode == 53 { escape(); return true }
+        if organizer != nil {
+            if event.keyCode == 123 { stepPreview(-1) }
+            if event.keyCode == 124 { stepPreview(1) }
+            return true
+        }
         guard let groups, !groups.isEmpty else { return false }
         let index = coverIndex
         let step = WallLayout(browser.bounds.width).columns
@@ -295,6 +427,8 @@ private struct PhotoSetPanel: View {
         let pending = wall.days.reduce(0) { $0 + $1.pending }
         return HStack(alignment: .firstTextBaseline) {
             Text("全部套图").font(.system(size: 26, weight: .semibold))
+            Button("撤销", systemImage: "arrow.uturn.backward", action: session.undo)
+                .disabled(!session.canUndo).help("撤销上次调整 ⌘Z")
             Spacer()
             ViewThatFits(in: .horizontal) {
                 Text("\(count) 个拍摄日　·　\(wall.groups.count) 套　·　\(wall.count) 张　·　\(pending) 张待整理")
@@ -330,7 +464,9 @@ private struct PhotoSetPanel: View {
                     .padding(.top, 24).padding(.bottom, 70)
                 }
                 .onAppear { if focus > 0 { proxy.scrollTo(focus, anchor: .center) } }
-                .onChange(of: focus) { _, position in proxy.scrollTo(position) }
+                .onChange(of: focus) { _, position in
+                    if session.organizer == nil { proxy.scrollTo(position) }
+                }
             }
         }
     }
@@ -343,6 +479,14 @@ private struct PhotoSetPanel: View {
                         description: Text("当前范围没有可浏览的照片。"))
                 } else {
                     grid(wall)
+                        .opacity(session.organizer == nil ? 1 : 0)
+                        .allowsHitTesting(session.organizer == nil)
+                        .accessibilityHidden(session.organizer != nil)
+                        .overlay {
+                            if let organizer = session.organizer {
+                                PhotoSetOrganizerPanel(pipeline: pipeline, session: session, organizer: organizer)
+                            }
+                        }
                 }
             } else if session.issue.isEmpty {
                 ProgressView("正在整理可浏览的照片…").frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -353,7 +497,14 @@ private struct PhotoSetPanel: View {
             }
         }
         .background(Color(nsColor: bg))
-        .onExitCommand(perform: session.leave)
+        .overlay(alignment: .top) {
+            if !session.notice.isEmpty {
+                Text(session.notice).foregroundStyle(.black).padding(.vertical, 8).padding(.horizontal, 16)
+                    .background(Color(nsColor: gold), in: RoundedRectangle(cornerRadius: 9))
+                    .padding(.top, 8).allowsHitTesting(false)
+            }
+        }
+        .onExitCommand(perform: session.escape)
         .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in session.checkAccess() }
     }
 }

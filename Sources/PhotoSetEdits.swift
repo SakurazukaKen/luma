@@ -1,0 +1,100 @@
+import Foundation
+
+extension PhotoSetCatalog {
+    // Both columns retain their identities. Rebuild only their day, preserving
+    // every photo's original search hit and shooting order.
+    func moving(from source: SemanticPhotoSet, to target: SemanticPhotoSet, selected: Set<String>,
+                db: Ratings, operation: inout PhotoSetOperation) -> PhotoSetCatalog {
+        let ratings = RatingSnapshot(db)
+        var source = source, target = target
+        let sourceCover = source.cover.cacheID, targetCover = target.coverPhoto?.cacheID
+        for shot in source.photos where selected.contains(shot.cacheID) {
+            target.photos.append(shot)
+            target.adjusted.insert(shot.cacheID)
+            source.adjusted.remove(shot.cacheID)
+            source.recommendations.removeValue(forKey: shot.cacheID)
+            target.evidence[shot.cacheID] = source.evidence.removeValue(forKey: shot.cacheID)
+        }
+        source.photos.removeAll { selected.contains($0.cacheID) }
+        func earlier(_ a: Shot, _ b: Shot) -> Bool {
+            (a.capture?.captured ?? "~", ratings.corrections.identity(a)) <
+                (b.capture?.captured ?? "~", ratings.corrections.identity(b))
+        }
+        target.photos.sort(by: earlier)
+        func updateCover(_ set: inout SemanticPhotoSet, keeping id: String?) {
+            guard !set.isPending else { return }
+            if let cover = set.photos.first(where: { $0.cacheID == id }) ?? set.automaticCover(using: ratings) {
+                set.displayCover(cover)
+            }
+        }
+        updateCover(&source, keeping: sourceCover)
+        updateCover(&target, keeping: targetCover)
+        var result = self
+        var day = allGroups.filter { $0.day == source.day && $0.id != source.id && $0.id != target.id }
+        if !source.photos.isEmpty { day.append(source) }
+        day.append(target)
+        day.sort { earlier($0.photos[0], $1.photos[0]) }
+        var ordinal = 0
+        for i in day.indices where !day[i].isPending {
+            ordinal += 1
+            day[i].number = ordinal
+        }
+        if let start = allGroups.firstIndex(where: { $0.day == source.day }),
+           let end = allGroups.lastIndex(where: { $0.day == source.day }) {
+            result.allGroups.replaceSubrange(start...end, with: day)
+        }
+        for group in [source, target] {
+            if group.photos.contains(where: { matched.contains(ratings.corrections.identity($0)) }) {
+                result.matching.insert(group.id)
+            } else { result.matching.remove(group.id) }
+        }
+        operation.protect(source, in: records, db: db)
+        operation.protect(target, in: records, db: db)
+        result.records.members.merge(operation.after.members) { _, new in new }
+        result.records.sets.merge(operation.after.sets) { _, new in new }
+        return result
+    }
+}
+
+struct PhotoSetUndo {
+    let operation: PhotoSetOperation
+    let day: String?
+    let group: String
+    let groups: [SemanticPhotoSet]
+    let matching: Set<String>
+
+    init(_ operation: PhotoSetOperation, from source: SemanticPhotoSet, catalog: PhotoSetCatalog) {
+        self.operation = operation
+        day = source.day
+        group = source.id
+        groups = catalog.allGroups.filter { $0.day == source.day }
+        matching = catalog.matching.intersection(groups.map(\.id))
+    }
+
+    func restoring(_ catalog: PhotoSetCatalog, offset: Int64?) throws -> (PhotoSetCatalog, PhotoSetOperation) {
+        // Consecutive undos can have restored a value under a newer version.
+        // Use only the versions this session has committed and the user saw.
+        var inverse = PhotoSetOperation(moved: operation.moved, offset: offset, undoOf: operation.id)
+        for (key, expected) in operation.after.members {
+            let observed = catalog.records.members[key]
+            guard observed?.value == expected.value else { throw fault("照片归属已变化") }
+            inverse.before.members[key] = observed
+            inverse.after.members[key] = PhotoSetRevision(version: inverse.id, value: operation.before.members[key]?.value)
+        }
+        for (key, expected) in operation.after.sets {
+            let observed = catalog.records.sets[key]
+            guard observed?.value == expected.value else { throw fault("套图封面已变化") }
+            inverse.before.sets[key] = observed
+            inverse.after.sets[key] = PhotoSetRevision(version: inverse.id, value: operation.before.sets[key]?.value)
+        }
+        var result = catalog
+        guard let start = result.allGroups.firstIndex(where: { $0.day == day }),
+              let end = result.allGroups.lastIndex(where: { $0.day == day }) else { throw fault("日期已变化") }
+        result.matching.subtract(result.allGroups[start...end].map(\.id))
+        result.matching.formUnion(matching)
+        result.allGroups.replaceSubrange(start...end, with: groups)
+        result.records.members.merge(inverse.after.members) { _, new in new }
+        result.records.sets.merge(inverse.after.sets) { _, new in new }
+        return (result, inverse)
+    }
+}
