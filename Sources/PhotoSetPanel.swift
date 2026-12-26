@@ -7,13 +7,15 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     private var results: UUID
     private let original: String?
     private var epoch: Int64?
+    private var restoring = false
     private let flag = StopFlag()
-    let total: Int
-    let title: String
-    @Published private(set) var groups: [SemanticPhotoSet]?
+    @Published private(set) var organizing: PhotoSetDay?
+    @Published private(set) var wall: PhotoSetWall?
+    var groups: [SemanticPhotoSet]? { wall?.groups }
+    var days: [PhotoSetDay] { wall?.days ?? [] }
     @Published private(set) var issue = ""
     @Published private(set) var coverIndex = 0
-    private(set) var visible = 0
+    var visible: Int { wall?.count ?? 0 }
     private(set) var catalog: PhotoSetCatalog?
     let libraryID: String
     private let sourceAllowed: Bool
@@ -25,29 +27,36 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         analysis = browser.analysisGeneration
         results = browser.resultGeneration
         original = browser.current?.cacheID
-        total = browser.list.count
-        title = browser.query.isEmpty ? browser.filter.title : browser.query
         access = try browser.currentAnalysisAccess()
     }
 
-    private var valid: Bool {
-        guard let browser, browser.workspace?.tool === self, !flag.value else { return false }
+    private var authorized: Bool {
+        guard let browser, !flag.value else { return false }
         return browser.photoSetLibraryID == libraryID && browser.photoSetSourceAllowed == sourceAllowed &&
-            browser.analysisGeneration == analysis && browser.resultGeneration == results &&
-            !browser.clearingAnalysis && !browser.searching && !browser.transfers.busy &&
+            browser.analysisGeneration == analysis && !browser.clearingAnalysis &&
             (try? browser.currentAnalysisAccess()) == access
+    }
+
+    private var valid: Bool {
+        guard let browser, browser.workspace?.tool === self, !browser.transfers.busy else { return false }
+        return authorized && (restoring || (!browser.searching && browser.resultGeneration == results))
     }
 
     func load() {
         guard let browser, valid else { invalidate(); return }
-        let url = browser.db.url, ranked = browser.list
+        let url = browser.db.url, ratings = RatingSnapshot(browser.db)
+        let query = browser.semanticQuery == nil ? nil : browser.resultCounts.setQuery
+        let canExpand = browser.hasPhotoSetStarFilter && (browser.semanticQuery == nil || query != nil)
+        let scope = canExpand ? SearchScope(browser, withoutStars: true) : nil
+        let candidates = scope == nil ? browser.list : browser.selectionPhotos
+        let priorHits = query == nil ? [] : browser.list
         let local = browser.singlePhoto ? [] : browser.combined.local.photos
         #if LUMA2
         // A page is a listing filter. SourceFolder already carries all
         // verified versions from that level, with no extra filesystem read.
         let source: [Shot]
         if !sourceAllowed { source = [] }
-        else if browser.singlePhoto { source = ranked }
+        else if browser.singlePhoto { source = candidates }
         else { source = browser.currentSource?.folder.photos ?? browser.combined.source.photos }
         #else
         let source = browser.combined.source.photos
@@ -58,27 +67,26 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
                 let db = try Ratings(url)
                 let index = try SemanticIndex(directory: db.directory)
                 let epoch = try index.analysisGeneration()
-                let catalog = try db.photoSetCatalog(local + source, matching: ranked, libraryID: libraryID,
-                                                     access: access, flag: flag)
-                let groups = catalog.groups
-                var count = 0, position = 0
-                for (i, group) in groups.enumerated() {
-                    try flag.checkpoint()
-                    count += group.photos.count
-                    if group.photos.contains(where: { $0.cacheID == original }) { position = i }
-                }
-                return (catalog, groups, epoch, count, position)
+                let ranked: [Shot]
+                if let scope {
+                    // A remote match can precede the local mirror. Keep it too.
+                    ranked = try scope.photoSetMatches(candidates, query: query, url: url,
+                                                       access: access, flag: flag) + priorHits
+                } else { ranked = candidates }
+                let groups = try db.photoSetCatalog(local + source, matching: ranked, libraryID: libraryID,
+                                                    access: access, flag: flag)
+                let catalog = try db.selectingCovers(in: groups, libraryID: libraryID, using: ratings, flag: flag)
+                return (catalog, PhotoSetWall(catalog, focusing: original), epoch)
             }
             DispatchQueue.main.async {
                 guard let self, !flag.value else { return }
                 guard self.valid else { self.invalidate(); return }
                 do {
-                    let (catalog, groups, epoch, count, position) = try work.get()
+                    let (catalog, wall, epoch) = try work.get()
                     self.catalog = catalog
                     self.epoch = epoch
-                    self.visible = count
-                    self.coverIndex = position
-                    self.groups = groups
+                    self.coverIndex = wall.focus
+                    self.wall = wall
                     self.checkAccess()
                 } catch { self.issue = error.localizedDescription }
             }
@@ -87,16 +95,29 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
 
     func stop() { flag.stop() }
 
-    private func invalidate() {
+    private func invalidate(clearSelection: Bool = false) {
         guard !flag.value else { return }
+        if clearSelection, let browser {
+            if browser.setPicker?.covers.tool === self { browser.revealSetList()?.restoreView(in: browser) }
+            browser.pendingSearch?.stop()
+            browser.pendingSearch = nil
+            browser.list = browser.photoSetLibraryID == libraryID ? browser.visibleSetMembers(browser.list) : []
+            browser.resultCounts = SearchCounts()
+            #if LUMA2
+            browser.checkedPhotos = []
+            #endif
+            browser.updateInspector()
+            browser.needsDisplay = true
+        }
         stop()
         catalog = nil
-        groups = nil
+        organizing = nil
+        wall = nil
         issue = "检索结果或分析授权已变化，请返回选片后重新打开套图。"
     }
 
-    private func allows(_ shot: Shot) -> Bool {
-        guard let browser, let epoch, access.visible(shot), let catalog else { return false }
+    private var catalogAllowed: Bool {
+        guard let browser, let epoch, let catalog else { return false }
         // The picker and organizer can both reveal members outside the hit list.
         // Recheck the whole catalog with one recycle snapshot, including non-covers.
         let directory = browser.db.directory
@@ -107,26 +128,35 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         return (try? SemanticIndex.browsingEpoch(in: directory, access: access)) == epoch
     }
 
+    func beginRestore() { restoring = true }
+
     func resume() {
+        restoring = false
         guard let browser, browser.workspace?.tool === self else { return }
         results = browser.resultGeneration
         checkAccess()
     }
 
     func checkAccess() {
-        if browser?.setPicker?.covers.tool === self { return }
-        guard valid else { invalidate(); return }
-        if let groups, groups.indices.contains(coverIndex), !allows(groups[coverIndex].cover) { invalidate() }
+        guard !flag.value else { return }
+        let picking = browser?.setPicker?.covers.tool === self
+        guard authorized, catalog == nil || catalogAllowed else { invalidate(clearSelection: true); return }
+        if !picking && !valid { invalidate() }
+    }
+
+    func organize(_ day: PhotoSetDay) {
+        guard !restoring, browser?.workspace?.tool === self else { return }
+        checkAccess()
+        organizing = days.first { $0.id == day.id }
     }
 
     func activate(_ i: Int) {
-        guard valid else { invalidate(); return }
-        guard let browser, let groups, groups.indices.contains(i) else { return }
+        guard !restoring, let browser, browser.workspace?.tool === self else { return }
+        checkAccess()
+        guard let groups, groups.indices.contains(i) else { return }
         let group = groups[i]
-        guard allows(group.cover) else { invalidate(); return }
         coverIndex = i
-        let name = group.isPending ? "待整理" : String(format: "套图 %02d", i + 1)
-        browser.pickPhotoSet(group.photos, title: name + "  ·  " + (group.day ?? "日期未知"))
+        browser.pickPhotoSet(group.photos, title: group.name + "  ·  " + (group.day ?? "日期未知"))
     }
 
     func leave() {
@@ -134,20 +164,29 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         browser.closeWorkspace()
     }
 
-    static func columns(_ width: CGFloat) -> Int { max(2, Int((width - 24) / 232)) }
+    private func verticalMove(from index: Int, by delta: Int, columns: Int) -> Int {
+        let rows = days.flatMap { day in
+            stride(from: day.cards.lowerBound, to: day.cards.upperBound, by: columns).map {
+                $0..<min($0 + columns, day.cards.upperBound)
+            }
+        }
+        guard let row = rows.firstIndex(where: { $0.contains(index) }), rows.indices.contains(row + delta)
+        else { return index }
+        let target = rows[row + delta]
+        return min(target.upperBound - 1, target.lowerBound + index - rows[row].lowerBound)
+    }
 
     func handle(_ event: NSEvent) -> Bool {
         guard let browser, event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
         if event.keyCode == 53 { leave(); return true }
         guard let groups, !groups.isEmpty else { return false }
         let index = coverIndex
-        let step = Self.columns(browser.bounds.width)
+        let step = WallLayout(browser.bounds.width).columns
         let next: Int
         switch event.keyCode {
         case 123: next = index - 1
         case 124: next = index + 1
-        case 126: next = index - step
-        case 125: next = index + step
+        case 126, 125: next = verticalMove(from: index, by: event.keyCode == 126 ? -1 : 1, columns: step)
         case 36, 76: if !event.isARepeat { activate(index) }; return true
         default: return false
         }
@@ -156,64 +195,139 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     }
 }
 
+private struct WallLayout {
+    let width, gap, cardWidth: CGFloat
+    let columns: Int
+    init(_ viewport: CGFloat) {
+        let margin = min(48, max(18, viewport * 0.03))
+        width = max(1, min(1460, viewport - 2 * margin))
+        gap = viewport < 740 ? 10 : 18
+        let minimum: CGFloat = viewport < 1000 ? 208 : 266
+        columns = viewport < 740 ? (viewport < 410 ? 1 : 2) : max(1, Int((width + gap) / (minimum + gap)))
+        cardWidth = (width - CGFloat(columns - 1) * gap) / CGFloat(columns)
+    }
+}
+
+private struct DayLine: View {
+    let day: PhotoSetDay
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Text(day.title).font(.system(size: 16, weight: .semibold))
+                ViewThatFits(in: .horizontal) {
+                    Text("\(day.cards.count) 套 · \(day.total) 张")
+                    Text("\(day.cards.count) 套")
+                }.foregroundStyle(.secondary)
+                Rectangle().fill(hovered ? Color(nsColor: gold).opacity(0.5) : Color.primary.opacity(0.16))
+                    .frame(height: 1)
+                if day.pending > 0 { Text("\(day.pending) 张待整理").foregroundStyle(.secondary) }
+                HStack(spacing: 5) {
+                    Text(day.date == nil ? "整理照片" : "整理当天")
+                    Image(systemName: "arrow.right")
+                }.fontWeight(.medium).foregroundStyle(Color(nsColor: gold))
+            }
+            .lineLimit(1).monospacedDigit().padding(.horizontal, 5).frame(height: 40)
+            .background(Color(nsColor: gold).opacity(hovered ? 0.07 : 0), in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).onHover { hovered = $0 }
+    }
+}
+
+private struct SetCard: View {
+    let pipeline: Pipeline
+    let group: SemanticPhotoSet
+    let width: CGFloat
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        let height = width * 1.02
+        let strip = (height - 3) * 0.23
+        let outline = RoundedRectangle(cornerRadius: 11)
+        Button(action: action) {
+            VStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    WorkspaceThumbnail(pipeline: pipeline, shot: group.cover, fill: true)
+                        .frame(width: width, height: height - strip - 3)
+                    HStack(spacing: 3) {
+                        ForEach(group.previews, id: \.cacheID) { photo in
+                            WorkspaceThumbnail(pipeline: pipeline, shot: photo, fill: true)
+                                .frame(width: (width - 9) / 4, height: strip)
+                        }
+                    }.frame(height: strip)
+                }
+                .background(Color.white.opacity(0.06))
+                .overlay(alignment: .topTrailing) {
+                    Text("\(group.photos.count) 张").font(.system(size: 12, weight: .medium))
+                        .monospacedDigit().foregroundStyle(.white)
+                        .padding(.horizontal, 9).padding(.vertical, 5)
+                        .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 6)).padding(11)
+                }
+                .clipShape(outline)
+                .overlay(outline.strokeBorder(Color(nsColor: gold).opacity(selected || hovered ? 1 : 0), lineWidth: 2))
+                HStack {
+                    Text(group.name).font(.system(size: width < 220 ? 14 : 16, weight: .semibold))
+                        .foregroundStyle(selected ? Color(nsColor: gold) : .primary)
+                    Spacer(minLength: 0)
+                    Text(group.timeRange).monospacedDigit().foregroundStyle(.secondary)
+                }.padding(.horizontal, 3).lineLimit(1)
+            }
+            .frame(width: width).padding(.bottom, 4)
+            .background(Color.white.opacity(hovered ? 0.035 : 0), in: RoundedRectangle(cornerRadius: 11))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).onHover { hovered = $0 }
+        .accessibilityLabel("\(group.name)，\(group.photos.count) 张，\(group.timeRange)")
+        .accessibilityHint("进入选片")
+    }
+}
+
 private struct PhotoSetPanel: View {
     let pipeline: Pipeline
     @ObservedObject var session: PhotoSetSession
 
-    private func header(_ groups: [SemanticPhotoSet]) -> some View {
-        HStack(spacing: 14) {
-            Button(action: session.leave) { Label("逐张浏览", systemImage: "rectangle") }
-            Text("\(groups.count) 套  ·  \(session.visible) 张").font(.headline).monospacedDigit()
-            if session.visible < session.total {
-                Text("已跳过 \(session.total - session.visible) 张排除、不可见或重复照片").font(.caption)
-            }
+    private func header(_ wall: PhotoSetWall) -> some View {
+        let count = wall.days.filter { $0.date != nil }.count
+        let pending = wall.days.reduce(0) { $0 + $1.pending }
+        return HStack(alignment: .firstTextBaseline) {
+            Text("全部套图").font(.system(size: 26, weight: .semibold))
             Spacer()
-            Text(session.title).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
-        }.padding(.horizontal, 20).frame(height: 50)
+            ViewThatFits(in: .horizontal) {
+                Text("\(count) 个拍摄日　·　\(wall.groups.count) 套　·　\(wall.count) 张　·　\(pending) 张待整理")
+                Text("\(wall.groups.count) 套 · \(wall.count) 张 · \(pending) 张待整理")
+            }.foregroundStyle(.secondary).monospacedDigit()
+        }.padding(.bottom, 16)
     }
 
-    private func card(_ group: SemanticPhotoSet, height: CGFloat, selected: Bool) -> some View {
-        let shot = group.cover
-        return VStack(alignment: .leading, spacing: 8) {
-            WorkspaceThumbnail(pipeline: pipeline, shot: shot).frame(height: height)
-                .overlay(alignment: .topTrailing) {
-                    Label("\(group.photos.count) 张", systemImage: "square.stack.fill")
-                        .font(.callout.weight(.medium)).monospacedDigit()
-                        .padding(.horizontal, 9).padding(.vertical, 5)
-                        .background(Color(nsColor: bg).opacity(0.86), in: Capsule())
-                        .padding(9)
-                }
-            HStack {
-                Text(group.isPending ? "待整理" : shot.main).lineLimit(1).truncationMode(.middle).fontWeight(.medium)
-                    .foregroundStyle(selected ? Color(nsColor: accent) : .primary)
-                Spacer(minLength: 0)
-                if group.isFaceSuggestion {
-                    Text("人脸建议").font(.caption).foregroundStyle(Color(nsColor: gold))
-                } else {
-                    Text(group.day ?? "日期未知").font(.caption).foregroundStyle(.secondary)
-                }
-            }.padding(.horizontal, 4)
-        }.padding(7)
-            .background(Color(nsColor: selected ? active : bar), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(selected ? Color(nsColor: accent) : .clear, lineWidth: 2))
-            .help(shot.path(shot.main))
-    }
-
-    private func grid(_ groups: [SemanticPhotoSet]) -> some View {
-        let count = groups.count
+    private func grid(_ wall: PhotoSetWall) -> some View {
         let focus = session.coverIndex
         return GeometryReader { geometry in
-            let n = min(max(2, count), PhotoSetSession.columns(geometry.size.width))
-            let height = min(340, (geometry.size.width - 40 - CGFloat(n - 1) * 14) / CGFloat(n) * 0.67)
+            let layout = WallLayout(geometry.size.width)
+            let column = GridItem(.fixed(layout.cardWidth), spacing: layout.gap)
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: n), spacing: 14) {
-                        ForEach(0..<count, id: \.self) { i in
-                            Button { session.activate(i) } label: {
-                                card(groups[i], height: height, selected: i == focus)
-                            }.buttonStyle(.plain).id(i)
+                    VStack(spacing: 0) {
+                        header(wall)
+                        LazyVGrid(columns: Array(repeating: column, count: layout.columns), spacing: 18) {
+                            ForEach(wall.days) { day in
+                                Section {
+                                    ForEach(day.cards, id: \.self) { i in
+                                        SetCard(pipeline: pipeline, group: wall.groups[i], width: layout.cardWidth,
+                                                selected: i == focus) { session.activate(i) }.id(i)
+                                    }
+                                } header: {
+                                    DayLine(day: day) { session.organize(day) }.id(day.id)
+                                }
+                            }
                         }
-                    }.padding(20)
+                    }
+                    .frame(width: layout.width)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 24).padding(.bottom, 70)
                 }
                 .onAppear { if focus > 0 { proxy.scrollTo(focus, anchor: .center) } }
                 .onChange(of: focus) { _, position in proxy.scrollTo(position) }
@@ -223,21 +337,13 @@ private struct PhotoSetPanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let groups = session.groups {
-                header(groups)
-                Divider()
-                if groups.isEmpty {
+            if let wall = session.wall {
+                if wall.days.isEmpty {
                     ContentUnavailableView("没有可显示的套图", systemImage: "square.stack",
                         description: Text("当前范围没有可浏览的照片。"))
                 } else {
-                    grid(groups)
+                    grid(wall)
                 }
-                Divider()
-                HStack {
-                    Text("按原结果顺序显示封面。相似人脸仅作建议，不修改标注。")
-                    Spacer()
-                    Text("方向键选择    ↩ 进入选片    Esc 返回选片")
-                }.foregroundStyle(.secondary).font(.callout).padding(.horizontal, 20).frame(height: 40)
             } else if session.issue.isEmpty {
                 ProgressView("正在整理可浏览的照片…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -246,16 +352,18 @@ private struct PhotoSetPanel: View {
                 } description: { Text(session.issue) } actions: { Button("返回逐张浏览", action: session.leave) }
             }
         }
+        .background(Color(nsColor: bg))
         .onExitCommand(perform: session.leave)
         .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in session.checkAccess() }
     }
 }
 
 extension Browser {
+    fileprivate var hasPhotoSetStarFilter: Bool { filter.usesRating || photoSearch.usesRating }
+
     func showPhotoSets() {
         if setPicker != nil { returnToPhotoSets(); return }
         guard !searching, !transfers.busy, !clearingAnalysis else { toast("请等待当前任务完成"); return }
-        guard !list.isEmpty else { toast("当前范围没有符合条件的照片"); return }
         do {
             let session = try PhotoSetSession(self)
             openWorkspace("按套图浏览", tool: session, PhotoSetPanel(pipeline: pipe, session: session))

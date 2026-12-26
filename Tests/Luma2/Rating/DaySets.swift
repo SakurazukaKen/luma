@@ -38,6 +38,17 @@ func checkPhotoSetPages(_ temporary: URL, jpeg: Data) throws {
             throw fault("翻页只决定列出的套图，须显示同一整套全部照片 · " + session.issue)
         }
         firstID = group.id
+        if page == 1 {
+            session.activate(0)
+            browser.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .option,
+                timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+                isARepeat: false, keyCode: 123)!)
+            waitForPhotos(browser)
+            expect(browser.currentSource?.page == page && browser.list.count == SourceFolder.pageSize + 1,
+                   "套内按住 Option 切图不切换来源分页")
+            browser.returnToPhotoSets()
+            waitForPhotos(browser)
+        }
         session.leave()
     }
     let active = try open()
