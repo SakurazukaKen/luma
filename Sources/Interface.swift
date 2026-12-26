@@ -192,7 +192,7 @@ extension Browser: NSViewToolTipOwner {
 
     func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
               userData data: UnsafeMutableRawPointer?) -> String {
-        guard workspace == nil, photoPoseButton.contains(point) else { return "" }
+        guard workspace == nil, setPicker == nil, photoPoseButton.contains(point) else { return "" }
         #if LUMA2
         if convertingPose { return "停止" }
         return "照片转白模 ⇧⌘P · 用本机 SAM 原生网格展示姿势，多人时请选择人物"
@@ -293,6 +293,7 @@ extension Browser: NSViewToolTipOwner {
                     R(x: x + width / 2 - 65, y: y + 76, width: 130, height: 32), "arrow.counterclockwise",
                     scopePhotos.isEmpty ? (onMac ? "刷新本机" : "选择文件夹") : clear, true
                 ) { [unowned self] in
+                    if setPicker != nil { setFilter(.all); return }
                     #if LUMA2
                     if scopePhotos.isEmpty && !onMac && sourceFolder != nil { showSourceFolders(); return }
                     #endif
@@ -368,6 +369,7 @@ extension Browser: NSViewToolTipOwner {
         return compactTools || bounds.width - left - transferWidth < 880
     }
     var filterButton: R {
+        if setPicker != nil { return R(x: bounds.width - 154, y: 13, width: 134, height: 32) }
         let size: CGFloat = compactFilter ? 36 : 116
         return R(x: bounds.width - 325 - transferWidth - size, y: 13, width: size, height: 32)
     }
@@ -418,10 +420,7 @@ extension Browser: NSViewToolTipOwner {
     #endif
     func drawTop() {
         let w = bounds.width
-        let left = sidebar > 0 ? sidebar + 12 : 84
-        button(R(x: left, y: 13, width: 34, height: 32), "sidebar.left") { [unowned self] in
-            toggleSidebar()
-        }
+        let left: CGFloat = setPicker == nil ? (sidebar > 0 ? sidebar + 12 : 84) : 174
         box(R(x: left + 45, y: 12, width: 77, height: 34), bg, 9)
         for i in 0...1 {
             let r = R(x: left + 48 + CGFloat(i * 36), y: 15, width: 35, height: 28)
@@ -429,6 +428,28 @@ extension Browser: NSViewToolTipOwner {
             if on || r.contains(hover) { box(r, on ? NSColor(rgb: 0x383c42) : over, 6) }
             icon(i == 0 ? "square.grid.2x2" : "rectangle", r, 13, on ? ink : dim, .semibold)
             hit(r) { [unowned self] in switchMode(i == 0) }
+        }
+        if let picker = setPicker {
+            button(R(x: 84, y: 13, width: 126, height: 32), "chevron.left", "返回套图列表") { [unowned self] in
+                showPhotoSets()
+            }
+            let date = picker.photos.first?.capture?.day ?? "日期未知"
+            label(picker.title + "  ·  " + date, R(x: left + 138, y: 13, width: w - 815, height: 32), 14, ink, .semibold)
+            let right = filterButton.minX
+            label("\(list.count) 张", R(x: right - 340, y: 13, width: 90, height: 32), 13, sub, .medium, .right)
+            #if LUMA2
+            let batch = checkedPhotos.isEmpty ? "批量修改" : "批量修改 \(checkedPhotos.count)"
+            #else
+            let batch = "批量修改"
+            #endif
+            button(R(x: right - 234, y: 13, width: 142, height: 32), "checklist", batch) { [unowned self] in batchEdit() }
+            button(R(x: right - 84, y: 13, width: 74, height: 32), "arrow.uturn.backward", "撤销") { [unowned self] in undo() }
+            drawFilterButton()
+            box(R(x: 0, y: 57, width: w, height: 1), line)
+            return
+        }
+        button(R(x: left, y: 13, width: 34, height: 32), "sidebar.left") { [unowned self] in
+            toggleSidebar()
         }
         button(R(x: left + 128, y: 13, width: 66, height: 32), "square.stack", "套图") { [unowned self] in
             showPhotoSets()
@@ -475,12 +496,7 @@ extension Browser: NSViewToolTipOwner {
         button(
             R(x: filterButton.minX - 38, y: 13, width: 34, height: 32), "slider.horizontal.3", "", editingSearch || !query.isEmpty
         ) { [unowned self] in if editingSearch { closeInspector() } else { search() } }
-        button(
-            filterButton, "line.3.horizontal.decrease.circle",
-            compactFilter ? "" : filter == .all ? (locationFilter == .all ? "筛选" : locationTitle(locationFilter)) : filter.title,
-            filter != .all || locationFilter != .all
-        ) { [unowned self] in filterMenu() }
-        if !compactFilter { icon("chevron.down", R(x: filterButton.maxX - 16, y: 13, width: 17, height: 32), 9, dim) }
+        drawFilterButton()
         let pose = photoPoseButton
         box(pose, pose.contains(hover) ? NSColor(rgb: 0xa8f4df) : accent, 8)
         icon(convertingPose ? "stop.circle" : "figure.stand", R(x: pose.minX + 4, y: 13, width: 29, height: 32), 14, bg, .semibold)
@@ -515,6 +531,15 @@ extension Browser: NSViewToolTipOwner {
         #endif
         box(R(x: 0, y: 57, width: w, height: 1), line)
     }
+    private func drawFilterButton() {
+        let compact = setPicker == nil && compactFilter
+        let title = setPicker == nil && filter == .all
+            ? (locationFilter == .all ? "筛选" : locationTitle(locationFilter)) : filter.title
+        button(filterButton, "line.3.horizontal.decrease.circle", compact ? "" : title,
+               filter != .all || locationFilter != .all) { [unowned self] in filterMenu() }
+        if !compact { icon("chevron.down", R(x: filterButton.maxX - 16, y: 13, width: 17, height: 32), 9, dim) }
+    }
+
     func drawSidebar() {
         let w = sidebar
         let h = bounds.height
@@ -952,6 +977,10 @@ extension Browser {
         button(R(x: w - 41, y: y + 3, width: 31, height: 26), "questionmark.circle") { [unowned self] in help() }
     }
     func drawFooterHint(_ frame: R) {
+        if setPicker != nil {
+            label("G  网格    E  单张    1–5  评分    0  清除    ⌘ Z  撤销    Esc  返回", frame, 11, sub, .medium)
+            return
+        }
         #if LUMA2
         if !query.isEmpty {
             label(searchSummary, frame, 11, indexCoverage == nil ? sub : gold, .medium)

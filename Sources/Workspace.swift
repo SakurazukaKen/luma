@@ -60,10 +60,10 @@ extension Browser {
         page.tool?.stop()
         page.content.removeFromSuperview()
         #if LUMA2
-        searchPanel?.isHidden = false
+        searchPanel?.isHidden = setPicker != nil
         #endif
-        searchField.isHidden = false
-        inspectorView?.isHidden = inspectorMode == .tasks
+        searchField.isHidden = setPicker != nil
+        inspectorView?.isHidden = setPicker != nil || inspectorMode == .tasks
         needsLayout = true
         needsDisplay = true
         if !forSelection && page.editsPeople {

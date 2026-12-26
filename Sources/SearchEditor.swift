@@ -863,6 +863,7 @@ extension Browser {
     }
 
     func search() {
+        if setPicker != nil { filterMenu(); return }
         #if LUMA2
         showSearch()
         #else

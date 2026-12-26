@@ -284,6 +284,7 @@ final class Browser: NSView {
     var pathSession: PathPreview?
     #endif
     var workspace: Workspace?
+    var setPicker: PhotoSetPicker?
     var requestedPerson: (photo: String, id: UUID?, box: [Double])?
     var searchSession: SearchSession?
     #if LUMA2
@@ -366,6 +367,7 @@ final class Browser: NSView {
     var online = false, firstOpen = true
     var toastID = 0
     var sidebar: CGFloat {
+        if setPicker != nil { return 0 }
         #if LUMA2
         if !singlePhoto { return side ? (bounds.width <= 1120 ? 214 : bounds.width < 1300 ? 245 : 274) : 0 }
         #endif
@@ -829,7 +831,7 @@ final class Browser: NSView {
             zoom = false
             offset = .zero
         }
-        if let s = current {
+        if setPicker == nil, let s = current {
             var position = s.id
             #if LUMA2
             rememberBrowsePosition(s)
@@ -925,6 +927,14 @@ final class Browser: NSView {
             guard let edit = save(s, { try db.set(s, v) }) else { return }
             history.append(UndoEntry(s, edit))
         }
+        if setPicker != nil {
+            // The original search may no longer match this photo. Only the
+            // filter inside the set can remove it or choose its successor.
+            if !filter.accepts(s, db) { rebuild(s.id, at: index) }
+            else if auto || advance { select(index + 1) }
+            needsDisplay = true
+            return
+        }
         // Ratings alone cannot change a person, path or other non-rating match.
         if !photoSearch.usesRating && !filter.usesRating && filter != .ratingConflict {
             if auto || advance { select(index + 1) }
@@ -980,6 +990,11 @@ final class Browser: NSView {
         if let index = history.lastIndex(where: { $0.edit.key == edit.key }),
            edit.base == [history[index].expected] {
             history[index].expected = undo.id
+        }
+        if setPicker != nil {
+            rebuild(s.id, at: index)
+            toast("已撤销  " + s.stem)
+            return
         }
         if let d = day, d != s.date {
             day = s.date
@@ -1140,6 +1155,10 @@ final class Browser: NSView {
             super.keyDown(with: e)
             return
         }
+        if k == 53, setPicker != nil {
+            if grid { returnToPhotoSets() } else { switchMode(true) }
+            return
+        }
         #if LUMA2
         if k == 53 && beforeSearch != nil { exitSearch(); return }
         if k == 53 && readingSourceFolder { refresh(); return }
@@ -1257,6 +1276,7 @@ final class Browser: NSView {
             visibleThumbnails.cancel()
             #endif
             cancelPhotoPose()
+            discardSetPicker()
             closeWorkspace(forSelection: true)
             openInspector(nil)
         }
@@ -1333,7 +1353,9 @@ final class Browser: NSView {
         }
         if media.contains(p) && !grid {
             if !zoom && inspectorMode == .people && event.clickCount == 1 { peopleEditor?.beginBox(at: p, in: media.insetBy(dx: 14, dy: 12)) }
-            if event.clickCount == 2 { toggleZoom() }
+            if event.clickCount == 2 {
+                if setPicker != nil { switchMode(true) } else { toggleZoom() }
+            }
             pan = NSPoint(x: p.x - offset.x, y: p.y - offset.y)
         }
     }
