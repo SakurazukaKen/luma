@@ -35,6 +35,8 @@ func checkPhotoSetWall(_ temporary: URL, jpeg: Data) throws {
     browser.applySearch(search)
     browser.setFilter(.five)
     expect(browser.list.isEmpty, "入口的星级条件应无命中")
+    browser.transfers.active = UUID()
+    browser.copying = StopFlag()
     let filtered = try open()
     let unchanged = browser.list
     browser.list = unchanged
@@ -45,6 +47,8 @@ func checkPhotoSetWall(_ temporary: URL, jpeg: Data) throws {
            browser.visibleSetMembers([red, later]).count == 2,
            "后台同步期间保留同一批可浏览结果，新增分析仍须先核对")
     browser.sharedSync = nil
+    browser.transfers.active = nil
+    browser.copying = nil
     expect(filtered.groups?.map { $0.photos.map(\.stem) } == [["红一", "红二"]],
            "解除星级条件后保留名称条件，展示命中的整套")
     expect(filtered.groups?.first?.cover.id == later.id, "主图取整套最高星，允许在命中范围外")

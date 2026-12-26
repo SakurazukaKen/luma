@@ -312,6 +312,13 @@ extension Browser {
                 watch = mode == .automatic && !ratingPaused
                 watchSets = mode == .automatic && !deferred.contains { $0.hasPrefix("套图") }
                 watchPeople = mode == .automatic && db.owner { !holds.holds(.manual) } && !deferred.contains { $0.hasPrefix("人物标注") }
+                // Even when an upload takes precedence over exchanging new
+                // features, the last complete mirror can already be organized.
+                defer {
+                    if watchPeople, !denied, !flag.value {
+                        db.owner { schedulePreparedSets(snapshot, policy: policy, peer: device, eventsOnly: eventsOnly) }
+                    }
+                }
                 try flag.checkpoint()
                 if eventsOnly {
                     if peopleUpload && !unchanged && !ratingPaused {

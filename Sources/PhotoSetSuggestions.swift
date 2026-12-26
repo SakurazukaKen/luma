@@ -1,4 +1,5 @@
 import Accelerate
+import CryptoKit
 import Foundation
 
 // Each evaluation is confined to one shooting day, in capture order. Raw
@@ -504,6 +505,29 @@ extension PhotoSetSuggestions {
         var ignored = Set<[Double]>()
     }
 
+    // Two JSONEncoder instances may write the same detections in different
+    // key orders. Include the actual face inputs, not per-Mac preview metadata.
+    private static let faceKeys: NSCache<NSData, NSData> = {
+        let keys = NSCache<NSData, NSData>()
+        keys.countLimit = 100_000
+        return keys
+    }()
+
+    private static func faceDigest(_ bytes: Data) -> Data {
+        let key = Data(SHA256.hash(data: bytes)) as NSData
+        if let value = faceKeys.object(forKey: key) { return value as Data }
+        guard let frame = try? JSONDecoder().decode(FaceFrame.self, from: bytes) else { return key as Data }
+        var digest = SHA256()
+        digest.update(data: Data((frame.source + "\0" + frame.model).utf8))
+        for face in frame.detections {
+            (face.box + [face.confidence] + face.eyes.flatMap { $0 }).withUnsafeBytes { digest.update(bufferPointer: $0) }
+            face.vector.withUnsafeBytes { digest.update(bufferPointer: $0) }
+        }
+        let result = Data(digest.finalize())
+        faceKeys.setObject(result as NSData, forKey: key)
+        return result
+    }
+
     private struct Input {
         let member: PhotoSetMember
         let features: SemanticIndex.SetFeatures?
@@ -520,6 +544,24 @@ extension PhotoSetSuggestions {
                 hash.combine(bytes?.count)
                 bytes?.withUnsafeBytes { hash.combine(bytes: $0) }
             }
+        }
+
+        // Swift Hasher is process-local. Use the exact ordered inputs for a
+        // portable day key, independent of a Mac's mount path and polling cursor.
+        func fingerprint(_ hash: inout SHA256) {
+            func append(_ value: String) { hash.update(data: Data((value + "\0").utf8)) }
+            append(member.identity)
+            append(member.shot.frameVersion ?? "")
+            append(member.shot.capture?.captured ?? "")
+            append(people?.map { $0.version.uuidString }.joined(separator: ",") ?? "conflict")
+            append(choices.group ?? "")
+            for box in choices.ignored.sorted(by: { $0.lexicographicallyPrecedes($1) }) {
+                append(box.map { String($0.bitPattern) }.joined(separator: ","))
+            }
+            if let faces = features?.faces {
+                hash.update(data: PhotoSetSuggestions.faceDigest(faces))
+            } else { append("none") }
+            if let vector = features?.vector { hash.update(data: vector) }
         }
 
         func frame(_ profile: SemanticProfile) -> Frame {
@@ -554,7 +596,8 @@ extension PhotoSetSuggestions {
     }
 
     static func evaluate(_ members: [PhotoSetMember], libraryID: String, db: Ratings, index: SemanticIndex,
-                         access: AnalysisAccess, flag: StopFlag) throws -> [String: PhotoSetEvidence] {
+                         access: AnalysisAccess, flag: StopFlag, preparing: PhotoSetPreparation?,
+                         covers: inout [String: String]) throws -> [String: PhotoSetEvidence] {
         let corrections = try db.faceCorrections().regions
         #if LUMA2
         let review = try LocalPeople.photoSetReview(in: db, access: access)
@@ -594,23 +637,53 @@ extension PhotoSetSuggestions {
                     #endif
                     return Input(member: member, features: features, people: member.people, choices: choices)
                 }
+                var signature: String?
+                if let token = access.token, access.shared != nil, inputs.allSatisfy({ input in
+                    // A review can deliberately withhold face evidence from an
+                    // indexed frame. Keep its conflict beside the other decisions.
+                    guard input.member.indexedOnNAS,
+                          let source = input.member.shot.frameVersion,
+                          source.components(separatedBy: ".").first == input.member.identity else { return false }
+                    return true
+                }) {
+                    var digest = SHA256()
+                    digest.update(data: Data(["sets-v1", libraryID, token, day, index.profile.remoteID].joined(separator: "\0").utf8))
+                    for input in inputs { input.fingerprint(&digest) }
+                    let key = digest.finalize().prefix(16).map { String(format: "%02x", $0) }.joined()
+                    signature = key
+                    if let stored = try index.preparedDay(day, signature: key) {
+                        result.merge(stored.decisions) { _, new in new }
+                        covers.merge(stored.covers) { _, new in new }
+                        if let preparing, !preparing.remote.contains(key) { preparing.publish.append(stored) }
+                        continue
+                    }
+                    if let preparing, preparing.remote.contains(key) {
+                        // Fetch only after closing the SQLite read transaction.
+                        preparing.fetch.append((day, key, inputs.compactMap { $0.member.shot.frameVersion }))
+                        continue
+                    }
+                }
                 var hash = Hasher()
                 for input in inputs { input.fingerprint(&hash) }
                 let fingerprint = hash.finalize()
                 let key = [db.url.path, libraryID, day].joined(separator: "\0") as NSString
                 let prior = cache.object(forKey: key)
+                var decisions: [String: PhotoSetEvidence]
                 if let prior, prior.fingerprint == fingerprint {
-                    result.merge(prior.decisions) { _, new in new }
-                    continue
+                    decisions = prior.decisions
+                } else {
+                    let frames = try inputs.map { input in
+                        try flag.checkpoint()
+                        return input.frame(index.profile)
+                    }
+                    let suggestions = Self(libraryID: libraryID, day: day, frames: frames, flag: flag)
+                    decisions = Dictionary(uniqueKeysWithValues: zip(frames.map(\.identity), try suggestions.evaluate()))
+                    prior?.preserveIDs(&decisions)
+                    cache.setObject(Day(fingerprint, decisions: decisions), forKey: key, cost: inputs.count)
                 }
-                let frames = try inputs.map { input in
-                    try flag.checkpoint()
-                    return input.frame(index.profile)
+                if let signature, let preparing {
+                    preparing.prepare(day: day, signature: signature, members: inputs.map(\.member), decisions: decisions)
                 }
-                let suggestions = Self(libraryID: libraryID, day: day, frames: frames, flag: flag)
-                var decisions = Dictionary(uniqueKeysWithValues: zip(frames.map(\.identity), try suggestions.evaluate()))
-                prior?.preserveIDs(&decisions)
-                cache.setObject(Day(fingerprint, decisions: decisions), forKey: key, cost: inputs.count)
                 result.merge(decisions) { _, new in new }
             }
         }

@@ -163,7 +163,7 @@ extension Browser {
         }
         defer { db.owner { if indexSync === flag { indexSync = nil } } }
         do {
-            let report = try transfer.run(selection, service: device.serviceID, flag: flag, following: following,
+            var report = try transfer.run(selection, service: device.serviceID, flag: flag, following: following,
                                           verifyLegacy: verifyLegacy, check: verify, call: checkpoint.call) { update in
                 let message = update.progress(selection)
                 DispatchQueue.main.async { [weak self] in
@@ -172,7 +172,25 @@ extension Browser {
                     else if following, self.sharedSync === flag { self.job = message; self.needsDisplay = true }
                 }
             }
-            DispatchQueue.main.async { [weak self] in
+            if report.prepareSets, library.inventory == .shared, !pauses.holds(.manual), db.owner({ pairedSync !== flag }),
+               let libraryID = db.owner({ db.identities.ratingLibrary }), let token = policy.page?.token {
+                do {
+                    let ratings = try Ratings(db.url)
+                    let access = policy.access(local: scope.exclusions)
+                    let updated = try ratings.exchangeAutomaticSets(snapshot: snapshot, library: libraryID,
+                        service: device.serviceID, token: token, access: access, flag: flag,
+                        check: verify, call: checkpoint.call)
+                    if updated {
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.root == state.root, self.setPicker == nil else { return }
+                            self.photoSetSession?.refreshPreparedDays()
+                        }
+                    }
+                } catch DeviceFailure.unauthorized { throw DeviceFailure.unauthorized }
+                catch is CancellationError { throw CancellationError() }
+                catch { report.issues.append("套图将在下次索引同步时重试 · " + error.localizedDescription) }
+            }
+            DispatchQueue.main.async { [weak self, report] in
                 guard let self, self.root == state.root else { return }
                 self.resultSummary = report.summary(selection)
                 if selection.gemma, self.sharedSync == nil, self.semanticQuery != nil, !self.searching,

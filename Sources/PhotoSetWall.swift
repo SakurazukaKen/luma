@@ -139,11 +139,7 @@ extension SemanticPhotoSet {
 }
 
 extension Ratings {
-    // Keep the initial choice by photo identity, independent of path, the
-    // matching subset and later ratings. A temporarily missing member never
-    // authorizes overwriting this record with a local fallback.
-    func selectingCovers(in catalog: PhotoSetCatalog, libraryID: String,
-                         using ratings: RatingSnapshot, flag: StopFlag) throws -> PhotoSetCatalog {
+    func savedSetCovers(_ libraryID: String) throws -> [String: String] {
         try payloads(String.self, """
             CREATE TABLE IF NOT EXISTS photo_set_cover (
                 library TEXT NOT NULL, set_id TEXT NOT NULL, photo TEXT NOT NULL,
@@ -153,7 +149,15 @@ extension Ratings {
         let rows = try payloads([String].self, """
             SELECT json_array(set_id, photo) FROM photo_set_cover WHERE library=?
             """, [libraryID])
-        let saved = Dictionary(uniqueKeysWithValues: rows.map { ($0[0], $0[1]) })
+        return Dictionary(uniqueKeysWithValues: rows.map { ($0[0], $0[1]) })
+    }
+
+    // Keep the initial choice by photo identity, independent of path, the
+    // matching subset and later ratings. A temporarily missing member never
+    // authorizes overwriting this record with a local fallback.
+    func selectingCovers(in catalog: PhotoSetCatalog, libraryID: String,
+                         using ratings: RatingSnapshot, flag: StopFlag) throws -> PhotoSetCatalog {
+        let saved = try savedSetCovers(libraryID)
         var initial = [String: String]()
         var repair = PhotoSetOperation(moved: [], offset: identities.clockOffset)
         repair.automatic = true
@@ -170,7 +174,7 @@ extension Ratings {
         for i in sets.indices where !sets[i].isPending {
             try flag.checkpoint()
             let set = sets[i], protection = catalog.records.sets[set.id]?.value
-            let prior = protection == nil ? saved[set.id] : protection?.cover
+            let prior = protection == nil ? (set.suggestedCover ?? saved[set.id]) : protection?.cover
             let existing = prior.flatMap { photo in
                 set.photos.first { !set.unavailable.contains($0.cacheID) && ratings.corrections.identity($0) == photo }
             }

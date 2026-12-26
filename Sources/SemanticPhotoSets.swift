@@ -1,13 +1,13 @@
 import Foundation
 
-enum PhotoSetBasis {
+enum PhotoSetBasis: String, Codable {
     case annotation, direct, neighbors, missing, conflict
     case linked, editDateConflict, possibleEdit, ambiguousEdit
 
     var needsReview: Bool { self == .editDateConflict || self == .ambiguousEdit }
 }
 
-struct PhotoSetEvidence {
+struct PhotoSetEvidence: Codable {
     var setID: String?
     var basis: PhotoSetBasis = .missing
     var quality: Float = 0
@@ -29,6 +29,7 @@ struct SemanticPhotoSet: Identifiable {
     var name: String { isPending ? "待整理" : String(format: "套图 %02d", number) }
     // An offline card may show a different photo. Only this identity may
     // travel with a membership edit to the shared library.
+    var suggestedCover: String?
     var coverIdentity: String?
     private(set) var coverPhoto: Shot?
     private(set) var previews = [Shot]()
@@ -85,6 +86,7 @@ struct PhotoSetMember {
     var follows: String?
     var review: PhotoSetEvidence?
     let people: [PeopleEdit]? // nil means unresolved conflict, [] means no annotations.
+    var indexedOnNAS = false
     var shot: Shot { copies[0] }
 }
 
@@ -191,7 +193,8 @@ extension Occurrence {
 
 extension Ratings {
     func photoSetCatalog(_ photos: [Shot], matching hits: [Shot], libraryID: String,
-                         access: AnalysisAccess, flag: StopFlag, previews: PhotoSetPreviews? = nil) throws -> PhotoSetCatalog {
+                         access: AnalysisAccess, flag: StopFlag, previews: PhotoSetPreviews? = nil,
+                         preparing: PhotoSetPreparation? = nil) throws -> PhotoSetCatalog {
         try flag.checkpoint()
         let index = try SemanticIndex(directory: directory)
         let epoch = try index.analysisGeneration()
@@ -241,6 +244,17 @@ extension Ratings {
 
         let records = try photoSetRecords(libraryID)
         let links = identities.corrections.sources(in: libraryID, links: records.links ?? [:])
+        let eligibility = try access.shared.map { _ in try index.indexedSetCopies(access: access, flag: flag) }
+        if let indexed = eligibility {
+            // Preserve deliberate placements and explicit original/edit links
+            // even on a device which has not received the corresponding vector.
+            let linked = Set(links.keys).union(links.values)
+            copies = copies.filter { key, group in
+                if group.contains(where: indexed) { return true }
+                return preparing == nil && (records.members[key]?.value != nil || linked.contains(key) ||
+                    group.contains { annotationFrame($0).map(annotated.contains) == true })
+            }
+        }
         var unavailable = Set<String>()
         var members = try copies.map { key, copies -> PhotoSetMember in
             try flag.checkpoint()
@@ -251,7 +265,10 @@ extension Ratings {
             }
             let days = Set(copies.compactMap(\.indexedCaptureDay))
             return try PhotoSetMember(identity: key, copies: copies, day: days.count == 1 ? days.first : nil,
-                                      people: annotations(copies))
+                                      people: annotations(copies),
+                                      indexedOnNAS: copies.contains {
+                                          $0.sharedRevision != nil && $0.frameVersion == copies[0].frameVersion && eligibility?($0) == true
+                                      })
         }
         for i in members.indices {
             members[i].resolveOriginal(links, visible: copies, records: records)
@@ -263,8 +280,10 @@ extension Ratings {
         }
 
         let independent = members.filter { $0.follows == nil && $0.review == nil }
+        var preparedCovers = [String: String]()
         let suggestions = try PhotoSetSuggestions.evaluate(independent, libraryID: libraryID, db: self, index: index,
-                                                           access: access, flag: flag)
+                                                           access: access, flag: flag, preparing: preparing,
+                                                           covers: &preparedCovers)
         // After a restart the first direct hit used for an automatic ID may
         // change. Only retained members can point to the prior set. A moved
         // photo is never evidence for suggesting its new destination.
@@ -315,7 +334,8 @@ extension Ratings {
             let slot = slots[id] ?? groups.count
             if slot == groups.count {
                 slots[id] = slot
-                groups.append(SemanticPhotoSet(id: id, day: member.day, photos: [], isPending: placement == nil))
+                groups.append(SemanticPhotoSet(id: id, day: member.day, photos: [], isPending: placement == nil,
+                                               suggestedCover: preparedCovers[id]))
             }
             groups[slot].photos.append(member.shot)
             if unavailable.contains(member.identity) { groups[slot].unavailable.insert(member.shot.cacheID) }

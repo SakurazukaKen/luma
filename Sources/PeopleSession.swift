@@ -1287,7 +1287,8 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
 
     func resolve(_ done: @escaping (PeopleFilter?) -> Void) {
         cancelSearch()
-        if !selection.groups.isEmpty, browser?.checkingPeopleInventory == true || waitingForInventory || (fromSearch && busy && listing) {
+        if !selection.groups.isEmpty, (browser?.checkingPeopleInventory == true && liveLibrary == nil) ||
+            waitingForInventory || (fromSearch && busy && listing) {
             pendingSubmission = done
             return
         }
@@ -1299,7 +1300,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         guard let version, !busy else { return }
         let selection = selection, source = source
         let photos = selection.included.isEmpty ? browser?.combined.photos ?? [] : []
-        request("正在查找照片…") { directory, flag in
+        request("正在查找照片…", pageRead: liveLibrary != nil) { directory, flag in
             do {
                 return try selection.resolve(in: directory, version: version, source: source, photos: photos, flag: flag)
             } catch PeopleDirectoryError.stale {

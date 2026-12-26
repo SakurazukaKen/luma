@@ -156,7 +156,13 @@ extension PeopleSelection {
 
     func resolve(in directory: PeopleDirectory, version: String, source: PeopleSource,
                  photos: [Shot], flag: StopFlag, refreshing: Bool = false) throws -> PeopleFilter {
-        let updated = try directory.currentGroups(groups, version: version, flag: flag, refreshing: refreshing)
+        let updated: [PeopleGroup]
+        var version = version
+        if !refreshing, let nas = directory as? NASPeople, nas.liveReferences {
+            (updated, version) = try nas.references(groups, version: nil, flag: flag)
+        } else {
+            updated = try directory.currentGroups(groups, version: version, flag: flag, refreshing: refreshing)
+        }
         let next = following(updated)
         if let issue = next.issue {
             return PeopleFilter(source: source, version: version, selection: self, matches: nil, issue: issue)

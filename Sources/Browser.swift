@@ -169,6 +169,8 @@ final class Browser: NSView {
     var indexExchange: (root: String, report: SharedResultReport)?
     var faceExchange: (root: String, frames: Set<String>, review: Set<String>)?
     var faceSync: StopFlag?
+    var preparingSets = false
+    var preparedMirror: MirrorState?
     var indexSync: StopFlag?
     var syncingRatings: StopFlag?
     var dispatchSession: NASDispatchSession?

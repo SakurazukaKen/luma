@@ -101,6 +101,7 @@ final class SemanticIndex {
             CREATE INDEX IF NOT EXISTS cos_seen_source ON cos_seen(source);
             CREATE TABLE IF NOT EXISTS face_sample(source TEXT NOT NULL, member TEXT PRIMARY KEY);
             CREATE INDEX IF NOT EXISTS sample_source ON face_sample(source);
+            CREATE TABLE IF NOT EXISTS photo_set_day(day TEXT PRIMARY KEY, signature TEXT NOT NULL, payload BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS face_frame(source TEXT PRIMARY KEY, payload BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS pose_frame(source TEXT PRIMARY KEY, payload BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS origin(path TEXT PRIMARY KEY, source TEXT NOT NULL);
@@ -234,6 +235,7 @@ final class SemanticIndex {
     }
 
     func commitPolicy(_ token: String, epoch: Int) throws {
+        if try policyToken() != token { try execute("DELETE FROM photo_set_day") }
         try statement("INSERT OR REPLACE INTO applied VALUES (1,?,?)") { q in
             sqlite3_bind_text(q, 1, token, -1, transient)
             sqlite3_bind_int64(q, 2, Int64(epoch))
@@ -374,7 +376,7 @@ final class SemanticIndex {
     func clear() throws {
         try transaction {
             try execute("UPDATE pose_epoch SET generation=generation+1")
-            try execute("DELETE FROM cos_seen; DELETE FROM face_sample; DELETE FROM face_frame; DELETE FROM pose_frame; DELETE FROM restricted_origin; DELETE FROM origin")
+            try execute("DELETE FROM photo_set_day; DELETE FROM cos_seen; DELETE FROM face_sample; DELETE FROM face_frame; DELETE FROM pose_frame; DELETE FROM restricted_origin; DELETE FROM origin")
             for profile in SemanticProfile.allCases {
                 try execute("DELETE FROM \(profile.tables.frames); DELETE FROM \(profile.tables.images)")
             }
@@ -390,6 +392,7 @@ final class SemanticIndex {
         guard !frames.isEmpty || !missing.isEmpty else { return }
         try transaction {
             try execute("UPDATE pose_epoch SET generation=generation+1")
+            try execute("DELETE FROM photo_set_day")
             try removeSources(frames, in: ["pose_frame", "face_frame", "face_sample", "cos_seen"] +
                               SemanticProfile.allCases.map { $0.tables.frames })
             // A verified absence supersedes even an archive's retained-copy
@@ -844,7 +847,7 @@ extension SemanticIndex {
 
     func dropMirror() throws {
         guard profile.supportsMirror else { return }
-        try transaction { try execute("DELETE FROM \(mirror); DELETE FROM \(mirrorCheckpoint)") }
+        try transaction { try execute("DELETE FROM photo_set_day; DELETE FROM \(mirror); DELETE FROM \(mirrorCheckpoint)") }
     }
 
     func apply(_ page: MirrorPage, state: MirrorState, replacing previous: MirrorState?,
@@ -1151,3 +1154,58 @@ extension SemanticIndex {
     }
 }
 #endif
+
+extension SemanticIndex {
+    // The index is authoritative for eligibility. Neither the full inventory
+    // nor a face detection alone should add work to the day organizer.
+    func indexedSetCopies(access: AnalysisAccess, flag: StopFlag) throws -> (Shot) -> Bool {
+        let state = try mirrorState()
+        let shared = state?.complete == true && state?.policy == access.token && state?.root == access.shared?.root &&
+            state?.service == access.shared?.service && state?.profile == profile.remoteID
+        var paths = [String: String]()
+        if shared {
+            try statement("""
+                SELECT path,source FROM \(mirror) m WHERE length(vector)=\(profile.byteCount)
+                AND NOT EXISTS (SELECT 1 FROM restricted_origin r WHERE r.path=m.path)
+                """) { q in
+                while true {
+                    try flag.checkpoint()
+                    let step = sqlite3_step(q)
+                    if step == SQLITE_DONE { break }
+                    try check(step == SQLITE_ROW)
+                    paths[String(cString: sqlite3_column_text(q, 0))] = String(cString: sqlite3_column_text(q, 1))
+                }
+            }
+        }
+        let sources = try detectionSources(frames, flag: flag)
+        return { shot in
+            guard let frame = shot.frameVersion, access.allows(shot) else { return false }
+            if shot.sharedRevision != nil { return paths[shot.id] == frame }
+            return sources.contains(frame)
+        }
+    }
+
+    func preparedDay(_ day: String, signature: String) throws -> PreparedPhotoSetDay? {
+        try statement("SELECT payload FROM photo_set_day WHERE day=?1 AND signature=?2") { q in
+            try check(sqlite3_bind_text(q, 2, signature, -1, transient) == SQLITE_OK)
+            guard try row(q, day), let bytes = sqlite3_column_blob(q, 0) else { return nil }
+            let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(q, 0)))
+            return try? JSONDecoder().decode(PreparedPhotoSetDay.self, from: data)
+        }
+    }
+
+    func storePreparedDay(_ result: PreparedPhotoSetDay, policy: String, generation: Int64) throws {
+        let data = try JSONEncoder().encode(result)
+        try transaction {
+            guard try policyToken() == policy, try analysisGeneration() == generation else { throw CancellationError() }
+            try statement("INSERT OR REPLACE INTO photo_set_day VALUES(?,?,?)") { q in
+                try check(sqlite3_bind_text(q, 1, result.day, -1, transient) == SQLITE_OK)
+                try check(sqlite3_bind_text(q, 2, result.signature, -1, transient) == SQLITE_OK)
+                try data.withUnsafeBytes { bytes in
+                    try check(sqlite3_bind_blob(q, 3, bytes.baseAddress, Int32(bytes.count), transient) == SQLITE_OK)
+                }
+                try check(sqlite3_step(q) == SQLITE_DONE)
+            }
+        }
+    }
+}

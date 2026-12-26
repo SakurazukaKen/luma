@@ -120,6 +120,14 @@ while let command = readLine() {
         browser.closeWorkspace()
         let shot = assemble([["", "9.jpg"]], root: home)[0].identified(nil)
         try db.index([shot], receipts: [:])
+        // A locally indexed frame is eligible before its first NAS upload.
+        let features = db.directory.appendingPathComponent(SemanticIndex.namespace + ".sqlite")
+        let vector = "0000803f" + String(repeating: "00", count: SemanticEncoder.bytes - 4)
+        _ = try SemanticIndex(directory: db.directory)
+        try db.peopleSQL("ATTACH DATABASE ? AS seeded", [features.path])
+        try db.peopleSQL("INSERT INTO seeded.image_eg2_560 VALUES('local',X'\(vector)')")
+        try db.peopleSQL("INSERT INTO seeded.frame_eg2_560 VALUES(?,'local',X'00')", [shot.frameVersion])
+        try db.peopleSQL("DETACH DATABASE seeded")
         browser.mac.photos = [shot]
         browser.recount()
         browser.applySearch(PhotoSearch())

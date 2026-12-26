@@ -215,6 +215,34 @@ func runNASPeopleTests() throws {
     guard empty.total == 0, empty.represented == 0, empty.cacheIDs.isEmpty else { throw fault("空结果不能展示全部照片") }
     print("PASS · 跨页同框、任一、真实副本与空结果")
 
+    let live = try NASPeople(library: input, device: device, flag: flag)
+    device.response = { [unowned device] fields in
+        switch fields["action"] as? String {
+        case "list":
+            return ["state":"ok", "liveReferences":true, "version":"opened", "total":2,
+                    "groups":[device.group(1), device.group(2)]]
+        case "references":
+            guard fields["version"] == nil, fields["groups"] as? [String] == [device.first, device.second]
+            else { throw fault("应在提交时按所选 ID 读取最新人物") }
+            return ["state":"ok", "version":"submitted",
+                    "groups":[["id":device.first, "name":"新名称"], ["id":device.second, "name":""]]]
+        case "search":
+            guard fields["version"] as? String == "submitted" else { throw fault("查询使用了打开时的旧版本") }
+            let positive = fields["groups"] as? [String] == [device.first]
+            return ["state":"ok", "version":"submitted", "total":positive ? 1 : 0,
+                    "matches":positive ? [device.member(1)] : []]
+        default: throw fault("不应重新同步清单")
+        }
+    }
+    let opened = try live.list(q: "", offset: 0, limit: 2, version: nil, flag: flag)
+    let submitted = try PeopleSelection(groups: opened.rows, excluded: [device.second]).resolve(
+        in: live, version: opened.version, source: .nas, photos: remote, flag: flag)
+    guard submitted.version == "submitted", submitted.selection.included.first?.name == "新名称",
+          submitted.matches?.cacheIDs == [remote[0].cacheID],
+          device.queries.suffix(3).compactMap({ $0["action"] as? String }) == ["references","search","search"]
+    else { throw fault("人物筛选没有绑定到提交时的版本") }
+    print("PASS · 旧列表提交时只解析已选 ID，包含和排除共用当前版本")
+
     try checkSearchRequests(device, url: url, state: state, photos: remote)
 
     device.response = { [unowned device] fields in
@@ -1435,6 +1463,14 @@ private func checkLiveDirectory(_ device: PeopleDevice, library: PeopleLibrary, 
     search.reload()
     guard search.groups.count == 1 else { throw fault("搜索刷新期间不应清空可用人物") }
     settle(search)
+    reject = false
+    search.toggle(search.groups[0])
+    var delivered: PeopleFilter?
+    search.resolve { delivered = $0 }
+    settle(search)
+    guard delivered?.matches?.represented == 1, searchView.sharedSync === download else {
+        throw fault("搜索提交也应使用在线人物，不等离线索引 · " + search.issue)
+    }
     searchView.pairedSync = nil
     searchView.sharedSync = nil
     print("PASS · 搜索使用已核验的在线人物清单，刷新保留已有头像，不等待离线特征下载")

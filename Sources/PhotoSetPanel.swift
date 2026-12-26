@@ -273,6 +273,11 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         return false
     }
 
+    func refreshPreparedDays() {
+        guard valid, organizer == nil, loading == 0 else { return }
+        load()
+    }
+
     func refreshSharedSets(_ library: String) throws {
         guard let browser, library == libraryID, let catalog else { return }
         let current = try browser.db.photoSetRevision(library)

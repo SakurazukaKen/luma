@@ -81,6 +81,7 @@ let jpeg = image.representation(using: .jpeg, properties: [:])!
 try checkPhotoSetLinks(temporary, jpeg: jpeg)
 try checkPhotoSetOrganizer(temporary, jpeg: jpeg)
 try checkPhotoSetCovers(temporary, jpeg: jpeg)
+try checkPreparedPhotoSets(temporary, jpeg: jpeg)
 try checkPhotoSetWall(temporary, jpeg: jpeg)
 try checkPhotoSetPages(temporary, jpeg: jpeg)
 try testUnverifiedNAS(temporary)

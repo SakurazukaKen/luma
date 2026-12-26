@@ -1,6 +1,6 @@
 # Shared by bundle.sh and check.sh for the internal Mac application.
 readonly LUMA2_VERSION=2.5.0
-readonly LUMA2_BUILD=83
+readonly LUMA2_BUILD=85
 
 # A glob alone cannot detect a source file omitted from a checkout.
 require_luma2_scripts() {

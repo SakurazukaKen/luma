@@ -20,6 +20,7 @@ struct SharedResultReport {
     }
     var vectors = Counts(), meshes = Counts()
     var received = 0
+    var prepareSets = false
     var exchanged = Set<String>()
     var unconfirmed = Set<String>()
     var issues = [String]()
@@ -142,6 +143,7 @@ struct SharedResults {
                     }
                     try publishVectors(index, sources: publishable, targets: targets,
                                        exchange: &exchange)
+                    exchange.report.prepareSets = inventory.state.complete && capabilities["setSuggestions"] as? Int == 1
                     if priority {
                         // An interrupted exchange expires on the NAS. Never
                         // replay uploads just because this release was lost.

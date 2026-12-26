@@ -8,6 +8,7 @@ final class NASPeople: PeopleDirectory {
     private let device: LibraryDevice
     private let store: SharedLibrary
     private let token, cursor: String
+    private(set) var liveReferences = false
     let previewAccess: AnalysisAccess
     var portraitSource: PeoplePortraits.Remote {
         PeoplePortraits.Remote(device: device, token: token, inventory: cursor)
@@ -125,6 +126,7 @@ final class NASPeople: PeopleDirectory {
               writing ? version != current : (version == nil || version == current) else { throw PeopleDirectoryError.changed }
         guard let data = try? JSONSerialization.data(withJSONObject: response),
               let result = try? JSONDecoder().decode(T.self, from: data) else { throw SharedResultFailure.incompatible }
+        if response["liveReferences"] as? Bool == true { liveReferences = true }
         return result
     }
 
@@ -351,6 +353,7 @@ final class NASPeople: PeopleDirectory {
             let membership: String?
         }
         let groups: [Reference]
+        let version: String
     }
 
     // Before the first offline exchange there is no local redirect journal.
@@ -367,14 +370,26 @@ final class NASPeople: PeopleDirectory {
 
     func currentGroups(_ groups: [PeopleGroup], version: String, flag: StopFlag, refreshing: Bool) throws -> [PeopleGroup] {
         guard refreshing else { return groups }
+        return try references(groups, version: version, flag: flag).groups
+    }
+
+    // Resolve only the selected IDs at submit time. The new version pins
+    // both the positive and excluded pages to this one directory snapshot.
+    func references(_ groups: [PeopleGroup], version: String?, flag: StopFlag) throws -> (groups: [PeopleGroup], version: String) {
         let page: References = try request(["action": "references", "groups": groups.map(\.id)],
                                            version: version, flag: flag)
         guard page.groups.count == groups.count else { throw SharedResultFailure.incompatible }
-        return try zip(groups, page.groups).map { old, latest in
+        let current = try zip(groups, page.groups).map { old, latest in
             guard UUID(uuidString: latest.id) != nil else { throw SharedResultFailure.incompatible }
+            if version == nil, old.id == latest.id, old.membership != nil, old.membership == latest.membership {
+                var retained = old
+                retained.name = latest.name
+                return retained
+            }
             let placeholder = PeopleFace(id: old.cover.id, frame: "", box: [], shot: nil)
             return PeopleGroup(id: latest.id, name: latest.name, count: 0, cover: placeholder, membership: latest.membership)
         }
+        return (current, page.version)
     }
 
     private struct Matches: Decodable {
