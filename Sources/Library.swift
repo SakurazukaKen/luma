@@ -175,6 +175,7 @@ final class Ratings {
         else { throw error() }
         identities = try PhotoIdentities(db!)
         try preparePeople()
+        try preparePhotoSets()
         colorSearch = ColorSearch(url)
         try prepareViews()
         try preparePoses()

@@ -74,8 +74,11 @@ extension Browser {
 
     func drawWorkspaceHeader(_ page: Workspace) {
         box(R(x: 0, y: 0, width: bounds.width, height: 54), bar)
-        button(R(x: 85, y: 11, width: 108, height: 32), "chevron.left", "返回选片") { [unowned self] in
-            closeWorkspace()
+        let sets = page.tool as? PhotoSetSession
+        let organizing = sets?.organizer != nil
+        button(R(x: 85, y: 11, width: 116, height: 32), "chevron.left", organizing ? "返回套图列表" : "返回选片") { [unowned self] in
+            if organizing { sets?.backToWall() }
+            else { closeWorkspace() }
         }
         label(page.title, R(x: 204, y: 0, width: bounds.width - 408, height: 54), 15, ink, .semibold, .center)
         label("Esc  返回", R(x: bounds.width - 150, y: 0, width: 126, height: 54), 12, dim, .medium, .right)

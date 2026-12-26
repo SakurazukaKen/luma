@@ -73,7 +73,7 @@ extension Ratings {
         var ordinals = [String: Int]()
         for i in sets.indices where !sets[i].isPending {
             try flag.checkpoint()
-            let set = sets[i], prior = saved[set.id]
+            let set = sets[i], prior = catalog.records.sets[set.id]?.value?.cover ?? saved[set.id]
             ordinals[set.day ?? "", default: 0] += 1
             sets[i].number = ordinals[set.day ?? ""]!
             let existing = prior.flatMap { photo in set.photos.first { ratings.corrections.identity($0) == photo } }
@@ -89,7 +89,9 @@ extension Ratings {
                 }
             }
         }
-        return PhotoSetCatalog(allGroups: sets, matching: catalog.matching)
+        var result = catalog
+        result.allGroups = sets
+        return result
     }
 }
 

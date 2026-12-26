@@ -19,6 +19,8 @@ struct SemanticPhotoSet: Identifiable {
     let isPending: Bool
     var isFaceSuggestion = false
     var evidence = [String: PhotoSetEvidence]()
+    var recommendations = [String: String]()
+    var adjusted = Set<String>()
     var number = 0
     var name: String { isPending ? "待整理" : String(format: "套图 %02d", number) }
     private(set) var coverPhoto: Shot?
@@ -36,8 +38,10 @@ struct SemanticPhotoSet: Identifiable {
 // Filtering chooses which cards to show. The day organizer can still reach
 // every browsable photo, including members outside the current folder.
 struct PhotoSetCatalog {
-    let allGroups: [SemanticPhotoSet]
-    let matching: Set<String>
+    var allGroups: [SemanticPhotoSet]
+    var matching: Set<String>
+    let matched: Set<String>
+    var records: PhotoSetRecords
     var groups: [SemanticPhotoSet] { allGroups.filter { matching.contains($0.id) } }
 }
 
@@ -139,19 +143,44 @@ extension Ratings {
 
         let suggestions = try PhotoSetSuggestions.evaluate(members, libraryID: libraryID, db: self, index: index,
                                                            access: access, flag: flag)
+        let records = try photoSetRecords(libraryID)
+        // After a restart the first direct hit used for an automatic ID may
+        // change. Only retained members can point to the prior set. A moved
+        // photo is never evidence for suggesting its new destination.
+        var retained = [String: Set<String>]()
+        for member in members where !records.members.isEmpty {
+            guard let placement = records.members[member.identity]?.value, placement.day == member.day, !placement.adjusted,
+                  let locked = placement.setID, records.sets[locked]?.value?.locked == true,
+                  let guess = suggestions[member.identity], guess.basis == .direct,
+                  let id = guess.setID, id.hasPrefix("auto:") else { continue }
+            retained[id, default: []].insert(locked)
+        }
         var slots = [String: Int](), groups = [SemanticPhotoSet](), matching = Set<String>()
         for member in members {
             try flag.checkpoint()
             let evidence = suggestions[member.identity] ?? PhotoSetEvidence()
-            let id = evidence.setID ?? "pending:" + libraryID + ":" + (member.day ?? "")
+            let manual = records.members[member.identity]?.value
+            var placement = evidence.setID, recommendation: String?
+            if let manual {
+                placement = manual.day == member.day ? manual.setID : nil
+            } else if let proposed = placement, records.sets[proposed]?.value?.locked == true {
+                recommendation = proposed
+                placement = nil
+            } else if let proposed = placement, let alternatives = retained[proposed] {
+                if alternatives.count == 1 { recommendation = alternatives.first }
+                placement = nil
+            }
+            let id = placement ?? "pending:" + libraryID + ":" + (member.day ?? "")
             if matched.contains(member.identity) { matching.insert(id) }
             let slot = slots[id] ?? groups.count
             if slot == groups.count {
                 slots[id] = slot
-                groups.append(SemanticPhotoSet(id: id, day: member.day, photos: [], isPending: evidence.setID == nil))
+                groups.append(SemanticPhotoSet(id: id, day: member.day, photos: [], isPending: placement == nil))
             }
             groups[slot].photos.append(member.shot)
             groups[slot].evidence[member.shot.cacheID] = evidence
+            if let recommendation { groups[slot].recommendations[member.shot.cacheID] = recommendation }
+            if manual?.adjusted == true { groups[slot].adjusted.insert(member.shot.cacheID) }
             if evidence.basis == .direct { groups[slot].isFaceSuggestion = true }
         }
         try flag.checkpoint()
@@ -160,6 +189,6 @@ extension Ratings {
               try index.policyToken() == access.token, try index.analysisGeneration() == epoch else {
             throw fault("标注、分析或授权已变化，请重新检索")
         }
-        return PhotoSetCatalog(allGroups: groups, matching: matching)
+        return PhotoSetCatalog(allGroups: groups, matching: matching, matched: matched, records: records)
     }
 }

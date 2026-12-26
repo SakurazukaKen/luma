@@ -1,0 +1,258 @@
+import AppKit
+
+func checkPhotoSetOrganizer(_ temporary: URL, jpeg: Data) throws {
+    let root = temporary.path.hasPrefix("/private/tmp/") ? dir(String(temporary.path.dropFirst(8))) : temporary
+    let base = root.appendingPathComponent("整理当天")
+    let db = try Ratings(base.appendingPathComponent("ratings.sqlite"))
+    let model = try db.saveProfile(ModelProfile(cn: "夏日"))
+    func photo(_ name: String, _ minute: Int, _ outfit: String = "", stars: Int = 0, day: Int = 9) throws -> Shot {
+        let file = name + ".jpg"
+        try (jpeg + Data(name.utf8)).write(to: base.appendingPathComponent(file))
+        var shot = assemble([["", file]], root: base.path)[0].identified(nil)
+        shot.evidence?.capture = Capture(captured: String(format: "2025:03:%02d 09:%02d:00", day, minute))
+        try db.index([shot], receipts: [:])
+        if !outfit.isEmpty {
+            _ = try db.savePerson(.init(frame: db.annotationFrame(shot)!, box: [0,0,1,1], role: .primary,
+                                        model: model.id.uuidString, look: outfit), on: shot)
+        }
+        if stars > 0 { try db.set(shot, stars) }
+        return shot
+    }
+    let red = try photo("红一", 0, "红裙", stars: 5), blue = try photo("蓝", 1, "蓝裙")
+    let waiting = try photo("路人", 2), later = try photo("红二", 3, "红裙")
+    let tomorrow = try photo("明天", 0, day: 10)
+    var inventory = [later, tomorrow, waiting, blue, red]
+    func open(_ search: PhotoSearch = PhotoSearch()) throws -> (Browser, PhotoSetSession) {
+        let browser = try Browser(Ratings(db.url))
+        browser.root = base.path
+        browser.library = inventory
+        browser.recount()
+        browser.applySearch(search)
+        waitForPhotos(browser)
+        browser.showPhotoSets()
+        guard let session = browser.workspace?.tool as? PhotoSetSession else { throw fault("套图未打开") }
+        let deadline = Date().addingTimeInterval(3)
+        while session.groups == nil && session.issue.isEmpty && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        guard !session.days.isEmpty else { throw fault("未显示日期线 · " + session.issue) }
+        return (browser, session)
+    }
+    let (browser, session) = try open(PhotoSearch(include: [.filename("红一.jpg")]))
+    expect(session.groups?.count == 1, "只展示搜索命中的卡片")
+    session.organize(session.days[0])
+    guard let day = session.organizer else { throw fault("日期线未打开当天整理") }
+    expect(day.groups.map { $0.photos.map(\.stem) } == [["红一", "红二"], ["蓝"], ["路人"]] &&
+           day.current.name == "套图 01", "整理按拍摄顺序展开全天可浏览成员，包含未命中的套图和待整理")
+    session.openGroup(day.groups[1].id)
+    session.activate(0)
+    expect(session.organizer?.current.photos.map(\.stem) == ["蓝"] && browser.setPicker == nil,
+           "整理时左栏切套不会进入标准选图")
+
+    func key(_ code: UInt16, in target: Browser = browser) {
+        target.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!)
+    }
+    session.openGroup(day.groups[0].id)
+    session.preview(red)
+    key(123)
+    expect(session.organizer?.viewing?.id == later.id && session.organizer?.selected.isEmpty == true,
+           "点图放大、方向键在当前套循环，不误勾选")
+    key(53)
+    session.toggle(red)
+    session.toggle(later, extending: true)
+    expect(session.organizer?.viewing == nil && session.organizer?.selected == [red.cacheID, later.cacheID],
+           "关闭大图后 Shift 沿拍摄顺序连选，不包括穿插的另一套")
+    session.openGroup(day.groups[2].id)
+    expect(session.organizer?.selected.isEmpty == true, "切换待整理清空原套的勾选")
+    browser.selectAll(nil)
+    expect(session.organizer?.selected == [waiting.cacheID] && browser.batchSelection.isEmpty, "全选仅勾选当前组")
+    key(53)
+    expect(session.organizer?.selected.isEmpty == true, "Esc 先取消勾选")
+    key(53)
+    expect(session.organizer == nil && browser.workspace?.tool === session && session.groups?.first?.id == day.current.id,
+           "Esc 回到原来的搜索命中卡片")
+    session.leave()
+
+    let third = try photo("红三", 4, "红裙", stars: 2)
+    let fourth = try photo("红四", 5, "红裙", stars: 4)
+    let fifth = try photo("红五", 6, "红裙", stars: 5)
+    let night = try photo("夜", 7, "红裙", day: 11)
+    inventory += [night, third, fourth, fifth]
+    try db.mark(fifth, "album:备选", true)
+    let (client, sets) = try open()
+    let anchor = sets.groups![sets.coverIndex].id
+    sets.organize(sets.days[2])
+    guard let source = sets.organizer, let another = sets.groups?.first else { throw fault("缺少同日整理") }
+    let redID = source.current.id, blueID = source.groups[1].id
+    expect(source.current.cover.id == red.id, "原封面应为五星")
+    sets.toggle(red)
+    sets.toggle(fifth)
+    sets.move(to: another.id)
+    expect(sets.organizer?.selected.count == 2 && sets.groups?.first?.photos.count == 1, "不可移到其他拍摄日")
+    sets.move(to: blueID)
+    expect(sets.organizer?.groups.map { $0.photos.map(\.stem) } ==
+           [["红一", "蓝", "红五"], ["红二", "红三", "红四"], ["路人"]] &&
+           sets.organizer?.current.id == redID && sets.organizer?.selected.isEmpty == true,
+           "批量移图后按首拍重排，原套仍有成员时留在原套，每张只出现一次")
+    key(53, in: client)
+    expect(sets.groups?.map(\.cover.stem) == ["夜", "蓝", "红四"] &&
+           sets.groups?.map { $0.previews.map(\.stem) } == [[], ["红一", "红五"], ["红二", "红三"]] &&
+           sets.days.last?.total == 7 && sets.groups?[sets.coverIndex].id == anchor, "返回列表保留目标封面并按星级补选源套封面，刷新两边预览和张数")
+    let bytes = try Data(contentsOf: file(fifth.path(fifth.main)))
+    let unchanged = try client.db.people(on: fifth).first?.person?.look == "红裙"
+    expect(client.db.value(fifth) == 5 && client.db.collections(fifth) == ["album:备选"] && unchanged &&
+           bytes == jpeg + Data("红五".utf8), "移图不改原片、评分、相册和人物标注")
+    sets.organize(sets.days[2])
+    sets.openGroup(redID)
+    sets.toggle(third)
+    sets.move(to: nil)
+    expect(sets.organizer?.groups.last?.photos.map(\.stem) == ["路人", "红三"], "单张移回待整理")
+    sets.leave()
+
+    let added = try photo("红六", 8, "红裙"), fresh = try photo("绿一", 9, "绿裙")
+    inventory += [added, fresh]
+    let (newClient, reopened) = try open()
+    reopened.organize(reopened.days[2])
+    expect(reopened.organizer?.groups.map { $0.photos.map(\.stem) } ==
+           [["红一", "蓝", "红五"], ["红二", "红四"], ["绿一"], ["路人", "红三", "红六"]] &&
+           reopened.groups?.map(\.cover.stem) == ["夜", "蓝", "红四", "绿一"],
+           "重开后已调整的两套保留成员与封面，新增仅待确认，其他造型照常自动归套")
+    let pending = reopened.organizer!.groups.last!
+    reopened.openGroup(pending.id)
+    expect(pending.recommendations[added.cacheID] == redID && pending.recommendations[third.cacheID] == nil,
+           "只为新候选提示目标套，手动移出的照片不再自动回流")
+    reopened.toggle(added)
+    expect(reopened.organizer?.recommendedTarget?.id == redID, "选中候选后可直接接受同一目标套")
+    reopened.acceptRecommendation()
+    key(53, in: newClient)
+    expect(reopened.groups?[2].photos.map(\.stem) == ["红二", "红四", "红六"], "接受建议后才加入")
+    reopened.organize(reopened.days[2])
+    reopened.openGroup(redID)
+    newClient.selectAll(nil)
+    reopened.move(to: nil)
+    expect(reopened.groups?.count == 3 && reopened.organizer?.current.isPending == true &&
+           reopened.organizer?.current.photos.count == 5, "移空后隐藏原套并切至待整理")
+    reopened.undo()
+    expect(reopened.organizer?.current.id == redID && reopened.organizer?.current.cover.id == fourth.id &&
+           reopened.organizer?.current.photos.map(\.stem) == ["红二", "红四", "红六"],
+           "一次撤销还原整批选择、原封面和正在核对的套图")
+    key(53, in: newClient)
+    reopened.undo()
+    expect(reopened.organizer == nil && reopened.groups?[2].photos.map(\.stem) == ["红二", "红四"] &&
+           reopened.days.last?.pending == 3, "返回套图列表后可接续撤销前一个操作，保留界面位置")
+    reopened.leave()
+
+    let (verifier, restored) = try open()
+    restored.organize(restored.days[2])
+    expect(restored.organizer?.groups.last?.recommendations[added.cacheID] == redID &&
+           restored.groups?[2].cover.id == fourth.id && verifier.setPicker == nil,
+           "重开仍保留撤销后的归属、建议、保护和封面")
+    restored.openGroup(redID)
+    restored.toggle(fourth)
+    restored.move(to: blueID)
+    let (concurrent, edited) = try open()
+    edited.organize(edited.days[2])
+    edited.openGroup(blueID)
+    edited.toggle(blue)
+    edited.move(to: nil)
+    restored.undo()
+    expect(restored.notice.contains("无法撤销"), "另一会话调整过同一套的封面后，拒绝过期撤销")
+    restored.leave()
+    edited.leave()
+    expect(concurrent.setPicker == nil, "整理冲突不应打开标准选片")
+    let (reader, stale) = try open()
+    stale.organize(stale.days[2])
+    expect(stale.organizer?.groups.map { $0.photos.map(\.stem) } ==
+           [["红一", "红四", "红五"], ["红二"], ["绿一"], ["蓝", "路人", "红三", "红六"]] &&
+           stale.groups?.map(\.cover.stem) == ["夜", "红一", "红二", "绿一"] && reader.setPicker == nil,
+           "即使另一会话只改了目标套，过期撤销也不能部分回滚源套或照片")
+    stale.leave()
+
+    // Refresh the evidence behind every red suggestion, including the cover
+    // and previously rejected photos. The unedited green look can still grow.
+    for shot in [red, later, third, fourth, fifth, added] {
+        let saved = try db.people(on: shot).first!
+        var updated = saved.person!
+        updated.look = "绿裙"
+        _ = try db.savePerson(updated, on: shot, replacing: saved)
+    }
+    let (freshClient, refreshed) = try open(PhotoSearch(include: [.filename("红二.jpg")]))
+    refreshed.organize(refreshed.days[0])
+    expect(refreshed.organizer?.groups.map { $0.photos.map(\.stem) } ==
+           [["红一", "红四", "红五"], ["红二"], ["红六", "绿一"], ["蓝", "路人", "红三"]],
+           "刷新标注后保护两套的成员，手动移出不回流，未整理的绿裙仍可自动改善")
+    refreshed.openGroup(redID)
+    refreshed.toggle(later)
+    refreshed.move(to: blueID)
+    key(53, in: freshClient)
+    expect(refreshed.groups?.map(\.id) == [blueID] && refreshed.days[0].total == 4,
+           "移空搜索命中的原套后，原入口转为命中新套并按整套计数")
+    refreshed.activate(0)
+    expect(freshClient.list.map(\.stem) == ["红一", "红二", "红四", "红五"],
+           "整理后点击封面从新归属进入整套选片")
+    freshClient.returnToPhotoSets()
+    refreshed.leave()
+    let (temporaryClient, onlyPending) = try open()
+    onlyPending.organize(onlyPending.days[0])
+    onlyPending.toggle(night)
+    onlyPending.move(to: nil)
+    expect(onlyPending.organizer?.groups.count == 1 && onlyPending.organizer?.current.isPending == true &&
+           onlyPending.days[0].cards.isEmpty && onlyPending.days[0].pending == 1,
+           "只有一套且没有待整理的日期可移空并保留日期线")
+    onlyPending.undo()
+    expect(onlyPending.organizer?.current.cover.id == night.id, "撤销恢复移空的套图")
+    onlyPending.preview(night)
+    let page = try BinEntry.deletion([night], expected: [:])
+    try page.store(in: temporaryClient.db.directory.appendingPathComponent("Recycle"))
+    onlyPending.checkAccess()
+    expect(onlyPending.organizer == nil && onlyPending.groups == nil && !onlyPending.canUndo,
+           "授权外的缓存不能通过大图、待整理或撤销再次展示")
+    onlyPending.leave()
+    // An earlier import can change the first photo used to identify the
+    // suggestion. Reopen without the previous day's in-memory suggestions.
+    let automatic = try (0..<4).map { try photo("秋\($0)", $0, day: 12) }
+    var closeUp = try photo("特写", 0, day: 12)
+    closeUp.evidence?.capture = Capture(captured: "2025:03:12 09:00:30")
+    let index = try SemanticIndex(directory: base)
+    var portrait = [Float](repeating: 0, count: 512)
+    portrait[0] = 1
+    let face = FaceDetection(box: [0.1,0.1,0.5,0.5], eyes: [[0.2,0.2],[0.4,0.2]], confidence: 0.95, vector: portrait)
+    for shot in automatic {
+        try index.analyzeFaces(shot, access: AnalysisAccess(folders: []), detect: { _ in [face] }, authorized: { true })
+    }
+    try db.peopleSQL("ATTACH DATABASE ? AS features", [base.appendingPathComponent(SemanticIndex.namespace + ".sqlite").path])
+    let featureBytes = "0000803f" + String(repeating: "00", count: SemanticEncoder.bytes - 4)
+    try db.peopleSQL("INSERT INTO features.image_eg2_560 VALUES('view',X'\(featureBytes)')")
+    for shot in automatic + [closeUp] {
+        try db.peopleSQL("INSERT INTO features.frame_eg2_560 VALUES(?,'view',X'00')", [shot.frameVersion])
+    }
+    try db.peopleSQL("DETACH DATABASE features")
+    inventory = [automatic[0], closeUp, automatic[1]]
+    let (zoomClient, zoom) = try open()
+    zoom.organize(zoom.days[0])
+    zoom.preview(closeUp)
+    expect(zoom.previewReferences.map(\.stem) == ["秋0", "秋1"] && zoomClient.setPicker == nil,
+           "整理时放大特写，可核对作为建议依据的前后两张照片")
+    zoom.leave()
+    inventory = Array(automatic.suffix(2))
+    let (firstClient, first) = try open()
+    first.organize(first.days[0])
+    guard let original = first.groups?.first?.id else { throw fault("缺少直接命中的自动套") }
+    first.toggle(automatic[2])
+    first.move(to: nil)
+    first.leave()
+    inventory = [try photo("缺线索", 5, day: 12)]
+    let (blankClient, blank) = try open()
+    blank.leave()
+    inventory = automatic
+    let (nextClient, second) = try open()
+    second.organize(second.days[0])
+    expect(second.groups?.map(\.id) == [original] && second.groups?.first?.cover.id == automatic[3].id &&
+           second.organizer?.groups.last?.recommendations[automatic[0].cacheID] == original &&
+           second.organizer?.groups.last?.photos.count == 3,
+           "重新分析时新增更早的照片不能另起一套或自动并入，按原来保留的成员给出推荐")
+    second.leave()
+    expect([firstClient, blankClient, nextClient].allSatisfy { $0.workspace == nil }, "独立重开整理会话")
+    print("PASS · 日期线整理、选区、移图、重开和建议、封面补选、连续撤销、冲突与回收")
+}

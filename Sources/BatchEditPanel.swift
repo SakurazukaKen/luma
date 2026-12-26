@@ -181,13 +181,16 @@ extension Browser {
         #endif
     }
 
-    #if LUMA2
     override func selectAll(_ sender: Any?) {
+        if let sets = workspace?.tool as? PhotoSetSession { sets.selectAll(); return }
+        #if LUMA2
         guard workspace == nil, !searching, !singlePhoto else { return }
         checkedPhotos = Set(list.map(\.cacheID))
         needsDisplay = true
+        #else
+        super.selectAll(sender)
+        #endif
     }
-    #endif
 
     func batchEdit() {
         guard scanning == nil, !macLoading, !searching, !list.isEmpty else { toast("请等待筛选完成并选择照片"); return }
