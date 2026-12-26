@@ -28,14 +28,7 @@ func checkPhotoSetWall(_ temporary: URL, jpeg: Data) throws {
     browser.recount()
     func open() throws -> PhotoSetSession {
         waitForPhotos(browser)
-        browser.showPhotoSets()
-        guard let session = browser.workspace?.tool as? PhotoSetSession else { throw fault("星级零命中仍应打开套图") }
-        let deadline = Date().addingTimeInterval(3)
-        while session.groups == nil && session.issue.isEmpty && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
-        guard session.groups != nil else { throw fault("未显示封面列表 · " + session.issue) }
-        return session
+        return try openPhotoSets(in: browser)
     }
     let search = PhotoSearch(include: [.filename("红一.jpg"), .stars(4, nil)], exclude: [.stars(0, 0)])
     browser.applySearch(search)

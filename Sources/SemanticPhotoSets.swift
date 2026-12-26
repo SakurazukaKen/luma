@@ -188,11 +188,6 @@ extension Occurrence {
 }
 
 extension Ratings {
-    func semanticPhotoSets(_ ranked: [Shot], access: AnalysisAccess,
-                           flag: StopFlag = StopFlag()) throws -> [SemanticPhotoSet] {
-        try photoSetCatalog(ranked, matching: ranked, libraryID: url.path, access: access, flag: flag).groups
-    }
-
     func photoSetCatalog(_ photos: [Shot], matching hits: [Shot], libraryID: String,
                          access: AnalysisAccess, flag: StopFlag, previews: PhotoSetPreviews? = nil) throws -> PhotoSetCatalog {
         try flag.checkpoint()

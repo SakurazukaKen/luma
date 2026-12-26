@@ -76,6 +76,22 @@ struct PhotoSetSuggestions {
         var center: [Float] { vDSP.divide(sum, max(0.000001, sqrt(vDSP.dot(sum, sum)))) }
     }
 
+    // Equal scores must remain competitors, including a tie for first.
+    private struct Candidates<ID> {
+        private(set) var winner: ID?
+        private(set) var best: Float = 0
+        private var second: Float = 0
+        var gap: Float { best - second }
+
+        mutating func consider(_ id: ID, score: Float) {
+            if score > best {
+                second = best
+                best = score
+                winner = id
+            } else { second = max(second, score) }
+        }
+    }
+
     private struct Subjects {
         var assigned: [Int: String]
         var centers: [String: [[Float]]]
@@ -89,16 +105,16 @@ struct PhotoSetSuggestions {
         }
 
         func subject(for vector: [Float], direct: Bool = false) -> String? {
-            var best: Float = 0, second: Float = 0, winner = ""
+            var candidates = Candidates<String>()
             for (id, references) in centers {
                 let score = references.reduce(Float(0)) { max($0, vDSP.dot(vector, $1)) }
-                if score > best { second = best; best = score; winner = id }
-                else { second = max(second, score) }
+                candidates.consider(id, score: score)
             }
-            if best >= 0.50 && best - second >= FaceDetection.minGap { return winner }
+            guard let winner = candidates.winner else { return nil }
+            if candidates.best >= 0.50 && candidates.gap >= FaceDetection.minGap { return winner }
             // A clear profile can agree with the pooled face more than
             // with any individual view. Never extend this to weak evidence.
-            return direct && diverse.contains(winner) && best > 0.435 && best - second > 0.085 ? winner : nil
+            return direct && diverse.contains(winner) && candidates.best > 0.435 && candidates.gap > 0.085 ? winner : nil
         }
     }
 
@@ -169,15 +185,13 @@ struct PhotoSetSuggestions {
         for i in views.indices.sorted(by: { density[$0] > density[$1] }) {
             try flag.checkpoint()
             let view = views[i]
-            var best: Float = 0, second: Float = 0, winner = 0
+            var candidates = Candidates<Int>()
             for (j, pool) in pools.enumerated() {
-                let score = vDSP.dot(pool.views.seed, view)
-                if score > best { second = best; best = score; winner = j }
-                else { second = max(second, score) }
+                candidates.consider(j, score: vDSP.dot(pool.views.seed, view))
             }
-            if best < 0.50 {
+            if candidates.best < 0.50 {
                 pools.append((Sample(view), samples[i].support))
-            } else if best - second >= FaceDetection.minGap {
+            } else if let winner = candidates.winner, candidates.gap >= FaceDetection.minGap {
                 pools[winner].views.add(view)
                 pools[winner].count += samples[i].support
             }
@@ -254,17 +268,15 @@ struct PhotoSetSuggestions {
         for run in runs where frames[run.offsets[0]].owner?.photoSetOutfit == nil {
             try flag.checkpoint()
             let representative = run.sample.center
-            var best: Float = 0, second: Float = 0, winner = 0
+            var candidates = Candidates<Int>()
             for (j, group) in groups.enumerated() {
-                let score = group.score(representative)
-                if score > best { second = best; best = score; winner = j }
-                else { second = max(second, score) }
+                candidates.consider(j, score: group.score(representative))
             }
-            if best < 0.865 {
+            if candidates.best < 0.865 {
                 groups.append(Outfit(label: nil, representatives: [representative], views: run))
-            } else if best - second < 0.025 {
+            } else if candidates.gap < 0.025 {
                 for i in run.offsets { evidence[i].basis = .conflict }
-            } else {
+            } else if let winner = candidates.winner {
                 for i in run.offsets { groups[winner].views.include(i, frames[i].vector) }
             }
         }

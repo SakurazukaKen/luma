@@ -353,8 +353,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         var operation = PhotoSetOperation(moved: [], offset: browser.db.identities.clockOffset)
         let identity = browser.db.identity(shot)
         operation.chooseCover(identity, for: organizer.current, in: updated.records)
-        updated.records.members.merge(operation.after.members) { _, new in new }
-        updated.records.sets.merge(operation.after.sets) { _, new in new }
+        updated.records.apply(operation)
         updated.allGroups[index].coverIdentity = identity
         if !organizer.current.unavailable.contains(shot.cacheID) { updated.allGroups[index].displayCover(shot) }
         commit(operation, updated: updated, selecting: organizer.current.id, message: "已更换封面")

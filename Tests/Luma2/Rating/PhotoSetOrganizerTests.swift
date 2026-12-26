@@ -29,12 +29,7 @@ func checkPhotoSetOrganizer(_ temporary: URL, jpeg: Data) throws {
         browser.recount()
         browser.applySearch(search)
         waitForPhotos(browser)
-        browser.showPhotoSets()
-        guard let session = browser.workspace?.tool as? PhotoSetSession else { throw fault("套图未打开") }
-        let deadline = Date().addingTimeInterval(3)
-        while session.groups == nil && session.issue.isEmpty && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
+        let session = try openPhotoSets(in: browser)
         guard !session.days.isEmpty else { throw fault("未显示日期线 · " + session.issue) }
         return (browser, session)
     }

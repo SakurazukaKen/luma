@@ -230,8 +230,7 @@ extension Ratings {
             }
         }
         var result = catalog
-        result.records.members.merge(repair.after.members) { _, new in new }
-        result.records.sets.merge(repair.after.sets) { _, new in new }
+        result.records.apply(repair)
         result.allGroups = sets
         return result
     }

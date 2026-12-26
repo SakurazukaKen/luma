@@ -28,14 +28,7 @@ func checkPhotoSetCovers(_ temporary: URL, jpeg: Data) throws {
         browser.recount()
         browser.rebuild()
         waitForPhotos(browser)
-        browser.showPhotoSets()
-        guard let session = browser.workspace?.tool as? PhotoSetSession else { throw fault("套图未打开") }
-        let deadline = Date().addingTimeInterval(3)
-        while session.groups == nil && session.issue.isEmpty && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
-        guard session.groups != nil else { throw fault("未显示套图 · " + session.issue) }
-        return session
+        return try openPhotoSets(in: browser)
     }
     let wall = try open()
     wall.organize(wall.days[0])

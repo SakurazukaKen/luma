@@ -19,13 +19,7 @@ func checkPhotoSetPages(_ temporary: URL, jpeg: Data) throws {
     browser.root = folder.path
     browser.sourceFolder = try SourceFolder(root: folder.path, relative: "", flag: StopFlag(), cached: db.identities.cached)
     func open() throws -> PhotoSetSession {
-        browser.showPhotoSets()
-        guard let session = browser.workspace?.tool as? PhotoSetSession else { throw fault("分页套图未打开") }
-        let deadline = Date().addingTimeInterval(3)
-        while session.groups == nil && session.issue.isEmpty && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
-        return session
+        try openPhotoSets(in: browser)
     }
     var firstID: String?
     for page in 0...1 {
@@ -123,13 +117,8 @@ private func checkPhotoSetPeople(_ root: URL, jpeg: Data) throws {
     browser.applySearch(PhotoSearch())
     waitForPhotos(browser)
     func browse() throws -> [SemanticPhotoSet] {
-        browser.showPhotoSets()
-        guard let session = browser.workspace?.tool as? PhotoSetSession else { throw fault("套图未打开") }
+        let session = try openPhotoSets(in: browser)
         defer { session.leave() }
-        let deadline = Date().addingTimeInterval(3)
-        while session.groups == nil && session.issue.isEmpty && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
         guard let groups = session.catalog?.groups else { throw fault("套图未加载 · " + session.issue) }
         return groups.filter { !$0.isPending }
     }

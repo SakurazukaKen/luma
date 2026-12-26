@@ -27,6 +27,15 @@ struct PhotoSetRecords: Codable {
     var links: [String: PhotoSetRevision<PhotoSetLink>]?
     var members = [String: PhotoSetRevision<PhotoSetPlacement>]()
     var sets = [String: PhotoSetRevision<PhotoSetProtection>]()
+
+    mutating func apply(_ operation: PhotoSetOperation) {
+        members.merge(operation.after.members) { _, new in new }
+        sets.merge(operation.after.sets) { _, new in new }
+        if let changes = operation.after.links {
+            if links == nil { links = [:] }
+            links?.merge(changes) { _, new in new }
+        }
+    }
 }
 
 struct PhotoSetOperation: Codable {

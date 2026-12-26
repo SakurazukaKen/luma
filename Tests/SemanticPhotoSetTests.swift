@@ -34,12 +34,8 @@ func checkSemanticPhotoSets(_ base: URL) throws {
         let deadline = Date().addingTimeInterval(3)
         while browser.searching && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
         let start = ProcessInfo.processInfo.systemUptime
-        browser.showPhotoSets()
-        guard let session = browser.workspace?.tool as? PhotoSetSession else { throw fault("套图未打开") }
+        let session = try openPhotoSets(in: browser)
         defer { session.leave() }
-        while session.groups == nil && session.issue.isEmpty && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.001))
-        }
         guard let groups = session.catalog?.groups else { throw fault("套图未加载 · " + session.issue) }
         if let startup {
             let duration = (ProcessInfo.processInfo.systemUptime - start) * 1_000
@@ -93,7 +89,13 @@ func checkSemanticPhotoSets(_ base: URL) throws {
     }
     var limited = AnalysisAccess(folders: [], browseOnly: [hidden.id])
     limited.deleted = [c.id: [c.frameVersion!: 1]]
-    let visible = try db.semanticPhotoSets([hidden, b, b, c, a], access: limited)
+    let catalogBrowser = Browser(db)
+    catalogBrowser.root = base.path
+    func catalog(_ photos: [Shot], access: AnalysisAccess, flag: StopFlag = StopFlag()) throws -> [SemanticPhotoSet] {
+        try db.photoSetCatalog(photos, matching: photos, libraryID: catalogBrowser.photoSetLibraryID,
+                               access: access, flag: flag).groups
+    }
+    let visible = try catalog([hidden, b, b, c, a], access: limited)
     guard visible.count == 1, visible[0].photos.map(\.id) == [a.id, b.id]
     else { throw fault("排除与已删除副本不得占封面或进入展开结果，重复路径只保留一次") }
 
@@ -103,8 +105,8 @@ func checkSemanticPhotoSets(_ base: URL) throws {
 
     let stopped = StopFlag()
     stopped.stop()
-    guard (try? db.semanticPhotoSets([], access: access, flag: stopped)) == nil,
-          (try? db.semanticPhotoSets([b], access: AnalysisAccess(folders: [], token: "stale"))) == nil
+    guard (try? catalog([], access: access, flag: stopped)) == nil,
+          (try? catalog([b], access: AnalysisAccess(folders: [], token: "stale"))) == nil
     else { throw fault("取消或授权已变化时不得发布套图") }
 
     // No confirmed person. Compare cached clear faces against a fixed anchor in capture order.

@@ -83,8 +83,7 @@ extension PhotoSetCatalog {
             operation.requireLink(link, for: key,
                                   following: !operation.moved.contains(key) && operation.after.members[key] != nil)
         }
-        result.records.members.merge(operation.after.members) { _, new in new }
-        result.records.sets.merge(operation.after.sets) { _, new in new }
+        result.records.apply(operation)
         return result
     }
 }
@@ -127,8 +126,7 @@ struct PhotoSetUndo {
         result.matching.subtract(result.allGroups[start...end].map(\.id))
         result.matching.formUnion(matching)
         result.allGroups.replaceSubrange(start...end, with: groups)
-        result.records.members.merge(inverse.after.members) { _, new in new }
-        result.records.sets.merge(inverse.after.sets) { _, new in new }
+        result.records.apply(inverse)
         return (result, inverse)
     }
 }

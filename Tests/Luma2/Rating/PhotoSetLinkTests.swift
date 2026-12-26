@@ -30,12 +30,7 @@ func checkPhotoSetLinks(_ temporary: URL, jpeg: Data) throws {
         browser.recount()
         browser.applySearch(PhotoSearch())
         waitForPhotos(browser)
-        browser.showPhotoSets()
-        guard let sets = browser.workspace?.tool as? PhotoSetSession else { throw fault("未打开套图") }
-        let deadline = Date().addingTimeInterval(3)
-        while sets.groups == nil && sets.issue.isEmpty && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        }
+        let sets = try openPhotoSets(in: browser)
         guard !sets.days.isEmpty else { throw fault("套图未加载 · " + sets.issue) }
         return (browser, sets)
     }

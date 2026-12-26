@@ -34,13 +34,7 @@ func checkSetPicker(in temporary: URL) throws {
     browser.checkedPhotos = [d.cacheID]
     let original = browser.list.map(\.stem), selected = browser.current?.id
     func covers() throws -> PhotoSetSession {
-        browser.showPhotoSets()
-        guard let sets = browser.workspace?.tool as? PhotoSetSession else { throw TestError("套图入口未打开") }
-        let deadline = Date().addingTimeInterval(3)
-        while sets.groups == nil && sets.issue.isEmpty && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-        }
-        return sets
+        try openPhotoSets(in: browser)
     }
     let sets = try covers()
     guard let groups = sets.groups, groups.count == 2,
@@ -139,12 +133,8 @@ func checkSetPicker(in temporary: URL) throws {
     peer.library = browser.library
     peer.recount()
     peer.rebuild()
-    peer.showPhotoSets()
-    guard let other = peer.workspace?.tool as? PhotoSetSession else { throw TestError("第二窗口未打开") }
+    let other = try openPhotoSets(in: peer)
     let deadline = Date().addingTimeInterval(3)
-    while other.groups == nil && other.issue.isEmpty && Date() < deadline {
-        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-    }
     other.organize(other.days[0])
     other.toggle(b)
     other.move(to: other.groups![1].id)
