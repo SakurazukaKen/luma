@@ -320,6 +320,7 @@ func runNASPeopleTests() throws {
                                corrections: .init(), access: access, exclusions: [])
     try checkWallSnapshot(device, library: paired)
     try checkCoverRefresh(device, library: paired, state: state)
+    try checkSearchInventory(device, library: paired, state: state)
     try checkQuietDirectory(device, library: paired, state: state)
     try checkChangingDirectory(device, library: paired, state: state)
     try checkOfflineTransfer(device, local: local, library: paired, snapshot: shared.snapshot(root: device.root)!)
@@ -433,6 +434,93 @@ private func checkCoverRefresh(_ device: PeopleDevice, library: PeopleLibrary, s
     settle(manager)
     guard manager.groups.isEmpty, manager.detail == nil, writes == 4 else { throw fault("真实授权变化必须停止") }
     print("PASS · 清单变化主动刷新，换封面保留原照片待确认，授权变化不重试")
+}
+
+private func checkSearchInventory(_ device: PeopleDevice, library: PeopleLibrary, state: LibraryCheckpoint) throws {
+    let original = LibrarySettings()
+    var settings = original
+    settings.source = device.root
+    settings.save()
+    let (view, window) = try device.browser(library, state: state)
+    defer { window.contentView = nil; original.save() }
+    let upload = TransferJob(route: .backup, source: view.target.path, destination: view.root, items: [])
+    let transfer = StopFlag()
+    view.copying = transfer
+    view.transfers.jobs = [upload]
+    view.transfers.active = upload.id
+    let rows = device.directoryGroups()
+    var rotations = ["first", "second", "third", "fourth"]
+    var staleAction = "list"
+    var version = "v0"
+    device.response = { [unowned device] fields in
+        let action = fields["action"] as? String
+        if action == staleAction, !rotations.isEmpty {
+            device.inventory = rotations.removeFirst()
+            version += "x"
+            return ["state":"inventory"]
+        }
+        if let expected = fields["version"] as? String, expected != version { return ["state":"stale"] }
+        switch action {
+        case "list":
+            let offset = fields["offset"] as! Int, limit = fields["limit"] as! Int
+            return ["state":"ok", "version":version, "total":rows.count, "groups":Array(rows.dropFirst(offset).prefix(limit))]
+        case "members":
+            return ["state":"ok", "version":version, "group":rows[0], "total":1, "members":[device.member(1)]]
+        case "references":
+            return ["state":"ok", "version":version, "groups":[["id":device.first, "name":"同场 1"]]]
+        case "search":
+            return ["state":"ok", "version":version, "total":1, "matches":[device.member(1)]]
+        default: throw fault("人物搜索不应重放写操作")
+        }
+    }
+    view.search()
+    let draft = view.searchSession!.people
+    draft.start()
+    settle(draft)
+    guard draft.groups.count == 48, rotations.isEmpty, draft.issue.isEmpty else {
+        throw fault("传输中搜索人物首页应自动追上连续发布的清单 · " + draft.issue)
+    }
+    draft.query = "同"
+    settle(draft)
+    draft.toggle(draft.groups[0])
+    draft.toggle(draft.groups[1])
+    draft.toggle(draft.groups[1])
+    var emptied = false
+    let watch = draft.$groups.sink { if $0.isEmpty { emptied = true } }
+    defer { watch.cancel() }
+    func finishPage(_ ready: () -> Bool) {
+        let end = Date().addingTimeInterval(5)
+        while (!ready() || draft.busy || draft.paging) && draft.issue.isEmpty && Date() < end {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+    }
+    rotations = ["page"]
+    view.showPeopleDirectory()
+    draft.more()
+    finishPage { draft.groups.count == 49 }
+    guard draft.groups.count == 49, draft.query == "同", draft.selection.excluded == [device.second],
+          draft.issue.isEmpty else { throw fault("清单更新丢失全部人物的页码或搜索草稿 · " + draft.issue) }
+    staleAction = "members"
+    rotations = ["detail"]
+    draft.open(draft.groups[0])
+    finishPage { draft.members.count == 1 }
+    guard draft.detail?.id == device.first, draft.members.count == 1, draft.issue.isEmpty else {
+        throw fault("打开人物时应仅重试成员页 · " + draft.issue)
+    }
+    draft.back()
+    view.closeWorkspace()
+    draft.removeFromSelection(device.second)
+    staleAction = "search"
+    rotations = ["snapshot"]
+    var results = [PeopleFilter]()
+    draft.resolve { if let result = $0 { results.append(result) } }
+    settle(draft)
+    guard results.count == 1, results.first?.matches?.represented == 1, !emptied,
+          draft.issue.isEmpty, view.sharedCheckpoint?.cursor == "snapshot",
+          view.copying === transfer, view.transfers.active == upload.id else {
+        throw fault("搜索应保留已有列表、只提交一次并保持原传输 · " + draft.issue)
+    }
+    print("PASS · 传输期间搜索人物连续清单变化，保留选中、排除、列表、成员和单次提交")
 }
 
 private func checkWallSnapshot(_ device: PeopleDevice, library: PeopleLibrary) throws {
@@ -1330,6 +1418,26 @@ private func checkLiveDirectory(_ device: PeopleDevice, library: PeopleLibrary, 
     }
     print("PASS · 短暂断网保留已显示分组，自动恢复只读列表")
     print("PASS · 完整清单核对后，后台下载人脸特征期间可直接浏览并刷新在线分组")
+    let (searchView, searchHost) = try device.browser(library, state: state)
+    defer { searchHost.contentView = nil }
+    let download = StopFlag()
+    searchView.pairedSync = download
+    searchView.sharedSync = download
+    searchView.search()
+    let search = searchView.searchSession!.people
+    search.start()
+    guard search.groups.isEmpty else { throw fault("核对前搜索不能使用旧清单") }
+    searchView.publishPeopleInventory(SharedSnapshot(state: state, photos: library.photos), policy: policy, flag: download)
+    settle(search)
+    guard search.groups.count == 1, search.issue.isEmpty, searchView.sharedSync === download else {
+        throw fault("已核对清单后搜索不应继续等离线索引 · " + search.issue)
+    }
+    search.reload()
+    guard search.groups.count == 1 else { throw fault("搜索刷新期间不应清空可用人物") }
+    settle(search)
+    searchView.pairedSync = nil
+    searchView.sharedSync = nil
+    print("PASS · 搜索使用已核验的在线人物清单，刷新保留已有头像，不等待离线特征下载")
 }
 
 private func checkSearchRequests(_ device: PeopleDevice, url: URL, state: LibraryCheckpoint, photos: [Shot]) throws {

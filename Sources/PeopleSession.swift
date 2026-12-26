@@ -68,10 +68,10 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     private var resetting = false
     private var waitingForInventory = false
     private var afterInventory: (() -> Void)?
-    // Only online, read-only management pages may use this snapshot. Local
+    // Only online, read-only directory pages may use this snapshot. Local
     // projections are incomplete until the last exchange page commits.
     private var liveLibrary: PeopleLibrary? {
-        guard managing, source == .nas, let browser, let sync = browser.sharedSync,
+        guard source == .nas, let browser, let sync = browser.sharedSync,
               sync === browser.pairedSync, !sync.value, !browser.clearingAnalysis, !browser.singlePhoto,
               let live = browser.pairedPeopleLibrary, live.root == browser.root,
               let prior = browser.sharedCheckpoint, prior.revoked != true,
@@ -209,7 +209,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         let load = browser.peopleLibrary(), peer = browser.ratingPeer
         let previous = earlier ? history : nil
         if !earlier { history = nil }
-        request("正在读取操作历史…") { directory, flag in
+        request("正在读取操作历史…", pageRead: true) { directory, flag in
             let remote: NASPeople
             if let nas = directory as? NASPeople { remote = nas }
             else {
@@ -434,7 +434,8 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             self.listing = listing
             progress = "正在核对共享图库，完成后自动加载…"
             afterInventory = { [weak self] in
-                self?.request(message, listing: listing, pageRead: true, recovering: recovering, work: work, then: then)
+                self?.request(message, listing: listing, refresh: refresh, directoryLimit: directoryLimit,
+                              pageRead: true, recovering: recovering, reconnectAttempt: reconnectAttempt, work: work, then: then)
             }
             return
         }
@@ -545,16 +546,18 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                 case .failure(PeopleDirectoryError.conflict) where self.mergeDraft != nil || self.managing:
                     self.issue = PeopleDirectoryError.conflict.localizedDescription
                 case .failure(let error):
-                    // A second upload may publish between the catch-up and the
-                    // next page. Repeat only the read, with the original focus.
-                    if recovering, pageRead, source == .nas, self.managing,
-                       reconnectAttempt < 2, error as? PeopleDirectoryError == .inventory {
-                        let pending = StopFlag()
-                        self.active = pending
-                        self.progress = "正在更新 NAS 照片清单…"
-                        self.refreshRejectedInventory(pending, cursor: cursor) { [weak self] in
-                            self?.request(message, listing: listing, refresh: true, pageRead: true,
-                                          recovering: true, reconnectAttempt: reconnectAttempt + 1, work: work, then: then)
+                    // The search strip, full directory, members and search
+                    // submission all use the same paired inventory. A refusal
+                    // requires a new cursor, not another call with the old one.
+                    // Keep the displayed rows and draft. Never replay an edit.
+                    if source == .nas, listing || pageRead || search, !sync,
+                       browser.sharedCheckpoint?.protected == true, LibrarySettings().source == root,
+                       error as? PeopleDirectoryError == .inventory {
+                        self.retryInventoryRead(cursor, attempt: reconnectAttempt, message: message, search: search) { state in
+                            state.request(message, listing: listing, refresh: true, directoryLimit: directoryLimit,
+                                          pageRead: pageRead, recovering: recovering,
+                                          reconnectAttempt: reconnectAttempt + 1, work: work, then: then)
+                            if search { state.resolving = state.active }
                         }
                         return
                     }
@@ -567,6 +570,11 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                     }
                     // Only retry directory reads, never writes or revocations.
                     // A local edit can invalidate the directory currently in use.
+                    if pageRead, !self.managing, self.detail != nil, self.mergeDraft == nil,
+                       source == .nas, error as? PeopleDirectoryError == .stale {
+                        self.updateDirectory()
+                        return
+                    }
                     if let directoryLimit, self.version != nil, let reason = error as? PeopleDirectoryError,
                        reason == .stale || (reason == .changed && source == .local && self.pendingDirectoryCount != nil) {
                         self.updateDirectory(minimumCount: directoryLimit)
@@ -686,19 +694,37 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         refreshRejectedInventory(request, cursor: browser.sharedCheckpoint?.cursor, resume: resume)
     }
 
+    // Back off during continuous uploads. Navigation, a new query or a
+    // permission change cancels this specific read, including delayed retries.
+    private func retryInventoryRead(_ cursor: String?, attempt: Int, message: String = "", search: Bool = false,
+                                    resume: @escaping (PeopleSession) -> Void) {
+        let pending = StopFlag()
+        active = pending
+        if search { resolving = pending }
+        paging = !managing && !search && !groups.isEmpty
+        if !paging { progress = message }
+        let delay = [0.0, 0.25, 0.5, 1, 2, 5][min(attempt, 5)]
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.refreshRejectedInventory(pending, cursor: cursor) { [weak self] in
+                guard let self, self.active === pending else { return }
+                self.active = nil
+                self.paging = false
+                self.progress = ""
+                resume(self)
+            }
+        }
+    }
+
     // An in-flight rating-only poll can finish without updating the rejected
     // cursor. In that case request a protected inventory pass before reloading.
     private func refreshRejectedInventory(_ request: StopFlag, cursor: String?, attempt: Int = 0,
                                           resume: @escaping () -> Void) {
         guard active === request, !request.value, let browser else { return }
         guard browser.sharedCheckpoint?.revoked != true, !browser.clearingAnalysis, !browser.singlePhoto,
-              source == .nas, browser.sharedCheckpoint != nil else { invalidate(); return }
+              source == .nas, browser.sharedCheckpoint != nil, LibrarySettings().source == browser.root
+        else { invalidate(); return }
         if !browser.checkingPeopleInventory && browser.sharedCheckpoint?.cursor != cursor {
             resume()
-            return
-        }
-        guard attempt < 12 else {
-            invalidate("暂时无法更新 NAS 照片清单，请检查连接后刷新。")
             return
         }
         let retry = { [weak self] in
@@ -712,7 +738,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         if browser.checkingPeopleInventory || browser.checkingProtection {
             afterInventory = resume
         } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { retry() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + min(5, 0.5 + Double(attempt) * 0.25)) { retry() }
         }
     }
 
@@ -781,7 +807,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
     }
 
     func resumeAfterSync() {
-        guard let browser, !browser.checkingPeopleInventory || liveLibrary != nil else { return }
+        guard let browser, !browser.checkingPeopleInventory || (liveLibrary != nil && resolving == nil) else { return }
         if let action = afterInventory {
             afterInventory = nil
             action()
@@ -800,7 +826,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
 
     func reload() {
         let next: PeopleSource = browser?.sharedCheckpoint != nil && browser?.peopleFilter == nil ? .nas : source
-        let keep = managing && next == source && detail == nil
+        let keep = (managing || fromSearch) && next == source && detail == nil
         reset(keepWall: keep)
         source = next
         list(refresh: true, keepWall: keep)
@@ -834,7 +860,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         let recheck = blocked && fromSearch && source == .nas && !selection.groups.isEmpty
         let recent = managing && !showingIgnored && q.isEmpty ? cache.wall : nil
         request(message, listing: true, delay: delay, refresh: refresh,
-                directoryLimit: managing || showingIgnored ? nil : offset + 48, pageRead: managing) { [version, showingIgnored, selection] directory, flag in
+                directoryLimit: managing || showingIgnored ? nil : offset + 48, pageRead: true) { [version, showingIgnored, selection] directory, flag in
             let page: PeopleDirectoryPage<PeopleGroup>
             if let recent, let nas = directory as? NASPeople {
                 page = try nas.wall(recent, offset: offset, version: version, flag: flag)
@@ -1116,7 +1142,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
 
     // Fetch a consistent prefix off the main thread. A background read must
     // not disable the search field, announce loading, or publish partial pages.
-    func updateDirectory(remote: String? = nil, minimumCount: Int = 48) {
+    func updateDirectory(remote: String? = nil, minimumCount: Int = 48, attempt: Int = 0) {
         guard let browser, !managing, started, remote == nil || (source == .nas && remote != version),
               !browser.clearingAnalysis else { return }
         let count = max(minimumCount, groups.count, pendingDirectoryCount ?? 0)
@@ -1132,9 +1158,10 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
         updating?.stop()
         updating = flag
         updatingVersion = remote
+        let detailID = detail?.id, through = members.count + 1
         let submitted = browser.peopleFilter.flatMap { $0.source == source && $0.matches != nil ? $0 : nil }
         cache.queue.async { [weak self, make, source, selection] in
-            let result = Result { () throws -> (PeopleDirectory, PeopleDirectoryPage<PeopleGroup>, [String: PeopleGroup], PeopleFilter?) in
+            let result = Result { () throws -> (PeopleDirectory, PeopleDirectoryPage<PeopleGroup>, [String: PeopleGroup], PeopleFilter?, [PeopleFace]?) in
                 try flag.checkpoint()
                 let library = try load()
                 let directory = try make(source, library, flag, false)
@@ -1152,7 +1179,20 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                         let groupsByPriorID = try directory.groupsByPriorID(prior, rows: rows, version: page.version, flag: flag)
                         let filter = submitted?.version == page.version ? nil :
                             try submitted?.updating(groupsByPriorID, in: directory, version: page.version, photos: library.photos, flag: flag)
-                        return (directory, PeopleDirectoryPage(version: page.version, total: page.total, rows: rows), groupsByPriorID, filter)
+                        // The server's directory version also includes the
+                        // inventory. Never append a new member page to old rows.
+                        var faces: [PeopleFace]?
+                        if source == .nas, page.version != version, let detailID, let group = groupsByPriorID[detailID] {
+                            var prefix = [PeopleFace]()
+                            repeat {
+                                let part = try directory.members(group: group.id, offset: prefix.count, limit: 80,
+                                                                 version: page.version, flag: flag)
+                                guard part.total == group.count, !part.rows.isEmpty else { throw PeopleDirectoryError.stale }
+                                prefix += part.rows
+                            } while prefix.count < min(through, group.count)
+                            faces = prefix
+                        }
+                        return (directory, PeopleDirectoryPage(version: page.version, total: page.total, rows: rows), groupsByPriorID, filter, faces)
                     }
                 }
             }
@@ -1166,7 +1206,14 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                     return
                 }
                 if case .failure(PeopleDirectoryError.changed) = result { self.invalidate(); return }
-                guard case let .success((directory, page, groupsByPriorID, filter)) = result else { return }
+                if case .failure(PeopleDirectoryError.inventory) = result, source == .nas,
+                   browser.sharedCheckpoint?.protected == true, LibrarySettings().source == browser.root {
+                    self.retryInventoryRead(cursor, attempt: attempt) { state in
+                        state.updateDirectory(remote: remote, minimumCount: count, attempt: attempt + 1)
+                    }
+                    return
+                }
+                guard case let .success((directory, page, groupsByPriorID, filter, faces)) = result else { return }
                 // A newly checked row may have left the query while the
                 // response was in flight. Resolve it before publishing.
                 let requested = Set(selection.groups.map(\.id))
@@ -1175,7 +1222,18 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
                     return
                 }
                 self.version = page.version
-                self.loaded?.directory = directory
+                if let nas = directory as? NASPeople {
+                    self.loaded = (nas, PeoplePortraits(access: nas.previewAccess, cache: self.cache.portraits,
+                                                        remote: nas.portraitSource))
+                } else { self.loaded?.directory = directory }
+                if source == .nas, page.version != version, let detailID, self.detail?.id == detailID {
+                    if let group = groupsByPriorID[detailID], let faces {
+                        self.detail = group
+                        self.memberTotal = group.count
+                        self.members = faces
+                        self.checked.formIntersection(faces.map(\.id))
+                    } else { self.back() }
+                }
                 self.unresolved = Set(self.selection.groups.map(\.id)).subtracting(groupsByPriorID.keys)
                 let next = self.selection.following(self.selection.groups.map { groupsByPriorID[$0.id] ?? $0 })
                 if let issue = next.issue {
@@ -1299,7 +1357,7 @@ final class PeopleSession: ObservableObject, WorkspaceTool {
             return
         }
         // Invert the complete group, even before a user has scrolled to the end.
-        request("正在读取其余人脸…") { [members, memberTotal] directory, flag in
+        request("正在读取其余人脸…", pageRead: true) { [members, memberTotal] directory, flag in
             var all = members
             while all.count < memberTotal {
                 let page = try directory.members(group: group.id, offset: all.count, limit: 80, version: version, flag: flag)

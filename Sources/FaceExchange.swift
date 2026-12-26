@@ -87,7 +87,7 @@ struct FaceExchange: Codable {
 
 extension Browser {
     // The protected inventory is complete before the much longer offline
-    // descriptor exchange. The manager can read the live NAS directory now.
+    // descriptor exchange. Both directory views can read the online groups.
     func publishPeopleInventory(_ snapshot: SharedSnapshot, policy: SharedProtection, flag: StopFlag) {
         guard pairedSync === flag, sharedSync === flag, !flag.value, root == snapshot.state.root,
               !singlePhoto, !clearingAnalysis, snapshot.state.complete, snapshot.state.protected == true,
@@ -98,7 +98,7 @@ extension Browser {
         access.browseOnly = mac.previousOnly
         pairedPeopleLibrary = PeopleLibrary(url: db.url, root: root, checkpoint: snapshot.state,
             photos: snapshot.photos, corrections: db.identities.corrections, access: access, exclusions: localAIExcluded)
-        if let manager = workspace?.tool as? PeopleSession, manager.managing { manager.resumeAfterSync() }
+        resumePeopleAfterSync()
     }
 
     func exchangeFaces(_ store: SharedLibrary, device: LibraryDevice, snapshot: SharedSnapshot,

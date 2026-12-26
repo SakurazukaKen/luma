@@ -150,9 +150,10 @@ extension Browser {
                         transfers.rated.archives = archives
                     }
                     if refresh || denied { load(checkShared: false) }
-                    else if let manager = workspace?.tool as? PeopleSession, manager.managing {
-                        // Release a pending directory read even on a no-op or failed poll.
-                        manager.resumeAfterSync()
+                    else {
+                        // Search and the full manager may both be waiting for a
+                        // rating-only poll to release the inventory reader.
+                        resumePeopleAfterSync()
                     }
                     if retry { retryPairedLibrary() }
                     else { pairedFailures = 0 }
