@@ -13,7 +13,7 @@ function modelFor(i,p){
  [[.38,.64,.37,.92],[-.43,.45,-.72,.31],.38,0],
  [[.49,.47,.64,.32],[-.36,.76,-.27,1],.43,.14],
  [[.28,.79,.22,1],[-.47,.36,-.67,.28],.39,.13]
- ][i]
+ ][i<9?i:[3,2,0,2,8,6,7,4][(i-9)%8]]
  b.centerShoulder[0]=lean;b.centerHead[0]=lean+.01
  for(const [arm,side,sign] of [[left,'left',1],[right,'right',-1]]){
   b[side+'Shoulder'][0]+=lean

@@ -18,12 +18,31 @@ function icon(k){return '<svg viewBox="0 0 24 24" fill="none" stroke="currentCol
 function btn(action,title,glyph='',text='',cls='',disabled=false){
   return '<button title="'+title+'" aria-label="'+title+'" data-act="'+action+'" class="'+cls+'" '+(disabled?'disabled':'')+'>'+(glyph?icon(glyph):'')+text+'</button>'
 }
-const days=['12 月 18 日','12 月 12 日','12 月 06 日'],filters=['全部星级','仅未评分','已评分','3 星以上','4 星以上','5 星','仅收藏']
+const days=['12 月 18 日','12 月 12 日','12 月 06 日','12 月 02 日'],filters=['全部星级','仅未评分','已评分','3 星以上','4 星以上','5 星','仅收藏']
 const shots=Array.from({length:9},(_,id)=>({id,day:1+Math.floor(id/3),name:'LUM_'+(6314+id),stars:[0,0,5,3,0,4,2,5,0][id],fav:id===2||id===7}))
+// A longer shoot for comparing thumbnail densities, with its own independent ratings.
+for(let i=0;i<64;i++){
+ const id=shots.length
+ shots.push({id,day:4,name:'LUM_'+(6314+id),stars:[0,0,4,0,0,0,0,0,5,0,0,3,0,0,0][i%15],fav:[8,13,32,51].includes(i)})
+}
 const modes={A:'底部胶片带',B:'侧边选片墙',C:'环绕选片'}
-let variant=new URLSearchParams(location.search).get('variant')
+const params=new URLSearchParams(location.search)
+let variant=params.get('variant')
 if(!Object.hasOwn(modes,variant))variant='A'
-let day=0,filter=0,id=0,page='photo',person=-1,solo=false
+let day=0,filter=0,id=0,page=params.get('view')==='grid'?'grid':'photo',person=-1,solo=false
+const requestedCols=columnOptions().indexOf(Number(params.get('columns')))
+let density=requestedCols>=0?requestedCols:2,openedFromGrid=false,lastPick=null
+function columnOptions(){
+ if(innerWidth<480)return [2,3,4,5]
+ if(innerWidth<720)return [3,4,6,8]
+ if(innerWidth<950)return [4,6,9,11]
+ return [6,9,12,16]
+}
+function gridControls(){
+ return '<div class="densities hud" role="group" aria-label="网格密度">'+columnOptions().map((count,i)=>
+  '<button data-act="density:'+i+'" aria-pressed="'+(i===density)+'" title="每行 '+count+' 张">'+count+' 列</button>'
+ ).join('')+'</div>'
+}
 let reviewOrigin=null
 let consent=false,modelZoom=1,yaw=0,pitch=0,zoom=1,tx=0,ty=0,toastTimeout,frame,pendingConfirm
 const edits=[],scrolls={},jobs=new Map(),ready=new Set(['0/0','2/0','4/0','7/0']),views={},renderers=new Map()
@@ -32,20 +51,43 @@ function notify(msg){$('#toast').textContent=msg;clearTimeout(toastTimeout);toas
 function eligible(s){return (!day||s.day===day)&&[true,!s.stars,s.stars>0,s.stars>=3,s.stars>=4,s.stars===5,s.fav][filter]}
 function matches(){return shots.filter(eligible)}
 function neighbor(dir){return (dir<0?matches().reverse():matches()).find(s=>(s.id-id)*dir>0)}
-function coords(i){return '--x:'+([.5,50,99.5][i%3])+'%;--y:'+([.5,50,99.5][Math.floor(i/3)])+'%'}
+function picClass(i){return i<9?'pic':'pic burst'}
+function coords(i){
+ if(i>=9){
+  const cell=i-9
+  // Align tile centres in the 8 × 8 contact sheet, excluding the edges of adjacent frames.
+  const axis=n=>((n+.5)*103-50)/724*100+'%'
+  return '--x:'+axis(cell%8)+';--y:'+axis(Math.floor(cell/8))
+ }
+ return '--x:'+([.5,50,99.5][i%3])+'%;--y:'+([.5,50,99.5][Math.floor(i/3)])+'%'}
 const shotKey=(i,p)=>i+'/'+p
 const isReady=i=>ready.has(shotKey(i,0))||ready.has(shotKey(i,1))
 const label=s=>s.name+' · '+(s.stars?s.stars+' 星':'未评分')+(s.fav?' · 已收藏':'')
 function tile(s,side=''){
   let status=s.fav?'♥ ':'';if(s.stars)status+='★'+s.stars
-  return '<button class="tile pic '+side+(s.id===id?' current':'')+'" title="'+label(s)+'" aria-label="'+label(s)+'" style="'+coords(s.id)+'" data-act="shot:'+s.id+'">'+(side?icon(side.endsWith('right')?'right':'left'):'')+(status?'<b>'+status+'</b>':'')+(isReady(s.id)?'<i>◇</i>':'')+'</button>'
+  return '<button class="tile '+picClass(s.id)+' '+side+(s.id===id?' current':'')+'" aria-pressed="'+(s.id===id)+'" title="'+days[s.day-1]+' · '+label(s)+'" aria-label="'+label(s)+'" style="'+coords(s.id)+'" data-act="shot:'+s.id+'">'+(side?icon(side.endsWith('right')?'right':'left'):'')+(status?'<b>'+status+'</b>':'')+(isReady(s.id)?'<i>◇</i>':'')+'</button>'
 }
 function select(key,name,items,value){
   return '<select id="'+key+'" aria-label="'+name+'">'+items.map((e,i)=>'<option value="'+i+'" '+(i===value?'selected':'')+'>'+e+'</option>').join('')+'</select>'
 }
 function resetPhoto(){zoom=1;tx=ty=0}
 function viewSave(){if(id>=0)views[id]=[zoom,tx,ty]}
-function go(i){if(i==null)return;viewSave();id=i;[zoom,tx,ty]=views[i]||[1,0,0];page='photo';solo=false;paint(true)}
+function go(i){
+ if(i==null)return
+ viewSave();id=i;[zoom,tx,ty]=views[i]||[1,0,0];solo=false;paint(true)
+}
+function toggleGrid(){
+ openedFromGrid=page==='grid'
+ page=openedFromGrid?'photo':'grid'
+ lastPick=null;paint(true)
+}
+function pick(i){
+ if(page!=='grid')return go(i)
+ const now=performance.now()
+ if(lastPick?.id===i&&id===i&&now-lastPick.at<480)return toggleGrid()
+ lastPick={id:i,at:now}
+ go(i)
+}
 function flip(dir){let s=neighbor(dir);if(s)go(s.id);else if(!eligible(shots[id])){s=neighbor(-dir);if(s)go(s.id);else{viewSave();id=-1;paint()}}else notify(dir<0?'已到第一张':'已到最后一张')}
 function arrows(dir){return btn(dir<0?'prev':'next',dir<0?'上一张':'下一张',dir<0?'left':'right','','arrow',!neighbor(dir)&&eligible(shots[id]))}
 function toolBar(s){
@@ -58,7 +100,7 @@ function polygons(){
  return '<svg viewBox="0 0 100 100" class="outline">'+outline.map((d,i)=>'<g data-act="person:'+i+'"><path d="'+d+'" class="'+(person===i||person===2?'selected':'')+'"/><circle cx="'+(i?76:24)+'" cy="51" r="4.6" fill="#fff"/><text x="'+(i?76:24)+'" y="52.5">'+(i+1)+'</text></g>').join('')+'</svg>'
 }
 function photo(s,comparison=false){
- return '<div class="photo '+(comparison&&id===1?'duo':'')+'"><div class="pic" style="'+coords(s.id)+'">'+(comparison&&id===1?polygons():'')+'</div>'+
+ return '<div class="photo '+(comparison&&id===1?'duo':'')+'"><div class="'+picClass(s.id)+'" style="'+coords(s.id)+'">'+(comparison&&id===1?polygons():'')+'</div>'+
  (!comparison&&!eligible(s)?'<div class="flag">已移出筛选 · 翻片后更新</div>':'')+'</div>'
 }
 function VariantA(s,rows){return '<div class="desk A"><div class="screen">'+arrows(-1)+photo(s)+arrows(1)+'</div><div class="strip" data-scroll="strip">'+rows.map(s=>tile(s)).join('')+'</div>'+toolBar(s)+'</div>'}
@@ -67,7 +109,24 @@ function VariantC(s,rows){
  const side=d=>{const r=neighbor(d);return r?tile(r,'side '+(d===1?'right':'left')):'<div style="width:16%;text-align:center">'+arrows(d)+'</div>'}
  return '<div class="desk C"><div class="screen">'+side(-1)+photo(s)+side(1)+'</div></div>'+toolBar(s)
 }
-function grid(rows){return '<div class="board glass" data-scroll="grid"><div class="grid">'+rows.map(s=>'<div class="cell">'+tile(s)+'<div class="line"><span>'+s.name+'</span><span>'+days[s.day-1]+'</span></div></div>').join('')+'</div></div>'}
+function gridRows(){
+ // Keep a photo that has just left the filter at the same position until the user moves.
+ return shots.filter(s=>eligible(s)||s.id===id)
+}
+function grid(s){
+ const columns=columnOptions()[density]
+ const status=eligible(s)?days[s.day-1]:'已移出筛选 · 暂留'
+ return '<section class="overview"><div class="board" data-scroll="grid"><div class="grid" style="--cols:'+columns+'">'+
+  gridRows().map(s=>tile(s)).join('')+'</div></div>'+
+  '<div class="overviewBar"><div class="selection"><strong>'+s.name+'</strong><small>'+status+'</small></div>'+toolBar(s)+
+  btn('grid','打开当前照片','picture','查看单张','shade')+'</div></section>'
+}
+function gridStep(direction){
+ lastPick=null
+ const list=gridRows(),index=list.indexOf(shots[id]),cols=columnOptions()[density]
+ const target=index+({arrowup:-cols,arrowdown:cols,arrowleft:-1,arrowright:1})[direction]
+ if(target>=0&&target<list.length)go(list[target].id)
+}
 function empty(){return '<div class="empty">当前筛选没有照片<div class="line">'+btn('all','清除筛选','','查看全部','shade')+btn('undo','撤销并回到原片','undo','撤销','shade',!edits.length)+'</div></div>'}
 function models(s){
  const key=shotKey(id,person),show=ready.has(key),queued=jobs.has(key),both=person===2
@@ -81,17 +140,30 @@ function models(s){
  return '<section class="pair"><div class="screen '+(solo?'solo':'')+'">'+(solo?'':photo(s,true))+'<div class="model">'+output+'</div></div><div class="modelbar">'+choices+controls+btn('back','返回选片','left','返回选片','primary')+'</div></section>'
 }
 function paint(focus=false){
+ syncView()
  const old=$('[data-scroll]');if(old)scrolls[old.dataset.scroll]=[old.scrollLeft,old.scrollTop]
  const rows=matches(),s=shots[id],cmp=page==='model',idx=rows.indexOf(s)
  $('#filters').innerHTML=select('day','拍摄日',['全部日期',...days],day)+select('filter','筛选条件',filters,filter)
  for(const el of document.querySelectorAll('select'))el.disabled=cmp
- $('#zoomBar').innerHTML=s&&page==='photo'?'<div class="hud">'+btn('out','缩小','minus','', '',zoom<=1)+btn('fit','适应画面','',Math.round(zoom*100)+'%')+btn('in','放大','zoom','','',zoom>=3)+'</div>':''
- $('#tools').innerHTML=btn('grid',page==='grid'?'回到单张':'缩略图',page==='grid'?'picture':'grid','<span class="hide">'+(page==='grid'?'单张':'缩略图')+'</span>','shade',cmp)+btn('tasks','生成任务','list','<span class="hide">任务</span>'+(jobs.size?' '+jobs.size:''),'shade')+btn('help','操作说明','info')
- $('#work').innerHTML=!s?empty():cmp?models(s):page==='grid'?grid(rows):({A:VariantA,B:VariantB,C:VariantC})[variant](s,rows)
+ const overview=page==='grid'
+ document.body.classList.toggle('overviewOpen',overview)
+ $('#zoomBar').innerHTML=overview?gridControls():s&&page==='photo'?'<div class="hud">'+btn('out','缩小','minus','', '',zoom<=1)+btn('fit','适应画面','',Math.round(zoom*100)+'%')+btn('in','放大','zoom','','',zoom>=3)+'</div>':''
+ $('#tools').innerHTML=btn('grid',overview?'查看单张':'高密度网格',overview?'picture':'grid','<span class="gridLabel">'+(overview?'单张':'网格')+'</span>','shade gridEntry',cmp)+btn('tasks','生成任务','list','<span class="hide">任务</span>'+(jobs.size?' '+jobs.size:''),'shade')+btn('help','操作说明','info')
+ $('#work').innerHTML=!s?empty():cmp?models(s):overview?grid(s):({A:VariantA,B:VariantB,C:VariantC})[variant](s,rows)
  const box=$('[data-scroll]');if(box){[box.scrollLeft,box.scrollTop]=scrolls[box.dataset.scroll]||[0,0]
-  if(focus||!scrolls[box.dataset.scroll])box.querySelector('.current')?.scrollIntoView({block:'nearest',inline:'nearest'})}
- const info=s?'<strong>'+s.name+'</strong>　'+(idx>=0?(idx+1)+' / '+rows.length:'筛选外')+'　'+(s.stars?s.stars+' 星':'未评分')+(s.fav?' · 已收藏':'')+(cmp?'':'　'+Math.round(zoom*100)+'%'):'0 / 0'
- $('#meta').innerHTML='<span>'+info+'</span><span>模拟 · '+(cmp?'预设姿势':'已评分 '+shots.filter(s=>s.stars).length+'/9')+'　'+stats[variant][0]+' 次操作 · '+Math.round(stats[variant][1])+' px</span><span>'+(cmp?'白模仅作流程演示':'滑动翻片 · 滚轮放大 · 1–5 打星')+'</span>'
+  if(focus||!scrolls[box.dataset.scroll]){
+   const current=box.querySelector('.current')
+   if(current){
+    const a=box.getBoundingClientRect(),b=current.getBoundingClientRect()
+    if(b.top<a.top||b.bottom>a.bottom||b.left<a.left||b.right>a.right)current.scrollIntoView({block:'nearest',inline:'nearest'})
+   }
+  }}
+ const info=s?'<strong>'+s.name+'</strong>　'+(idx>=0?(idx+1)+' / '+rows.length:'筛选外')+'　'+(s.stars?s.stars+' 星':'未评分')+(s.fav?' · 已收藏':'')+(page==='photo'?'　'+Math.round(zoom*100)+'%':''):'0 / 0'
+ $('#meta').innerHTML='<span>'+info+'</span><span>模拟 · '+(cmp?'预设姿势':'已评分 '+shots.filter(s=>s.stars).length+'/'+shots.length)+'　'+stats[variant][0]+' 次操作 · '+Math.round(stats[variant][1])+' px</span><span>'+(cmp?'白模仅作流程演示':'滑动翻片 · 滚轮放大 · 1–5 打星')+'</span>'
+ if(overview){
+  $('#meta').innerHTML='<span>'+rows.length+' 张 · '+columnOptions()[density]+' 列　'+(!s?'没有符合条件的照片':idx>=0?'当前第 '+(idx+1)+' 张':'当前照片不在筛选内')+'</span>'+
+   '<span>单击选中 · 双击看大图 · 方向键移动 · 1–5 打星 · G 切换视图</span><span>选片原型 · 合成样片</span>'
+ }
  $('#switcher').innerHTML=btn('prevMode','上一布局','left')+'<span><small>空间选片原型 · 合成样片</small>'+variant+'　'+modes[variant]+'</span>'+btn('nextMode','下一布局','right')
  applyZoom();if(cmp)drawModels()
 }
@@ -101,19 +173,31 @@ function applyZoom(){
 }
 function changeZoom(next){zoom=Math.max(1,Math.min(3,next));if(zoom===1)resetPhoto();clampPan();paint()}
 function clampPan(){const r=(zoom-1)*50;tx=Math.max(-r,Math.min(r,tx));ty=Math.max(-r,Math.min(r,ty))}
+function syncView(){
+ const u=new URL(location.href)
+ const inGrid=(page==='model'?reviewOrigin?.page:page)==='grid'
+ u.searchParams.set('variant',variant)
+ if(inGrid){
+  u.searchParams.set('view','grid')
+  u.searchParams.set('columns',String(columnOptions()[density]))
+ }else{
+  u.searchParams.delete('view')
+  u.searchParams.delete('columns')
+ }
+ if(u.href!==location.href)try{history.replaceState(null,'',u)}catch{/* Local file viewer. */}
+}
 function mode(step){
  variant='ABC'[('ABC'.indexOf(variant)+step+3)%3]
- const u=new URL(location.href);u.searchParams.set('variant',variant);try{history.replaceState(null,'',u)}catch{/* Some local-file viewers disallow URL changes. */}
  paint()
 }
 function edit(k,x){
  const s=shots[id];if(!s||s[k]===x)return
- edits.push({id,k,old:s[k],day,filter,zoom,tx,ty});s[k]=x;paint()
+ edits.push({id,k,old:s[k],day,filter,zoom,tx,ty,page});s[k]=x;paint()
 }
 function undo(){
  const e=edits.pop();if(!e)return
  viewSave();const s=shots[e.id];s[e.k]=e.old
- ;({id,day,filter,zoom,tx,ty}=e);page='photo';paint(true);notify('已撤销 · '+s.name)
+ ;({id,day,filter,zoom,tx,ty,page}=e);paint(true);notify('已撤销 · '+s.name)
 }
 function setFilter(d,f){viewSave();day=d;filter=f
  const m=matches();if(!m.includes(shots[id]))id=m[0]?.id??-1
@@ -124,7 +208,7 @@ function taskList(){
  const keys=[...jobs.keys(),...ready]
  modal('<h2>生成任务 · 模拟</h2>'+keys.map(key=>{
    const [i,p]=key.split('/').map(Number),s=shots[i],busy=jobs.has(key)
-   return '<div class="task"><div class="pic" style="'+coords(i)+'"></div><span>'+s.name+' · 人物 '+(p+1)+'<small>'+(busy?'正在模拟生成':'白模已就绪')+'</small></span>'+btn((busy?'stop:':'open:')+key,busy?'取消任务':'查看白模','',busy?'取消':'查看','shade')+'</div>'
+   return '<div class="task"><div class="'+picClass(i)+'" style="'+coords(i)+'"></div><span>'+s.name+' · 人物 '+(p+1)+'<small>'+(busy?'正在模拟生成':'白模已就绪')+'</small></span>'+btn((busy?'stop:':'open:')+key,busy?'取消任务':'查看白模','',busy?'取消':'查看','shade')+'</div>'
  }).join('')+'<div class="line">'+btn('close','返回','','返回','primary')+'</div>')
 }
 function request(){
@@ -156,9 +240,10 @@ function enterModel(p,source=id){
 }
 function handle(action){
  const [k,v]=action.split(':'),n=Number(v)
+ if(k!=='shot')lastPick=null
  if(!k.endsWith('Mode')&&!['help','close'].includes(k))stats[variant][0]++
  if(k==='prevMode'||k==='nextMode'){mode(k==='nextMode'?1:-1);return}
- if(k==='help')return modal('<h2>试选同一批样片</h2><p>三种布局共用照片、缩放、星级、收藏与筛选。底部左右箭头或键盘 ← → 切换布局。在 100% 大小时可向左右滑动主图，或用 J / K 翻片。滚轮缩放，放大后拖动平移。</p><p>1–5 打星，0 清分，F 收藏，⌘Z 或 Ctrl+Z 撤销。打完星会停留在当前张。</p><p>打开第二张合照的白模，点选人物并模拟生成。返回后继续选片，用「任务」查看。查看后返回原先选片的位置。白模采用预设姿势，可拖动旋转，并非从照片推理。</p><p>底部按布局累计操作次数和指针移动像素，仅供桌面比较。缩略图上的 ◇ 表示已有白模。刷新后清空本次操作。</p><div class="line">'+btn('close','关闭说明','','开始试选','primary')+'</div>')
+ if(k==='help')return modal('<h2>试选同一批样片</h2><p>三种布局共用照片、缩放、星级、收藏与筛选。单张下用底部或键盘左右箭头切换布局。在 100% 大小时可向左右滑动主图，或用 J / K 翻片。滚轮缩放，放大后拖动平移。</p><p>按 G 在网格与单张间切换。顶部选择每行张数，也可用 + / − 调整大小。单击选中，双击或按回车看单张。网格中用方向键移动，按 M 打开白模。</p><p>1–5 打星，0 清分，F 收藏，⌘Z 或 Ctrl+Z 撤销。打完星会停留在当前张。</p><p>打开第二张合照的白模，点选人物并模拟生成。返回后继续选片，用「任务」查看。查看后返回原先选片的位置。白模采用预设姿势，可拖动旋转，并非从照片推理。</p><p>底部按布局累计操作次数和指针移动像素，仅供桌面比较。缩略图上的 ◇ 表示已有白模。刷新后清空本次操作。</p><div class="line">'+btn('close','关闭说明','','开始试选','primary')+'</div>')
  if(k==='close'){popup.close();return}
  if(k==='tasks')return taskList()
  if(k==='confirm'){popup.close();consent=true;enqueue(pendingConfirm);return}
@@ -169,9 +254,10 @@ function handle(action){
   return enterModel(p,x)
  }
  if(k==='all')return setFilter(0,0)
- if(k==='grid'){if(id>=0&&!eligible(shots[id])){viewSave();id=matches()[0]?.id??-1;[zoom,tx,ty]=views[id]||[1,0,0]}page=page==='grid'?'photo':'grid';paint();return}
+ if(k==='grid')return toggleGrid()
+ if(k==='density'){density=n;lastPick=null;paint(true);return}
  if(k==='undo')return undo()
- if(k==='shot')return go(n)
+ if(k==='shot')return pick(n)
  if(k==='prev'||k==='next')return flip(k==='prev'?-1:1)
  if(k==='star')return edit('stars',n)
  if(k==='heart')return edit('fav',!shots[id].fav)
@@ -192,14 +278,26 @@ document.addEventListener('change',e=>{if(e.target.matches('select')){stats[vari
 document.addEventListener('keydown',e=>{
  if(popup.open||e.target.closest('input,textarea,select,[contenteditable]')||e.repeat)return
  let k=e.key.toLowerCase()
+ if(page==='grid'&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&k.startsWith('arrow')){
+  e.preventDefault();gridStep(k);return
+ }
  if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&(k==='arrowleft'||k==='arrowright')){e.preventDefault();mode(k==='arrowleft'?-1:1);return}
  if(page==='model'){if(k==='escape')handle('back');return}
  if((e.ctrlKey||e.metaKey)&&k==='z'){e.preventDefault();handle('undo');return}
- if(page==='grid'&&k==='escape'){handle('grid');return}
- if(id<0||page!=='photo'||e.ctrlKey||e.metaKey)return
+ if(e.ctrlKey||e.metaKey||e.altKey)return
+ if(k==='g'||(k==='escape'&&(page==='grid'||openedFromGrid))){e.preventDefault();handle('grid');return}
+ if(id<0)return
+ if(page==='grid'&&k==='enter'&&!e.target.closest('button:not(.tile)')){
+  e.preventDefault()
+  const tile=e.target.closest('.tile')
+  if(tile)go(Number(tile.dataset.act.split(':')[1]))
+  return toggleGrid()
+ }
+ if(page==='grid'&&(k==='+'||k==='='||k==='-')){handle('density:'+Math.max(0,Math.min(3,density+(k==='-'?1:-1))));return}
  const act=({j:'prev',k:'next',f:'heart',m:'model',g:'grid','+':'in','-':'out'})[k]||(/^[0-5]$/.test(k)?'star:'+k:null)
  if(act)handle(act)
 })
+window.addEventListener('resize',()=>{if(page==='grid')paint(true)})
 let drag,lastPt
 document.addEventListener('pointerdown',e=>{
  if(!e.target.closest('canvas,.photo')||e.target.closest('[data-act]')||popup.open)return
