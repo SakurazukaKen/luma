@@ -65,10 +65,13 @@ def valid(edit):
             return False
         if "following" in edit:
             following = edit["following"]
-            if (not isinstance(following, dict) or not edit["moved"] or "undoOf" in edit
-                    or not set(following).issubset(members.keys() - set(edit["moved"]))
-                    or not all(map(identifier, following.values()))
-                    or any(members[photo]["value"]["adjusted"] for photo in following)):
+            if not isinstance(following, dict) or "undoOf" in edit or not all(map(identifier, following.values())):
+                return False
+            if edit.get("automatic"):
+                if not all(map(ratings._digest, following)):
+                    return False
+            elif (not edit["moved"] or not set(following).issubset(members.keys() - set(edit["moved"]))
+                  or any(members[photo]["value"]["adjusted"] for photo in following)):
                 return False
         for record in (*members.values(), *sets.values()):
             if (not isinstance(record, dict) or set(record) - {"version", "value"}
@@ -314,6 +317,10 @@ def submit(db, actor, edit, stamp, sent_at):
     # Repairs and undo replace exactly the versions seen on the Mac.
     # A stale repair is re-elected from the next merged catalog.
     matches = edit["base"] == {k: row[0]["version"] for k, row in current.items()}
+    # A repair after a linked export changed sets depends on the link as
+    # well as the old cover. A concurrent unlink invalidates the entire edit.
+    if edit.get("automatic") and (following := edit.get("following")):
+        matches = matches and len(matching_links(db, following)) == len(following)
     conditional = edit.get("automatic") or "undoOf" in edit
     reversible = matches and not conditional
     status = "accepted"

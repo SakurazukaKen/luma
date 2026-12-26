@@ -134,6 +134,14 @@ extension Ratings {
         var repair = PhotoSetOperation(moved: [], offset: identities.clockOffset)
         repair.automatic = true
         var sets = catalog.allGroups
+        // A resolved link can move a cover without a manual move record.
+        // A missing source or an unreadable copy is not such a departure.
+        var followed = [String: String]()
+        for group in sets {
+            for shot in group.photos where group.evidence[shot.cacheID]?.basis == .linked {
+                followed[ratings.corrections.identity(shot)] = group.id
+            }
+        }
         var ordinals = [String: Int]()
         for i in sets.indices where !sets[i].isPending {
             try flag.checkpoint()
@@ -149,12 +157,17 @@ extension Ratings {
             // of its members have a preview yet. Do not elect a placeholder.
             guard let chosen = existing ?? set.automaticCover(using: ratings) else { continue }
             let photo = ratings.corrections.identity(chosen)
-            let replace = prior.map { catalog.removals.hidden.contains($0) } ?? true
+            let departed = prior.flatMap { followed[$0] }.map { $0 != set.id } ?? false
+            let replace = departed || (prior.map { catalog.removals.hidden.contains($0) } ?? true)
             sets[i].coverIdentity = replace ? photo : prior
             sets[i].displayCover(chosen)
             if replace {
-                if protection != nil { repair.chooseCover(photo, for: set, in: catalog.records) }
-                else { initial[set.id] = photo }
+                if protection != nil {
+                    repair.chooseCover(photo, for: set, in: catalog.records)
+                    if departed, let prior, let link = catalog.records.links?[prior] {
+                        repair.requireLink(link, for: prior, following: true)
+                    }
+                } else { initial[set.id] = photo }
             }
         }
         for photo in catalog.removals.purged {

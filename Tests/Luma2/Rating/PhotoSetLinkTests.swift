@@ -222,6 +222,40 @@ func checkPhotoSetLinks(_ temporary: URL, jpeg: Data) throws {
     chain.move(to: blue)
     expect(chained.editSource(detail)?.id == view.id && chain.groups?.count == 1 &&
            chain.groups?.first?.photos.count == 4, "移动原片连带二次裁切，保留直接关联")
+    let undated = try photo("未记录时间", time: nil)
+    let dated = try photo("有日期成片", time: "2025:09:05 11:00:00")
+    let child = try photo("再裁切", time: nil)
+    photos = [undated, dated, child]
+    let (datedLinker, beforeLink) = try open()
+    beforeLink.leave()
+    try datedLinker.linkEdit(dated, to: undated)
+    try datedLinker.linkEdit(child, to: dated)
+    let (observer, datedSets) = try open()
+    expect(datedSets.days.map(\.date) == ["2025-09-05", nil] && datedSets.days.map(\.pending) == [2, 1] &&
+           observer.editSource(dated)?.id == undated.id && observer.editSource(child)?.id == dated.id,
+           "无日期原片不抹去成片拍摄日，二次裁切沿用中间成片日期等待整理")
+    datedSets.leave()
+    let export = try photo("封面成片", "新衣"), best = try photo("高星", "新衣")
+    let fallback = try photo("候选", "新衣")
+    try db.set(best, 4)
+    photos = [export, best, fallback, other]
+    let (artist, beforeCoverLink) = try open()
+    let prior = beforeCoverLink.groups!.first { $0.photos.count == 3 }!.id
+    beforeCoverLink.organize(beforeCoverLink.days[0])
+    beforeCoverLink.openGroup(prior)
+    beforeCoverLink.preview(export)
+    beforeCoverLink.setCover()
+    beforeCoverLink.leave()
+    try artist.linkEdit(export, to: other)
+    let (connected, switched) = try open()
+    expect(switched.groups?.first { $0.id == prior }?.cover.id == best.id && connected.editSource(export)?.id == other.id,
+           "手选封面因明确关联转套后，在原套优先补选高星成员")
+    switched.leave()
+    try db.set(fallback, 5)
+    let (reopenAfterRating, steady) = try open()
+    expect(steady.groups?.first { $0.id == prior }?.cover.id == best.id && reopenAfterRating.db.value(fallback) == 5,
+           "已关联转套的手选封面应正式补选，重开改分不能改变新封面")
+    steady.leave()
     // An old local journal has paths and explicit digests but no library field.
     // It must remain usable in the upgrade library, even after switching away.
     let oldURL = base.appendingPathComponent("old.sqlite")
@@ -256,5 +290,30 @@ func checkPhotoSetLinks(_ temporary: URL, jpeg: Data) throws {
     try restoredLibrary.unlinkEdit(edit)
     let detached = try reopen("first", library)
     expect(detached.editSource(edit) == nil, "解除记录不能被旧版关联覆盖")
+    let legacy = base.appendingPathComponent("local-legacy.sqlite")
+    let configured = LibrarySettings()
+    defer { configured.save() }
+    var settings = configured
+    settings.source = base.path
+    settings.save()
+    do {
+        let local = try Ratings(legacy)
+        try local.index([original, edit], receipts: [:])
+        try local.identities.record(PhotoCorrection(date: Date(), copy: PhotoCopy(edit)!,
+            action: .link(edit: local.identity(edit), source: local.identity(original), path: original.path(original.main))))
+    }
+    func localLibrary(_ path: String) throws -> Browser {
+        let reader = try Browser(Ratings(legacy))
+        reader.root = path
+        reader.library = [original, edit]
+        reader.recount()
+        return reader
+    }
+    let matching = try localLibrary(base.path)
+    expect(matching.editSource(edit)?.id == original.id, "旧本机关联保留在核实过来源的图库")
+    settings.source = base.appendingPathComponent("另一来源").path
+    settings.save()
+    let switchedLocal = try localLibrary(settings.source)
+    expect(switchedLocal.editSource(edit) == nil, "旧本机关联不能跨来源根套用，即使两张照片身份都相同")
     print("PASS · 关联成片归套")
 }

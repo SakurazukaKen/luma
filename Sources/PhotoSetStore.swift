@@ -39,7 +39,18 @@ struct PhotoSetOperation: Codable {
     // Local queue dependency. Moving an export can stop following even
     // when its original was not a member of either protected set.
     var requiredLinks: [UUID: String]?
-    var following: [String: UUID]? // Conditional movement, indexed by export identity.
+    // Moving a follower or replacing a departed cover depends on this link.
+    var following: [String: UUID]?
+
+    mutating func requireLink(_ link: PhotoSetRevision<PhotoSetLink>, for edit: String, following: Bool) {
+        guard let value = link.value, value.linked else { return }
+        if requiredLinks == nil { requiredLinks = [:] }
+        requiredLinks?[link.version] = value.source
+        if following {
+            if self.following == nil { self.following = [:] }
+            self.following?[edit] = link.version
+        }
+    }
     var before = PhotoSetRecords()
     var after = PhotoSetRecords()
 
@@ -170,6 +181,11 @@ extension Ratings {
         let payload = String(decoding: try encoder.encode(operation), as: UTF8.self)
         try peopleTransaction {
             try correction()
+            for (edit, version) in operation.following ?? [:] {
+                guard try photoSetLink(library, edit: edit)?.version == version else {
+                    throw fault("成片关联已变化，请重新核对")
+                }
+            }
             if let links = operation.after.links {
                 try save("link", before: operation.before.links ?? [:], after: links)
             }

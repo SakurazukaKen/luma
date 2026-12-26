@@ -79,13 +79,9 @@ extension PhotoSetCatalog {
         operation.protect(source, in: records, db: db)
         operation.protect(target, in: records, db: db)
         for key in moved {
-            guard let link = records.links?[key], let value = link.value, value.linked else { continue }
-            if operation.requiredLinks == nil { operation.requiredLinks = [:] }
-            operation.requiredLinks?[link.version] = value.source
-            if !operation.moved.contains(key), operation.after.members[key] != nil {
-                if operation.following == nil { operation.following = [:] }
-                operation.following?[key] = link.version
-            }
+            guard let link = records.links?[key] else { continue }
+            operation.requireLink(link, for: key,
+                                  following: !operation.moved.contains(key) && operation.after.members[key] != nil)
         }
         result.records.members.merge(operation.after.members) { _, new in new }
         result.records.sets.merge(operation.after.sets) { _, new in new }

@@ -173,7 +173,7 @@ final class Ratings {
                 "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS locations(remote TEXT PRIMARY KEY,local TEXT); CREATE TABLE IF NOT EXISTS rating(id TEXT PRIMARY KEY,stars INTEGER DEFAULT 0, copied INTEGER DEFAULT 0);",
                 nil, nil, nil) == SQLITE_OK
         else { throw error() }
-        identities = try PhotoIdentities(db!)
+        identities = try PhotoIdentities(db!, url: url)
         try preparePeople()
         try preparePhotoSets()
         colorSearch = ColorSearch(url)

@@ -11,6 +11,20 @@ import ingest
 async def linked_sets(run, work, restart, edits, lock):
     originals = work / "originals"
     unchanged = {path: path.read_bytes() for path in originals.glob("*.jpg")}
+    # A hand-picked export leaves its original set via a link. The other
+    # Mac has a different top-rated candidate when it receives the repair.
+    await run("A", "cover 4")
+    await run("A", "sync")
+    await run("B", "sync", "4=1234 5=56 7=78")
+    await run("A", "link 4 5", "1=123 5=456 7=78")
+    await run("A", "sync")
+    await run("B", "rate 2 5")
+    await run("B", "sync", "1=123 5=456 7=78")
+    await run("B", "rate 2 0")
+    await run("B", "sync")
+    await run("A", "unlink 4")
+    for name in ("A", "B"):
+        await run(name, "sync", "1=1234 5=56 7=78")
     await run("A", "move 1 5", "5=156 2=234 7=78")
     await run("A", "sync")
     await run("B", "sync", "5=156 2=234 7=78")

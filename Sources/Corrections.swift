@@ -205,7 +205,7 @@ extension Browser {
 
 extension PhotoCorrections {
     func allowsLegacyLinks(in library: String) -> Bool {
-        legacyLibrary == library || (legacyLibrary == "local" && library.hasPrefix("local:"))
+        legacyLibrary == library
     }
 
     func sources(in library: String, links records: [String: PhotoSetRevision<PhotoSetLink>]) -> [String: String] {

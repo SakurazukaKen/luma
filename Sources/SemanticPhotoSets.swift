@@ -66,7 +66,13 @@ extension Browser {
         if let service = sharedCheckpoint?.ratingService, let id = db.identities.ratingLibrary {
             return Ratings.sharedSetLibrary(service: service, id: id)
         }
-        return "local:" + hashName(db.url.path + "\0" + root)
+        return Ratings.localSetLibrary(url: db.url, root: root)
+    }
+}
+
+extension Ratings {
+    static func localSetLibrary(url: URL, root: String) -> String {
+        "local:" + hashName(url.path + "\0" + root)
     }
 }
 
@@ -91,14 +97,13 @@ extension PhotoSetMember {
         guard let source = links[identity] else { return }
         var current = identity, visited: Set<String> = [identity]
         var dates = Set(copies.compactMap(\.indexedCaptureDay))
-        var originalDay: String?
         while let next = links[current], current == identity || records.members[current]?.value?.adjusted != true {
             guard visited.insert(next).inserted, let originals = visible[next] else {
                 review = PhotoSetEvidence(basis: .missing)
                 return
             }
             let days = Set(originals.compactMap(\.indexedCaptureDay))
-            originalDay = days.first ?? records.members[next]?.value?.day
+            let originalDay = days.first ?? records.members[next]?.value?.day
             dates.formUnion(days)
             if let originalDay { dates.insert(originalDay) }
             guard dates.count <= 1 else {
@@ -109,7 +114,7 @@ extension PhotoSetMember {
         }
         guard manual?.adjusted != true else { return }
         follows = current
-        day = originalDay
+        day = dates.first
     }
 
     // Name matching is a review aid only. Never treat another undated
