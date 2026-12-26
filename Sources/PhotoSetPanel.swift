@@ -200,10 +200,14 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         guard let browser, library == libraryID, let catalog else { return }
         let updated = try browser.db.photoSetRecords(library)
         guard updated.members != catalog.records.members || updated.sets != catalog.records.sets else { return }
-        // Undo snapshots contain whole days. Never restore a pre-sync day
-        // over membership or cover decisions another Mac just made.
+        reloadMembership()
+    }
+
+    func reloadMembership() {
+        // Undo snapshots contain whole days. Never restore a day captured
+        // before an edit link changed or another Mac organized the set.
         history.removeAll()
-        if browser.setPicker?.covers.tool === self { refreshOnReturn = true }
+        if browser?.setPicker?.covers.tool === self { refreshOnReturn = true }
         else if valid { load() }
     }
 
@@ -236,9 +240,10 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
 
     var previewReferences: [Shot] {
         guard let browser, let organizer, let photo = organizer.viewing,
-              !organizer.current.adjusted.contains(photo.cacheID),
-              let evidence = organizer.current.evidence[photo.cacheID], evidence.basis == .neighbors else { return [] }
-        let visible = organizer.groups.flatMap(\.photos)
+              let evidence = organizer.current.evidence[photo.cacheID],
+              evidence.basis.needsReview || !organizer.current.adjusted.contains(photo.cacheID),
+              !evidence.supportingIdentities.isEmpty else { return [] }
+        let visible = (catalog?.allGroups ?? []).lazy.flatMap(\.photos)
         return evidence.supportingIdentities.compactMap { id in visible.first { browser.db.identity($0) == id } }
     }
 
@@ -317,13 +322,13 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
 
     private func move(_ selected: Set<String>, from source: SemanticPhotoSet, to destination: SemanticPhotoSet) {
         guard valid, !restoring, let browser, let catalog else { return }
-        let moved = Set(source.photos.filter { selected.contains($0.cacheID) }.map(browser.db.identity))
-        var operation = PhotoSetOperation(moved: moved, offset: browser.db.identities.clockOffset)
-        let updated = catalog.moving(from: source, to: destination, selected: selected,
+        let moved = source.movingSelection(selected, db: browser.db)
+        var operation = PhotoSetOperation(moved: moved.manual, offset: browser.db.identities.clockOffset)
+        let updated = catalog.moving(from: source, to: destination, selected: moved.photos,
                                      db: browser.db, operation: &operation)
         let focus = updated.allGroups.contains { $0.id == source.id } ? source.id : destination.id
         let name = updated.allGroups.first(where: { $0.id == destination.id })?.name ?? destination.name
-        commit(operation, updated: updated, selecting: focus, message: "\(moved.count) 张已移入" + name)
+        commit(operation, updated: updated, selecting: focus, message: "\(moved.photos.count) 张已移入" + name)
     }
 
     private func notify(_ message: String) {

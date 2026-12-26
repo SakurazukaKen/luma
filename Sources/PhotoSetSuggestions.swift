@@ -374,6 +374,12 @@ struct PhotoSetSuggestions {
                     }
                 }
             }
+            // A visually close frame alone can suggest an original for
+            // review, but cannot establish a link or a set membership.
+            if nearby.count == 1, let j = nearby.first, frames[i].faces.isEmpty,
+               vDSP.dot(frames[i].vector, frames[j].vector) > 0.915 {
+                evidence[i] = PhotoSetEvidence(basis: .possibleEdit, supportingIdentities: [frames[j].identity])
+            }
             guard nearby.count >= 2, let id = direct[nearby[0]] else { continue }
             // Even a single competing face without a set must veto a
             // return to the preceding portraits.

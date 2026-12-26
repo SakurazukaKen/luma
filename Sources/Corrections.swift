@@ -112,6 +112,10 @@ extension Browser {
         case .split, .undo:
             history.removeAll { $0.shot.id == shot.id }
             if editOriginal?.id == shot.id { editOriginal = nil }
+        case .link, .unlink:
+            ((setPicker?.covers.tool ?? workspace?.tool) as? PhotoSetSession)?.reloadMembership()
+            needsDisplay = true
+            return
         default: needsDisplay = true; return
         }
         recount()

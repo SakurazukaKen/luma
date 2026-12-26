@@ -1,5 +1,28 @@
 import Foundation
 
+extension SemanticPhotoSet {
+    // Moving an original carries its edits. Only a separate move of an edit
+    // constitutes a manual override, even when the user selects the whole set.
+    func movingSelection(_ selected: Set<String>, db: Ratings) -> (photos: Set<String>, manual: Set<String>) {
+        let moving = Set(photos.filter { selected.contains($0.cacheID) }.map(db.identity))
+        var children = [String: [Shot]]()
+        for shot in photos {
+            guard !adjusted.contains(shot.cacheID), let link = evidence[shot.cacheID], link.basis == .linked,
+                  let source = link.supportingIdentities.first else { continue }
+            children[source, default: []].append(shot)
+        }
+        var manual = moving, included = selected, queue = Array(moving)
+        while let source = queue.popLast() {
+            for edit in children[source] ?? [] {
+                let key = db.identity(edit)
+                if included.insert(edit.cacheID).inserted { queue.append(key) }
+                manual.remove(key)
+            }
+        }
+        return (included, manual)
+    }
+}
+
 extension PhotoSetCatalog {
     // Both columns retain their identities. Rebuild only their day, preserving
     // every photo's original search hit and shooting order.
@@ -11,7 +34,7 @@ extension PhotoSetCatalog {
         for shot in source.photos where selected.contains(shot.cacheID) {
             target.photos.append(shot)
             if source.unavailable.remove(shot.cacheID) != nil { target.unavailable.insert(shot.cacheID) }
-            target.adjusted.insert(shot.cacheID)
+            if operation.moved.contains(db.identity(shot)) { target.adjusted.insert(shot.cacheID) }
             source.adjusted.remove(shot.cacheID)
             source.recommendations.removeValue(forKey: shot.cacheID)
             target.evidence[shot.cacheID] = source.evidence.removeValue(forKey: shot.cacheID)
@@ -22,7 +45,7 @@ extension PhotoSetCatalog {
                 (b.capture?.captured ?? "~", ratings.corrections.identity(b))
         }
         target.photos.sort(by: earlier)
-        let moved = operation.moved
+        let moved = Set(target.photos.filter { selected.contains($0.cacheID) }.map(db.identity))
         func updateCover(_ set: inout SemanticPhotoSet, keeping id: String?) {
             guard !set.isPending else { return }
             let existing = set.photos.first { $0.cacheID == id && !set.unavailable.contains($0.cacheID) }
