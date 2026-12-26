@@ -3,16 +3,20 @@ import base64
 from contextlib import contextmanager
 from functools import cache
 import io
+import math
 import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
 from threading import Lock
 
 from PIL import Image, ImageOps
 
-import ingest
-import protection
-import ratings
+if __name__ != "__main__":
+    import ingest
+    import protection
+    import ratings
 
 SIZES = {"thumb": 480, "preview": 2560}
 JPEG = {"jpg", "jpeg"}
@@ -55,10 +59,12 @@ def original(base, volume, member, stamps):
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
         with os.fdopen(fd, "rb") as source:
             info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or ingest.stamp(info) != stamps[name]:
+            current = ingest.stamp(info)
+            if not stat.S_ISREG(info.st_mode) or not ingest.matches_file(
+                    folder, name, stamps[name], current, member.get("sha256")):
                 raise OSError("Source changed")
             yield source
-            if ingest.stamp(os.fstat(fd)) != stamps[name]:
+            if ingest.stamp(os.fstat(fd)) != current:
                 raise OSError("Source changed")
         if candidate:
             check_observation(folder, ingest.group_key(name), stamps)
@@ -181,3 +187,178 @@ def thumbnails(db, device, payload):
             except (OSError, ValueError, RuntimeError, Image.DecompressionBombError):
                 continue
     return {"state": "ok", "tiles": tiles}
+
+
+def portrait(source, box):
+    """Crop in the upright original. Never enlarge a whole-photo thumbnail."""
+    with BITMAP_SETUP:
+        formats = bitmap_formats()
+    with Image.open(source, formats=formats) as image:
+        left, top, right, bottom = box
+        # Allow decoder subsampling only if the face itself retains enough
+        # pixels in either orientation. Do not use an embedded preview.
+        required = math.ceil(384 / (1.52 * max(right - left, bottom - top)))
+        image.draft("RGB", (required, required))
+        # Calculate the crop upright, then map its edges back to the sensor.
+        # Rotation of a 60 MP frame needs another ~230 MiB at peak.
+        orientation = image.getexif().get(274, 1)
+        w, h = image.size[::-1] if orientation in (5, 6, 7, 8) else image.size
+        side = min(w, h, math.ceil(1.52 * max((right-left)*w, (bottom-top)*h)))
+        x = min(w-side, max(0, math.floor((left+right)*w/2 - side/2)))
+        y = min(h-side, max(0, math.floor((top+bottom)*h/2 - side*.53)))
+        if orientation in (2, 3, 6, 7):
+            x = w - x - side
+        if orientation in (3, 4, 7, 8):
+            y = h - y - side
+        if orientation in (5, 6, 7, 8):
+            x, y = y, x
+        square = image.crop((x, y, x+side, y+side))
+        square.getexif()[274] = orientation
+        ImageOps.exif_transpose(square, in_place=True)
+        if square.mode != "RGB":
+            square = square.convert("RGB")
+        square.info.clear()
+    output = io.BytesIO()
+    square.resize((384, 384), Image.Resampling.LANCZOS).save(output, "JPEG", quality=94, subsampling=0)
+    return base64.b64encode(output.getvalue()).decode("ascii")
+
+
+# One short-lived decoder across all clients. A long-running device worker
+# must not retain full-frame allocations between requests. Only the already
+# authorized descriptor is passed through, never a client path or DB handle.
+PORTRAIT_SLOT = Lock()
+
+
+def isolated_portrait(source, box):
+    with PORTRAIT_SLOT:
+        try:
+            # Unraid mounts the approved packages outside site-packages.
+            packages = str(Path(Image.__file__).resolve().parents[1])
+            result = subprocess.run([sys.executable, "-s", "-B", __file__, *map(str, box)],
+                                    stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    check=True, timeout=6,
+                                    env={"PYTHONPATH": packages, "PYTHONSAFEPATH": "1"})
+        except subprocess.SubprocessError as error:
+            raise OSError("Portrait decoder unavailable") from error
+        return result.stdout.decode("ascii")
+
+
+class PortraitQueue:
+    """One offline producer. Reconcile both wall tabs when their snapshot changes."""
+
+    def __init__(self):
+        self.version = None
+        self.pending = []
+        self.refresh_at = 0
+
+    def reconcile(self, db, horizon):
+        import face_groups
+
+        if not db.execute("SELECT to_regclass('luma_ai.face_portraits')").fetchone()[0]:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS luma_ai.face_portraits(
+                    member uuid PRIMARY KEY REFERENCES luma_ai.face_members(id) ON DELETE CASCADE,
+                    profile text NOT NULL, frame text NOT NULL, box double precision[] NOT NULL,
+                    jpeg bytea NOT NULL, FOREIGN KEY(profile,frame)
+                    REFERENCES luma_ai.jobs(profile,frame) ON DELETE CASCADE);
+                REVOKE ALL ON luma_ai.face_portraits FROM PUBLIC
+            """)
+        # Match face_groups.page, including a hidden or unavailable chosen
+        # member falling back to the first visible member of the group.
+        wanted = []
+        for ignored in (False, True):
+            rows, params = face_groups.visible(db, horizon, ignored=ignored)
+            wanted.extend(db.execute(f"""
+                WITH records AS MATERIALIZED ({rows}), selected AS (
+                    SELECT coalesce(min(r.seq) FILTER(WHERE r.id=c.cover),min(r.seq)) AS chosen,
+                           count(*) AS size
+                    FROM luma_ai.face_clusters c JOIN records r ON r.cluster=c.id GROUP BY c.id
+                )
+                SELECT r.id,r.frame,r.box,r.location,r.revision FROM selected s
+                JOIN records r ON r.seq=s.chosen ORDER BY s.size DESC,s.chosen
+            """, params).fetchall())
+        db.execute("""
+            DELETE FROM luma_ai.face_portraits p WHERE NOT (member=ANY(%s::uuid[]))
+              OR NOT EXISTS (SELECT FROM luma_ai.face_members m WHERE m.id=p.member
+                             AND m.frame=p.frame AND m.box=p.box AND m.slot IS NOT NULL)
+        """, ([r[0] for r in wanted],))
+        done = {key for key, in db.execute("SELECT member FROM luma_ai.face_portraits")}
+        return [r for r in reversed(wanted) if r[0] not in done]
+
+    def advance(self):
+        import face_groups
+        import jobs
+        import time
+        from server import database
+
+        with database() as db:
+            try:
+                version, horizon = face_groups.snapshot(db)
+            except face_groups.Refused:
+                self.version = None
+                return False
+            if version != self.version or (not self.pending and time.monotonic() >= self.refresh_at):
+                self.pending = self.reconcile(db, horizon)
+                self.version = version
+                self.refresh_at = time.monotonic() + 120
+            if not self.pending or jobs.scheduler.read(db, jobs.FACE_PROFILE)["paused"]:
+                return False
+            key, frame, box, location, revision = self.pending.pop()
+            if db.execute("""SELECT 1 FROM luma_ai.task_pauses WHERE queue IN ('all','cluster')
+                             AND frame IN ('',%s)""", (frame,)).fetchone():
+                return bool(self.pending)
+            try:
+                with jobs.source(db, location, revision, frame, protection.epoch(db)) as (member, fd):
+                    if Path(member["path"]).suffix.lower()[1:] not in BITMAP:
+                        return bool(self.pending)
+                    with os.fdopen(os.dup(fd), "rb") as stream:
+                        data = isolated_portrait(stream, box)
+            except (OSError, ValueError, RuntimeError, StopIteration):
+                return bool(self.pending)
+            # snapshot holds a shared lock on the directory through commit.
+            db.execute("""
+                INSERT INTO luma_ai.face_portraits(member,profile,frame,box,jpeg)
+                SELECT id,%s,frame,box,%s FROM luma_ai.face_members
+                WHERE id=%s AND frame=%s AND box=%s AND slot IS NOT NULL
+                ON CONFLICT(member) DO NOTHING
+            """, (jobs.FACE_PROFILE, base64.b64decode(data), key, frame, box))
+            return bool(self.pending)
+
+
+def portraits(db, device, payload):
+    import dispatch_jobs
+    import face_groups
+
+    ids = payload.get("members")
+    if (payload.keys() != {"token", "inventory", "members"}
+            or not isinstance(ids, list) or not 1 <= len(ids) <= 4
+            or not all(isinstance(i, str) and face_groups.HANDLE.fullmatch(i) for i in ids)
+            or len(set(ids)) != len(ids)
+            or not all(isinstance(payload[k], str) and 0 < len(payload[k]) <= 256
+                       and payload[k].isascii() and payload[k].isprintable() for k in ("token", "inventory"))):
+        return {"state": "invalid"}
+    if error := dispatch_jobs.mac_authorization(db, device, payload):
+        return error
+    try:
+        face_groups.snapshot(db)
+    except face_groups.Refused as error:
+        return {"state": error.state}
+    tiles = {}
+    if db.execute("SELECT to_regclass('luma_ai.face_portraits')").fetchone()[0]:
+        allowed, params = face_groups.copies(db)
+        for key, box, frame, jpeg in db.execute(f"""
+            SELECT m.id::text,m.box,m.frame,p.jpeg FROM luma_ai.face_members m
+            JOIN luma_ai.face_portraits p ON p.member=m.id AND p.frame=m.frame AND p.box=m.box
+            WHERE m.id=ANY(%s::uuid[]) AND m.slot IS NOT NULL
+              AND EXISTS (SELECT FROM ({allowed}) a WHERE a.frame=m.frame)
+        """, (ids, *params)):
+            tiles[key] = dict(frame=frame, box=box, jpeg=base64.b64encode(jpeg).decode("ascii"))
+    return {"state": "ok", "tiles": tiles, "cacheOnly": True}
+
+
+if __name__ == "__main__":
+    if sys.platform == "linux":
+        import resource
+        budget = 640 * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (budget, budget))
+    sys.stdout.write(portrait(sys.stdin.buffer, list(map(float, sys.argv[1:]))))

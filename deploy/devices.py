@@ -237,6 +237,11 @@ def thumbnails(db, device, payload):
     return thumbnails(db, device, payload)
 
 
+def portraits(db, device, payload):
+    from renditions import portraits
+    return portraits(db, device, payload)
+
+
 # Explicitly opt each role in. Never route by URL, name lookup or client claims.
 handlers = {
     "mac": {"archive.cached": backup_verify.cached_samples,
@@ -251,6 +256,7 @@ handlers = {
             "semantic.encoder": mirror.encoder, "semantic.encode": mirror.encode,
             "faces.read": dispatch_jobs.mac_faces,
             "faces.groups": face_groups.mac,
+            "faces.portraits": portraits,
             "faces.sync": face_groups.sync,
             "faces.publish": face_groups.publish,
             "faces.apply": face_groups.apply,
@@ -366,6 +372,19 @@ async def maintain_faces():
         await asyncio.sleep(.1 if more else 10)
 
 
+async def maintain_portraits():
+    from renditions import PortraitQueue
+    queue = PortraitQueue()
+    while True:
+        try:
+            more = await asyncio.to_thread(queue.advance)
+        except Exception as error:
+            print(f"Portrait cache unavailable ({type(error).__name__}), retrying", flush=True)
+            queue = PortraitQueue()
+            more = False
+        await asyncio.sleep(.05 if more else 3)
+
+
 async def maintain_results():
     while True:
         try:
@@ -426,7 +445,7 @@ async def listen(host, port, scan):
     async with await asyncio.start_server(handle, host, port, ssl=context,
                                           ssl_handshake_timeout=5, limit=LIMIT) as server:
         print("Luma devices ready", server.sockets[0].getsockname()[1], flush=True)
-        await asyncio.gather(server.serve_forever(), maintain_results(), maintain_rated(), maintain_faces(),
+        await asyncio.gather(server.serve_forever(), maintain_results(), maintain_rated(), maintain_faces(), maintain_portraits(),
                              maintain_inventory(scan))
 
 

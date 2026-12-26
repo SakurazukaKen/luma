@@ -380,7 +380,13 @@ func testLocalPeople(in folder: URL) throws {
     let reopened = try open().list(q: "", offset: 0, limit: 2, version: nil, flag: flag)
     guard reopened.total == 1, reopened.rows.first?.cover.id == target.cover.id, reopened.rows.first?.count == 3
     else { throw fault("合并后重开并加入新画面，仍以保留组为固定参照") }
-    print("PASS · 合并后重开保留首组参照和封面")
+    let side = try photo("new-side")
+    try detect(side, [face(10)])
+    photos.append(side)
+    let either = try open().list(q: "", offset: 0, limit: 3, version: nil, flag: flag)
+    guard either.total == 1, either.rows.first?.cover.id == target.cover.id, either.rows.first?.count == 4
+    else { throw fault("只像被并入组的新脸也应归入原组") }
+    print("PASS · 合并后重开保留封面，两个来源都能吸收新脸")
 
     photos = try [photo("reference"), photo("rivals")].sorted { $0.frameVersion! < $1.frameVersion! }
     let stronger = neighbor(0.80, axis: 20), weaker = neighbor(0.76, axis: 21, right: true)
@@ -533,8 +539,13 @@ func testLocalPeople(in folder: URL) throws {
     let timeout = Date().addingTimeInterval(5)
     while organizer.members.count < 240 && Date() < timeout {
         window.contentView?.layoutSubtreeIfNeeded()
-        if let document = browser.hitTest(NSPoint(x: 300, y: 350))?.enclosingScrollView?.documentView {
-            document.scrollToVisible(NSRect(x: 2, y: document.bounds.maxY - 2, width: 1, height: 1))
+        if let viewer = browser.memberViewer {
+            viewer.gridY = viewer.gridMax
+            // The test window is offscreen. Paint the actual viewport so the
+            // same near-end check as a trackpad scroll requests the next page.
+            if let bitmap = viewer.bitmapImageRepForCachingDisplay(in: viewer.bounds) {
+                viewer.cacheDisplay(in: viewer.bounds, to: bitmap)
+            }
         }
         RunLoop.main.run(until: Date().addingTimeInterval(0.08))
         settle(organizer)
@@ -542,8 +553,23 @@ func testLocalPeople(in folder: URL) throws {
     guard organizer.members.count == 240, organizer.checked == [organizer.members[0].id] else {
         throw fault("组内连续滚动应保留首张选择并显示全部成员，实际 \(organizer.members.count)")
     }
-    precondition(organizer.memberSize == 64)
-    organizer.memberSize = 58
+    guard let gallery = browser.memberViewer else { throw fault("人脸详情应使用选片视图") }
+    precondition(gallery.grid && gallery.pipe === browser.pipe && gallery.list.count == 240)
+    let initial = browser.current?.cacheID
+    let tile = gallery.thumbnailFrame(238)
+    let menu = gallery.memberMenu(at: NSPoint(x: tile.midX, y: tile.midY))
+    precondition(menu?.items.map(\.title) == ["设为封面", "在原图中标注此人", "忽略这张人脸"])
+    precondition(menu?.items.allSatisfy { $0.representedObject as? String == organizer.members[238].id } == true)
+    gallery.select(238)
+    gallery.switchMode(false)
+    precondition(!organizer.photoGrid && organizer.focusedFace == organizer.members[238].id)
+    precondition(gallery.current?.cacheID == organizer.members[238].shot?.cacheID)
+    gallery.toggleZoom()
+    precondition(gallery.zoom && browser.current?.cacheID == initial)
+    let testFace = PeopleFace(id: "box", frame: "", box: [0.25, 0.25, 0.75, 0.5], shot: nil)
+    precondition(testFace.outline(in: R(x: -100, y: 20, width: 800, height: 400)) == R(x: 100, y: 120, width: 400, height: 100))
+    gallery.switchMode(true)
+    precondition(!gallery.zoom && organizer.photoGrid)
     precondition(organizer.wallSize == 72)
     organizer.check(organizer.members[238], extending: true)
     precondition(organizer.checked.count == 239)
@@ -554,10 +580,10 @@ func testLocalPeople(in folder: URL) throws {
     precondition(organizer.remaining == 0 && !organizer.canSeparate)
     organizer.clearFaces()
     precondition(organizer.checked.isEmpty && organizer.remaining == 240)
-    print("PASS · 240 张人脸连续滚动、独立密度、Shift 连选、反选及清空")
+    print("PASS · 240 张完整照片连续滚动、共用预览、大图框定位、Shift 连选、反选及清空")
     func scrollOffset() -> CGFloat {
         window.contentView?.layoutSubtreeIfNeeded()
-        return browser.hitTest(NSPoint(x: 300, y: 350))?.enclosingScrollView?.documentVisibleRect.minY ?? 0
+        return browser.memberViewer?.gridY ?? 0
     }
     precondition(scrollOffset() > 0)
     let groupFaces = organizer.members
@@ -602,7 +628,6 @@ func testLocalPeople(in folder: URL) throws {
     }
     organizer.query = "Ava"
     settle(organizer)
-    organizer.memberSize = 120
     organizer.open(organizer.groups[0])
     settle(organizer)
     let visiblePage = organizer.members
@@ -724,7 +749,9 @@ func testLocalPeople(in folder: URL) throws {
     try detect(solo, [face(412, right: true)])
     management.reload()
     settle(management)
-    guard management.notice.contains("待核对"), !management.groups.contains(where: { $0.cover.frame == solo.frameVersion }) else {
+    guard management.localChecks[solo.frameVersion!] != nil,
+          try FaceCheck.pending(db, service: nil, local: management.localChecks).contains(where: { $0.frame == solo.frameVersion }),
+          !management.groups.contains(where: { $0.cover.frame == solo.frameVersion }) else {
         throw fault("检测框变化无法对应时应提示待核对，不猜测绑定")
     }
     try index.remove(.face, sources: [solo.frameVersion!])
@@ -756,4 +783,34 @@ func testLocalPeople(in folder: URL) throws {
         guard remains == (shot.id == last.id) else { throw fault("最后一份允许的副本被删除后，旧特征不能自动恢复") }
     }
     print("PASS · 逐副本删除，最后一份可用副本消失后清除人脸特征")
+    // A placement warning is independent of NAS action history. Reviewing
+    // one rendering must not discard its assignments or silence a newer one.
+    let checks = try Ratings(folder.appendingPathComponent("Review/ratings.sqlite"))
+    try checks.peopleSQL("CREATE TABLE local_people(id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
+    let frame = one.frameVersion!
+    var journal = FaceExchange(service: "fixture")
+    journal.review = [frame]
+    journal.stamps = [frame: "original"]
+    journal.published[frame] = "prior"
+    func putJournal() throws {
+        let data = try JSONEncoder().encode(["exchange": journal])
+        try checks.peopleSQL("INSERT OR REPLACE INTO local_people VALUES(1,?)", [String(decoding: data, as: UTF8.self)])
+    }
+    try putJournal()
+    let tickets = try FaceCheck.pending(checks, service: "fixture")
+    guard tickets.count == 1, let ticket = tickets.first, ticket.frame == frame,
+          try FaceCheck.pending(checks, service: "another").isEmpty else { throw fault("待核对项目跨服务") }
+    try ticket.acknowledge(checks, service: "fixture")
+    guard try FaceCheck.pending(checks, service: "fixture").isEmpty,
+          try checks.payloads(FaceExchange.self, "SELECT json_extract(payload,'$.exchange') FROM local_people").first?.review == [frame]
+    else { throw fault("核对只确认本机提醒，原始记录应保留") }
+    journal.stamps?[frame] = "changed"
+    try putJournal()
+    guard try FaceCheck.pending(checks, service: "fixture").count == 1 else { throw fault("新版本应重新核对") }
+    do {
+        try ticket.acknowledge(checks, service: "fixture")
+        preconditionFailure("旧确认不得应用到新版本")
+    } catch PeopleDirectoryError.changed {}
+    print("PASS · 人脸待核对按设备与画面版本确认，保留旧归属且拒绝过期确认")
+
 }

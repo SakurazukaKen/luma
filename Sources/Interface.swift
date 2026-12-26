@@ -231,8 +231,9 @@ extension Browser: NSViewToolTipOwner {
         let h = bounds.height
         let x = sidebar
         let railHeight: CGFloat = strip && !grid ? 92 + ThumbnailScrollbar.gutter : 0
-        let bottom = h - 32 - railHeight - 56
-        media = R(x: x, y: 58, width: width, height: bottom - 58)
+        let bottom = h - (embedded ? 0 : 32) - railHeight - 56
+        let top: CGFloat = embedded ? 0 : 58
+        media = R(x: x, y: top, width: width, height: max(0, bottom - top))
         rail = R(x: x, y: bottom + 56, width: width, height: railHeight)
         var visible = [Int]()
         if !list.isEmpty {
@@ -252,6 +253,7 @@ extension Browser: NSViewToolTipOwner {
         #if LUMA2
         // A row label can still be in the clip after its image has scrolled out.
         let shown = visible.filter { thumbnailFrame($0).intersects(grid ? media : rail) }
+        if embedded { requestMoreMembers(visible: shown) }
         let tiles = visibleThumbnails.update(self, visible: shown)
         pipe.update(list, index, direction, shown, zoom, grid, info: showInfo, tiles: tiles)
         #else
@@ -262,6 +264,11 @@ extension Browser: NSViewToolTipOwner {
             if !grid && strip { drawFilm(visible) }
             thumbnailScrollbar?.draw(hover: hover)
             drawControls(s, bottom)
+        } else if embedded {
+            #if LUMA2
+            let text = faceSession?.busy == true || faceSession?.paging == true ? "正在读取照片…" : "当前没有可用的照片"
+            label(text, media, 15, sub, .medium, .center)
+            #endif
         } else if welcomesSelection || awaitsConnection {
             drawWelcome()
         } else {
@@ -308,12 +315,14 @@ extension Browser: NSViewToolTipOwner {
                 }
             }
         }
-        box(R(x: 0, y: 0, width: w, height: 58), bar)
-        drawInspectorHeader()
-        if let current, showInfo { drawInspector(current) }
-        if sidebar > 0 { drawSidebar() }
-        drawTop()
-        drawFooter()
+        if !embedded {
+            box(R(x: 0, y: 0, width: w, height: 58), bar)
+            drawInspectorHeader()
+            if let current, showInfo { drawInspector(current) }
+            if sidebar > 0 { drawSidebar() }
+            drawTop()
+            drawFooter()
+        }
         if !notice.isEmpty {
             let style = NSMutableParagraphStyle()
             style.alignment = .center
@@ -737,12 +746,16 @@ extension Browser {
         if let im = sharp ?? normal ?? pipe.get(s, .tile) {
             withClip(media) {
                 let factor = 1 / (window?.backingScaleFactor ?? 2)
-                picture(
-                    im, area, false,
-                    zoom
-                        ? (sharp != nil
-                            ? factor : max(area.width / im.size.width, area.height / im.size.height) * 2) : nil,
-                    offset)
+                let scale: CGFloat? = zoom
+                    ? (sharp != nil ? factor : max(area.width / im.size.width, area.height / im.size.height) * 2) : nil
+                picture(im, area, false, scale, offset)
+                #if LUMA2
+                if displayedFaces.indices.contains(index), displayedFaces[index].frame == s.frameVersion,
+                   let rect = displayedFaces[index].outline(in: pictureFrame(im, area, false, scale, offset)) {
+                    border(rect, .black.withAlphaComponent(0.66), 4, 4)
+                    border(rect, accent, 4, 2)
+                }
+                #endif
             }
         }
         let q: Quality = zoom ? .detail : .view
@@ -801,7 +814,7 @@ extension Browser {
             }
         }
     }
-    private func thumbnailFrame(_ i: Int) -> R {
+    func thumbnailFrame(_ i: Int) -> R {
         if grid {
             return R(x: sidebar + 12 + CGFloat(i % columns) * cell,
                      y: media.minY + 16 + CGFloat(i / columns) * gridStep - gridY,
@@ -821,11 +834,16 @@ extension Browser {
         }
     }
     #if LUMA2
-    private func drawCheck(_ shot: Shot, in rect: R) {
-        let checked = checkedPhotos.contains(shot.cacheID)
+    private func drawCheck(_ shot: Shot, at position: Int, in rect: R) {
+        let face = displayedFaces.indices.contains(position) ? displayedFaces[position] : nil
+        let checked = face.map { faceSession?.checked.contains($0.id) == true } ?? checkedPhotos.contains(shot.cacheID)
         box(rect.insetBy(dx: 2, dy: 2), bg.withAlphaComponent(0.85), 6)
         icon(checked ? "checkmark.square.fill" : "square", rect, 16, checked ? accent : sub)
         hit(rect) { [unowned self] in
+            if let face, let faceSession {
+                faceSession.check(face, extending: NSEvent.modifierFlags.contains(.shift))
+                return
+            }
             if !checkedPhotos.insert(shot.cacheID).inserted { checkedPhotos.remove(shot.cacheID) }
         }
     }
@@ -844,8 +862,13 @@ extension Browser {
                     select(i)
                 }
                 #if LUMA2
+                if displayedFaces.indices.contains(i), displayedFaces[i].id == faceSession?.detail?.cover.id {
+                    let badge = R(x: r.maxX - 50, y: r.minY + 5, width: 44, height: 22)
+                    box(badge, bg.withAlphaComponent(0.85), 6)
+                    label("封面", badge, 11, accent, .medium, .center)
+                }
                 let check = R(x: r.minX + 4, y: r.minY + 4, width: 26, height: 26)
-                if media.contains(check) { drawCheck(s, in: check) }
+                if media.contains(check) { drawCheck(s, at: i, in: check) }
                 #endif
             }
         }
@@ -867,7 +890,7 @@ extension Browser {
         let previous = R(x: mid - 126, y: y + 11, width: 34, height: 34)
         #if LUMA2
         let fileX = x + 24
-        drawCheck(s, in: R(x: x + 5, y: y + 15, width: 26, height: 26))
+        drawCheck(s, at: index, in: R(x: x + 5, y: y + 15, width: 26, height: 26))
         #else
         let fileX = x
         #endif
@@ -898,7 +921,7 @@ extension Browser {
         button(R(x: mid + 92, y: y + 11, width: 34, height: 34), "chevron.right") { [unowned self] in
             select(index + 1)
         }
-        let compare: CGFloat = list.count < 2 || width < 660 ? 0 : width >= 790 ? 74 : 40
+        let compare: CGFloat = embedded || list.count < 2 || width < 660 ? 0 : width >= 790 ? 74 : 40
         if compare > 0 {
             button(R(x: w - 88 - compare, y: y + 12, width: compare - 6, height: 32),
                    "rectangle.split.2x1", compare > 40 ? "对比" : "") { [unowned self] in compareDetails() }

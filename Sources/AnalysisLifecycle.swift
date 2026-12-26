@@ -83,6 +83,9 @@ struct AnalysisLifecycle {
     var versions: URL { directory.appendingPathComponent("AnalysisVersions") }
 
     func clear() throws {
+        #if LUMA2
+        if directory.standardizedFileURL == support.standardizedFileURL { try PeoplePortraitCache.clearDisk() }
+        #endif
         if SemanticIndex.exists(in: directory) {
             try SemanticIndex(directory: directory).clear()
         }
@@ -173,6 +176,9 @@ struct AnalysisLifecycle {
         // Face and Gemma descriptors expire on the last permitted copy's deletion,
         // including while the original remains recoverable in the bin.
         let withdrawn = Set(removed.values.joined()).subtracting(allowed).subtracting(clear)
+        if directory.standardizedFileURL == support.standardizedFileURL, !clear.isEmpty || !withdrawn.isEmpty {
+            try PeoplePortraitCache.clearDisk(frames: clear.union(withdrawn))
+        }
         if !withdrawn.isEmpty {
             try index.remove(.face, sources: withdrawn.intersection(index.faceSources(flag: StopFlag())))
             try index.remove(.semantic, sources: withdrawn.intersection(index.gemmaSources(flag: StopFlag())))

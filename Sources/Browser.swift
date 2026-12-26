@@ -109,7 +109,21 @@ final class Browser: NSView {
     let singlePhoto = false
     #endif
     let db: Ratings
-    let pipe = Pipeline()
+    let pipe: Pipeline
+    #if LUMA2
+    weak var memberViewer: Browser?
+    var faceSession: PeopleSession?
+    var displayedFaces = [PeopleFace]()
+    var displayedRevision: UUID?
+    var requestingMembers = false
+    #endif
+    var embedded: Bool {
+        #if LUMA2
+        return faceSession != nil
+        #else
+        return false
+        #endif
+    }
     var excluded = Set(LibrarySettings().exclusions)
     var localAIExcluded = Set(LibrarySettings().aiExclusions) {
         didSet {
@@ -140,7 +154,10 @@ final class Browser: NSView {
     var pairedRetry: DispatchWorkItem?
     var pairedFailures = 0
     var pairedBackupChecked = false
-    var pairedSync: StopFlag?
+    var pairedSync: StopFlag? {
+        didSet { if pairedSync !== oldValue { pairedPeopleLibrary = nil } }
+    }
+    var pairedPeopleLibrary: PeopleLibrary?
     var watchingRatings = false
     var pendingRatingCheck = false
     var checkingMount = false
@@ -320,6 +337,7 @@ final class Browser: NSView {
     var grid = false {
         didSet {
             #if LUMA2
+            if faceSession?.photoGrid != grid { faceSession?.photoGrid = grid }
             dispatchSession?.update()
             #endif
         }
@@ -380,8 +398,24 @@ final class Browser: NSView {
     var stripMax: CGFloat { max(0, CGFloat(list.count) * 112 + 24 - width) }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+    #if LUMA2
+    // The embedded browser only owns its viewport. Share the regular render
+    // pipeline and rating store without replacing their callbacks or observers.
+    init(people: PeopleSession, parent: Browser) {
+        db = parent.db
+        pipe = parent.pipe
+        super.init(frame: .zero)
+        faceSession = people
+        parent.memberViewer = self
+        inspectorMode = nil
+        side = false
+        grid = people.photoGrid
+        wantsLayer = true
+    }
+    #endif
     init(_ db: Ratings) {
         self.db = db
+        pipe = Pipeline()
         super.init(frame: NSRect(x: 0, y: 0, width: 1330, height: 840))
         NotificationCenter.default.addObserver(self, selector: #selector(refreshCandidateSearch),
             name: .cosHistoryInvalidated, object: nil)
@@ -398,6 +432,7 @@ final class Browser: NSView {
         }
         pipe.changed = { [weak self] in
             #if LUMA2
+            self?.memberViewer?.needsDisplay = true
             self?.recoverOriginal()
             #endif
             self?.needsDisplay = true
@@ -750,6 +785,7 @@ final class Browser: NSView {
     // or read the pairing from the AppKit event loop.
     func selectingPhotos() {
         #if LUMA2
+        if let faceSession { faceSession.browser?.selectingPhotos(); return }
         MacWorkerController.shared.activity.editing()
         guard !singlePhoto, !root.isEmpty, sharedCheckpoint?.revoked != true else { return }
         if sendingSelection { selectionChanged = true; return }
@@ -818,6 +854,12 @@ final class Browser: NSView {
         }
         index = next
         #if LUMA2
+        if let faceSession {
+            if displayedFaces.indices.contains(index) { faceSession.focusedFace = displayedFaces[index].id }
+            reveal()
+            needsDisplay = true
+            return
+        }
         if old?.id != current?.id {
             checkSelectedSourceName()
             recoverOriginal()
@@ -921,6 +963,19 @@ final class Browser: NSView {
     func rate(_ v: Int, advance: Bool = false) {
         guard let s = current else { return }
         selectingPhotos()
+        #if LUMA2
+        if let faceSession {
+            guard let owner = faceSession.browser else { return }
+            if db.value(s) != v || db.conflict(s) != nil || (v == 0 && db.rating(s).choices.isEmpty) {
+                guard let edit = owner.save(s, { try db.set(s, v) }) else { toast(owner.notice); return }
+                owner.history.append(UndoEntry(s, edit))
+                owner.rebuild(owner.current?.id, at: owner.index)
+            }
+            if owner.auto || advance { select(index + 1) }
+            needsDisplay = true
+            return
+        }
+        #endif
         let old = db.value(s)
         if old != v || db.conflict(s) != nil || (v == 0 && db.rating(s).choices.isEmpty) {
             guard let edit = save(s, { try db.set(s, v) }) else { return }
@@ -1100,6 +1155,7 @@ final class Browser: NSView {
         #endif
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if embedded { return super.performKeyEquivalent(with: event) }
         #if LUMA2
         if let page = workspace?.tool as? TaskWorkspace, page.showingBin,
            event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command,
@@ -1148,6 +1204,20 @@ final class Browser: NSView {
             return
         }
         #if LUMA2
+        if let faceSession {
+            if k == 53 {
+                if zoom { toggleZoom() }
+                else if !grid { switchMode(true) }
+                else if !faceSession.locked { faceSession.back() }
+                return
+            }
+            if k == 48 { super.keyDown(with: e); return }
+            if e.charactersIgnoringModifiers?.lowercased() == "m", displayedFaces.indices.contains(index) {
+                faceSession.annotate(displayedFaces[index])
+                return
+            }
+            if ["i", "a"].contains(e.charactersIgnoringModifiers?.lowercased() ?? "") { return }
+        }
         if k == 53 && beforeSearch != nil { exitSearch(); return }
         if k == 53 && readingSourceFolder { refresh(); return }
         if e.modifierFlags.contains(.option), (k == 123 || k == 124 || k == 0), let page = currentSource?.page {
@@ -1207,6 +1277,7 @@ final class Browser: NSView {
     }
     override func accessibilityRole() -> NSAccessibility.Role? { .group }
     override func accessibilityLabel() -> String? {
+        if embedded { return (grid ? "人物照片网格" : "人物照片大图") + " · 第 \(current == nil ? 0 : index + 1) 张，共 \(list.count) 张" }
         if welcomesSelection { return "按 ⌘O 打开照片或文件夹，评分与标注保存在本机" }
         if awaitsConnection { return sourceTitle + " 未连接，按 ⌘K 连接 NAS，或按 ⌘O 打开照片或文件夹" }
         let info =
@@ -1257,7 +1328,7 @@ final class Browser: NSView {
         #endif
     }
     override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil, window != nil {
+        if newWindow == nil, window != nil, !embedded {
             #if LUMA2
             resetSearchEditor()
             folderProgress.cancel()
@@ -1274,7 +1345,7 @@ final class Browser: NSView {
         peopleEditor?.endBox(cancel: true)
         super.setFrameSize(newSize)
         needsLayout = true
-        reveal()
+        if !embedded { reveal() }
         needsDisplay = true
     }
     override func updateTrackingAreas() {
@@ -1285,7 +1356,7 @@ final class Browser: NSView {
                 rect: .zero, options: [.inVisibleRect, .activeInKeyWindow, .mouseMoved, .mouseEnteredAndExited],
                 owner: self, userInfo: nil))
         removeAllToolTips()
-        addToolTip(photoPoseButton, owner: self, userData: nil)
+        if !embedded { addToolTip(photoPoseButton, owner: self, userData: nil) }
     }
     override func mouseMoved(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
@@ -1330,7 +1401,7 @@ final class Browser: NSView {
             needsDisplay = true
             return
         }
-        if p.y >= 0, p.y < 58, let window, !window.styleMask.contains(.fullScreen) {
+        if !embedded, p.y >= 0, p.y < 58, let window, !window.styleMask.contains(.fullScreen) {
             if event.clickCount == 2 {
                 window.performZoom(self)
             } else if event.clickCount == 1 {

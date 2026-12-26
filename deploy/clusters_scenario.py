@@ -1,6 +1,7 @@
 """On an empty Unix-only test PG with schema luma_ai. Synthetic pixels and face observations only."""
 import base64
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -9,15 +10,20 @@ import sys
 import uuid
 import zlib
 
+from PIL import Image
+
 import analysis_admin
 import devices
 import face_groups
+import face_regroup
 import gallery
 import ingest
 import jobs
 import people
 import protection
 import ratings
+import renditions
+from unittest.mock import patch
 from server import database
 
 
@@ -138,8 +144,46 @@ group = first["groups"][0]
 assert group["name"] == "" and group["count"] == 1 and group["cover"]["frame"] == digest(pixel(1))
 assert group["cover"]["revision"] == rev["a"] and group["cover"]["box"] == a["box"]
 A = group["id"]
+portrait_id = group["cover"]["id"]
+payload = dict(auth, members=[portrait_id])
+assert devices.dispatch(dict(token="worker", op="faces.portraits", payload=payload)) == {"error": "forbidden"}
+assert call("owner", "faces.portraits", **dict(payload, members=[portrait_id]*5))["state"] == "invalid"
+assert call("owner", "faces.portraits", **dict(payload, inventory="old"))["state"] == "inventory"
+assert call("owner", "faces.portraits", **dict(payload, token="old"))["state"] == "changed"
+before = first["version"]
+(root / "a.png").chmod(0o640)
+with patch.object(jobs, "source", side_effect=AssertionError("cold browse opened original")):
+    assert not call("owner", "faces.portraits", **payload)["tiles"]
+worker = renditions.PortraitQueue()
+worker.advance()
+with patch.object(jobs, "source", side_effect=AssertionError("cache hit opened original")):
+    tile = call("owner", "faces.portraits", **payload)["tiles"][portrait_id]
+    assert not renditions.PortraitQueue().advance()
+print("PASS portrait requests never open originals and worker restarts reuse cached covers")
+assert tile["frame"] == group["cover"]["frame"] and tile["box"] == a["box"]
+assert Image.open(BytesIO(base64.b64decode(tile["jpeg"]))).size == (384, 384)
+assert mac()["version"] == before
+assert ingest.scan(root) and mac()["version"] == before
+print("PASS metadata-only change keeps face reads and portrait crops on the same inventory")
 submit("b", a)
 submit("c", b)
+# A query resembles only the discarded seed. Use real merge history,
+# then roll back so the two original groups can still share a frame.
+with database() as db:
+    groups = face_groups.request(db, dict(action="list"))
+    ids = [g["id"] for g in groups["groups"]]
+    assert ids[0] == A
+    result = face_groups.request(db, dict(action="merge", groups=ids, version=groups["version"]))
+    assert result["state"] == "ok"
+    reps = list(face_groups.representatives(db, "incoming"))
+    assert [str(x) for x in face_groups.assign([b["vector"]], reps)] == [A]
+    assert face_groups.assign([a["vector"], b["vector"]], reps) == [None, None]
+    replay = face_regroup.regroup(db, benchmark=True)
+    assert replay["replay"]["held"] == replay["replay"]["incremental"]["correct"] == 1
+    assert replay["cold_start"]["pairs"]["labeled"] == 3
+    assert str(face_groups.match_frame(db, "incoming", [b["vector"]])[0]) == A
+    db.rollback()
+print("PASS face recruited by absorbed seed, same-frame ambiguity and held-out merge history")
 submit("scope/pair", b, a)
 submit("empty")
 assert devices.dispatch(dict(token="worker", op="faces.sync", payload={})) == {"error": "forbidden"}
@@ -155,10 +199,28 @@ assert paired["faces"]["detections"] == [b, a]
 assert len({m["group"] for m in paired["members"]}) == 2
 assert next(m["group"] for m in paired["members"] if m["box"] == a["box"]) == A
 assert sync(version=shared["version"])["rows"] == []
+assert call("owner", "protection.check", token=auth["token"], capabilities=True)["faceManifest"] == 1
+manifest = sync(manifest=True)
+assert manifest["complete"] and manifest["version"] == shared["version"]
+assert sync(manifest=True, version=manifest["version"])["unchanged"]
+assert sync(manifest=True, token="stale")["state"] == "changed"
+assert sync(frames=[paired["frame"], paired["frame"]], version=manifest["version"])["state"] == "invalid"
+key = base64.b64encode(hashlib.sha256(paired["frame"].encode()).digest()[:16]).decode()
+stamp = dict(manifest["stamps"])[key]
+assert len(stamp) == 64
+delta = sync(frames=[paired["frame"]], version=manifest["version"], cached={paired["frame"]: stamp[:32]})
+assert len(delta["rows"]) == 1 and delta["rows"][0]["faces"] is None
+assert delta["rows"][0]["members"] == paired["members"]
+assert sync(frames=[paired["frame"]], version=manifest["version"])["rows"][0]["faces"] == paired["faces"]
 print("PASS authorized face exchange returns distinct stable groups with descriptors, unchanged replay")
 assert mac(version=first["version"]) == first
 # Metadata edits keep both the existing page boundary and its matching frames.
 renamed = mac("rename", version=first["version"], group=A, name="初选")
+revised = sync(manifest=True, version=manifest["version"])
+assert not revised["unchanged"] and dict(revised["stamps"])[key][:32] == stamp[:32]
+assert dict(revised["stamps"])[key][32:] != stamp[32:]
+assert sync(frames=[paired["frame"]], version=manifest["version"])["state"] == "stale"
+print("PASS rename changes membership metadata only, cached features omitted, stale delta refused")
 assert call("owner", "protection.check", token=auth["token"], checkInventory=auth["inventory"],
             checkPeople=True)["peopleVersion"] == mac()["version"]
 assert mac(version=renamed["version"], offset=1)["groups"] == []
@@ -193,8 +255,24 @@ for action, attrs in (("cover", dict(member=foreign)), ("split", dict(members=[h
                       ("split", dict(members=[m["id"] for m in members]))):
     assert web(action, version=version, group=A, **attrs) == dict(state="invalid")
 assert web()["version"] == version
+prior_stamp = ingest.stamp((root / "b.png").stat())
+(root / "b.png").chmod(0o640)
+current_stamp = ingest.stamp((root / "b.png").stat())
+assert current_stamp[:4] == prior_stamp[:4] and current_stamp != prior_stamp
+while worker.advance():
+    pass
 changed = mac("cover", version=version, group=A, member=head)
+with patch.object(renditions, "isolated_portrait", wraps=renditions.isolated_portrait) as crop:
+    while worker.advance():
+        pass
+    assert crop.call_count == 1
+with database() as db:
+    assert {str(r[0]) for r in db.execute("SELECT member FROM luma_ai.face_portraits")} == {head, foreign}
+print("PASS replacing a cover evicts the old crop and renders only the changed group")
 assert changed["state"] == "ok" and changed["group"] == A
+assert mac()["groups"][0]["cover"]["id"] == head
+assert ingest.scan(root) and mac(version=changed["version"])["groups"][0]["cover"]["id"] == head
+print("PASS changing cover before the next scan survives a ctime-only update and refresh")
 assert mac("rename", version=version, group=A, name="Late") == dict(state="stale")
 updated = web("rename", version=changed["version"], group=A, name="  跨年  ")
 named = mac(q="跨", version=updated["version"])
@@ -338,6 +416,8 @@ assert web() == dict(state="stale")
 call("owner", "protection.clear", id=str(uuid.uuid4()))
 assert web() == dict(state="disabled")
 with database() as db:
+    assert not db.execute("SELECT 1 FROM luma_ai.face_portraits").fetchone()
+with database() as db:
     jobs.install(db, FACE)
 assert web()["total"] == 0
 print("PASS pause, exact rebuild, duplicate, revoked cover, scoped and full erasure, offline and replaced sources")
@@ -361,16 +441,51 @@ submit("last", a)
 before = web()
 anchor, left, right = before["groups"]
 assert anchor["count"] == 2 and anchor["id"] == fallback["id"] and anchor["cover"] == fallback["cover"]
+while worker.advance():
+    pass
 with database() as db:
+    assert db.execute("SELECT count(*) FROM luma_ai.face_portraits").fetchone() == (3,)
     merged = face_groups.request(db, dict(action="merge", version=listed["version"],
                                          groups=[anchor["id"], left["id"], right["id"]]))
     assert merged["state"] == "ok" and merged["group"] == anchor["id"]
     kept = face_groups.request(db, dict(action="members", version=merged["version"], group=anchor["id"]))
     assert kept["total"] == 4 and kept["group"]["cover"] == fallback["cover"]
+    assert not worker.reconcile(db, face_groups.snapshot(db)[1])
+    assert db.execute("SELECT member::text FROM luma_ai.face_portraits").fetchall() == [(fallback["cover"]["id"],)]
     db.rollback()
+print("PASS merge retains the chosen cached portrait and removes both absorbed covers without decoding")
 print("PASS manual merge pins the displayed substitute cover before absorbing older members")
 old_members = {m["id"] for g in before["groups"]
                for m in web("members", version=before["version"], group=g["id"])["members"]}
+# Preflight is read-only. Exercise the maintenance write and redirect paths
+# under rollback, so the legacy consolidation cases keep the same fixture.
+with database() as db:
+    report = face_regroup.regroup(db)
+    assert report["redirects"] == 2 and report["moved"] == 2, report
+    try:
+        face_regroup.regroup(db, "stale")
+        raise AssertionError("regroup accepted a stale plan")
+    except face_groups.Refused as error:
+        assert error.state == "stale"
+    assert face_groups.snapshot(db)[0] == before["version"]
+    face_regroup.regroup(db, report["plan"])
+    assert face_groups.resolve_groups(db, [left["id"], right["id"]]) == [anchor["id"]]*2
+    assert face_groups.snapshot(db)[0] != before["version"]
+    db.rollback()
+assert web() == before
+print("PASS regroup preflight, changed ticket rejection, old search references, rollback")
+with database() as db:
+    db.execute("UPDATE luma_ai.face_clusters SET managed=true WHERE id=ANY(%s::uuid[])", ([left["id"],right["id"]],))
+    db.execute("""INSERT INTO luma_ai.face_links(device,local_id,cluster)
+                  SELECT gen_random_uuid(),id::text,id FROM luma_ai.face_clusters WHERE managed""")
+    assert {str(g.key) for g in face_regroup.load(db)[0] if g.fixed} == {left["id"], right["id"]}
+    plan = face_regroup.regroup(db, include_imports=True)
+    face_regroup.regroup(db, plan["plan"], include_imports=True)
+    linked = db.execute("SELECT cluster::text FROM luma_ai.face_links WHERE local_id=ANY(%s)",
+                        ([left["id"], right["id"]],)).fetchall()
+    assert linked == [(anchor["id"],)]*2, (linked,anchor["id"],plan)
+    db.rollback()
+print("PASS imported groups are opt-in and device links follow the surviving seed")
 preview = maintain()
 assert preview["dry_run"] and preview["members"] == len(old_members) == 4 and preview["largest"] == 4
 assert preview["groups"] == preview["eligible"] == 3 and preview["merges"] == preview["moved"] == 2
@@ -884,8 +999,6 @@ print("PASS only still-valid covers compete when a concurrent split takes the ne
 
 # EXIF is outside a JPEG's visual digest. Face leases are bound to the
 # verified file digest, whereas subject confirmations use the visual digest.
-from PIL import Image
-
 for n in (1, 2):
     stem = f"portrait{n}"
     (root / (stem + ".arw")).write_bytes(stem.encode())

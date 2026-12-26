@@ -179,9 +179,10 @@ enum PeopleConflict: String, LocalizedError {
 }
 
 enum PeopleDirectoryError: LocalizedError {
-    case changed, stale, conflict
+    case changed, inventory, stale, conflict
     var errorDescription: String? {
         switch self {
+        case .inventory: return "NAS 照片清单已更新，请刷新后重试。"
         case .changed: return "人物分组或授权已变化，请刷新后重新选择。"
         case .stale: return "人物分组已更新，请刷新后重新选择。"
         case .conflict: return "所选组有同框人脸或人工记录冲突，请调整选择。"

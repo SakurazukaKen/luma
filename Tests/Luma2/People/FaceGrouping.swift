@@ -12,7 +12,7 @@ func testFaceGrouping(_ photos: [Shot]) throws {
     func review(_ frames: [[FaceDetection]]) -> FaceReview {
         var result = FaceReview()
         for (index, faces) in frames.enumerated() {
-            result.add(faces, on: photos[index], frame: String(index), people: [])
+            result.add(faces, on: photos[index % photos.count], frame: String(index), people: [])
         }
         return result
     }
@@ -43,6 +43,10 @@ func testFaceGrouping(_ photos: [Shot]) throws {
     // The second face prefers a different anchor but nearly ties for the first.
     let ambiguous = review([anchors, [face(0.66), face(0.6, 0.75, right: true)]])
     precondition(ambiguous.groups.map(\.members.count) == [1, 2, 1])
+    // A view far from the first face, corroborated by two later views.
+    let corroborated = review([[face(1)], [face(0.62)], [face(0.65)], [face(0.38)]]).groups
+    precondition(corroborated.map(\.members.count) == [4], "多张一致的自动组样本应接纳偏离首张的侧脸")
+    precondition(corroborated[0].scores(face(0.38)).best == 0.55, "新增样本不能盖过强直接匹配")
     let chain = review([[face(1)], [face(0.6)], [face(0)]])
     precondition(chain.groups.map(\.members.count) == [2, 1], "后续成员不能替换固定参照")
     print("PASS · 同框双向唯一与固定参照")

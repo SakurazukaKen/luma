@@ -10,6 +10,7 @@ struct FaceExchange: Codable {
     var after: String?
     var previous: Set<String>?
     var received = Set<String>()
+    var stamps: [String: String]?
     var published = [String: String]()
     var members = [String: String]()
     var aliases = [String: [String]]()
@@ -62,7 +63,7 @@ struct FaceExchange: Codable {
 
     struct Frame: Decodable {
         let frame, revision: String
-        let faces: Features
+        let faces: Features?
         let members: [Member]
         let review: Int?
         let decisionReview: Bool?
@@ -74,9 +75,32 @@ struct FaceExchange: Codable {
         let head: Int64?
         let rows: [Frame]
     }
+
+    struct Manifest: Decodable {
+        let token, version, profile: String
+        let head: Int64?
+        let stamps: [[String]]
+        let complete: Bool
+        let unchanged: Bool?
+    }
 }
 
 extension Browser {
+    // The protected inventory is complete before the much longer offline
+    // descriptor exchange. The manager can read the live NAS directory now.
+    func publishPeopleInventory(_ snapshot: SharedSnapshot, policy: SharedProtection, flag: StopFlag) {
+        guard pairedSync === flag, sharedSync === flag, !flag.value, root == snapshot.state.root,
+              !singlePhoto, !clearingAnalysis, snapshot.state.complete, snapshot.state.protected == true,
+              snapshot.state.revoked != true, policy.root == root, policy.service == snapshot.state.ratingService,
+              policy.page != nil, !policy.pending, policy.quarantineToken == nil, policy.revokedPairing == nil
+        else { return }
+        var access = policy.access(local: localAIExcluded, currentRoot: root)
+        access.browseOnly = mac.previousOnly
+        pairedPeopleLibrary = PeopleLibrary(url: db.url, root: root, checkpoint: snapshot.state,
+            photos: snapshot.photos, corrections: db.identities.corrections, access: access, exclusions: localAIExcluded)
+        if let manager = workspace?.tool as? PeopleSession, manager.managing { manager.resumeAfterSync() }
+    }
+
     func exchangeFaces(_ store: SharedLibrary, device: LibraryDevice, snapshot: SharedSnapshot,
                        policy: SharedProtection, flag: StopFlag, editsOnly: Bool = false) throws {
         guard let token = policy.page?.token, policy.quarantineToken == nil, !policy.pending,
@@ -87,7 +111,10 @@ extension Browser {
         let capabilities = try device.call("protection.check", ["token": token, "capabilities": true])
         guard capabilities["current"] as? Bool == true else { throw SharedResultFailure.changed }
         guard capabilities["faceExchange"] as? Int == 1 else { return }
-        db.owner { faceSync = flag }
+        db.owner {
+            faceSync = flag
+            publishPeopleInventory(snapshot, policy: policy, flag: flag)
+        }
         defer { db.owner { if faceSync === flag { faceSync = nil } } }
         let scope = db.owner { SharedAnalysisScope(self) }
         let input = PeopleLibrary(url: db.url, root: policy.root, checkpoint: snapshot.state,
@@ -95,15 +122,19 @@ extension Browser {
                                   access: policy.access(local: scope.exclusions), exclusions: scope.exclusions)
         let directory = try LocalPeople(library: input, flag: flag)
         let manualOnly = editsOnly || db.owner { holds.holds(.people) }
-        let result = try directory.exchange(device: device, snapshot: snapshot, flag: flag, manualOnly: manualOnly) { [self] in
+        let checkpoint = ExchangeCheckpoint(store, peer: device, snapshot: snapshot, policy: policy)
+        let result = try directory.exchange(device: checkpoint, snapshot: snapshot, flag: flag, manualOnly: manualOnly,
+                                            incremental: capabilities["faceManifest"] as? Int == 1) { [self] in
             guard db.owner({
                 scope.matches(self, root: policy.root) && pairedSync === flag && (editsOnly || copying == nil)
-            }), try store.checkpoint()?.cursor == snapshot.state.cursor,
-                  !policy.hasLocalChanges(directory: db.directory) else { throw SharedResultFailure.changed }
+            }) else { throw SharedResultFailure.inventory }
+            try checkpoint.check()
         }
+        let pending = result.review.isEmpty ? Set<String>() :
+            try Set(FaceCheck.pending(Ratings(input.url), service: device.serviceID).map(\.frame))
         db.owner {
             if root == policy.root, pairedSync === flag {
-                faceExchange = (root, result.frames, result.review)
+                faceExchange = (root, result.frames, result.review.intersection(pending))
                 if let version = result.change {
                     peopleCache?.clear()
                     if peopleSearch?.source == .local || peopleFilter?.source == .local { localFacesChanged() }

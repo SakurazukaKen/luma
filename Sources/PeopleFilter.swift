@@ -241,7 +241,9 @@ extension Browser {
 
     func peopleAccessChanged() {
         peopleAccessGeneration = UUID()
-        peopleCache?.clear()
+        NotificationCenter.default.post(name: FaceCheck.accessChanged, object: self)
+        pairedPeopleLibrary = nil
+        peopleCache?.clear(revoke: true)
         let active = workspace?.tool as? PeopleSession
         active?.accessChanged()
         if let draft = searchSession?.people, draft !== active { draft.accessChanged() }

@@ -194,6 +194,30 @@ def stamp(info):
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
+def same_version(before, after):
+    # Device, inode, size and mtime identify a candidate. SMB attributes can
+    # change ctime without editing a photo. Confirm those bytes before reuse.
+    return bool(before and len(before) == len(after) == 5 and before[:4] == after[:4])
+
+
+def matches_file(folder, name, before, after, digest):
+    if before == after:
+        return True
+    if not digest or not same_version(before, after):
+        return False
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or stamp(info) != after:
+            return False
+        content = hashlib.sha256()
+        for block in iter(lambda: stream.read(2 * 1024 * 1024), b""):
+            content.update(block)
+        return (base64.b64encode(content.digest()).decode() == digest
+                and stamp(os.fstat(fd)) == after
+                and stamp(os.stat(name, dir_fd=folder, follow_symlinks=False)) == after)
+
+
 def jpeg_header(data):
     # Same encoded image and orientation contract as JPEGFrame.swift.
     if not data.startswith(b"\xff\xd8"):
@@ -310,6 +334,15 @@ def evaluate(fd, folder, location, members, prior, now, full, settle, markers):
     unchanged = stamps == members
     if unchanged and state == "ready" and not full and restricted == any(f.get("aiExcluded") for f in files):
         return state, files
+    if (not unchanged and state == "ready" and stamps.keys() == members.keys()
+            and all(same_version(stamps[name], current) for name, current in members.items())):
+        digests = {item["path"]: item["sha256"] for item in files}
+        if not all(matches_file(fd, name, stamps[name], current, digests.get(folder + name))
+                   for name, current in members.items()):
+            return "settling", []
+        if not full and restricted == any(f.get("aiExcluded") for f in files):
+            return state, files
+        unchanged = True
     stable = unchanged and (state == "ready" or state == "settling" and now - observed >= settle)
     if not stable and (not proof or set(proof) != members.keys()):
         return "settling", []
@@ -395,6 +428,7 @@ def observe_batch(db, fd, folder, found, full, settle, check, markers, *, backfi
     # Digesting even one batch may take minutes. Leave no transaction open.
     db.commit()
     changes = []
+    refreshed = []
     published = False
     now = time.time()
     for location, members in found.items():
@@ -405,6 +439,11 @@ def observe_batch(db, fd, folder, found, full, settle, check, markers, *, backfi
         if deleted and prior[1] == members:
             continue
         state, files = evaluate(fd, folder, location, members, prior, now, full, settle, markers)
+        if (indexed and state == prior[0] == "ready" and files == prior[3] and members != prior[1]
+                and members.keys() == prior[1].keys()
+                and all(same_version(prior[1][name], current) for name, current in members.items())):
+            refreshed.append((location, members, prior[1], files))
+            continue
         if (state, members, files) != (prior[0], prior[1], prior[3]) or (not indexed and state == "ready"):
             photo = ratings.identity(files)
             info = Jsonb(capture(fd, files, photo)) if photo else None
@@ -422,7 +461,18 @@ def observe_batch(db, fd, folder, found, full, settle, check, markers, *, backfi
                 except Exception as error:
                     db.rollback()
                     print(f"Gemma enrollment deferred ({type(error).__name__})", file=sys.stderr)
-    return publish_groups(db, fd, found, changes, now, check) or published
+    published = publish_groups(db, fd, found, changes, now, check) or published
+    if refreshed:
+        verify_members(fd, [members for _, members, _, _ in refreshed])
+        check()
+        # Persist the verified observation without invalidating any cursor.
+        # Never overwrite a concurrent removal or a different generation.
+        with db.cursor() as cur:
+            cur.executemany("""
+                UPDATE public.nas_groups SET stamps=%s WHERE location=%s AND state='ready'
+                    AND stamps=%s AND files=%s
+            """, [(Jsonb(members), location, Jsonb(old), Jsonb(files)) for location, members, old, files in refreshed])
+    return published
 
 
 def publish_groups(db, fd, found, changes, now, check):

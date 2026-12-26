@@ -30,25 +30,69 @@ def clear_choice(first, second):
     return first >= MIN_COSINE and first >= second + (.01 if first >= HIGH_COSINE else .03)
 
 
+def group_choice(first, second, managed, support):
+    # Corroboration must come from a different frame in the same group.
+    if not managed:
+        return clear_choice(first, second)
+    if support >= .48:
+        return first >= .50 and first >= second + .04
+    return first >= .55 and first >= second + .08
+
+
+def appearance(vector, references, samples, center):
+    """Original views stay authoritative. A single new neighbour cannot bridge two people."""
+    top = second = -2.
+    for reference in references:
+        score = dot(vector, reference)
+        if score > top:
+            top, second = score, top
+        else:
+            second = max(second, score)
+    if top < .32 or center is None:
+        return top, second
+    first = top
+    for sample in samples:
+        score = dot(vector, sample)
+        second = max(second, min(first, score))
+        first = max(first, score)
+    if second >= .43:
+        # Only fixed references can outrank a strong direct match.
+        corroborated = max(min(first + .06, dot(vector, center)), (first + second) / 2)
+        top = max(top, min(.55, corroborated))
+    return top, second
+
+
+def centroid(vectors):
+    total = tuple(map(sum, zip(*vectors)))
+    length = math.sqrt(dot(total, total))
+    return tuple(x / length for x in total) if length > 1e-6 else None
+
+
 def assign(vectors, representatives):
-    """One fixed exemplar per group. Require a clear first choice in both directions."""
+    """Rank distinct groups, checking the reverse match across the whole frame."""
     if not vectors:
         return []
-    best = [(-2., -2., None, False)] * len(vectors)
+    best = [(-2., -2., None, False, -2.)] * len(vectors)
     for group, exemplar, *flags in representatives:
         managed = flags[0] if flags else False
-        scores = [dot(vector, exemplar) for vector in vectors]
+        others = flags[1] if len(flags) > 1 else ()
+        samples = flags[2] if len(flags) > 2 else ()
+        if others and samples:
+            samples = [v for v in samples if v not in others]
+        center = centroid([exemplar, *samples]) if samples else None
+        scores, support = zip(*(appearance(vector, (exemplar, *others), samples, center)
+                                for vector in vectors))
         top = max(scores)
         runner = max((score for score in scores if score != top), default=-2.)
         unique = top >= runner + FRAME_MARGIN and scores.count(top) == 1
         for i, score in enumerate(scores):
-            first, second, prior, reviewed = best[i]
+            first, second, prior, reviewed, evidence = best[i]
             if score > first:
-                best[i] = score, first, group if score == top and unique else None, managed
+                best[i] = score, first, group if score == top and unique else None, managed, support[i] if others else -2.
             elif score > second:
-                best[i] = first, score, prior, reviewed
-    return [group if (first >= .55 and first >= second + .08 if managed else clear_choice(first, second))
-            else None for first, second, group, managed in best]
+                best[i] = first, score, prior, reviewed, evidence
+    return [group if group_choice(first, second, managed, evidence) else None
+            for first, second, group, managed, evidence in best]
 
 
 PAGES = {"references", "history", "list", "members", "search", "similar"}
@@ -244,18 +288,71 @@ def copies(db):
 
 
 def representatives(db, frame):
-    # Only the first exemplar is compared. A run of slightly similar faces
-    # must not drift through a chain, and cover edits must not change matching.
+    # Only original seeds of explicit, still-applied merges may expand the
+    # reference set. Read live placements, never old vectors or cover choices.
     allowed, params = copies(db)
+    extras = defaultdict(list)
+    for group, slot, raw in db.execute(f"""
+        WITH seeds AS (
+            SELECT DISTINCT coalesce(r.target,h.target) AS target,(item.value->>'seed')::uuid AS member
+            FROM luma_ai.face_history h
+            LEFT JOIN luma_ai.face_redirects r ON r.source=h.target
+            CROSS JOIN LATERAL jsonb_each(h.prior->'groups') item
+            WHERE h.action='merge' AND h.outcome='applied' AND h.undone IS NULL
+        )
+        SELECT c.id,m.slot,j.faces FROM seeds s
+        JOIN luma_ai.face_members m ON m.id=s.member AND m.cluster=s.target
+        JOIN luma_ai.face_clusters c ON c.id=m.cluster
+        JOIN luma_ai.jobs j ON j.frame=m.frame AND j.profile=%s
+        WHERE m.slot IS NOT NULL AND NOT m.ignored AND NOT c.ignored AND m.id<>c.seed
+          AND EXISTS (SELECT FROM ({allowed}) a WHERE a.frame=m.frame)
+          AND NOT EXISTS (SELECT FROM luma_ai.face_pending p WHERE p.frame=m.frame)
+    """, (FACE_PROFILE, *params)):
+        extras[group].append(validate_faces(json.loads(raw))["detections"][slot]["vector"])
     with db.cursor(name="face_exemplars", binary=True) as cursor:
         cursor.execute(f"""
             SELECT c.id,c.sample,c.managed OR c.name<>'' FROM luma_ai.face_clusters c
             JOIN luma_ai.face_members m ON m.id=c.seed AND m.cluster=c.id
-            WHERE c.sample IS NOT NULL AND EXISTS (SELECT FROM ({allowed}) a WHERE a.frame=m.frame)
+            WHERE c.sample IS NOT NULL AND m.slot IS NOT NULL
+              AND EXISTS (SELECT FROM ({allowed}) a WHERE a.frame=m.frame)
+              AND NOT EXISTS (SELECT FROM luma_ai.face_pending p WHERE p.frame=m.frame)
               AND NOT EXISTS (SELECT FROM luma_ai.face_members r WHERE r.frame=%s AND r.cluster=c.id)
         """, (*params, frame))
         for group, sample, managed in cursor:
-            yield group, struct.unpack("<512f", sample), managed
+            yield group, struct.unpack("<512f", sample), managed, extras.get(group, ())
+
+
+def match_frame(db, frame, vectors):
+    """Shortlist by immutable views, then compare several observations across the group's life."""
+    if not vectors:
+        return []
+    rows = list(representatives(db, frame))
+    shortlist = set()
+    for vector in vectors:
+        ranked = [(max(dot(vector, v) for v in (seed, *views)), key) for key, seed, _, views in rows]
+        shortlist.update(key for score, key in sorted(ranked, reverse=True)[:8] if score >= .32)
+    if not shortlist:
+        return [None] * len(vectors)
+    allowed, params = copies(db)
+    samples = defaultdict(list)
+    # Select only eligible live members, using a bounded number of observation
+    # slots. Nothing derived is persisted across a split, revocation or undo.
+    for key, slot, raw in db.execute(f"""
+        WITH ranked AS (
+            SELECT m.cluster,m.frame,m.slot,
+                ntile(8) OVER (PARTITION BY m.cluster ORDER BY m.seq) AS bucket,m.seq
+            FROM luma_ai.face_members m JOIN luma_ai.face_clusters c ON c.id=m.cluster
+            WHERE m.cluster=ANY(%s::uuid[]) AND m.slot IS NOT NULL AND m.id<>c.seed
+              AND NOT m.ignored AND NOT c.ignored
+              AND NOT EXISTS (SELECT FROM luma_ai.face_pending p WHERE p.frame=m.frame)
+              AND EXISTS (SELECT FROM ({allowed}) a WHERE a.frame=m.frame)
+        )
+        SELECT r.cluster,r.slot,j.faces FROM (
+            SELECT DISTINCT ON (cluster,bucket) * FROM ranked ORDER BY cluster,bucket,seq
+        ) r JOIN luma_ai.jobs j ON j.frame=r.frame AND j.profile=%s
+    """, (list(shortlist), *params, FACE_PROFILE)):
+        samples[key].append(validate_faces(json.loads(raw))["detections"][slot]["vector"])
+    return assign(vectors, ((*row, samples.get(row[0], ())) for row in rows))
 
 
 def reseed(db):
@@ -326,7 +423,7 @@ def index(db, frame, result):
         return
     # Exact restorations still compete for the reverse match. Only unplaced
     # detections can consume an assignment, indexed by this run's slot.
-    groups = assign([face["vector"] for face in detections], representatives(db, frame))
+    groups = match_frame(db, frame, [face["vector"] for face in detections])
     annotations = db.execute(f"""
         SELECT model::text,edit->'person' FROM public.people_events, (SELECT %s::text AS source) input
         WHERE frame={annotation_frame("input.source")} AND active AND model IS NOT NULL AND edit->'person'->>'role' IN ('primary','secondary')
@@ -1091,30 +1188,87 @@ def verify_gallery(db, revisions):
     verify(db, rows)
 
 
+def face_manifest(db, horizon, after):
+    """Opaque comparisons only. Exact requested rows still go through source verification."""
+    allowed, params = copies(db)
+    # Hash shared attributes once per group. A large merged group may have
+    # hundreds of historical aliases and redirects.
+    rows = db.execute(f"""
+        WITH visible_frames AS MATERIALIZED (
+            SELECT DISTINCT ON (a.frame) a.frame, a.revision,
+                   encode(substr(sha256(convert_to(a.frame,'UTF8')),1,16),'base64') AS key
+            FROM ({allowed}) a
+            WHERE NOT EXISTS(SELECT FROM luma_ai.face_pending p WHERE p.frame=a.frame)
+            ORDER BY a.frame,a.revision
+        ), batch AS MATERIALIZED (
+            SELECT * FROM visible_frames WHERE key COLLATE "C" > %s ORDER BY key COLLATE "C" LIMIT 20001
+        ), attributes AS MATERIALIZED (
+            SELECT c.id,md5(jsonb_build_array(c.name,c.aliases,c.managed,c.ignored,c.profile,
+                ARRAY(SELECT source FROM luma_ai.face_redirects WHERE target=c.id ORDER BY source),
+                ARRAY(SELECT other FROM luma_ai.face_denials WHERE source=c.id ORDER BY other),
+                EXISTS(SELECT FROM luma_ai.face_history WHERE target=c.id
+                       AND outcome NOT IN ('applied','superseded')))::text) AS stamp,
+                c.cover,c.previous_covers FROM luma_ai.face_clusters c
+        ), assignments AS (
+            SELECT m.frame, jsonb_agg(jsonb_build_array(m.id,m.cluster,m.slot,m.box,m.ignored,
+                m.tag IS NOT NULL,g.stamp,m.id=g.cover,m.id=ANY(g.previous_covers),
+                (SELECT jsonb_agg(jsonb_build_array(e.id,e.action) ORDER BY e.seq)
+                 FROM luma_ai.face_corrections e WHERE e.member=m.id)) ORDER BY m.seq) AS members
+            FROM luma_ai.face_members m JOIN attributes g ON g.id=m.cluster
+            WHERE m.seq<=%s GROUP BY m.frame
+        )
+        SELECT b.key, left(encode(sha256(j.faces),'hex'),32) ||
+               md5(jsonb_build_array(b.revision,a.members)::text)
+        FROM batch b JOIN luma_ai.jobs j ON j.frame=b.frame AND j.profile=%s
+        LEFT JOIN assignments a ON a.frame=b.frame ORDER BY b.key COLLATE "C"
+    """, (*params, after or "", horizon, FACE_PROFILE)).fetchall()
+    return rows[:20000], len(rows) <= 20000
+
+
 def sync(db, device, payload):
     """Paired Macs only. Return complete frames, never split a co-occurrence across pages."""
     if payload.get("profile") != FACE_PROFILE:
         return dict(state="incompatible")
-    if (not payload.keys() <= {"profile", "token", "inventory", "version", "after"}
+    manifest = payload.get("manifest") is True
+    frames, cached = payload.get("frames"), payload.get("cached", {})
+    extra = {"manifest"} if manifest else {"frames", "cached"} if frames is not None else set()
+    if (not payload.keys() <= {"profile", "token", "inventory", "version", "after"} | extra
             or not all(isinstance(payload.get(k, ""), str) and len(payload.get(k, "")) <= 256
-                       for k in ("version", "after"))
+                       and "\0" not in payload.get(k, "") for k in ("version", "after"))
             or not valid(dict(action="list", token=payload.get("token"), inventory=payload.get("inventory")),
                          native=True)):
+        return dict(state="invalid")
+    if manifest and payload.get("after") and not payload.get("version"):
+        return dict(state="invalid")
+    if frames is not None and (
+            not isinstance(frames, list) or not 1 <= len(frames) <= 64 or "after" in payload
+            or not payload.get("version") or not isinstance(cached, dict)
+            or not all(isinstance(f, str) and len(f) in (44, 89) and "\0" not in f for f in frames)
+            or len(set(frames)) != len(frames) or not cached.keys() <= set(frames)
+            or not all(isinstance(v, str) and re.fullmatch("[0-9a-f]{32}", v) for v in cached.values())):
         return dict(state="invalid")
     if error := dispatch_jobs.mac_authorization(db, device, payload):
         return error
     try:
         after = payload.get("after")
-        version, horizon = snapshot(db, payload.get("version") if after else None)
+        version, horizon = snapshot(db, payload.get("version") if after or frames else None)
+        if manifest:
+            unchanged = not after and payload.get("version") == version
+            stamps, complete = ([], True) if unchanged else face_manifest(db, horizon, after)
+            return dict(state="ok", profile=FACE_PROFILE, token=payload["token"], version=version,
+                        stamps=stamps, complete=complete, unchanged=unchanged, head=face_history.head(db))
         rows = []
-        if after or payload.get("version") != version:
+        if frames or after or payload.get("version") != version:
             allowed, params = copies(db)
             page = db.execute(f"""
                 SELECT DISTINCT ON (a.frame) a.frame,a.location,a.revision,j.faces
                 FROM ({allowed}) a JOIN luma_ai.jobs j ON j.frame=a.frame AND j.profile=%s
-                WHERE a.frame>%s AND NOT EXISTS(SELECT FROM luma_ai.face_pending p WHERE p.frame=a.frame)
+                WHERE a.frame>%s AND (%s::text[] IS NULL OR a.frame=ANY(%s::text[]))
+                  AND NOT EXISTS(SELECT FROM luma_ai.face_pending p WHERE p.frame=a.frame)
                 ORDER BY a.frame,a.revision LIMIT 65
-            """, (*params, FACE_PROFILE, after or "")).fetchall()
+            """, (*params, FACE_PROFILE, after or "", frames, frames)).fetchall()
+            if frames and len(page) != len(frames):
+                raise Refused("stale")
             size = 0
             for frame, location, revision, raw in page:
                 size += len(raw)
@@ -1140,7 +1294,8 @@ def sync(db, device, payload):
                                AND h.outcome NOT IN ('applied','superseded')))
                     FROM luma_ai.face_members m WHERE m.frame=%s
                 """, (frame,)).fetchone()
-                rows.append(dict(frame=frame, revision=str(revision), faces=validate_faces(json.loads(raw)),
+                reuse = frame in cached and hashlib.sha256(raw).hexdigest()[:32] == cached[frame]
+                rows.append(dict(frame=frame, revision=str(revision), faces=None if reuse else validate_faces(json.loads(raw)),
                                  members=members, review=review, decisionReview=bool(decisions)))
             complete = len(rows) == len(page)
         else:

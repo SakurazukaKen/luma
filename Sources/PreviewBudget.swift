@@ -4,6 +4,7 @@ import Foundation
 // Foreground reads never wait for the disk sweep. Serialize the warmer
 // and preview writers so both consume the same remaining byte budget.
 enum PreviewBudget {
+    static let covers = cacheBase.appendingPathComponent("PeopleCovers", isDirectory: true)
     private static let lock = NSLock()
     private static var bytes: Int64?
 
@@ -28,6 +29,22 @@ enum PreviewBudget {
         }
     }
 
+    // The first half of a cover key identifies its exact source frame.
+    // Clear only matching crops when an original becomes ineligible.
+    static func removeCovers(frames: Set<String>? = nil) throws {
+        guard frames?.isEmpty != true, fm.fileExists(atPath: covers.path) else { return }
+        let prefixes = frames.map { Set($0.map(hashName)) }
+        try lock.withLock {
+            for url in try fm.contentsOfDirectory(at: covers, includingPropertiesForKeys: nil) where url.pathExtension == "jpg" {
+                let key = url.deletingPathExtension().lastPathComponent
+                guard key.utf8.count == 64, key.allSatisfy(\.isHexDigit),
+                      prefixes?.contains(String(key.prefix(32))) != false else { continue }
+                if unlink(url.path) != 0 && errno != ENOENT { throw fault("无法清除人物封面缓存") }
+                bytes = nil
+            }
+        }
+    }
+
     private static func available() -> Int64? {
         let free = try? cacheBase.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
         return free.map(Int64.init)
@@ -37,18 +54,21 @@ enum PreviewBudget {
         let settings = LibrarySettings()
         let limit = Int64(settings.previewGB * 1_000_000_000)
         let reserve = Int64(settings.minimumFreeGB) * 1_000_000_000
-        guard let free = available() else { return false }
+        guard size == 0 || limit > 0, let free = available() else { return false }
         if let bytes, bytes + size <= limit, free >= reserve + size { return limit > 0 }
         guard let entries = try? fm.contentsOfDirectory(at: cacheBase, includingPropertiesForKeys: nil) else { return false }
+        let portraits = (try? fm.contentsOfDirectory(at: covers, includingPropertiesForKeys: nil)) ?? []
         var candidates = [(path: String, size: Int64, used: timespec)]()
         var total: Int64 = 0
-        for url in entries where ["jpg", "camera"].contains(url.pathExtension) {
-            let key = url.deletingPathExtension().lastPathComponent
-            guard key.utf8.count == 32, key.allSatisfy(\.isHexDigit) else { continue }
-            var info = stat()
-            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else { continue }
-            total += info.st_size
-            candidates.append((url.path, info.st_size, info.st_mtimespec))
+        for (files, length) in [(entries, 32), (portraits, 64)] {
+            for url in files where ["jpg", "camera"].contains(url.pathExtension) {
+                let key = url.deletingPathExtension().lastPathComponent
+                guard key.utf8.count == length, key.allSatisfy(\.isHexDigit) else { continue }
+                var info = stat()
+                guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else { continue }
+                total += info.st_size
+                candidates.append((url.path, info.st_size, info.st_mtimespec))
+            }
         }
         // Leave a little headroom so a full cache doesn't require a
         // directory scan and sort on every subsequent write.

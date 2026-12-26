@@ -12,6 +12,8 @@ from unittest.mock import patch
 
 import devices
 import ingest
+import job_input
+import renditions
 import protection
 from server import database
 
@@ -302,3 +304,45 @@ with TemporaryDirectory() as tmp:
     assert ingest.scan(root, full=True)
     assert inventory()[0] == regular
     print("PASS · pending receipts, hidden paths, symlinks, AI exclusion and unchanged full verification")
+
+    # SMB clients can touch just a JPEG's attributes while browsing a RAW pair.
+    jpeg = recent / "IMG02.JPG"
+    row = next(g for g in regular["groups"] if g["location"] == "261201/img02")
+    key, rev = row["location"], row["revision"]
+    with database() as db:
+        db.execute("DELETE FROM public.nas_exclusions WHERE ai")
+        stamps, files, photo = db.execute("SELECT stamps,files,photo FROM public.nas_groups WHERE location=%s", (key,)).fetchone()
+    frame = protection.frame(photo, files)
+    member = next(f for f in files if f["path"].endswith(".JPG"))
+    volume = (root.stat().st_dev, root.stat().st_ino)
+
+    def read_face():
+        with patch.dict(os.environ, LUMA_JOB_ORIGINALS=str(root)), database() as db:
+            with job_input.source(db, key, rev, frame, protection.epoch(db)) as (_, fd):
+                assert os.read(fd, 3) == b"abc"
+
+    jpeg.chmod(0o600 if jpeg.stat().st_mode & 0o044 else 0o640)
+    assert stamps[jpeg.name][:4] == ingest.stamp(jpeg.stat())[:4] and stamps[jpeg.name] != ingest.stamp(jpeg.stat())
+    read_face()
+    with renditions.original(root, volume, member, stamps) as stream:
+        assert stream.read() == b"abc"
+    assert ingest.scan(root, automatic=True)
+    with database() as db:
+        assert db.execute("SELECT state,revision,stamps FROM public.nas_groups WHERE location=%s", (key,)).fetchone() == (
+            "ready", rev, dict(stamps, **{jpeg.name: ingest.stamp(jpeg.stat())}))
+    assert inventory()[0]["revision"] == regular["revision"]
+    print("PASS · metadata-only JPEG changes preserve live face access, renditions and inventory revision")
+
+    # A real replacement with the same mtime and length must still be rejected.
+    before = jpeg.stat()
+    jpeg.write_bytes(b"xyz")
+    os.utime(jpeg, ns=(before.st_atime_ns, before.st_mtime_ns))
+    try:
+        read_face()
+    except ingest.Changed:
+        pass
+    else:
+        raise AssertionError("A changed photo was accepted")
+    assert ingest.scan(root, automatic=True)
+    assert inventory()[1]["settling"] == 1
+    print("PASS · same length and mtime cannot mask changed JPEG content")

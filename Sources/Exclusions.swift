@@ -46,6 +46,9 @@ extension Browser {
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let point = convert(event.locationInWindow, from: nil)
+        #if LUMA2
+        if embedded { return memberMenu(at: point) }
+        #endif
         guard let row = folderRows.first(where: { $0.0.contains(point) })?.1 else { return nil }
         #if LUMA2
         if row.path.isEmpty {

@@ -78,6 +78,22 @@ if [[ ${LUMA_TEST_LMF2+x} || ${LUMA_TEST_EDITABLE_SAM+x} ]]; then
         page='Luma 2.app/Contents/Resources/Pose/pose.html'
         cmp deploy/web/pose.html "$root/originals/$page"
         grep -Fxq '<html lang="zh-CN" data-editable-sam="required">' "$root/sam/$page"
+        # The missing-file cases above restored the generic resources after
+        # signing each deliberately broken bundle. Reseal the complete one.
+        codesign --force --sign - --timestamp=none "$app"
+        codesign --verify --strict "$app"
+        # A valid generic package must not silently replace a private SAM build.
+        mkdir -p "$root/user/Applications"
+        ditto "$root/sam/Luma 2.app" "$root/user/Applications/Luma 2.app"
+        for incoming in "$root/originals" "$out"; do
+            if HOME="$root/user" LUMA_ALLOW_POSE_DOWNGRADE=0 bash deploy/luma2/install.sh "$incoming/Luma 2.app" > "$root/guard" 2>&1 ||
+                ! grep -Fq LUMA_ALLOW_POSE_DOWNGRADE "$root/guard"; then
+                cat "$root/guard" >&2
+                echo "未拦截遗漏 SAM 造型的更新" >&2
+                exit 1
+            fi
+            cmp "$root/user/Applications/$asset" "$root/sam/$asset"
+        done
         # A valid signature and a SAM-marked page are insufficient when
         # the bundled geometry itself is stale, and conversely.
         for stale in "$page" "$asset"; do

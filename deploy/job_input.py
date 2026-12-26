@@ -51,7 +51,7 @@ def source(db, location, revision, frame, epoch):
             parent = child
         fd = opened(name, 0, parent)
 
-        def verify():
+        def verify(*, initial=False):
             ingest.require_volume(Path(root), (device, inode))
             for directory, part, child in ancestry:
                 if not os.path.samestat(os.fstat(child), os.stat(part, dir_fd=directory, follow_symlinks=False)):
@@ -64,12 +64,16 @@ def source(db, location, revision, frame, epoch):
             for item in (primary, selected):
                 leaf = item["path"].rpartition("/")[2]
                 info = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
-                if (info.st_dev != device or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                        or ingest.stamp(info) != stamps.get(leaf)):
+                current = ingest.stamp(info)
+                if info.st_dev != device or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise ingest.Changed("Image changed")
+                if current != stamps.get(leaf):
+                    if not initial or not ingest.matches_file(parent, leaf, stamps.get(leaf), current, item["sha256"]):
+                        raise ingest.Changed("Image changed")
+                    stamps[leaf] = current
             if ingest.stamp(os.fstat(fd)) != stamps.get(name):
                 raise ingest.Changed("Input changed")
 
-        verify()
+        verify(initial=True)
         yield selected, fd
         verify()

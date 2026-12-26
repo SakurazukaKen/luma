@@ -2,6 +2,7 @@
 import AppKit
 import Combine
 import SwiftUI
+import CryptoKit
 
 // The paired device boundary mirrors face_groups.py. Use a real isolated
 // shared index and synthetic digests, without any pairing or mounted volume.
@@ -273,7 +274,12 @@ func runNASPeopleTests() throws {
     for state in ["stale", "changed", "inventory"] {
         let before = device.queries.count
         device.response = { _ in ["state": state] }
-        try changed { try nas.change(.cover(group: device.first, member: id), version: version, flag: flag) }
+        do {
+            _ = try nas.change(.cover(group: device.first, member: id), version: version, flag: flag)
+            throw fault("过期写入不可视作成功")
+        } catch let reason as PeopleDirectoryError {
+            precondition(reason == (state == "inventory" ? .inventory : state == "stale" ? .stale : .changed))
+        }
         guard device.queries.count == before + 1 else { throw fault("不可重放过期写入") }
     }
     let stopped = StopFlag()
@@ -312,6 +318,8 @@ func runNASPeopleTests() throws {
     try changed { try nas.search(groups: [device.first], mode: .all, version: "v1", flag: flag) }
     let paired = PeopleLibrary(url: url, root: device.root, checkpoint: state, photos: remote,
                                corrections: .init(), access: access, exclusions: [])
+    try checkWallSnapshot(device, library: paired)
+    try checkCoverRefresh(device, library: paired, state: state)
     try checkQuietDirectory(device, library: paired, state: state)
     try checkChangingDirectory(device, library: paired, state: state)
     try checkOfflineTransfer(device, local: local, library: paired, snapshot: shared.snapshot(root: device.root)!)
@@ -326,6 +334,134 @@ func runNASPeopleTests() throws {
     try changed { try nas.change(edits[0].0, version: "v1", flag: flag) }
     guard device.queries.count == afterRevocation else { throw fault("授权变更后不可发出编辑请求") }
     print("PASS · 分页版本漂移与请求途中授权变化整批失效")
+}
+
+private func checkCoverRefresh(_ device: PeopleDevice, library: PeopleLibrary, state: LibraryCheckpoint) throws {
+    let original = LibrarySettings()
+    var settings = original
+    settings.source = device.root
+    settings.save()
+    let (view, window) = try device.browser(library, state: state)
+    defer { window.contentView = nil; original.save() }
+    var version = "start", reject = "inventory", writes = 0, cover = 1
+    var rotate = false
+    device.response = { [unowned device] fields in
+        var row = device.group(1)
+        row["count"] = 2
+        row["cover"] = device.member(cover)
+        switch fields["action"] as? String {
+        case "list":
+            if rotate {
+                rotate = false
+                device.inventory = "snapshot"
+                return ["state":"inventory"]
+            }
+            return ["state":"ok", "version":version, "total":1, "groups":[row]]
+        case "members":
+            guard fields["version"] as? String == version else { return ["state":"stale"] }
+            return ["state":"ok", "version":version, "group":row, "total":2, "members":[device.member(1),device.member(2)]]
+        case "cover":
+            writes += 1
+            guard fields["version"] as? String == version else { throw fault("不应沿用旧版本") }
+            if reject == "inventory" { device.inventory = "new" }
+            version += "x"
+            if !reject.isEmpty { return ["state":reject] }
+            cover = 2
+            return ["state":"ok", "version":version, "group":device.first]
+        default: throw fault("意外的人物请求")
+        }
+    }
+    view.showFaceManagement()
+    let manager = view.workspace!.tool as! PeopleSession
+    settle(manager)
+    manager.open(manager.groups[0])
+    settle(manager)
+    let chosen = manager.members[1]
+    for reason in ["inventory", "stale"] {
+        reject = reason
+        let before = writes
+        manager.cover(chosen)
+        settle(manager)
+        guard writes == before + 1, manager.focusedFace == chosen.id, manager.detail?.id == device.first,
+              manager.detail?.cover.id != chosen.id, manager.issue.contains("未保存") else {
+            throw fault("换封面后应更新清单并保留待确认的照片 · " + manager.issue)
+        }
+    }
+    reject = ""
+    manager.cover(chosen)
+    settle(manager)
+    guard writes == 3, manager.detail?.cover.id == chosen.id, manager.groups.first?.cover.id == chosen.id,
+          manager.issue.isEmpty else { throw fault("重新确认封面失败") }
+    manager.back()
+    rotate = true
+    manager.reload()
+    settle(manager)
+    guard manager.issue.isEmpty, manager.groups.first?.cover.id == chosen.id, writes == 3,
+          view.sharedCheckpoint?.cursor == "snapshot" else { throw fault("刷新必须主动获取新清单 · " + manager.issue) }
+    let upload = TransferJob(route: .backup, source: view.target.path, destination: view.root, items: [])
+    view.copying = StopFlag()
+    view.transfers.jobs = [upload]
+    view.transfers.active = upload.id
+    let transfer = view.copying
+    var rejected = 0
+    let normal = device.response
+    device.response = { [unowned device] fields in
+        if fields["action"] as? String == "list" && rejected < 2 {
+            rejected += 1
+            device.inventory = "during-upload-\(rejected)"
+            return ["state":"inventory"]
+        }
+        return try normal(fields)
+    }
+    manager.reload()
+    settle(manager)
+    guard rejected == 2, manager.issue.isEmpty, manager.groups.first?.cover.id == chosen.id, writes == 3,
+          view.sharedCheckpoint?.cursor == "during-upload-2", view.copying === transfer, view.transfers.active == upload.id
+    else { throw fault("手动上传时人物刷新仍在用旧清单 · " + manager.issue) }
+    device.response = normal
+    view.copying = nil
+    view.transfers.active = nil
+    view.transfers.jobs = []
+    rotate = true
+    manager.reload()
+    settle(manager)
+    print("PASS · 传输期间按需更新被拒绝的清单，只重试人物读取，上传和改名均不重放")
+    manager.open(manager.groups[0])
+    settle(manager)
+    reject = "changed"
+    manager.cover(manager.members[0])
+    settle(manager)
+    guard manager.groups.isEmpty, manager.detail == nil, writes == 4 else { throw fault("真实授权变化必须停止") }
+    print("PASS · 清单变化主动刷新，换封面保留原照片待确认，授权变化不重试")
+}
+
+private func checkWallSnapshot(_ device: PeopleDevice, library: PeopleLibrary) throws {
+    let recent = NASPeople.Wall(), flag = StopFlag()
+    var version = "wall1"
+    var offsets = [Int]()
+    device.response = { [unowned device] fields in
+        guard fields["action"] as? String == "list", let offset = fields["offset"] as? Int,
+              fields["limit"] as? Int == 80 else { throw fault("人物墙应按 80 组读取") }
+        offsets.append(offset)
+        let rows = ((offset + 1)...min(81, offset + 80)).map { i -> PeopleDevice.JSON in
+            var row = device.group(i)
+            row["id"] = String(format: "10000000-0000-4000-8000-%012d", i)
+            return row
+        }
+        return ["state":"ok", "version":version, "total":81, "groups":rows]
+    }
+    func read(_ offset: Int) throws -> [PeopleGroup] {
+        let directory = try NASPeople(library: library, device: device, flag: flag)
+        return try directory.wall(recent, offset: offset, version: offset == 0 ? nil : version, flag: flag).rows
+    }
+    let first = try read(0), last = try read(80), restored = try read(0)
+    guard first.count == 80, last.count == 1, restored.map(\.id) == (first + last).map(\.id),
+          restored.last?.cover.shot?.sharedRevision == 81, offsets == [0, 80, 0] else {
+        throw fault("重新进入应核对首屏后复用同版本已读页")
+    }
+    version = "wall2"
+    guard try read(0).count == 80 else { throw fault("版本改变后应丢弃已读页") }
+    print("PASS · NAS 人物墙复用同版本的已读页，变更后重新分页")
 }
 
 private func checkChangingDirectory(_ device: PeopleDevice, library: PeopleLibrary, state: LibraryCheckpoint) throws {
@@ -900,6 +1036,36 @@ private func checkOfflineTransfer(_ device: PeopleDevice, local: Shot, library: 
     }
     defer { device.response = { _ in throw fault("意外的人物请求") } }
     try exchange()
+    do {
+        let original = device.response
+        defer { device.response = original }
+        var generation = "before", requested = [String]()
+        device.response = { fields in
+            var reply = try original(fields)
+            reply["version"] = generation
+            if fields["manifest"] as? Bool == true {
+                reply["rows"] = nil
+                reply["stamps"] = (1...8).map { i in
+                    let key = Data(SHA256.hash(data: Data(device.frame(i).utf8)).prefix(16)).base64EncodedString()
+                    return [key, String(repeating: "a", count: 63) + (i == 8 && generation != "before" ? "b" : "a")]
+                }
+            } else {
+                requested += fields["frames"] as? [String] ?? []
+                guard requested == [device.frame(8)], (fields["cached"] as? [String: String])?[device.frame(8)] != nil
+                else { throw fault("增量同步重复下载了未变化的画面") }
+                var row = (reply["rows"] as! [PeopleDevice.JSON])[7]
+                row["faces"] = nil
+                reply["rows"] = [row]
+            }
+            return reply
+        }
+        let first = try directory().exchange(device: device, snapshot: snapshot, flag: flag, incremental: true, verify: {})
+        guard first.frames.isEmpty, requested.isEmpty else { throw fault("同版本不应重新传输人脸特征") }
+        generation = "after"
+        let next = try directory().exchange(device: device, snapshot: snapshot, flag: flag, incremental: true, verify: {})
+        guard next.frames == [device.frame(8)] else { throw fault("增量同步应只接收变化的归属") }
+        print("PASS · 同版本直接建立基线，八张仅一张变化时只读该画面的归属，复用原特征")
+    }
     let offline = try directory()
     let page = try offline.list(q: "", offset: 0, limit: 48, version: nil, flag: flag)
     let members = try offline.members(group: device.first, offset: 0, limit: 48, version: page.version, flag: flag).rows
@@ -1051,13 +1217,14 @@ private func checkLiveDirectory(_ device: PeopleDevice, library: PeopleLibrary, 
     view.rebuild()
     let window = NSWindow(contentRect: view.bounds, styleMask: [.titled], backing: .buffered, defer: false)
     window.contentView = view
-    var version = "online1", reject = false, listings = 0
+    var version = "online1", reject = false, listings = 0, disconnect = false
     let submitted = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
     var searches = 0
     device.response = { [unowned device] fields in
         switch fields["action"] as? String {
         case "list":
             listings += 1
+            if disconnect { disconnect = false; throw DeviceFailure.connection }
             if listings == 1 { return ["state":"inventory"] }
             return ["state":"ok", "version":version, "total":1, "groups":[device.group(1)]]
         case "references":
@@ -1128,6 +1295,41 @@ private func checkLiveDirectory(_ device: PeopleDevice, library: PeopleLibrary, 
         throw fault("权限失效不得重试或显示本机替代结果")
     }
     print("PASS · 已有离线索引优先查在线人物，轮询后重验提交，目录过期仅重试读，授权变化拒绝")
+    let (managerView, host) = try device.browser(library, state: state)
+    defer { host.contentView = nil }
+    let sync = StopFlag()
+    managerView.pairedSync = sync
+    managerView.sharedSync = sync
+    managerView.showFaceManagement()
+    let manager = managerView.workspace!.tool as! PeopleSession
+    guard manager.groups.isEmpty, !manager.progress.isEmpty else { throw fault("核对前不得显示旧清单") }
+    let policy = try SharedLibrary(library.url).protection()!
+    managerView.publishPeopleInventory(SharedSnapshot(state: state, photos: library.photos), policy: policy, flag: sync)
+    settle(manager)
+    guard manager.groups.count == 1 else { throw fault("同步期间应能读取在线分组 " + manager.issue) }
+    manager.reload()
+    guard manager.groups.count == 1 else { throw fault("刷新不应清空现有头像墙") }
+    settle(manager)
+    guard manager.groups.count == 1, manager.issue.isEmpty, managerView.sharedSync === sync else {
+        throw fault("刷新不应等待离线索引下载或中断同步 " + manager.issue)
+    }
+    managerView.pairedSync = nil
+    managerView.sharedSync = nil
+    let start = listings
+    disconnect = true
+    manager.reload()
+    settle(manager)
+    guard manager.groups.count == 1, manager.source == .nas else { throw fault("掉线清空了人物墙") }
+    let limit = Date().addingTimeInterval(4)
+    while listings < start + 2 && Date() < limit {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    settle(manager)
+    guard listings == start + 2, manager.issue.isEmpty, manager.groups.count == 1 else {
+        throw fault("掉线后没有自动恢复人物墙")
+    }
+    print("PASS · 短暂断网保留已显示分组，自动恢复只读列表")
+    print("PASS · 完整清单核对后，后台下载人脸特征期间可直接浏览并刷新在线分组")
 }
 
 private func checkSearchRequests(_ device: PeopleDevice, url: URL, state: LibraryCheckpoint, photos: [Shot]) throws {

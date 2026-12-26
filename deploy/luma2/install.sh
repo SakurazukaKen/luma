@@ -28,6 +28,20 @@ verify_app() {
         fail "签名校验失败。$app"
 }
 
+# Generic releases are intentionally shareable. Never copy private geometry
+# into one, or silently remove it from an existing installation.
+pose_level() {
+    local pose="$1/Contents/Resources/Pose"
+    if grep -Fq 'data-editable-sam="required"' "$pose/pose.html" &&
+       grep -Fq 'PoseFemale[3]' "$pose/pose-female.js"; then
+        echo 2
+    elif grep -Fq 'PoseFemale.push(' "$pose/pose-female.js"; then
+        echo 1
+    else
+        echo 0
+    fi
+}
+
 [[ -f "$source_app/Contents/Info.plist" && -x "$source_app/Contents/MacOS/Luma2" ]] ||
     fail '指定目录不含完整的 Luma 2。'
 [[ ! -L "$apps" && ! -L "$target" ]] || fail '安装位置是符号链接，已停止安装。'
@@ -50,6 +64,9 @@ replacing=false
 if [[ -e "$target" ]]; then
     replacing=true
     verify_app "$target"
+    if [[ $(pose_level "$target") -gt $(pose_level "$staged") && ${LUMA_ALLOW_POSE_DOWNGRADE:-0} != 1 ]]; then
+        fail '更新包缺少当前白模资源。请按 POSE.md 重新构建。确认要移除私有造型时才设置 LUMA_ALLOW_POSE_DOWNGRADE=1。'
+    fi
     # Both bundles verified. The signed executable also seals Info.plist and resources.
     if cmp -s "$staged/Contents/MacOS/Luma2" "$target/Contents/MacOS/Luma2"; then
         echo '已安装同一签名的 Luma 2，无需替换。'

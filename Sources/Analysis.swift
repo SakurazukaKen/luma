@@ -229,7 +229,7 @@ struct AnalysisAccess: Equatable {
         return data
     }
 
-    func input(_ shot: Shot, forPhotoPose: Bool = false) throws -> AnalysisInput {
+    func input(_ shot: Shot, forPhotoPose: Bool = false, maxSide: Int = 2560) throws -> AnalysisInput {
         guard allows(shot) else { throw fault("该副本已删除或排除") }
         try checkFolder(shot.folder)
         try verifyTransfer(dir(shot.folder), stem: shot.stem) { $0.isSubset(of: shot.files) }
@@ -246,13 +246,13 @@ struct AnalysisAccess: Equatable {
             verified = data
         }
         guard let input = try Self.decodeInput(name: name, verified: verified, handle: handle,
-                                              raw: name == shot.raw, jpeg: name == shot.jpg, forPhotoPose: forPhotoPose)
+                                              raw: name == shot.raw, jpeg: name == shot.jpg, forPhotoPose: forPhotoPose, maxSide: maxSide)
         else { throw fault(unavailable) }
         return input
     }
 
     static func decodeInput(name: String, verified: Data?, handle: FileHandle? = nil,
-                            raw: Bool, jpeg: Bool, forPhotoPose: Bool = false) throws -> AnalysisInput? {
+                            raw: Bool, jpeg: Bool, forPhotoPose: Bool = false, maxSide: Int = 2560) throws -> AnalysisInput? {
         let useExif = forPhotoPose && verified != nil
         if raw {
             var offset = 0
@@ -275,12 +275,12 @@ struct AnalysisAccess: Equatable {
         guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         if raw, let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 2560,
+            kCGImageSourceThumbnailMaxPixelSize: maxSide,
         ] as CFDictionary), usable(cg) {
             return try AnalysisInput(cg, name: name, source: .embedded,
                                      orientation: exifOrientation(src), poseSource: useExif ? src : nil)
         }
-        if let cg = decode(src, 2560) {
+        if let cg = decode(src, maxSide) {
             return try AnalysisInput(cg, name: name, source: jpeg ? .jpeg : .decoded,
                 orientation: exifOrientation(src), poseSource: useExif ? src : nil)
         }
@@ -294,13 +294,13 @@ struct AnalysisAccess: Equatable {
 
 extension AnalysisAccess {
     // Pin local input to the same file digests required of shared originals.
-    func verifiedInput(_ shot: Shot, forPhotoPose: Bool = false) throws -> AnalysisInput {
+    func verifiedInput(_ shot: Shot, forPhotoPose: Bool = false, maxSide: Int = 2560) throws -> AnalysisInput {
         guard let main = shot.photoName, let digest = shot.evidence?.digest, shot.frameVersion != nil
         else { throw fault("分析前请核验照片") }
         var copy = shot
         copy.sharedDigests = [main: digest]
         if shot.paired, let jpg = shot.jpg { copy.sharedDigests?[jpg] = shot.pairedDigest }
-        return try input(copy, forPhotoPose: forPhotoPose)
+        return try input(copy, forPhotoPose: forPhotoPose, maxSide: maxSide)
     }
 }
 

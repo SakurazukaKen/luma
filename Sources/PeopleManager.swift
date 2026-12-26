@@ -11,16 +11,18 @@ private struct Portrait: View {
     let size: CGFloat
     var selected = false
     var excluded = false
-    var square = false
     var number: Int?
+    var browsing = false
+    @State private var displayed: String?
     @State private var image: CGImage?
     @State private var done = false
 
     var body: some View {
-        let edge = square ? AnyShape(RoundedRectangle(cornerRadius: 10, style: .continuous)) : AnyShape(Circle())
+        let key = face.portraitKey + (face.shot?.cacheID ?? "")
+        let edge = Circle()
         ZStack {
             Color(nsColor: over)
-            if let image {
+            if displayed == key, let image {
                 Image(decorative: image, scale: 1).resizable().scaledToFill()
             } else if done || face.shot == nil {
                 VStack(spacing: 5) {
@@ -31,7 +33,7 @@ private struct Portrait: View {
                     }
                 }.foregroundStyle(quiet)
             } else if size >= 70 {
-                ProgressView().controlSize(.small)
+                Image(systemName: "person.fill").font(.system(size: size * 0.3)).foregroundStyle(quiet.opacity(0.35))
             }
         }
         .frame(width: size, height: size).clipShape(edge)
@@ -39,20 +41,38 @@ private struct Portrait: View {
         .overlay {
             if selected { edge.stroke(excluded ? .red : mint, lineWidth: 2).padding(-3) }
         }
-        .overlay(alignment: square ? .topLeading : .bottomTrailing) {
+        .overlay(alignment: .bottomTrailing) {
             if selected {
                 Image(systemName: excluded ? "minus.circle.fill" : "checkmark.circle.fill").font(.system(size: 21, weight: .semibold))
                     .symbolRenderingMode(.palette).foregroundStyle(Color(nsColor: bg), excluded ? .red : mint)
-                    .background(Color(nsColor: panelColor), in: Circle()).padding(square ? 7 : 1)
+                    .background(Color(nsColor: panelColor), in: Circle()).padding(1)
             }
         }
-        .task(id: face.id + face.frame) {
-            image = nil
+        .task(id: key) {
+            displayed = key
             done = false
-            let portrait = await session.portrait(face)
-            if !Task.isCancelled { image = portrait; done = true }
+            image = session.cachedPortrait(face)
+            if image != nil { return }
+            let stored = await session.storedPortrait(face)
+            guard !Task.isCancelled else { return }
+            if let stored { image = stored; return }
+            if browsing {
+                do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+            }
+            for seconds in [0, 1, 3, 7, 15, 30] {
+                if seconds > 0 {
+                    do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+                }
+                let delivery = await session.fetchPortraits([face])
+                guard !Task.isCancelled else { return }
+                if delivery == .pending || delivery == .offline { continue }
+                let portrait = delivery == .local ? await session.portrait(face, fetchRemote: false) : session.cachedPortrait(face)
+                guard !Task.isCancelled else { return }
+                image = portrait
+                break
+            }
+            done = true
         }
-        .onDisappear { image = nil }
     }
 }
 
@@ -96,69 +116,17 @@ private struct GroupTile: View {
     let group: PeopleGroup
     let selected: Bool
     let size: CGFloat
-    @State private var hover = false
-    @FocusState private var focus: Bool
-    @FocusState private var menuFocus: Bool
 
     var body: some View {
-        VStack(spacing: 0) {
-            Button {
-                if session.showingIgnored { session.restore(group) } else { session.toggle(group) }
-            } label: {
-                Portrait(session: session, face: group.cover, size: size, selected: selected,
-                         excluded: session.selection.excluded.contains(group.id), number: group.number)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain).focused($focus)
-            .help(session.managing ? group.title + " · \(group.count) 张人脸" : group.name)
-            .accessibilityLabel((session.showingIgnored ? "恢复" : "选择") + group.title)
-            .accessibilityValue(session.selection.excluded.contains(group.id) ? "排除" : selected ? "已选" : "未选")
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .overlay(alignment: .topTrailing) {
-                if session.managing && !session.showingIgnored {
-                    Button { session.open(group) } label: {
-                        Image(systemName: "ellipsis.circle.fill").font(.title3)
-                            .symbolRenderingMode(.palette).foregroundStyle(mint, Color(nsColor: panelColor))
-                    }.buttonStyle(.plain).focused($menuFocus)
-                        .opacity(hover || focus || menuFocus ? 1 : 0)
-                        .offset(x: 3, y: -2).help("整理人脸")
-                        .accessibilityLabel("整理人脸，" + group.title)
-                }
-            }
-            if session.showingIgnored {
-                Button("恢复 \(group.count) 张") { session.restore(group) }.help(group.title)
-            } else if session.managing {
-                NameField(group: group) { session.rename(group, $0) }
-                    .font(.callout).frame(width: size + 9).padding(.top, 2)
-                Text("\(group.count) 张人脸").font(.caption).foregroundStyle(.secondary).monospacedDigit()
-            }
-        }.onHover { hover = $0 }
-    }
-}
-
-private struct FaceTile: View {
-    let session: PeopleSession
-    let face: PeopleFace
-    let cover, selected: Bool
-    private var title: String { (cover ? "封面 · " : "") + (face.shot?.main ?? "未载入") }
-
-    var body: some View {
-        Button { session.check(face, extending: NSEvent.modifierFlags.contains(.shift)) } label: {
-            Portrait(session: session, face: face, size: session.memberSize, selected: selected, square: true)
-                .overlay(alignment: .bottomTrailing) {
-                    if cover {
-                        Image(systemName: "star.fill").foregroundStyle(mint)
-                            .padding(4).background(.black.opacity(0.7), in: Circle()).padding(3)
-                    }
-                }
-        }.buttonStyle(.plain).accessibilityLabel("选择人脸，" + title)
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .contextMenu {
-                if session.managing { Button("忽略这张人脸") { session.ignore(face) } }
-                Button("设为封面") { session.cover(face) }.disabled(cover)
-                if face.shot != nil { Button("在原图中标注此人") { session.annotate(face) } }
-            }
-            .help(title + (face.candidate == nil ? "" : " · 候选模特 " + session.candidateName) + " · 右键设封面或标注")
+        Button { session.toggle(group) } label: {
+            Portrait(session: session, face: group.cover, size: size, selected: selected,
+                     excluded: session.selection.excluded.contains(group.id), number: group.number, browsing: true)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain).help(group.name)
+        .accessibilityLabel("选择" + group.title)
+        .accessibilityValue(session.selection.excluded.contains(group.id) ? "排除" : selected ? "已选" : "未选")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -210,7 +178,9 @@ private struct DirectoryStatus: View {
         } else if !session.issue.isEmpty {
             HStack {
                 Text(session.issue).foregroundStyle(Color(nsColor: gold)).fixedSize(horizontal: false, vertical: true)
-                if session.groups.isEmpty && session.mergeDraft == nil {
+                if session.reconnecting && session.groups.isEmpty && session.mergeDraft == nil && session.detail == nil {
+                    Button("查看本机人脸") { session.choose(.local) }.buttonStyle(.borderless)
+                } else if session.groups.isEmpty && session.mergeDraft == nil {
                     Button("刷新", action: session.reload).buttonStyle(.borderless)
                 }
             }
@@ -320,6 +290,41 @@ private struct FaceDestinationPanel: View {
     }
 }
 
+private struct PeoplePages<Content: View>: View {
+    @ObservedObject var session: PeopleSession
+    let loaded: Int
+    let total: Int
+    let inset: CGFloat
+    var active = true
+    @ViewBuilder let content: () -> Content
+    @Namespace private var viewport
+
+    var body: some View {
+        GeometryReader { window in
+            ScrollView {
+                content()
+                if loaded > 0 && loaded < total {
+                    GeometryReader { end in
+                        let near = end.frame(in: .named(viewport)).minY <= window.size.height + min(210, window.size.height * 0.24)
+                        let next = active && near && !session.busy && !session.paging ? loaded : nil
+                        HStack {
+                            if session.paging { ProgressView().controlSize(.small) }
+                            Text("\(loaded) / \(total)").monospacedDigit().foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .task(id: next) {
+                            guard next != nil else { return }
+                            do { try await Task.sleep(for: .milliseconds(35)) } catch { return }
+                            if !Task.isCancelled { session.nextPage() }
+                        }
+                    }.frame(height: 34)
+                }
+            }.contentMargins(.horizontal, inset).contentMargins(.vertical, 13)
+                .coordinateSpace(name: viewport)
+        }
+    }
+}
+
 private struct MergePeople: View {
     @ObservedObject var session: PeopleSession
     let draft: PeopleSession.MergeDraft
@@ -347,7 +352,7 @@ private struct MergePeople: View {
             if draft.target == nil { session.chooseKeeper(group) } else { session.toggleMerge(group) }
         } label: {
             VStack(spacing: 6) {
-                Portrait(session: session, face: group.cover, size: 116, selected: selected, number: group.number)
+                Portrait(session: session, face: group.cover, size: 116, selected: selected, number: group.number, browsing: true)
                 Text(group.title).lineLimit(1).frame(width: 125).foregroundStyle(selected ? mint : Color(nsColor: ink))
                 Text("\(group.count) 张人脸").font(.caption).foregroundStyle(.secondary)
             }.contentShape(Rectangle())
@@ -357,7 +362,7 @@ private struct MergePeople: View {
     }
 
     private var candidates: some View {
-        ScrollView {
+        PeoplePages(session: session, loaded: draft.groups.count, total: draft.total, inset: 29) {
             if draft.groups.isEmpty && !session.busy && session.issue.isEmpty {
                 VStack(spacing: 12) {
                     if !draft.query.isEmpty {
@@ -379,11 +384,7 @@ private struct MergePeople: View {
                     }
                 }
             }.padding(.top, 5)
-            if draft.groups.count < draft.total {
-                Button("加载更多 · \(draft.groups.count) / \(draft.total)", action: session.more)
-                    .controlSize(.large).padding(.vertical, 22)
-            }
-        }.contentMargins(.horizontal, 29).contentMargins(.vertical, 16)
+        }
             .disabled(session.busy).id(draft.target?.id)
     }
 
@@ -619,6 +620,7 @@ private struct FaceHistory: View {
 struct PeopleManager: View {
     @ObservedObject var session: PeopleSession
     @State private var changingKeeper = false
+    @State private var moving = false
 
     private var top: some View {
         HStack(spacing: 15) {
@@ -630,7 +632,9 @@ struct PeopleManager: View {
             } else {
                 Text("选择人物").font(.system(size: 22, weight: .semibold))
             }
-            Text("\(session.total) 组").monospacedDigit().foregroundStyle(.secondary)
+            if session.total > 0 || session.hasEmptyDirectory {
+                Text("\(session.total) 组").monospacedDigit().foregroundStyle(.secondary)
+            }
             Spacer()
             GroupSearch(text: $session.query).disabled(session.locked)
             Button(action: session.reload) { Image(systemName: "arrow.clockwise") }
@@ -642,6 +646,9 @@ struct PeopleManager: View {
                         .frame(width: 98).accessibilityLabel("头像大小")
                     Image(systemName: "square")
                 }.foregroundStyle(.secondary).help("头像大小 · \(Int(session.wallSize)) 点")
+                if let browser = session.browser {
+                    FaceCheckButton(browser: browser, local: session.localChecks)
+                }
                 if session.hasHistory { FaceHistory(session: session) }
                 Menu {
                     Button("人脸候选与样本", action: session.samples)
@@ -657,30 +664,61 @@ struct PeopleManager: View {
     }
 
     private func memberBar(_ group: PeopleGroup) -> some View {
-        HStack(spacing: 12) {
+        let face = session.photos.first { $0.id == session.focusedFace }
+        return HStack(spacing: 10) {
             Button(action: session.back) { Label("全部人脸", systemImage: "chevron.left") }
-            NameField(group: group) { session.rename(group, $0) }.font(.title3).frame(width: 170)
-            Text("\(session.memberTotal) 张人脸").foregroundStyle(.secondary)
+            Portrait(session: session, face: group.cover, size: 36)
+            NameField(group: group) { session.rename(group, $0) }.font(.title3).frame(maxWidth: 155)
+            Text("\(session.memberTotal) 张").monospacedDigit().foregroundStyle(.secondary)
             Spacer()
-            Slider(value: $session.memberSize, in: 44...120, step: 2)
-                .frame(width: 104).accessibilityLabel("组内人脸大小")
-                .help("组内人脸大小 · \(Int(session.memberSize)) 点")
+            Picker("照片视图", selection: Binding(get: { session.photoGrid }, set: { grid in
+                guard let view = session.browser?.memberViewer else { return }
+                view.switchMode(grid)
+                view.window?.makeFirstResponder(view)
+            })) {
+                Label("网格", systemImage: "square.grid.2x2").tag(true)
+                Label("大图", systemImage: "photo").tag(false)
+            }.labelsHidden().pickerStyle(.segmented).fixedSize().disabled(face == nil)
+            if let face {
+                Button(group.cover.id == face.id ? "当前封面" : "设为封面") { session.cover(face) }
+                    .disabled(group.cover.id == face.id)
+            }
             Button("合并人脸") { session.beginMerge(group) }.help("保留这组的名称和封面")
-            Button("查看照片") { session.viewPhotos(group) }.buttonStyle(.borderedProminent)
+            Menu {
+                if let face {
+                    Button("在原图中标注此人") { session.annotate(face) }
+                    if session.managing { Button("忽略这张人脸") { session.ignore(face) } }
+                    Divider()
+                }
+                Button("在选片中查看整组") { session.viewPhotos(group) }
+            } label: { Image(systemName: "ellipsis.circle").font(.title2) }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("当前照片操作")
         }.disabled(session.locked)
     }
 
     private var helper: some View {
         HStack {
             if session.detail != nil {
+                Button("整理所选 (\(session.checked.count))") { moving = true }
+                    .buttonStyle(.borderedProminent).disabled(session.busy || session.checked.isEmpty)
+                    .popover(isPresented: $moving) { FaceDestinationPanel(session: session).frame(height: 410) }
+                    .onChange(of: session.checked.isEmpty) { _, empty in if empty { moving = false } }
                 Button("反选", action: session.invertFaces).disabled(session.busy)
                 Button("清空", action: session.clearFaces).disabled(session.busy || session.checked.isEmpty)
             }
-            if session.busy || !session.issue.isEmpty || !session.notice.isEmpty {
+            if !session.progress.isEmpty || !session.issue.isEmpty || !session.notice.isEmpty {
                 DirectoryStatus(session: session)
+                if let group = session.detail, !session.issue.isEmpty, !session.busy, session.members.count < session.memberTotal {
+                    Button("重试加载") { session.open(group, offset: session.members.count) }
+                }
             } else if session.detail != nil {
                 if !session.candidateName.isEmpty { Text("关联模特 · " + session.candidateName).lineLimit(1) }
-                Text("Shift 连选 · 右键设封面、忽略或标注").foregroundStyle(.secondary)
+                if session.paging { ProgressView().controlSize(.small) }
+                if session.photos.count < session.members.count {
+                    Text("\(session.members.count - session.photos.count) 张照片暂不可用").foregroundStyle(Color(nsColor: gold))
+                }
+                Text(session.photoGrid ? "双击查看大图 · 勾选左上角，Shift 连选" : "方向键切图 · 双击缩放 · 空格返回网格")
+                    .lineLimit(1).foregroundStyle(.secondary)
             } else if session.showingIgnored {
                 Text("点恢复可让已忽略的人脸重新参与人物搜索。").foregroundStyle(.secondary)
             } else if session.managing {
@@ -774,37 +812,29 @@ struct PeopleManager: View {
         }.frame(maxWidth: .infinity).padding(.top, 82)
     }
 
-    private var tiles: some View {
-        ScrollView {
-            if let group = session.detail {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: session.memberSize), spacing: 9)], spacing: 9) {
-                    ForEach(session.members) { face in
-                        FaceTile(session: session, face: face, cover: group.cover.id == face.id,
-                                 selected: session.checked.contains(face.id))
-                            .onAppear { if face.id == session.members.last?.id { session.more() } }
-                    }
-                }.disabled(session.busy)
-            } else if session.groups.isEmpty {
+    @ViewBuilder private var wall: some View {
+        if session.managing && !session.groups.isEmpty {
+            PeopleWall(session: session).frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            choices
+        }
+    }
+
+    private var choices: some View {
+        PeoplePages(session: session, loaded: session.groups.count, total: session.total, inset: 19,
+                    active: session.detail == nil && session.mergeDraft == nil) {
+            if session.groups.isEmpty {
                 if session.hasEmptyDirectory { empty }
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: session.wallSize + 9), spacing: 8)], spacing: 15) {
                     ForEach(session.groups) { group in
                         GroupTile(session: session, group: group, selected: session.selection.groups.contains { $0.id == group.id },
                                   size: session.wallSize)
-                            .onAppear {
-                                if group.id == session.groups.last?.id { session.more() }
-                            }
                     }
                 }.disabled(session.busy).padding(.top, 5)
-                    .background { if !session.managing { PeopleScrollAnchor(session: session, width: nil) } }
+                    .background(PeopleScrollAnchor(session: session, width: nil))
             }
-            let loaded = session.detail == nil ? session.groups.count : session.members.count
-            let total = session.detail == nil ? session.total : session.memberTotal
-            if loaded < total {
-                Button("加载更多 · \(loaded) / \(total)", action: session.more)
-                    .controlSize(.large).disabled(session.busy).padding(.vertical, 22)
-            }
-        }.contentMargins(.horizontal, 19).contentMargins(.vertical, 13)
+        }
     }
 
     var body: some View {
@@ -820,11 +850,13 @@ struct PeopleManager: View {
                 else { top }
                 helper
             }.padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 8)
-            HStack(spacing: 0) {
-                tiles.id(session.detail?.id)
-                if session.detail != nil {
-                    Divider()
-                    FaceDestinationPanel(session: session)
+            ZStack {
+                // Preserve the actual scroll view and visible cells on drill-in.
+                wall.opacity(session.detail == nil ? 1 : 0)
+                    .allowsHitTesting(session.detail == nil).accessibilityHidden(session.detail != nil)
+                if session.detail != nil, let parent = session.browser {
+                    PeoplePhotos(session: session, parent: parent)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             if !session.selection.groups.isEmpty && session.detail == nil {

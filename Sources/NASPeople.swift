@@ -9,6 +9,9 @@ final class NASPeople: PeopleDirectory {
     private let store: SharedLibrary
     private let token, cursor: String
     let previewAccess: AnalysisAccess
+    var portraitSource: PeoplePortraits.Remote {
+        PeoplePortraits.Remote(device: device, token: token, inventory: cursor)
+    }
 
     init(library: PeopleLibrary, device: LibraryDevice, flag: StopFlag, refresh: Bool = true) throws {
         try flag.checkpoint()
@@ -60,7 +63,7 @@ final class NASPeople: PeopleDirectory {
               Set(LibrarySettings().aiExclusions) == library.exclusions else { throw PeopleDirectoryError.changed }
     }
 
-    private struct Member: Decodable {
+    fileprivate struct Member: Decodable, Equatable {
         let id, frame, revision: String
         let candidate: UUID?
         let box: [Double]
@@ -73,7 +76,7 @@ final class NASPeople: PeopleDirectory {
         }
     }
 
-    private struct Group: Decodable {
+    fileprivate struct Group: Decodable, Equatable {
         let id, name: String
         let count: Int
         let cover: Member
@@ -88,6 +91,15 @@ final class NASPeople: PeopleDirectory {
         let groups: [Group]
     }
 
+    // Owned by the browser, accessed only on PeopleCache.queue. Retain
+    // response metadata, never a device, grant, path or authorized Shot.
+    final class Wall {
+        fileprivate var service = ""
+        fileprivate var version = ""
+        fileprivate var total = 0
+        fileprivate var rows = [Group]()
+    }
+
     private func request<T: Decodable>(_ fields: [String: Any], version: String?, flag: StopFlag, writing: Bool = false) throws -> T {
         var payload = fields
         payload["token"] = token
@@ -99,8 +111,9 @@ final class NASPeople: PeopleDirectory {
         catch DeviceFailure.unauthorized { throw PeopleDirectoryError.changed }
         try check(flag)
         switch response["state"] as? String {
-        case "stale" where !writing && version != nil: throw PeopleDirectoryError.stale
-        case "changed", "stale", "inventory": throw PeopleDirectoryError.changed
+        case "inventory": throw PeopleDirectoryError.inventory
+        case "stale" where version != nil: throw PeopleDirectoryError.stale
+        case "changed", "stale": throw PeopleDirectoryError.changed
         case "invalid" where ["merge", "move"].contains(fields["action"] as? String ?? ""):
             if let reason = response["reason"] as? String, let conflict = PeopleConflict(rawValue: reason) { throw conflict }
             throw PeopleDirectoryError.conflict
@@ -215,9 +228,46 @@ final class NASPeople: PeopleDirectory {
         return result
     }
 
+    private var revisions: [Int: Int]?
+
+    // Covers already carry exact inventory revisions. Do not compute frame
+    // digests, consult receipts or stat local duplicates for the entire gallery.
+    private func sharedCovers(_ members: [Member], flag: StopFlag) throws -> [String: Shot] {
+        guard library.checkpoint != nil, !members.isEmpty else { return [:] }
+        if revisions == nil {
+            var index = [Int: Int]()
+            index.reserveCapacity(library.photos.count)
+            for i in library.photos.indices {
+                if i % 1024 == 0 { try flag.checkpoint() }
+                if let revision = library.photos[i].sharedRevision { index[revision] = i }
+            }
+            revisions = index
+        }
+        let photos = members.compactMap { member -> Shot? in
+            guard let rev = Int(member.revision), let i = revisions?[rev] else { return nil }
+            let photo = library.photos[i]
+            guard photo.frameVersion == member.frame, library.access.allows(photo),
+                  previewAccess.allows(photo) else { return nil }
+            return photo
+        }
+        guard !photos.isEmpty else { return [:] }
+        let catalog = try NASDispatch.Catalog(store, root: library.root, cursor: cursor, photos: photos,
+                                              exclusions: library.exclusions, corrections: library.corrections)
+        guard catalog.token == token, catalog.service == device.serviceID else { throw PeopleDirectoryError.changed }
+        var result = [String: Shot]()
+        for photo in photos {
+            if let known = catalog.option(photo), let frame = known.frameVersion,
+               previewAccess.allows(known), library.access.allows(known) { result[frame] = known }
+        }
+        try check(flag)
+        return result
+    }
+
     private func covers(_ members: [Member], flag: StopFlag) throws -> [PeopleFace] {
         for member in members { try member.validate() }
-        var copies = try resolve(Set(members.map(\.frame)), flag: flag).covers
+        var copies = try sharedCovers(members, flag: flag)
+        let unresolved = Set(members.map(\.frame)).subtracting(copies.keys)
+        copies.merge(try resolve(unresolved, flag: flag).covers) { current, _ in current }
         let missing = members.filter { copies[$0.frame] == nil }
         copies.merge(try previewCopies(missing, flag: flag)) { current, _ in current }
         return members.map { PeopleFace(id: $0.id, frame: $0.frame, box: $0.box, candidate: $0.candidate, shot: copies[$0.frame]) }
@@ -236,6 +286,10 @@ final class NASPeople: PeopleDirectory {
         try groupPage(target: nil, q: q, offset: offset, limit: limit, version: version, flag: flag)
     }
 
+    func wall(_ recent: Wall, offset: Int, version: String?, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup> {
+        try groupPage(target: nil, q: "", offset: offset, limit: 80, version: version, flag: flag, recent: recent)
+    }
+
     func similar(group: String, q: String, offset: Int, limit: Int, version: String, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup> {
         try groupPage(target: group, q: q, offset: offset, limit: limit, version: version, flag: flag)
     }
@@ -246,7 +300,7 @@ final class NASPeople: PeopleDirectory {
     }
 
     private func groupPage(target: String?, ignored: Bool = false, movingFrom: String? = nil, q: String, offset: Int, limit: Int, version: String?,
-                           flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup> {
+                           flag: StopFlag, recent: Wall? = nil) throws -> PeopleDirectoryPage<PeopleGroup> {
         var fields: [String: Any] = ["action": target == nil ? "list" : "similar", "q": q, "offset": offset, "limit": limit]
         fields["group"] = target
         fields["moveFrom"] = movingFrom
@@ -254,8 +308,23 @@ final class NASPeople: PeopleDirectory {
         let page: Groups = try request(fields, version: version, flag: flag)
         try validatePage(page.groups.map(\.id), total: page.total, offset: offset, limit: limit)
         guard page.groups.allSatisfy({ $0.count > 0 && $0.id != target }) else { throw SharedResultFailure.incompatible }
-        let faces = try covers(page.groups.map(\.cover), flag: flag)
-        let rows = zip(page.groups, faces).map {
+        var records = page.groups
+        if let recent {
+            let same = recent.service == device.serviceID && recent.version == page.version && recent.total == page.total
+            if offset == 0 {
+                // The first page always comes from the live server. Only a
+                // matching snapshot may restore the already browsed prefix.
+                if same && recent.rows.starts(with: records) { records = recent.rows }
+                recent.service = device.serviceID
+                recent.version = page.version
+                recent.total = page.total
+                recent.rows = records
+            } else if same && recent.rows.count == offset && offset + records.count <= 480 {
+                recent.rows += records
+            }
+        }
+        let faces = try covers(records.map(\.cover), flag: flag)
+        let rows = zip(records, faces).map {
             PeopleGroup(id: $0.id, name: $0.name, count: $0.count, cover: $1, frames: $0.sharedFrames ?? [], profile: $0.profile, membership: $0.membership)
         }
         return PeopleDirectoryPage(version: page.version, total: page.total, rows: rows)

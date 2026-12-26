@@ -1,6 +1,7 @@
 #if LUMA2
 import Foundation
 import SQLite3
+import CryptoKit
 
 // The directory is a projection of the current face index and manual records.
 // Only explicit group choices are persisted. No paths, images or descriptors
@@ -9,7 +10,7 @@ final class LocalPeople: PeopleDirectory {
     // Legacy IDs used the then-current detector string as a prefix. Freeze
     // this namespace so new models can reuse a decision on the same box.
     private static let identityPrefix = "SCRFD-10GF-LVFace-B-Glint360K-sRGB2560-960-v2"
-    private var unresolved = Set<String>()
+    private(set) var unresolved = [String: String]()
 
     private struct Member {
         let face: PeopleFace
@@ -108,6 +109,7 @@ final class LocalPeople: PeopleDirectory {
         var groups = [String: String]()
         var covers = [String: String]()
         var names = [String: String]()
+        var mergedSeeds: Set<String>? // Member keys only, rechecked against present membership.
         var seeds: [String: String]? // Opaque member IDs only. Older choices have no explicit seed.
     }
 
@@ -115,6 +117,7 @@ final class LocalPeople: PeopleDirectory {
     private let db: Ratings
     private let index: SemanticIndex
     private var choices = Choices()
+    private let validation = FrameValidation()
     private var copies = [String: [Shot]]()
     private var galleryIDs = [String: String]()
     private var groups = [String: Group]()
@@ -189,7 +192,7 @@ final class LocalPeople: PeopleDirectory {
 
     // Only stamped copies can participate in a local scan. A shared inventory
     // digest, stale browse hint or matching filename is not evidence of bytes.
-    private func available(_ shot: Shot) -> Bool {
+    private func available(_ shot: Shot, flag: StopFlag? = nil) -> Bool {
         if let revision = shot.sharedRevision {
             guard let frame = shot.frameVersion, let exchange = choices.exchange,
                   let state = library.checkpoint, state.complete, state.protected == true, state.revoked != true,
@@ -205,10 +208,7 @@ final class LocalPeople: PeopleDirectory {
         if let shared = library.access.shared,
            shot.folder.caseInsensitiveCompare(shared.root) == .orderedSame ||
             shot.folder.range(of: shared.root + "/", options: [.anchored, .caseInsensitive]) != nil { return false }
-        guard let live = shot.browsed(nil).browseVersion, live.primary.matches(proof),
-              !shot.paired || shot.jpg.flatMap({ proof.companions?[$0] }).map({ live.jpeg?.matches($0) == true }) == true
-        else { return false }
-        return (try? library.access.stamps(shot)) != nil
+        return (try? validation.check(shot, access: library.access, flag: flag)) != nil
     }
 
     private func load(_ flag: StopFlag) throws {
@@ -224,10 +224,13 @@ final class LocalPeople: PeopleDirectory {
             if original.evidence == nil, let listing = original.browseVersion,
                let proof = db.identities.cached[original.id], proof.stamp == listing.primary.stamp,
                sources.contains(proof.digest) || original.paired {
-                shot = original.browsed(proof)
-                guard shot.browseVersion == listing, shot.evidence != nil else { continue }
+                guard !original.paired || original.jpg.flatMap({ proof.companions?[$0]?.stamp }) == listing.jpeg?.stamp
+                else { continue }
+                // available() checks the live members and hashes any changed
+                // attributes against this prior proof before using the frame.
+                shot.evidence = proof
             }
-            guard let frame = shot.frameVersion, sources.contains(frame), available(shot),
+            guard let frame = shot.frameVersion, sources.contains(frame), available(shot, flag: flag),
                   let annotation = library.corrections.annotationFrame(shot) else { continue }
             let key = annotation + "|" + frame
             copies[key, default: []].append(shot)
@@ -241,6 +244,8 @@ final class LocalPeople: PeopleDirectory {
             "SELECT DISTINCT json_quote(frame) FROM people_current WHERE frame IS NOT NULL"))
         var review = FaceReview()
         var assigned = [String: Int]()
+        let merged = Set(choices.redirects?.values.map { $0 } ?? [])
+        var references = [String: [(FaceMember, [FaceDetection], Bool)]]()
         var pending = [(faces: [FaceMember], fixed: [FaceDetection], occupied: Set<Int>)]()
         for key in frames.keys.sorted() {
             try flag.checkpoint()
@@ -259,7 +264,7 @@ final class LocalPeople: PeopleDirectory {
             // a replacement box or reintroduce an ignored person as a new face.
             if let pinned = choices.placements?[hashName(key)],
                !pinned.isSubset(of: faces.map({ hashName(String(describing: $0.box)) })) {
-                unresolved.insert(source)
+                unresolved[source] = hashName(String(describing: pinned.sorted()) + String(describing: faces.map(\.box)))
                 faces.removeAll { !pinned.contains(hashName(String(describing: $0.box))) }
             }
             if let journal = choices.exchange, journal.review.contains(source), journal.received.contains(source) {
@@ -288,11 +293,19 @@ final class LocalPeople: PeopleDirectory {
             // Restore both sides of every manual split before matching any new
             // faces, including ones that sort earlier than the original seed.
             var remaining = [FaceMember](), fixed = located.fixed, occupied = Set<Int>()
+            let pinned = choices.placements?[hashName(key)]
             for member in located.unknown {
                 let key = hashName(Self.identityPrefix + member.id + source)
                 guard let id = choices.groups[key] else {
                     remaining.append(member)
                     continue
+                }
+                let explicit = choices.mergedSeeds?.contains(key) == true
+                if merged.contains(id), choices.ignoredGroups?.contains(id) != true,
+                   choices.ignoredMembers?.contains(key) != true,
+                   explicit || pinned?.contains(hashName(String(describing: member.detection.box))) == true {
+                    let rivals = located.unknown.filter { $0.id != member.id }.map(\.detection) + located.fixed
+                    references[id, default: []].append((member, rivals, explicit))
                 }
                 let index = assigned[id] ?? review.groups.count
                 if assigned[id] == nil || choices.seeds?[id] == key {
@@ -312,6 +325,22 @@ final class LocalPeople: PeopleDirectory {
                 fixed.append(member.detection)
             }
             if !remaining.isEmpty { pending.append((remaining, fixed, occupied)) }
+        }
+        for (id, candidates) in references {
+            guard let index = assigned[id] else { continue }
+            var group = review.groups[index]
+            // Legacy and synchronized merges may have no individual seed keys.
+            // Select distinct views from the fixed members, independently of the cover.
+            for (member, rivals, _) in candidates.sorted(by: { $0.2 && !$1.2 }) where member.id != group.anchor.id {
+                guard group.scores(member.detection).best < 0.90 else { continue }
+                group.references.append(member.detection)
+                group.anchorRivals += rivals
+                if group.references.count == 24 { break }
+            }
+            review.groups[index] = group
+        }
+        for (id, index) in assigned where choices.ignoredGroups?.contains(id) != true {
+            review.groups[index].refreshSamples()
         }
         for item in pending {
             try flag.checkpoint()
@@ -367,7 +396,7 @@ final class LocalPeople: PeopleDirectory {
     }
 
     private func verified(_ member: Member, _ trash: RecycledCopies) throws -> [Shot] {
-        let shots = trash.visible(copies[member.scope] ?? []).filter(available)
+        let shots = trash.visible(copies[member.scope] ?? []).filter { available($0) }
         guard !shots.isEmpty else { throw PeopleDirectoryError.changed }
         return shots
     }
@@ -601,6 +630,8 @@ final class LocalPeople: PeopleDirectory {
             if !sources[0].members.contains(where: { $0.face.id == saved.covers[target] }) {
                 saved.covers[target] = sources[0].members.first?.face.id
             }
+            if saved.mergedSeeds == nil { saved.mergedSeeds = [] }
+            saved.mergedSeeds?.formUnion(sources.compactMap { $0.members.first?.face.id })
             for id in removed { saved.absorb(id, into: target) }
             changes[target] = merged
         }
@@ -656,10 +687,6 @@ final class LocalPeople: PeopleDirectory {
 }
 
 extension LocalPeople {
-    var pendingReview: Int {
-        unresolved.union(choices.exchange?.review ?? []).union(choices.exchange?.decisionReview ?? []).count
-    }
-
     var paired: Bool {
         guard let exchange = choices.exchange, exchange.version != nil else { return false }
         return exchange.service == library.checkpoint?.ratingService
@@ -689,6 +716,7 @@ extension LocalPeople {
     }
 
     func exchange(device: LibraryDevice, snapshot: SharedSnapshot, flag: StopFlag, manualOnly: Bool = false,
+                  incremental: Bool = false,
                   verify: () throws -> Void) throws -> (frames: Set<String>, review: Set<String>, change: String?) {
         var exchanged = Set<String>()
         guard let token = library.access.token else { throw SharedResultFailure.changed }
@@ -707,7 +735,8 @@ extension LocalPeople {
             try check(nil, flag)
             return reply
         }
-        let trash = RecycledCopies(directory: db.directory)
+        let recycle = RecycleSnapshot(db.directory)
+        let trash = try recycle.current()
         var targets = [String: Shot]()
         for photo in trash.visible(snapshot.photos) {
             guard let frame = photo.frameVersion, photo.sharedRevision != nil, photo.sharedDigests != nil,
@@ -765,8 +794,8 @@ extension LocalPeople {
                 "corrections":records, "faces":try JSONSerialization.jsonObject(with: JSONEncoder().encode(features))]
             let digest = hashName(String(decoding: try JSONSerialization.data(withJSONObject: row,
                                                                               options: .sortedKeys), as: UTF8.self))
-            guard journal.published[frame] != digest, available(local),
-                  RecycledCopies(directory: db.directory).visible([local, target]).count == 2 else { continue }
+            guard journal.published[frame] != digest, available(local, flag: flag),
+                  try recycle.current().visible([local, target]).count == 2 else { continue }
             let response = try call("faces.publish", ["row":row])
             if ["held", "stale"].contains(response["state"] as? String ?? "") { continue }
             try SharedResultFailure.requireOK(response)
@@ -808,6 +837,11 @@ extension LocalPeople {
             }
             return ([], journal.review, nil)
         }
+        if incremental && !hasEdits && journal.after == nil && journal.previous == nil {
+            try syncChanges(targets, journal: &journal, exchanged: &exchanged, flag: flag, call: call)
+            let change = previous == journal.version && exchanged.isEmpty ? nil : journal.version
+            return (exchanged, journal.review.union(journal.decisionReview ?? []).intersection(targets.keys), change)
+        }
         // Each accepted page commits the cursor, decisions and descriptors
         // together. A crash can replay the last upload but never skip a page.
         if !journal.received.isSubset(of: targets.keys) { journal.version = nil; journal.after = nil }
@@ -834,6 +868,7 @@ extension LocalPeople {
             var saved = choices
             try db.peopleTransaction {
                 try check(nil, flag)
+                journal.stamps = nil
                 if journal.after == nil, journal.version != page.version {
                     journal.previous = (journal.previous ?? []).union(journal.received)
                     journal.received = []
@@ -868,13 +903,120 @@ extension LocalPeople {
         return (exchanged, journal.review.union(journal.decisionReview ?? []).intersection(targets.keys), change)
     }
 
+    // Compare a protected, version-pinned list of opaque frame fingerprints.
+    // Commit each changed batch with its own stamps. A restart can recompare
+    // that prefix, but may only remove absent frames after the complete list.
+    private func syncChanges(_ targets: [String: Shot], journal: inout FaceExchange,
+                             exchanged: inout Set<String>, flag: StopFlag,
+                             call: (String, [String: Any]) throws -> [String: Any]) throws {
+        let cached = Set(try db.payloads(String.self, "SELECT json_quote(source) FROM features.face_frame"))
+        let baseline = journal.version
+        var version: String?, after: String?, head: Int64?
+        var manifest = [String: String]()
+        let canSkip = journal.stamps != nil && journal.received.isSubset(of: cached) &&
+            journal.received.isSubset(of: targets.keys) && journal.published == choices.exchange?.published
+        repeat {
+            var fields: [String: Any] = ["manifest": true]
+            fields["after"] = after
+            fields["version"] = after == nil ? (canSkip ? baseline : nil) : version
+            let reply = try call("faces.sync", fields)
+            try SharedResultFailure.requireOK(reply)
+            let part = try JSONDecoder().decode(FaceExchange.Manifest.self, from: JSONSerialization.data(withJSONObject: reply))
+            guard part.token == library.access.token, part.profile == "face/" + FaceDetection.version,
+                  !part.version.isEmpty, version == nil || version == part.version,
+                  part.complete || !part.stamps.isEmpty else { throw SharedResultFailure.incompatible }
+            if part.unchanged == true {
+                guard after == nil, canSkip, part.complete, part.version == baseline, part.stamps.isEmpty
+                else { throw SharedResultFailure.incompatible }
+                return
+            }
+            for pair in part.stamps {
+                guard pair.count == 2, Data(base64Encoded: pair[0])?.count == 16,
+                      pair[1].utf8.count == 64, pair[1].allSatisfy({ $0.isHexDigit }),
+                      manifest.updateValue(pair[1], forKey: pair[0]) == nil else { throw SharedResultFailure.incompatible }
+            }
+            version = part.version
+            head = part.head
+            after = part.complete ? nil : part.stamps.last?.first
+        } while after != nil
+        guard let version else { throw SharedResultFailure.incompatible }
+        var current = [String: String]()
+        for frame in targets.keys {
+            try flag.checkpoint()
+            let id = Data(SHA256.hash(data: Data(frame.utf8)).prefix(16)).base64EncodedString()
+            if let stamp = manifest[id] { current[frame] = stamp }
+        }
+        let removed = journal.received.subtracting(current.keys)
+        // A complete legacy projection of this exact version is a valid baseline.
+        let bootstrap = journal.stamps == nil && baseline == version
+        var stamps = journal.stamps ?? [:]
+        var needed = Set(current.keys.filter { frame in
+            guard cached.contains(frame), journal.received.contains(frame) else { return true }
+            return !bootstrap && stamps[frame] != current[frame]
+        })
+        while !needed.isEmpty {
+            let batch = Array(needed.prefix(64))
+            var known = [String: String]()
+            for frame in batch where cached.contains(frame) && journal.received.contains(frame) {
+                if let old = stamps[frame] { known[frame] = String(old.prefix(32)) }
+            }
+            let reply = try call("faces.sync", ["frames": batch, "version": version, "cached": known])
+            try SharedResultFailure.requireOK(reply)
+            let page = try JSONDecoder().decode(FaceExchange.Page.self, from: JSONSerialization.data(withJSONObject: reply))
+            guard page.token == library.access.token, page.profile == "face/" + FaceDetection.version,
+                  page.version == version, !page.rows.isEmpty else { throw SharedResultFailure.changed }
+            var saved = choices
+            try db.peopleTransaction {
+                try check(nil, flag)
+                for row in page.rows {
+                    guard batch.contains(row.frame), needed.remove(row.frame) != nil,
+                          let photo = targets[row.frame], let stamp = current[row.frame],
+                          row.faces != nil || known[row.frame] == String(stamp.prefix(32)) else {
+                        throw SharedResultFailure.incompatible
+                    }
+                    try accept(row, photo: photo, saved: &saved, journal: &journal)
+                    stamps[row.frame] = stamp
+                    exchanged.insert(row.frame)
+                }
+                journal.version = nil
+                journal.stamps = stamps
+                saved.exchange = journal
+                try save(saved)
+            }
+        }
+        var saved = choices
+        try db.peopleTransaction {
+            try check(nil, flag)
+            if !removed.isEmpty {
+                let local = Set(copies.values.flatMap { $0 }.compactMap { $0.sharedRevision == nil ? $0.frameVersion : nil })
+                for frame in removed.subtracting(local) {
+                    try db.peopleSQL("DELETE FROM features.face_frame WHERE source=?", [frame])
+                    try db.peopleSQL("DELETE FROM features.face_sample WHERE source=?", [frame])
+                }
+                journal.received.subtract(removed)
+            }
+            journal.version = version
+            journal.head = head
+            journal.stamps = current.filter { journal.received.contains($0.key) }
+            saved.exchange = journal
+            try save(saved)
+        }
+    }
+
     private func accept(_ row: FaceExchange.Frame, photo: Shot, saved: inout Choices,
                         journal: inout FaceExchange) throws {
         if row.decisionReview == true {
             if journal.decisionReview == nil { journal.decisionReview = [] }
             journal.decisionReview?.insert(row.frame)
         } else { journal.decisionReview?.remove(row.frame) }
-        let input = row.faces
+        let existing = try stored(row.frame)
+        let input: FaceExchange.Features
+        if let faces = row.faces { input = faces }
+        else if let prior = existing, prior.model == FaceDetection.version, prior.source == row.frame,
+                journal.stamps?[row.frame] != nil {
+            input = FaceExchange.Features(digest: prior.visual.digest, width: prior.visual.width,
+                                          height: prior.visual.height, detections: prior.detections)
+        } else { throw SharedResultFailure.incompatible }
         if let review = row.review {
             if review > 0 { journal.review.insert(row.frame) }
             else if journal.published[row.frame] == nil { journal.review.remove(row.frame) }
@@ -883,7 +1025,6 @@ extension LocalPeople {
               Data(base64Encoded: input.digest)?.count == 32, FaceDetection.validFrame(input.detections),
               let annotation = library.corrections.annotationFrame(photo),
               row.members.count <= input.detections.count else { throw SharedResultFailure.incompatible }
-        let existing = try stored(row.frame)
         if let prior = existing, prior.visual.digest != input.digest {
             journal.review.insert(row.frame)
             return
@@ -891,8 +1032,10 @@ extension LocalPeople {
         let visual = existing?.visual ?? VisualVersion(source: photo.jpg == nil ? .decoded : .jpeg,
             preprocessing: "sRGB-2560-v1", digest: input.digest, orientation: 1, width: input.width, height: input.height)
         let value = FaceFrame(source: row.frame, model: FaceDetection.version, visual: visual, detections: input.detections)
-        let json = String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
-        try db.peopleSQL("INSERT OR REPLACE INTO features.face_frame VALUES (?,CAST(? AS BLOB))", [row.frame, json])
+        if row.faces != nil {
+            let json = String(decoding: try JSONEncoder().encode(value), as: UTF8.self)
+            try db.peopleSQL("INSERT OR REPLACE INTO features.face_frame VALUES (?,CAST(? AS BLOB))", [row.frame, json])
+        }
         try db.peopleSQL("INSERT OR REPLACE INTO features.origin VALUES (?,?)", [photo.id, row.frame])
         journal.received.insert(row.frame)
         for member in row.members {

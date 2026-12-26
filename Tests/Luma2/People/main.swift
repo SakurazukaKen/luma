@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 #if !LUMA_TESTING
 #error("Use Tests/build-isolated.sh with isolated preferences and credentials")
@@ -42,6 +43,7 @@ final class Directory: PeopleDirectory {
     var current = "a"
     var mergeResult: (version: String, groups: [PeopleGroup])?
     var writes = 0
+    var pageSize = 1
     func currentGroupIfPresent(_ prior: PeopleGroup, version: String, flag: StopFlag) throws -> PeopleGroup? {
         groups.first { $0.id == prior.id }
     }
@@ -54,7 +56,7 @@ final class Directory: PeopleDirectory {
     func list(q: String, offset: Int, limit: Int, version: String?, flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup> {
         precondition(!Thread.isMainThread && (version == nil || version == current))
         let choices = groups.filter { q.isEmpty || $0.name.contains(q) }
-        return PeopleDirectoryPage(version: current, total: choices.count, rows: Array(choices.dropFirst(offset).prefix(1)))
+        return PeopleDirectoryPage(version: current, total: choices.count, rows: Array(choices.dropFirst(offset).prefix(min(limit, pageSize))))
     }
     func similar(group: String, q: String, offset: Int, limit: Int, version: String,
                  flag: StopFlag) throws -> PeopleDirectoryPage<PeopleGroup> {
@@ -100,6 +102,47 @@ func settle(_ target: PeopleSession = session) {
     while target.busy && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
     precondition(!target.busy)
 }
+// Exercise the real scroll view with all pages already resident and no photo I/O.
+// Opt in to timing only on an otherwise idle Mac, outside the default test suite.
+if let count = env["LUMA_WALL_BENCH"].flatMap(Int.init), count >= 160 {
+    let rows = (2..<count).map { PeopleGroup(id: "p\($0)", name: "", count: $0, cover: first) }
+    let source = Directory(person, extra: rows)
+    source.pageSize = 48
+    let paged = PeopleSession(view, managing: true) { _, _, _, _ in source }
+    paged.start()
+    settle(paged)
+    while paged.groups.count < count { paged.more(); settle(paged) }
+    let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1500, height: 854),
+                         styleMask: [.borderless], backing: .buffered, defer: false)
+    let host = NSHostingView(rootView: PeopleManager(session: paged).frame(width: 1500, height: 854))
+    panel.contentView = host
+    host.layoutSubtreeIfNeeded()
+    func scroll(in view: NSView) -> NSScrollView? {
+        if let scroll = view as? NSScrollView, (scroll.documentView?.frame.height ?? 0) > 800 { return scroll }
+        return view.subviews.lazy.compactMap { scroll(in: $0) }.first
+    }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+    guard let grid = scroll(in: host), let doc = grid.documentView else {
+        throw fault("缺少人物墙")
+    }
+    let end = doc.frame.height - grid.contentView.bounds.height
+    var elapsed = [Double]()
+    let steps = max(12, Int(end / 48))
+    for i in Array(1...steps) + Array((0..<steps).reversed()) {
+        let start = CACurrentMediaTime()
+        grid.contentView.scroll(to: NSPoint(x: 0, y: end * CGFloat(i) / CGFloat(steps)))
+        grid.reflectScrolledClipView(grid.contentView)
+        host.layoutSubtreeIfNeeded()
+        CATransaction.flush()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.001))
+        elapsed.append((CACurrentMediaTime() - start) * 1000)
+    }
+    elapsed.sort()
+    let p95 = elapsed[elapsed.count * 95 / 100]
+    print("WALL groups=\(count) steps=\(elapsed.count) median=\(elapsed[elapsed.count/2])ms p95=\(p95)ms max=\(elapsed.last!)ms over16ms=\(elapsed.filter { $0 > 16.7 }.count)")
+    exit(p95 < 16.7 ? 0 : 1)
+}
+
 view.applySearch(PhotoSearch(include: [.filename("A")]))
 session.start()
 settle()
@@ -141,6 +184,124 @@ session.reload()
 settle()
 precondition(directory.writes == 1, "过期写入禁止重放")
 print("PASS · 全库人物分页、跨页多选、联合筛选、过期拒绝")
+
+let wallDirectory = Directory(person)
+let wall = PeopleSession(view, managing: true) { _, _, _, _ in wallDirectory }
+wall.start()
+settle(wall)
+wall.nextPage()
+wall.nextPage()
+precondition(wall.paging && !wall.busy)
+wall.open(person)
+settle(wall)
+precondition(wall.detail?.id == person.id && wall.members.count == 1 && !wall.paging)
+wall.back()
+wall.nextPage()
+let pageDeadline = Date().addingTimeInterval(4)
+while wall.paging && Date() < pageDeadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+precondition(wall.groups.count == 2 && !wall.paging)
+wall.reload()
+precondition(wall.groups.count == 2)
+settle(wall)
+precondition(wall.groups.first?.id == person.id && wall.total == 2)
+print("PASS · 自动翻页合并重复请求、允许直接进入详情，刷新期间保留头像墙")
+
+do {
+    let source = Directory(person)
+    let waiting = PeopleSession(view, managing: true) { _, _, _, _ in source }
+    view.sharedSync = StopFlag()
+    waiting.start()
+    precondition(!waiting.progress.isEmpty && waiting.issue.isEmpty)
+    view.sharedSync = nil
+    waiting.resumeAfterSync()
+    settle(waiting)
+    precondition(waiting.groups.count == 1)
+    view.sharedSync = StopFlag()
+    waiting.nextPage()
+    waiting.nextPage()
+    precondition(!waiting.progress.isEmpty && waiting.groups.count == 1)
+    waiting.open(person)
+    precondition(waiting.detail?.id == person.id && !waiting.progress.isEmpty && waiting.issue.isEmpty)
+    view.sharedSync = nil
+    waiting.resumeAfterSync()
+    settle(waiting)
+    precondition(waiting.groups.count == 1 && waiting.members.count == 1 && waiting.progress.isEmpty)
+    waiting.back()
+    view.sharedSync = StopFlag()
+    waiting.nextPage()
+    view.sharedSync = nil
+    waiting.resumeAfterSync()
+    let deadline = Date().addingTimeInterval(4)
+    while waiting.paging && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    precondition(waiting.groups.count == 2 && waiting.issue.isEmpty && source.writes == 0)
+    print("PASS · 核对共享图库时提示等待，三点可取代待翻页请求，核对后继续加载")
+}
+
+do {
+    let rows = (0..<130).map { PeopleGroup(id: "p\($0)", name: "", count: 1, cover: first) }
+    let source = Directory(person, extra: rows)
+    source.pageSize = 48
+    let paged = PeopleSession(view, managing: true) { _, _, _, _ in source }
+    paged.start()
+    settle(paged)
+    let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 460),
+                         styleMask: [.borderless], backing: .buffered, defer: false)
+    let host = NSHostingView(rootView: PeopleManager(session: paged).frame(width: 900, height: 460))
+    panel.contentView = host
+    host.layoutSubtreeIfNeeded()
+    func scroll(in view: NSView) -> NSScrollView? {
+        if let scroll = view as? NSScrollView, (scroll.documentView?.frame.height ?? 0) > 500 { return scroll }
+        return view.subviews.lazy.compactMap { scroll(in: $0) }.first
+    }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+    guard let grid = scroll(in: host), let doc = grid.documentView, paged.groups.count == 48
+    else { throw fault("首屏已有足够头像时不应继续翻页") }
+    grid.contentView.scroll(to: NSPoint(x: 0, y: doc.frame.height - grid.contentView.bounds.height))
+    grid.reflectScrolledClipView(grid.contentView)
+    let before = grid.documentVisibleRect.origin.y
+    RunLoop.main.run(until: Date().addingTimeInterval(0.65))
+    guard paged.groups.count == 96 && !paged.paging else {
+        throw fault("到达底部应自动追加一页，得到 \(paged.groups.count) 组")
+    }
+    guard before > 0, abs(grid.documentVisibleRect.origin.y - before) < 1 else {
+        throw fault("追加头像后滚动偏移从 \(before) 变成 \(grid.documentVisibleRect.origin.y)")
+    }
+    grid.contentView.scroll(to: NSPoint(x: 0, y: doc.frame.height - grid.contentView.bounds.height - 23))
+    grid.reflectScrolledClipView(grid.contentView)
+    let nearEnd = grid.documentVisibleRect.origin.y
+    RunLoop.main.run(until: Date().addingTimeInterval(0.65))
+    guard paged.groups.count == 132, abs(grid.documentVisibleRect.origin.y - nearEnd) < 1 else {
+        throw fault("末页追加或页脚移除改变了滚动位置")
+    }
+    guard doc is PeopleWallDocument, doc.subviews.count < 70 else { throw fault("只应维护可见行和相邻行") }
+    grid.contentView.scroll(to: NSPoint(x: 0, y: doc.frame.height - grid.contentView.bounds.height))
+    grid.reflectScrolledClipView(grid.contentView)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+    let bottom = grid.documentVisibleRect.minY
+    let dots = doc.subviews.flatMap(\.subviews).compactMap { $0 as? NSButton }.filter { $0.toolTip == "整理人脸" }
+    guard let last = dots.max(by: { lhs, rhs in
+        let a = lhs.convert(lhs.bounds, to: doc), b = rhs.convert(rhs.bounds, to: doc)
+        return a.minY == b.minY ? a.minX < b.minX : a.minY < b.minY
+    }), last.image != nil else { throw fault("复用后的末组应有三点入口") }
+    last.performClick(nil)
+    settle(paged)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    guard paged.detail?.id == paged.groups.last?.id, paged.selection.groups.isEmpty else {
+        throw fault("点击复用后的三点应打开对应的末组，不能选中头像")
+    }
+    paged.back()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+    guard scroll(in: host) === grid, abs(grid.documentVisibleRect.minY - bottom) < 1 else {
+        throw fault("从人物详情返回应恢复人物墙末页原位")
+    }
+    print("PASS · 复用后的三点仍打开末组，返回保留滚动位置")
+    let retained = Set(doc.subviews.map(ObjectIdentifier.init))
+    grid.contentView.scroll(to: .zero)
+    grid.reflectScrolledClipView(grid.contentView)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+    guard retained.intersection(doc.subviews.map(ObjectIdentifier.init)).count > 20 else { throw fault("跨屏滚动应复用已经创建的头像控件") }
+    print("PASS · 人物墙首屏不连翻，追加中间页和末页均保持滚动偏移，跨屏复用控件")
+}
 
 let third = PeopleGroup(id: "third", name: "白", count: 1, cover: first)
 let mergeDirectory = Directory(person, extra: [third])
@@ -236,15 +397,95 @@ bitmap.fill(CGRect(x: 0, y: 70, width: 100, height: 70))
 var shot = photos[0]
 shot.evidence = PhotoEvidence(digest: "proof", stamp: nil, changeSeconds: 0, changeNanos: 0)
 let topLeft = PeopleFace(id: "top", frame: "proof", box: [0,0,0.2,0.3], shot: shot)
-let reader = PeoplePortraits(access: AnalysisAccess(folders: []))
-let excluded = PeoplePortraits(access: AnalysisAccess(folders: [shot.folder]))
+let portraitCache = PeopleCache()
+let reader = PeoplePortraits(access: AnalysisAccess(folders: []), cache: portraitCache.portraits)
+let excluded = PeoplePortraits(access: AnalysisAccess(folders: [shot.folder]), cache: portraitCache.portraits)
+final class PortraitPeer: LibraryDevice {
+    let serviceID = "fixture"
+    var calls = 0
+    var jpeg = Data()
+    var right = 0.21
+    func call(_ operation: String, _ payload: [String: Any]) throws -> [String: Any] {
+        precondition(operation == "faces.portraits" && payload["members"] as? [String] == ["top"])
+        calls += 1
+        return ["state":"ok", "tiles":["top":["frame":"proof", "box":[0.0,0.0,right,0.3], "jpeg":jpeg.base64EncodedString()]]]
+    }
+}
 var complete = false
 Task {
     let preview = bitmap.makeImage()
+    try! fm.createDirectory(at: OfflineThumbnails.directory, withIntermediateDirectories: true)
+    let tileURL = OfflineThumbnails.file(topLeft.frame)
+    try! NSBitmapImageRep(cgImage: preview!).representation(using: .jpeg, properties: [:])!.write(to: tileURL)
+    let tiled = await reader.image(topLeft, preview: nil, file: nil)
+    precondition(tiled == nil && reader.cached(topLeft) == nil)
     let picture = await reader.image(topLeft, preview: preview, file: nil)
+    precondition(picture?.width == 384 && picture?.height == 384)
+    try! fm.removeItem(at: tileURL)
     let reused = await reader.image(topLeft, preview: nil, file: nil)
     let forbidden = await excluded.image(topLeft, preview: preview, file: nil)
     precondition(forbidden == nil && picture != nil && picture === reused)
+    portraitCache.clear()
+    let reopened = PeoplePortraits(access: AnalysisAccess(folders: []), cache: portraitCache.portraits)
+    precondition(reopened.cached(topLeft) === picture && excluded.cached(topLeft) == nil)
+    // Drain writes, then lose the entire in-memory cache and all image
+    // sources. A new group pointing to the same face should still render.
+    try! PeoplePortraitCache.clearDisk(frames: [])
+    let cold = PeoplePortraits(access: AnalysisAccess(folders: []))
+    let afterMerge = PeopleFace(id: "new-group-cover", frame: topLeft.frame, box: topLeft.box, shot: shot)
+    let restored = await cold.stored(afterMerge)
+    let hidden = await excluded.stored(afterMerge)
+    precondition(restored?.width == 384 && restored?.height == 384 && hidden == nil)
+    precondition(try! fm.contentsOfDirectory(atPath: PreviewBudget.covers.path).count == 1)
+    precondition(NSBitmapImageRep(cgImage: restored!).colorAt(x: 192, y: 192)!.blueComponent > 0.95)
+    print("PASS · 无原图和离线缩略图，重建缓存后仍复用合并前的唯一 384px 封面，排除权限有效")
+    let movedBox = PeopleFace(id: "top", frame: "proof", box: [0.5,0.6,0.8,0.8], shot: shot)
+    let miss = await cold.stored(movedBox)
+    precondition(reopened.cached(movedBox) == nil && miss == nil && movedBox.portraitURL != topLeft.portraitURL)
+    let changed = await reopened.image(movedBox, preview: preview, file: nil)
+    precondition(changed != nil && changed !== picture && reopened.cached(movedBox) === changed)
+    let changedCrop = NSBitmapImageRep(cgImage: changed!)
+    precondition(changedCrop.colorAt(x: 192, y: 192)!.redComponent > 0.95)
+    print("PASS · 同帧改封面后独立缓存新的裁剪像素")
+    try! PeoplePortraitCache.clearDisk(frames: [])
+    try! Data("broken".utf8).write(to: movedBox.portraitURL, options: .atomic)
+    let repair = PeoplePortraits(access: AnalysisAccess(folders: []))
+    let broken = await repair.stored(movedBox)
+    precondition(broken == nil)
+    _ = await repair.image(movedBox, preview: preview, file: nil)
+    try! PeoplePortraitCache.clearDisk(frames: ["another-frame"])
+    let repaired = await PeoplePortraits(access: AnalysisAccess(folders: [])).stored(movedBox)
+    precondition(repaired?.width == 384 && NSBitmapImageRep(cgImage: repaired!).colorAt(x: 192, y: 192)!.redComponent > 0.95)
+    try! PeoplePortraitCache.clearDisk(frames: [topLeft.frame])
+    precondition(!fm.fileExists(atPath: movedBox.portraitURL.path) && !fm.fileExists(atPath: topLeft.portraitURL.path))
+    print("PASS · 损坏封面自动重建，按画面清理时删除所有旧框")
+    let old = CGContext(data: nil, width: 256, height: 256, bitsPerComponent: 8, bytesPerRow: 0,
+                        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    try! compressPreview(old.makeImage()!, 0.92)!.write(to: topLeft.portraitURL)
+    let peer = PortraitPeer()
+    peer.jpeg = compressPreview(picture!, 0.94)!
+    let online = PeoplePortraits(access: AnalysisAccess(folders: []), remote: .init(device: peer, token: "t", inventory: "i"))
+    let noSource = PeoplePortraits(access: AnalysisAccess(folders: []), remote: .init(device: peer, token: "t", inventory: "i"))
+    let pendingCover = await noSource.image(topLeft, preview: preview, file: nil, fetchRemote: false)
+    precondition(pendingCover == nil, "正在生成的 NAS 封面不能在 Mac 上现场裁图")
+    let legacy = await online.stored(topLeft)
+    precondition(legacy == nil)
+    await online.fetch([topLeft])
+    precondition(online.cached(topLeft) == nil, "不同人脸框不得写入同一个缓存")
+    peer.right = 0.2.nextUp
+    await online.fetch([topLeft])
+    await online.fetch([topLeft])
+    try! PeoplePortraitCache.clearDisk(frames: [])
+    precondition(peer.calls == 2 && online.cached(topLeft)?.width == 384)
+    precondition(try! Data(contentsOf: topLeft.portraitURL) == peer.jpeg)
+    precondition(try! fm.contentsOfDirectory(atPath: PreviewBudget.covers.path).count == 1)
+    try! PeoplePortraitCache.clearDisk(frames: [topLeft.frame])
+    print("PASS · 旧封面原位更新，NAS 高清裁图不二次压缩，重复显示不再请求")
+    portraitCache.clear(revoke: true)
+    let revoked = await reader.image(topLeft, preview: preview, file: nil)
+    precondition(revoked == nil)
+    let freshReader = PeoplePortraits(access: AnalysisAccess(folders: []), cache: portraitCache.portraits)
+    precondition(freshReader.cached(topLeft) == nil)
     let result = NSBitmapImageRep(cgImage: picture!)
     let center = result.colorAt(x: result.pixelsWide / 2, y: result.pixelsHigh / 2)!
     precondition(result.pixelsWide == result.pixelsHigh && center.blueComponent > 0.95)

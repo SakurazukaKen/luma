@@ -82,6 +82,44 @@ struct FaceGroup: Identifiable {
     var name: String?
     var placement: String? // Existing manual directory assignment, independent of the cover.
     var anchorRivals = [FaceDetection]() // Other eligible faces beside a restored representative.
+    // Frozen before matching the pending frames. Arrivals cannot extend a chain.
+    var references = [FaceDetection]()
+    var samples = [FaceDetection]()
+    var center = [Float]()
+
+    mutating func refreshSamples() {
+        guard members.count > 1 else { return }
+        let count = min(8, members.count - 1)
+        samples = (0..<count).map { members[1 + $0 * (members.count - 1) / count].detection }
+        samples.removeAll { references.contains($0) }
+        var total = anchor.detection.vector
+        for sample in samples { vDSP.add(total, sample.vector, result: &total) }
+        let length = sqrt(vDSP.dot(total, total))
+        center = length > 1e-6 ? vDSP.divide(total, length) : []
+    }
+
+    func scores(_ face: FaceDetection) -> (best: Float, support: Float) {
+        var best = face.similarity(anchor.detection), support: Float = -1
+        for reference in references {
+            let score = face.similarity(reference)
+            support = max(support, min(best, score))
+            best = max(best, score)
+        }
+        guard best >= 0.32, !center.isEmpty else { return (best, support) }
+        var first = best
+        for sample in samples {
+            let score = face.similarity(sample)
+            support = max(support, min(first, score))
+            first = max(first, score)
+        }
+        if support >= 0.43 {
+            // Only fixed references can outrank a strong direct match.
+            let corroborated = max(min(first + 0.06, vDSP.dot(face.vector, center)), (first + support) / 2)
+            best = max(best, min(0.55, corroborated))
+        }
+        return (best, support)
+    }
+
     var title: String { (name ?? "未命名") + " · " + id.prefix(6) }
 }
 
@@ -231,29 +269,30 @@ struct FaceReview {
         return (unknown, fixed)
     }
 
-    // Compare against fixed representatives, never chain through another candidate.
+    // Every update remains anchored to a fixed view, even as the center evolves.
     // Reject ambiguous matches and competing claims from the same photograph.
     mutating func group(_ faces: [FaceMember], fixed: [FaceDetection], occupied: Set<Int> = []) {
         let targets: [Int?] = faces.enumerated().map { index, face in
-            var best: Int?, top: Float = -1, second: Float = -1
+            var best: Int?, top: Float = -1, second: Float = -1, support: Float = -1
             for i in groups.indices where !occupied.contains(i) {
-                let score = face.detection.similarity(groups[i].anchor.detection)
-                if score > top { second = top; top = score; best = i }
+                let (score, corroboration) = groups[i].scores(face.detection)
+                if score > top { second = top; top = score; best = i; support = corroboration }
                 else if score > second { second = score }
             }
             guard let best else { return nil }
-            let accepted = groups[best].placement == nil
-                ? FaceDetection.groups(top, runnerUp: second)
-                : FaceDetection.accepts(top, runnerUp: second)
-            guard accepted else { return nil }
+            let group = groups[best]
+            if group.placement == nil {
+                guard FaceDetection.groups(top, runnerUp: second) else { return nil }
+            } else if !group.references.isEmpty && support >= 0.48 {
+                guard top >= 0.50, top >= second + 0.04 else { return nil }
+            } else if !FaceDetection.accepts(top, runnerUp: second) { return nil }
             // Check the reverse match against every face in this frame, even
             // one whose own first choice is a different group.
-            let anchor = groups[best].anchor.detection
             for other in faces.indices where other != index {
-                if top < faces[other].detection.similarity(anchor) + 0.08 { return nil }
+                if top < group.scores(faces[other].detection).best + 0.08 { return nil }
             }
             // A fixed placement may veto a competing match, never move.
-            if fixed.contains(where: { top < $0.similarity(anchor) + 0.08 }) { return nil }
+            if fixed.contains(where: { top < group.scores($0).best + 0.08 }) { return nil }
             // Restored groups are loaded first. Do not let one recruit a
             // former anchor that could not distinguish its two subjects.
             if groups[best].anchorRivals.contains(where: { top < $0.similarity(face.detection) + 0.08 }) { return nil }
@@ -262,6 +301,7 @@ struct FaceReview {
         for (face, target) in zip(faces, targets) {
             if let target {
                 groups[target].members.append(face)
+                groups[target].refreshSamples()
             } else {
                 groups.append(FaceGroup(anchor: face, members: [face]))
             }

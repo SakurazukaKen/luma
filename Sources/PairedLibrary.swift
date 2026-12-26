@@ -92,7 +92,7 @@ extension Browser {
 
     // Keep the current browser usable while the paired service catches up.
     // Original availability is checked separately by the file reader.
-    func pollPairedLibrary() {
+    func pollPairedLibrary(forPeople: Bool = false) {
         guard !singlePhoto, !root.isEmpty, LibrarySettings().source == root, !macLoading,
               !checkingProtection, sharedSync == nil, resultSync == nil, scanning == nil,
               ratingExchange == nil, !clearingAnalysis, !clearingPoseCache else { return }
@@ -104,6 +104,12 @@ extension Browser {
         checkOriginals()
         guard pairedRetry == nil else { return }
         let eventsOnly = copying != nil
+        // A manual upload owns a fixed list of source files and verifies its
+        // own destinations. It does not use the shared inventory cursor.
+        let peopleUpload = forPeople && eventsOnly && !transfers.busy && transfers.jobs.contains {
+            $0.id == transfers.active && $0.route == .backup && $0.automatic != true && $0.destination == path
+        }
+        let uploadID = transfers.active
         if !eventsOnly { transfers.rated.cursor = nil }
         checkingProtection = true
         resultProgress = ""
@@ -142,6 +148,10 @@ extension Browser {
                         transfers.rated.archives = archives
                     }
                     if refresh || denied { load(checkShared: false) }
+                    else if let manager = workspace?.tool as? PeopleSession, manager.managing {
+                        // Release a pending directory read even on a no-op or failed poll.
+                        manager.resumeAfterSync()
+                    }
                     if retry { retryPairedLibrary() }
                     else { pairedFailures = 0 }
                     if !message.isEmpty || refresh || sharedRatingMessage.contains("待重试") { sharedRatingMessage = message }
@@ -206,7 +216,8 @@ extension Browser {
                     guard !flag.value, try peer()?.pairingID == device.pairingID,
                           db.owner({ root == path && !singlePhoto && pairedSync === flag && scanning == nil &&
                               resultSync == nil && (sharedSync == nil || sharedSync === flag) &&
-                              (eventsOnly || copying == nil) && !clearingAnalysis && !clearingPoseCache })
+                              (eventsOnly || copying == nil) && (!peopleUpload || (transfers.active == uploadID && !transfers.busy)) &&
+                              !clearingAnalysis && !clearingPoseCache })
                     else { throw CancellationError() }
                 }
                 let mode: SharedRatingMode = (state?.ratingMode ?? grant?.mode) == .off ? .off : .automatic
@@ -218,7 +229,7 @@ extension Browser {
                     catch DeviceFailure.incompatible { published = "unsupported" }
                 }
                 var unchanged = false, supportsThumbnails = false
-                if !eventsOnly, let state, state.complete, state.ratingMode == mode,
+                if !eventsOnly || peopleUpload, let state, state.complete, state.ratingMode == mode,
                    mode == .off || state.ratingsReconciled == true,
                    let saved, !saved.pending, let page = saved.page,
                    !saved.hasLocalChanges(directory: db.directory),
@@ -235,7 +246,7 @@ extension Browser {
                         db.owner { if pairedSync === flag { remoteFacesChanged(version) } }
                     }
                 }
-                if eventsOnly {
+                if eventsOnly && !peopleUpload {
                     // The transfer owns its inventory cursor through publication.
                     // An inventory addition can wait, but never send events using
                     // a stale protection page or advance that cursor here.
@@ -250,7 +261,8 @@ extension Browser {
                 if !unchanged {
                     try db.owner {
                         guard root == path, !singlePhoto, sharedSync == nil, resultSync == nil,
-                              scanning == nil, copying == nil else { throw CancellationError() }
+                              scanning == nil, copying == nil || (peopleUpload && transfers.active == uploadID && !transfers.busy)
+                        else { throw CancellationError() }
                         sharedSync = flag
                         stopBackgroundAnalysis()
                     }
@@ -298,6 +310,9 @@ extension Browser {
                 watchPeople = mode == .automatic && db.owner { !holds.holds(.manual) } && !deferred.contains { $0.hasPrefix("人物标注") }
                 try flag.checkpoint()
                 if eventsOnly {
+                    if peopleUpload && !unchanged && !ratingPaused {
+                        try shared.finishRatings(cursor: snapshot.state.cursor, mode: mode)
+                    }
                     if watchPeople {
                         try exchangeFaces(shared, device: connection, snapshot: snapshot, policy: policy,
                                           flag: flag, editsOnly: true)

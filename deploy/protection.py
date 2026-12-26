@@ -282,6 +282,7 @@ def check(db, device, payload):
         if jobs.approved(db, jobs.FACE_PROFILE) and db.execute(
                 "SELECT to_regclass('luma_ai.face_links')").fetchone()[0]:
             reply["faceExchange"] = 1
+            reply["faceManifest"] = 1
         if pose:
             reply["surfacePublish"] = 1
         if gemma:

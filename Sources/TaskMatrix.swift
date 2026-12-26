@@ -137,6 +137,9 @@ struct TaskMatrixView: View {
                     .foregroundStyle(task.state.indicator.1)
             }
             Spacer()
+            if task.queue == .people, task.state == .review, let frame = task.frame, let browser = page.browser {
+                FaceCheckButton(browser: browser, target: frame)
+            }
             if let upload = page.prerequisite(task) {
                 Button("查看前置同步 · " + upload.state.title) { page.inspect(upload) }
             }
