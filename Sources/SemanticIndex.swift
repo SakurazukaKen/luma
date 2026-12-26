@@ -392,7 +392,7 @@ final class SemanticIndex {
         guard !frames.isEmpty || !missing.isEmpty else { return }
         try transaction {
             try execute("UPDATE pose_epoch SET generation=generation+1")
-            try execute("DELETE FROM photo_set_day")
+            try removePreparedDays(containing: frames)
             try removeSources(frames, in: ["pose_frame", "face_frame", "face_sample", "cos_seen"] +
                               SemanticProfile.allCases.map { $0.tables.frames })
             // A verified absence supersedes even an archive's retained-copy
@@ -1070,6 +1070,7 @@ extension SemanticIndex {
         }
         try transaction {
             try execute("UPDATE pose_epoch SET generation=generation+1")
+            if module == .semantic || module == .face { try removePreparedDays(containing: sources) }
             try removeSources(sources, in: tables)
             if module == .semantic { try removeOrphans(profile) }
         }
@@ -1182,6 +1183,32 @@ extension SemanticIndex {
             guard let frame = shot.frameVersion, access.allows(shot) else { return false }
             if shot.sharedRevision != nil { return paths[shot.id] == frame }
             return sources.contains(frame)
+        }
+    }
+
+    // Reconciliation may repeatedly report unrelated excluded frames. Only
+    // evict days that used a withdrawn frame. Path-only changes are covered
+    // by the membership signature, and token changes still clear all days.
+    private func removePreparedDays(containing sources: Set<String>) throws {
+        guard !sources.isEmpty else { return }
+        struct Inputs: Decodable { let frames: [String] }
+        var stale = [String]()
+        let decoder = JSONDecoder()
+        try statement("SELECT day,payload FROM photo_set_day") { q in
+            while true {
+                let step = sqlite3_step(q)
+                if step == SQLITE_DONE { break }
+                try check(step == SQLITE_ROW)
+                if let bytes = sqlite3_column_blob(q, 1) {
+                    let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(q, 1)))
+                    if let inputs = try? decoder.decode(Inputs.self, from: data),
+                       sources.isDisjoint(with: inputs.frames) { continue }
+                }
+                stale.append(String(cString: sqlite3_column_text(q, 0)))
+            }
+        }
+        try statement("DELETE FROM photo_set_day WHERE day=?") { q in
+            for day in stale { _ = try row(q, day) }
         }
     }
 

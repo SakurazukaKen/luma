@@ -73,6 +73,16 @@ func checkPreparedPhotoSets(_ temporary: URL, jpeg: Data) throws {
         guard try sync(), try !sync(), sends == 1, fetches == (mac == "A" ? 0 : 1) else {
             throw fault("已有索引应按日生成一次，第二台 Mac 直接复用")
         }
+        // A normal inventory scan repeatedly reconciles excluded frames.
+        // It must not evict a different day's already synchronized result.
+        let other = PreparedPhotoSetDay(day: "2026-07-02", signature: "other", frames: ["old-frame"],
+                                       decisions: [:], covers: [:])
+        try index.storePreparedDay(other, policy: token, generation: index.analysisGeneration())
+        try index.remove(frames: ["old-frame"], missing: [dir.path + "/missing"])
+        guard try index.preparedDay(other.day, signature: other.signature) == nil,
+              try !sync(), sends == 1, fetches == (mac == "A" ? 0 : 1) else {
+            throw fault("清理另一日的旧画面不应清空已同步的套图或触发重新下载")
+        }
         let result = try catalog()
         guard result.groups.count == 1, let group = result.groups.first, group.photos.count == 3,
               group.cover.stem == "2", group.suggestedCover == db.identity(photos[1]),
