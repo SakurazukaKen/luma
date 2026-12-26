@@ -145,6 +145,8 @@ final class Browser: NSView {
             #endif
         }
     }
+    let setPageQueue = DispatchQueue(label: "luma.set.pages", qos: .userInitiated)
+    var warmingSetPages = false
     var sharedDevice: () throws -> MacDevice? = { try MacDevice.saved() }
     #if LUMA2
     lazy var holds = TaskHolds(db.url)
@@ -508,6 +510,7 @@ final class Browser: NSView {
         dates = groups.keys.sorted(by: >)
         refreshBackupStates()
         recount()
+        warmSetPages()
         if sharedSync == nil { scheduleSemanticAnalysis() }
         let restoring = firstOpen
         let last = restoring ? prefs.string(forKey: lastKey) : current?.id

@@ -86,19 +86,42 @@ extension Browser {
     }
 }
 
-// Use the browsing cache when possible. Serialize misses so fast scrolling
-// cannot start a separate original read for every visible row.
-private actor WorkspaceTileReader {
-    static let shared = WorkspaceTileReader()
+// Never let a slow original at the top of the wall hold up cached tiles
+// further down. Skip queued work when SwiftUI recycles the card.
+private enum WorkspaceTileReader {
+    private static func queue(_ count: Int) -> OperationQueue {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = count
+        queue.qualityOfService = .userInitiated
+        return queue
+    }
+    private static let cached = queue(4)
+    private static let originals = queue(2)
 
-    func thumbnail(_ shot: Shot, stamp: String) -> CGImage? {
+    private static func read(on queue: OperationQueue, _ work: @escaping () -> CGImage?) async -> CGImage? {
+        let cancellation = Progress(totalUnitCount: 1)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                queue.addOperation {
+                    continuation.resume(returning: cancellation.isCancelled ? nil : autoreleasepool(invoking: work))
+                }
+            }
+        } onCancel: { cancellation.cancel() }
+    }
+
+    static func thumbnail(_ shot: Shot, stamp: String) async -> CGImage? {
         guard !Task.isCancelled else { return nil }
-        for quality in [Quality.tile, .view] {
-            let url = Request(shot: shot, quality: quality).cacheURL(stamp)
-            if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-               let thumbnail = decode(source, 480) { return thumbnail }
-        }
-        return render(Request(shot: shot, quality: .tile))
+        if let tile = await read(on: cached, {
+            for quality in [Quality.tile, .view] {
+                let url = Request(shot: shot, quality: quality).cacheURL(stamp)
+                if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                   let thumbnail = decode(source, 480) { return thumbnail }
+            }
+            return nil
+        }) { return tile }
+        // A transient cell should never open a remote original.
+        do { try await Task.sleep(nanoseconds: 90_000_000) } catch { return nil }
+        return await read(on: originals) { render(Request(shot: shot, quality: .tile)) }
     }
 }
 
@@ -124,8 +147,12 @@ struct WorkspaceThumbnail: View {
             else { Image(systemName: "photo").foregroundStyle(.secondary) }
         }.clipShape(RoundedRectangle(cornerRadius: fill ? 0 : 5)).task(id: shot.cacheID) {
             image = pipeline.get(shot, .tile) ?? pipeline.get(shot, .view)
-            if image == nil, let tile = await WorkspaceTileReader.shared.thumbnail(shot, stamp: pipeline.epoch), !Task.isCancelled {
+            if image == nil, let tile = await WorkspaceTileReader.thumbnail(shot, stamp: pipeline.epoch), !Task.isCancelled {
+                #if LUMA2
+                image = pipeline.storeTile(tile, for: shot)
+                #else
                 image = NSImage(cgImage: tile, size: .zero)
+                #endif
             }
             if image == nil && !Task.isCancelled { onFailure?(shot) }
         }

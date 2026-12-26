@@ -108,17 +108,91 @@ func checkPreparedPhotoSets(_ temporary: URL, jpeg: Data) throws {
         waitForPhotos(browser)
         expect(browser.list.map(\.id) == [photos[3].id], "上次浏览的目录中只有未提取搜索特征的照片")
         let wall = try openPhotoSets(in: browser)
-        expect(wall.visible == 3 && wall.groups?.first?.cover.id == photos[1].id,
+        expect(wall.visible == 3 && wall.wall?.cards.first?.cover.id == photos[1].id && wall.catalog == nil,
                "从未索引的目录打开顶部套图，应显示其他目录已同步的封面")
+        func waitFor(_ ready: () -> Bool) throws {
+            let limit = Date().addingTimeInterval(4)
+            while !ready(), Date() < limit { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+            guard ready() else { throw fault("等待套图分页或成员超时 " + wall.issue + wall.notice) }
+        }
         wall.activate(0)
+        try waitFor { browser.setPicker != nil }
         expect(browser.grid && browser.list.count == 3, "套内选片不受外层未索引目录限制")
         browser.returnToPhotoSets()
         waitForPhotos(browser)
+        wall.organize(wall.days[0])
+        try waitFor { wall.organizer != nil }
+        expect(wall.organizer?.day.total == 3, "只在点分组线时读取当天成员")
+        wall.backToWall()
         wall.leave()
         expect(browser.folderPath == folder && browser.current?.id == photos[3].id, "退出套图恢复原目录")
         let scoped = try openPhotoSets(in: browser, entry: .search)
         expect(scoped.days.isEmpty, "按套图检索不应展示搜索范围外的照片")
         scoped.leave()
+        if mac == "A" {
+            // Seed a materialized gallery independent of the three indexed
+            // inputs. Re-running full recognition on first open fails here.
+            var sets = [SemanticPhotoSet]()
+            for d in 1...14 {
+                var members = [Shot]()
+                for i in 1...5 {
+                    let name = "day-\(d)-\(i).jpg"
+                    try (jpeg + Data([UInt8(d), UInt8(i)])).write(to: dir.appendingPathComponent(name))
+                    var photo = assemble([["", name]], root: dir.path)[0].identified(nil)
+                    photo.evidence?.capture = Capture(captured: String(format: "2026:05:%02d 12:00:%02d", d, i))
+                    members.append(photo)
+                }
+                var set = SemanticPhotoSet(id: "set-\(d)", day: String(format: "2026-05-%02d", d),
+                                           photos: members, isPending: false, number: 1,
+                                           coverIdentity: db.identity(members[0]))
+                set.displayCover(members[0])
+                sets.append(set)
+            }
+            browser.library += sets.flatMap(\.photos)
+            browser.recount()
+            let projection = PhotoSetCatalog(allGroups: sets, matching: Set(sets.map(\.id)), matched: [], records: .init())
+            let source = SetPageSource(browser, access: try browser.browsingAnalysisAccess())
+            let version = try source.version(db)
+            try index.saveSetList(PhotoSetWall(projection, focusing: nil), groups: sets, version: version,
+                                  generation: index.setListGeneration(), access: access,
+                                  corrections: db.identities.corrections, flag: flag)
+            browser.day = "2026-07-01"
+            let session = try openPhotoSets(in: browser)
+            expect(session.days.count == 6 && session.wall?.cards.count == 6 && session.visible == 70 &&
+                   session.wall?.cards.first?.previews.count == 4 && session.catalog == nil &&
+                   session.wall?.cursor == "2026-05-09", "日期独立，首屏仅读六日摘要和全库总数")
+            browser.list = []
+            session.checkAccess()
+            session.nextPage()
+            session.nextPage()
+            try waitFor { session.days.count == 12 }
+            session.nextPage()
+            try waitFor { session.days.count == 14 }
+            expect(session.wall?.cursor == nil && session.wall?.cards.map(\.id) == sets.reversed().map(\.id) &&
+                   session.catalog == nil, "连续翻页去重，直到末页均未读取全库成员")
+            session.organize(session.days.last!)
+            try waitFor { session.organizer != nil }
+            expect(session.catalog?.allGroups.count == 1 && session.organizer?.day.total == 5, "仅展开点中的一天")
+            session.toggle(session.organizer!.current.photos.last!)
+            session.setCover()
+            expect(session.wall?.cards.last?.cover.id == sets[0].photos.last?.id, "改封面保留之前加载的所有页")
+            session.backToWall()
+            session.activate(13)
+            try waitFor { browser.setPicker != nil }
+            expect(browser.list.map(\.id) == sets[0].photos.map(\.id), "末页直接进入该套选图")
+            browser.returnToPhotoSets()
+            waitForPhotos(browser)
+            expect(session.days.count == 14 && session.coverIndex == 13, "退出选图保留分页和焦点")
+            session.leave()
+            let restored = try source.page(version: source.version(db), limit: 14)
+            expect(restored.cards.last?.cover.id == sets[0].photos.last?.id, "分页数据库记录手选封面")
+            try index.commitPolicy("replaced", epoch: 2)
+            do {
+                _ = try source.page(version: source.version(db))
+                throw fault("撤销授权后不应继续展示旧摘要")
+            } catch where error.localizedDescription.contains("授权") && !error.localizedDescription.contains("不应") {}
+            print("PASS · 套图数据库首页、连续翻页、按需选片与整理、原位返回、封面持久化及撤权")
+        }
         if mac == "B" {
             var pin = PhotoSetOperation(moved: [], offset: nil)
             pin.chooseCover(db.identity(photos[0]), for: group, in: result.records)

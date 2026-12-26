@@ -9,6 +9,7 @@ struct PhotoSetPicker {
     private let undoStart: Int
     private let selected: String?
     private let index: Int
+    private let outer: (photos: [Shot], counts: SearchCounts, inventory: UUID, ratings: UInt64)?
     private let filter: Filter
     private let location: LocationFilter
     private let grid, strip, zoom: Bool
@@ -27,6 +28,9 @@ struct PhotoSetPicker {
         undoStart = browser.history.count
         selected = browser.current?.id
         index = browser.index
+        let global = (covers.tool as? PhotoSetSession)?.entry == .library
+        outer = global && !browser.searching && browser.usesSetPages ?
+            (browser.list, browser.resultCounts, browser.combined.inventoryID, browser.db.identities.ratingRevision) : nil
         filter = browser.filter
         location = browser.locationFilter
         grid = browser.grid
@@ -75,7 +79,7 @@ struct PhotoSetPicker {
     func restore(in browser: Browser) {
         restoreView(in: browser)
         (covers.tool as? PhotoSetSession)?.beginRestore()
-        browser.rebuild(selected, at: index) {
+        func finish() {
             if browser.current?.id == selected {
                 browser.zoom = zoom
                 browser.offset = offset
@@ -83,6 +87,19 @@ struct PhotoSetPicker {
                 browser.stripX = stripX
             }
             (covers.tool as? PhotoSetSession)?.resume()
+        }
+        // The album grid stays mounted. A visit with no edits need not
+        // perform a second outer folder or semantic query to reveal it.
+        if let outer, browser.combined.inventoryID == outer.inventory,
+           browser.db.identities.ratingRevision == outer.ratings, !browser.searching {
+            browser.list = outer.photos
+            browser.resultCounts = outer.counts
+            browser.index = index
+            browser.updateInspector()
+            browser.needsDisplay = true
+            finish()
+        } else {
+            browser.rebuild(selected, at: index, afterSelection: finish)
         }
     }
 }

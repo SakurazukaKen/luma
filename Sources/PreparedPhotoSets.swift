@@ -148,7 +148,10 @@ extension Browser {
                     self.preparingSets = false
                     guard self.root == state.root else { return }
                     if let processed { self.preparedMirror = processed }
-                    if refresh, self.setPicker == nil { self.photoSetSession?.refreshPreparedDays() }
+                    if refresh, self.setPicker == nil {
+                        self.photoSetSession?.refreshPreparedDays()
+                        self.warmSetPages()
+                    }
                 }
             }
             do {

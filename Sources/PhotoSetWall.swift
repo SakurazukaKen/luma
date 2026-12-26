@@ -100,18 +100,76 @@ struct PhotoSetDay: Identifiable {
     let total: Int
 }
 
-// The catalog retains the whole day for organizing. Only matching sets have
-// a card. Pending photos are counted on the date line, even on an empty day.
+struct PhotoSetCard: Identifiable {
+    let id, name, timeRange: String
+    let total: Int
+    let cover: Shot
+    let previews: [Shot]
+
+    init(_ group: SemanticPhotoSet) {
+        self.init(id: group.id, name: group.name, timeRange: group.timeRange, total: group.photos.count,
+                  cover: group.cover, previews: group.previews)
+    }
+
+    init(id: String, name: String, timeRange: String, total: Int, cover: Shot, previews: [Shot]) {
+        self.id = id
+        self.name = name
+        self.timeRange = timeRange
+        self.total = total
+        self.cover = cover
+        self.previews = previews
+    }
+}
+
+struct PhotoSetTotals: Codable {
+    var days = 0, sets = 0, photos = 0, pending = 0
+}
+
 struct PhotoSetWall {
     private(set) var days = [PhotoSetDay]()
+    private(set) var cards = [PhotoSetCard]()
+    // Only a scoped search or a standalone folder already has the members.
     private(set) var groups = [SemanticPhotoSet]()
     private(set) var focus = 0
-    var count: Int { days.reduce(0) { $0 + $1.total } }
+    private(set) var totals = PhotoSetTotals()
+    var count: Int { totals.photos }
+    var cursor: String?
+
+    init(totals: PhotoSetTotals) { self.totals = totals }
+
+    mutating func append(_ day: String, pending: Int, total: Int, cards items: [PhotoSetCard]) {
+        let start = cards.count
+        cards += items
+        days.append(PhotoSetDay(date: day.isEmpty ? nil : day, cards: start..<cards.count,
+                                pending: pending, total: total))
+    }
+
+    // A local edit changes one day without disturbing the pagination cursor.
+    mutating func update(_ changes: PhotoSetWall) {
+        for replacement in changes.days {
+            guard let i = days.firstIndex(where: { $0.id == replacement.id }) else { continue }
+            let prior = days[i]
+            let delta = replacement.cards.count - prior.cards.count
+            totals.sets += delta
+            totals.pending += replacement.pending - prior.pending
+            totals.photos += replacement.total - prior.total
+            cards.replaceSubrange(prior.cards, with: changes.cards[replacement.cards])
+            let start = prior.cards.lowerBound
+            days[i] = PhotoSetDay(date: prior.date, cards: start..<(start + replacement.cards.count),
+                                  pending: replacement.pending, total: replacement.total)
+            if delta != 0 {
+                for j in (i + 1)..<days.count {
+                    let d = days[j]
+                    days[j] = PhotoSetDay(date: d.date, cards: (d.cards.lowerBound + delta)..<(d.cards.upperBound + delta),
+                                          pending: d.pending, total: d.total)
+                }
+            }
+        }
+    }
 
     init(_ catalog: PhotoSetCatalog, focusing original: String?) {
         let byDay = Dictionary(grouping: catalog.groups) { $0.day ?? "" }
         for key in byDay.keys.sorted(by: >) {
-            let start = groups.count
             var pending = 0, total = 0
             for group in byDay[key] ?? [] {
                 total += group.photos.count
@@ -122,8 +180,11 @@ struct PhotoSetWall {
                     groups.append(group)
                 }
             }
-            days.append(PhotoSetDay(date: key.isEmpty ? nil : key, cards: start..<groups.count,
-                                    pending: pending, total: total))
+            append(key, pending: pending, total: total, cards: groups[cards.count...].map(PhotoSetCard.init))
+            totals.days += key.isEmpty ? 0 : 1
+            totals.sets = groups.count
+            totals.photos += total
+            totals.pending += pending
         }
     }
 }

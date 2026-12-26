@@ -70,6 +70,7 @@ func openDay() throws -> PhotoSetSession {
     try wait { session.groups != nil || !session.issue.isEmpty }
     guard let day = session.days.first else { throw fault("缺少拍摄日 " + session.issue) }
     session.organize(day)
+    try wait { session.organizer != nil }
     browser.ratingWakeup?.cancel()
     return session
 }

@@ -352,10 +352,12 @@ final class Pipeline {
         return bitmap.makeImage()
     }
 
-    private func storeTile(_ tile: CGImage, for shot: Shot) {
+    @discardableResult
+    func storeTile(_ tile: CGImage, for shot: Shot) -> NSImage {
         let thumb = NSImage(cgImage: tile, size: NSSize(width: tile.width, height: tile.height))
         tiles.setObject(thumb, forKey: Request(shot: shot, quality: .tile).key as NSString,
                         cost: tile.bytesPerRow * tile.height)
+        return thumb
     }
 
     private var gridCount: Int?

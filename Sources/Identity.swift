@@ -592,6 +592,7 @@ extension Ratings {
 }
 
 struct UnifiedLibrary {
+    let inventoryID = UUID()
     struct Index {
         var photos = [Shot]()
         var first = [String: Int]()

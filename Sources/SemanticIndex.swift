@@ -102,6 +102,19 @@ final class SemanticIndex {
             CREATE TABLE IF NOT EXISTS face_sample(source TEXT NOT NULL, member TEXT PRIMARY KEY);
             CREATE INDEX IF NOT EXISTS sample_source ON face_sample(source);
             CREATE TABLE IF NOT EXISTS photo_set_day(day TEXT PRIMARY KEY, signature TEXT NOT NULL, payload BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS set_list_meta(id INTEGER PRIMARY KEY, generation INTEGER NOT NULL, version BLOB, totals BLOB);
+            INSERT OR IGNORE INTO set_list_meta(id,generation) VALUES(1,0);
+            CREATE TABLE IF NOT EXISTS set_list_day(day TEXT PRIMARY KEY, payload BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS set_list_group(id TEXT PRIMARY KEY, day TEXT NOT NULL, payload BLOB NOT NULL);
+            CREATE INDEX IF NOT EXISTS set_list_group_day ON set_list_group(day);
+            CREATE TRIGGER IF NOT EXISTS set_day_added AFTER INSERT ON photo_set_day BEGIN
+                UPDATE set_list_meta SET generation=generation+1, version=NULL;
+            END;
+            CREATE TRIGGER IF NOT EXISTS set_day_removed AFTER DELETE ON photo_set_day BEGIN
+                UPDATE set_list_meta SET generation=generation+1, version=NULL;
+                DELETE FROM set_list_day WHERE day=OLD.day;
+                DELETE FROM set_list_group WHERE day=OLD.day;
+            END;
             CREATE TABLE IF NOT EXISTS face_frame(source TEXT PRIMARY KEY, payload BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS pose_frame(source TEXT PRIMARY KEY, payload BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS origin(path TEXT PRIMARY KEY, source TEXT NOT NULL);
@@ -122,6 +135,10 @@ final class SemanticIndex {
                 CREATE TABLE IF NOT EXISTS \(names.images)(pixel TEXT PRIMARY KEY, vector BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS \(names.frames)(source TEXT PRIMARY KEY, pixel TEXT NOT NULL, version BLOB NOT NULL);
                 CREATE INDEX IF NOT EXISTS \(names.byPixel) ON \(names.frames)(pixel);
+                CREATE TRIGGER IF NOT EXISTS set_added_\(names.frames) AFTER INSERT ON \(names.frames)
+                BEGIN UPDATE set_list_meta SET generation=generation+1, version=NULL; END;
+                CREATE TRIGGER IF NOT EXISTS set_removed_\(names.frames) AFTER DELETE ON \(names.frames)
+                BEGIN UPDATE set_list_meta SET generation=generation+1, version=NULL; END;
                 """)
         }
     }
@@ -235,7 +252,7 @@ final class SemanticIndex {
     }
 
     func commitPolicy(_ token: String, epoch: Int) throws {
-        if try policyToken() != token { try execute("DELETE FROM photo_set_day") }
+        if try policyToken() != token { try clearPreparedSets() }
         try statement("INSERT OR REPLACE INTO applied VALUES (1,?,?)") { q in
             sqlite3_bind_text(q, 1, token, -1, transient)
             sqlite3_bind_int64(q, 2, Int64(epoch))
@@ -376,7 +393,8 @@ final class SemanticIndex {
     func clear() throws {
         try transaction {
             try execute("UPDATE pose_epoch SET generation=generation+1")
-            try execute("DELETE FROM photo_set_day; DELETE FROM cos_seen; DELETE FROM face_sample; DELETE FROM face_frame; DELETE FROM pose_frame; DELETE FROM restricted_origin; DELETE FROM origin")
+            try clearPreparedSets()
+            try execute("DELETE FROM cos_seen; DELETE FROM face_sample; DELETE FROM face_frame; DELETE FROM pose_frame; DELETE FROM restricted_origin; DELETE FROM origin")
             for profile in SemanticProfile.allCases {
                 try execute("DELETE FROM \(profile.tables.frames); DELETE FROM \(profile.tables.images)")
             }
@@ -847,7 +865,10 @@ extension SemanticIndex {
 
     func dropMirror() throws {
         guard profile.supportsMirror else { return }
-        try transaction { try execute("DELETE FROM photo_set_day; DELETE FROM \(mirror); DELETE FROM \(mirrorCheckpoint)") }
+        try transaction {
+            try clearPreparedSets()
+            try execute("DELETE FROM \(mirror); DELETE FROM \(mirrorCheckpoint)")
+        }
     }
 
     func apply(_ page: MirrorPage, state: MirrorState, replacing previous: MirrorState?,
@@ -858,6 +879,9 @@ extension SemanticIndex {
         try transaction {
             guard try policyToken() == state.policy, try mirrorState() == previous else {
                 throw fault("共享授权或索引已变化，请重试")
+            }
+            if page.reset || !page.rows.isEmpty || previous?.complete != state.complete {
+                try execute("UPDATE set_list_meta SET generation=generation+1, version=NULL")
             }
             if page.reset { try execute("DELETE FROM \(mirror)") }
             try statement("DELETE FROM \(mirror) WHERE path=?") { q in
@@ -1231,6 +1255,146 @@ extension SemanticIndex {
                 try data.withUnsafeBytes { bytes in
                     try check(sqlite3_bind_blob(q, 3, bytes.baseAddress, Int32(bytes.count), transient) == SQLITE_OK)
                 }
+                try check(sqlite3_step(q) == SQLITE_DONE)
+            }
+        }
+    }
+}
+
+// A disposable local projection of the synchronized decisions plus manual
+// edits. Read the header and a page in the same WAL snapshot. The day key
+// is stable across inserts and the empty key (unknown date) sorts last.
+extension SemanticIndex {
+    private func clearPreparedSets() throws {
+        try execute("""
+            DELETE FROM set_list_day;
+            DELETE FROM set_list_group;
+            UPDATE set_list_meta SET generation=generation+1, version=NULL;
+            DELETE FROM photo_set_day;
+            """)
+    }
+
+    static func hasSetList(in directory: URL, access: AnalysisAccess, version: SetPageVersion) throws -> Bool {
+        do { return try readSetList(in: directory, access: access, version: version) { _, _ in true } }
+        catch SetPageError.outdated { return false }
+    }
+
+    func setListGeneration() throws -> Int64 {
+        try statement("SELECT generation FROM set_list_meta WHERE id=1") { q in
+            try check(sqlite3_step(q) == SQLITE_ROW)
+            return sqlite3_column_int64(q, 0)
+        }
+    }
+
+    private func setPayload<T: Decodable>(_ type: T.Type, _ q: OpaquePointer, _ column: Int32 = 0) throws -> T {
+        guard let bytes = sqlite3_column_blob(q, column) else { throw SetPageError.outdated }
+        let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(q, column)))
+        guard let value = try? JSONDecoder().decode(type, from: data) else { throw SetPageError.outdated }
+        return value
+    }
+
+    private static func readSetList<T>(in directory: URL, access: AnalysisAccess, version: SetPageVersion,
+                                       _ read: (SemanticIndex, PhotoSetTotals) throws -> T) throws -> T {
+        guard exists(in: directory) else { throw SetPageError.outdated }
+        let index = try SemanticIndex(reading: directory)
+        try index.execute("BEGIN DEFERRED")
+        defer { try? index.execute("ROLLBACK") }
+        guard try index.policyToken() == access.token else { throw fault("套图检索授权已变化") }
+        guard sqlite3_table_column_metadata(index.db, nil, "set_list_meta", nil, nil, nil, nil, nil, nil) == SQLITE_OK
+        else { throw SetPageError.outdated }
+        let totals = try index.statement("SELECT version,totals FROM set_list_meta WHERE id=1") { q in
+            guard sqlite3_step(q) == SQLITE_ROW, try index.setPayload(SetPageVersion.self, q) == version
+            else { throw SetPageError.outdated }
+            return try index.setPayload(PhotoSetTotals.self, q, 1)
+        }
+        return try read(index, totals)
+    }
+
+    static func setPage(in directory: URL, access: AnalysisAccess, version: SetPageVersion,
+                        before: String?, limit: Int) throws -> (PhotoSetTotals, [SetDaySummary], Bool) {
+        try readSetList(in: directory, access: access, version: version) { index, totals in
+            let query = "SELECT payload FROM set_list_day WHERE day < ? ORDER BY day DESC LIMIT ?"
+            return try index.statement(query) { q in
+                sqlite3_bind_int64(q, 2, Int64(limit + 1))
+                var next = try index.row(q, before ?? "~"), days = [SetDaySummary]()
+                while next && days.count < limit {
+                    days.append(try index.setPayload(SetDaySummary.self, q))
+                    let code = sqlite3_step(q)
+                    try index.check(code == SQLITE_ROW || code == SQLITE_DONE)
+                    next = code == SQLITE_ROW
+                }
+                return (totals, days, next)
+            }
+        }
+    }
+
+    static func setDetails(in directory: URL, access: AnalysisAccess, version: SetPageVersion,
+                           id: String?, day: String?) throws -> [SetGroupDetail] {
+        try readSetList(in: directory, access: access, version: version) { index, _ in
+            let predicate = id == nil ? "day=? ORDER BY rowid" : "id=?"
+            return try index.statement("SELECT payload FROM set_list_group WHERE " + predicate) { q in
+                guard let key = id ?? day, try index.row(q, key) else { throw SetPageError.outdated }
+                var groups = [SetGroupDetail]()
+                while true {
+                    groups.append(try index.setPayload(SetGroupDetail.self, q))
+                    let step = sqlite3_step(q)
+                    if step == SQLITE_DONE { return groups }
+                    try index.check(step == SQLITE_ROW)
+                }
+            }
+        }
+    }
+
+    func saveSetList(_ wall: PhotoSetWall, groups: [SemanticPhotoSet], version: SetPageVersion,
+                     generation: Int64, access: AnalysisAccess, corrections: PhotoCorrections, flag: StopFlag,
+                     replacing prior: SetPageVersion? = nil, totals: PhotoSetTotals? = nil) throws {
+        // Encode before taking the writer lock. A changed input discards this
+        // build without exposing a partial page to a reader.
+        let encoder = JSONEncoder()
+        let days = try wall.days.map { ($0.id, try encoder.encode(SetDaySummary($0, wall: wall, corrections: corrections))) }
+        let details = try groups.map { group -> (String, String, Data) in
+            try flag.checkpoint()
+            return (group.id, group.day ?? "", try encoder.encode(SetGroupDetail(group, corrections: corrections)))
+        }
+        func bind(_ data: Data, _ q: OpaquePointer, _ column: Int32) throws {
+            try data.withUnsafeBytes {
+                try check(sqlite3_bind_blob(q, column, $0.baseAddress, Int32($0.count), transient) == SQLITE_OK)
+            }
+        }
+        try transaction {
+            try flag.checkpoint()
+            guard try policyToken() == access.token, try setListGeneration() == generation else { throw SetPageError.outdated }
+            if let prior {
+                try statement("SELECT version FROM set_list_meta WHERE id=1") { q in
+                    guard sqlite3_step(q) == SQLITE_ROW, try setPayload(SetPageVersion.self, q) == prior
+                    else { throw SetPageError.outdated }
+                }
+                for table in ["set_list_day", "set_list_group"] {
+                    try statement("DELETE FROM \(table) WHERE day=?") { q in
+                        for (key, _) in days { _ = try row(q, key) }
+                    }
+                }
+            } else {
+                try execute("DELETE FROM set_list_day; DELETE FROM set_list_group")
+            }
+            try statement("INSERT INTO set_list_day VALUES(?,?)") { q in
+                for (key, data) in days {
+                    sqlite3_reset(q)
+                    try bind(data, q, 2)
+                    _ = try row(q, key)
+                }
+            }
+            try statement("INSERT INTO set_list_group VALUES(?,?,?)") { q in
+                for (id, day, data) in details {
+                    sqlite3_reset(q)
+                    try check(sqlite3_bind_text(q, 2, day, -1, transient) == SQLITE_OK)
+                    try bind(data, q, 3)
+                    _ = try row(q, id)
+                }
+            }
+            try statement("UPDATE set_list_meta SET version=?,totals=? WHERE id=1") { q in
+                try bind(encoder.encode(version), q, 1)
+                try bind(encoder.encode(totals ?? wall.totals), q, 2)
                 try check(sqlite3_step(q) == SQLITE_DONE)
             }
         }

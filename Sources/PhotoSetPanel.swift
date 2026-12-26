@@ -11,6 +11,10 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     private var epoch: Int64?
     private var peopleRevision: Int64?
     private var loading = 0
+    private let paged: Bool
+    private var pageVersion: SetPageVersion?
+    private var opening: UUID?
+    private var pageRequest = UUID()
     private var resultsChanged: (() -> Bool)?
     private var restoring = false
     private var revision: Int64?
@@ -43,6 +47,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         results = browser.resultGeneration
         original = browser.current?.cacheID
         access = try browser.browsingAnalysisAccess()
+        paged = entry == .library && browser.usesSetPages && access.shared != nil
     }
 
     private var authorized: Bool {
@@ -54,13 +59,17 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
 
     private var valid: Bool {
         guard let browser, browser.workspace?.tool === self, !browser.transfers.busy else { return false }
-        return authorized && (restoring || (!browser.searching && browser.resultGeneration == results))
+        return authorized && (entry == .library || restoring || (!browser.searching && browser.resultGeneration == results))
     }
 
     func load(after: (() -> Void)? = nil) {
         guard let browser else { return }
         let picking = browser.setPicker?.id
         guard picking == nil ? valid : authorized else { invalidate(clearSelection: true); return }
+        if paged {
+            loadPage(after: after)
+            return
+        }
         let url = browser.db.url, ratings = RatingSnapshot(browser.db)
         let previews = PhotoSetPreviews(browser, failed: failedPreviews)
         // The toolbar opens the entire authorized library. Only an explicit
@@ -160,18 +169,159 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         }
     }
 
+    func nextPage() {
+        guard paged, wall?.cursor != nil, organizer == nil, loading == 0, valid else { return }
+        loadPage(append: true)
+    }
+
+    private func loadPage(append: Bool = false, after: (() -> Void)? = nil) {
+        guard let browser, !flag.value else { return }
+        let request = UUID()
+        pageRequest = request
+        let source = SetPageSource(browser, access: access, failed: failedPreviews)
+        let version = try? source.version(browser.db)
+        let previous = append && version == pageVersion ? wall : nil
+        let through = max(SetPageSource.pageSize, days.count + (append ? SetPageSource.pageSize : 0))
+        loading += 1
+        browser.setPageQueue.async { [weak self, flag] in
+            let work = Result { try source.read(version, previous: previous, through: through, flag: flag) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.loading -= 1
+                guard request == self.pageRequest, !flag.value, let browser = self.browser else { return }
+                guard self.authorized else { self.invalidate(clearSelection: true); return }
+                do {
+                    let (page, current, repaired) = try work.get()
+                    if repaired { browser.scheduleRatingCheck() }
+                    guard (try? source.version(browser.db)) == current else { self.loadPage(after: after); return }
+                    let changed = self.pageVersion != current || previous == nil
+                    self.pageVersion = current
+                    self.revision = current.edits
+                    self.peopleRevision = current.people
+                    self.previewOnline = source.previews.online
+                    self.issue = ""
+                    let focus = self.wall.flatMap { $0.cards.indices.contains(self.coverIndex) ? $0.cards[self.coverIndex].id : nil }
+                    self.wall = page
+                    if changed {
+                        self.coverIndex = page.cards.firstIndex { $0.id == focus } ?? 0
+                        self.catalog = nil
+                        if let picker = browser.setPicker, picker.covers.tool === self {
+                            if page.cards.contains(where: { $0.id == picker.id }) || page.cursor != nil {
+                                self.readMembers(id: picker.id)
+                            } else { browser.returnToPhotoSets() }
+                        } else if let day = self.organizer?.day {
+                            if page.days.contains(where: { $0.id == day.id }) { self.readMembers(day: day) }
+                            else { self.backToWall() }
+                        }
+                    }
+                    after?()
+                } catch SetPageError.outdated {
+                    // A prepared day was published during a cold build.
+                    self.loadPage(after: after)
+                } catch {
+                    self.issue = error.localizedDescription
+                    if self.wall != nil { self.notify("套图加载失败，请重试") }
+                }
+            }
+        }
+    }
+
+    private func readMembers(id: String? = nil, day: PhotoSetDay? = nil) {
+        guard let browser, let version = pageVersion, !flag.value else { return }
+        let request = UUID()
+        opening = request
+        let source = SetPageSource(browser, access: access, failed: failedPreviews)
+        let ratings = RatingSnapshot(browser.db)
+        browser.setPageQueue.async { [weak self, flag] in
+            let work = Result { try source.groups(version: version, id: id, day: day?.id, ratings: ratings, flag: flag) }
+            DispatchQueue.main.async {
+                guard let self, !flag.value, self.opening == request, let browser = self.browser else { return }
+                self.opening = nil
+                guard self.authorized else { self.invalidate(clearSelection: true); return }
+                guard (try? source.version(browser.db)) == version else { self.reloadMembership(); return }
+                do {
+                    let groups = try work.get()
+                    if let id, let group = groups.first {
+                        if browser.setPicker?.id == id {
+                            browser.setPicker?.photos = group.photos
+                            browser.rebuild(browser.current?.id, at: browser.index, preserveView: true)
+                        } else if self.valid && self.organizer == nil {
+                            browser.pickPhotoSet(group)
+                        }
+                    } else if let day, self.valid {
+                        let records = try browser.db.photoSetRecords(source.libraryID)
+                        let others = self.catalog?.allGroups.filter { $0.day != day.date } ?? []
+                        let active = others + groups
+                        let matched = Set(active.flatMap { $0.photos.map(ratings.corrections.identity) })
+                        let catalog = PhotoSetCatalog(allGroups: active, matching: Set(active.map(\.id)),
+                                                      matched: matched, records: records)
+                        self.catalog = catalog
+                        self.organizer = PhotoSetOrganizer(date: day.date, catalog: catalog, selecting: self.organizer?.current.id)
+                        browser.needsDisplay = true
+                    }
+                } catch SetPageError.outdated {
+                    if browser.setPicker?.id == id, id != nil { browser.returnToPhotoSets() }
+                    self.organizer = nil
+                    self.notify("套图信息已更新")
+                    self.load()
+                } catch { self.notify(error.localizedDescription) }
+            }
+        }
+    }
+
     func stop() { flag.stop() }
 
     func failedCover(_ shot: Shot) {
         guard valid, !restoring, failedPreviews.insert(shot.cacheID).inserted else { return }
-        load()
+        if paged, let wall, let card = wall.cards.first(where: { $0.cover.cacheID == shot.cacheID }),
+           let day = days.first(where: { day in wall.cards[day.cards].contains { $0.id == card.id } }) {
+            refreshDayCover(day)
+        } else if !paged { load() }
+    }
+
+    private func refreshDayCover(_ day: PhotoSetDay) {
+        guard let browser, let version = pageVersion else { return }
+        let source = SetPageSource(browser, access: access, failed: failedPreviews)
+        let ratings = RatingSnapshot(browser.db)
+        browser.setPageQueue.async { [weak self, flag] in
+            guard let groups = try? source.groups(version: version, day: day.id, ratings: ratings, flag: flag) else { return }
+            let catalog = PhotoSetCatalog(allGroups: groups, matching: Set(groups.map(\.id)), matched: [], records: PhotoSetRecords())
+            let changes = PhotoSetWall(catalog, focusing: nil)
+            DispatchQueue.main.async {
+                guard let self, self.pageVersion == version, self.valid else { return }
+                self.wall?.update(changes)
+            }
+        }
     }
 
     // Only visible cards may probe a remote file. Keep these probes off
     // both the main queue and the semantic query queue.
     func refreshCovers() {
         checkAccess()
-        guard valid, !restoring, loading == 0, !checkingPreviews, let browser, let catalog else { return }
+        guard valid, !restoring, loading == 0, !checkingPreviews, let browser else { return }
+        if paged {
+            guard let version = pageVersion, opening == nil else { return }
+            let source = SetPageSource(browser, access: access)
+            if let current = try? source.version(browser.db), current != version {
+                if current.edits != version.edits { try? refreshSharedSets(libraryID) }
+                else { reloadMembership() }
+                return
+            }
+            // Check the small projection header, never every album member
+            // or a NAS path on a timer. Unrelated WAL writes do not count.
+            checkingPreviews = true
+            browser.setPageQueue.async { [weak self, access] in
+                let fresh = try? SemanticIndex.hasSetList(in: source.directory, access: access, version: version)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.checkingPreviews = false
+                    if fresh == false, self.pageVersion == version, self.loading == 0, self.valid,
+                       self.organizer == nil { self.load() }
+                }
+            }
+            return
+        }
+        guard let catalog else { return }
         // Keep the displayed wall and organizer usable while changed
         // annotations are regrouped. Ignore an unrelated transfer commit.
         if let peopleRevision, let current = try? browser.db.peopleEditRevision(), current != peopleRevision {
@@ -288,12 +438,22 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     }
 
     func refreshSharedSets(_ library: String) throws {
-        guard let browser, library == libraryID, let catalog else { return }
+        guard let browser, library == libraryID else { return }
         let current = try browser.db.photoSetRevision(library)
+        guard current != revision else { return }
+        guard let catalog else {
+            if paged { reloadMembership() }
+            return
+        }
         let updated = try browser.db.photoSetRecords(library)
-        guard updated.members != catalog.records.members || updated.sets != catalog.records.sets ||
-              updated.links != catalog.records.links else { revision = current; return }
-        reloadMembership()
+        guard updated.members == catalog.records.members, updated.sets == catalog.records.sets,
+              updated.links == catalog.records.links else { reloadMembership(); return }
+        // Receiving our own operation advances the sync revision without
+        // changing the day. Preserve its selection and local undo stack.
+        revision = current
+        if paged, let totals = wall?.totals {
+            writePages(PhotoSetWall(totals: totals), groups: [], totals: totals)
+        }
     }
 
     func reloadMembership() {
@@ -315,14 +475,16 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     func checkAccess() {
         guard !flag.value else { return }
         let picking = browser?.setPicker?.covers.tool === self
-        guard authorized, catalog == nil || catalogAllowed else { invalidate(clearSelection: true); return }
+        guard authorized, paged || catalog == nil || catalogAllowed else { invalidate(clearSelection: true); return }
         if !picking && !valid { invalidate() }
     }
 
     func organize(_ day: PhotoSetDay) {
         guard !restoring, browser?.workspace?.tool === self else { return }
         checkAccess()
-        guard let catalog, days.contains(where: { $0.id == day.id }) else { return }
+        guard !flag.value, days.contains(where: { $0.id == day.id }) else { return }
+        if paged { readMembers(day: day); return }
+        guard let catalog else { return }
         organizer = PhotoSetOrganizer(date: day.date, catalog: catalog)
         browser?.needsDisplay = true
     }
@@ -498,17 +660,37 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     }
 
     private func display(_ updated: PhotoSetCatalog, selecting id: String?) {
-        let focused = groups.flatMap { $0.indices.contains(coverIndex) ? $0[coverIndex].id : nil }
-        let wall = PhotoSetWall(updated, focusing: original)
+        let focused = wall.flatMap { $0.cards.indices.contains(coverIndex) ? $0.cards[coverIndex].id : nil }
+        let changes = PhotoSetWall(updated, focusing: paged ? nil : original)
         catalog = updated
-        self.wall = wall
-        coverIndex = wall.groups.firstIndex(where: { $0.id == focused }) ?? wall.focus
+        if paged, var page = wall {
+            page.update(changes)
+            wall = page
+            writePages(changes, groups: updated.allGroups, totals: page.totals)
+        } else { wall = changes }
+        coverIndex = wall?.cards.firstIndex(where: { $0.id == focused }) ?? changes.focus
         if let day = organizer?.day {
             organizer = PhotoSetOrganizer(date: day.date, catalog: updated, selecting: id)
         }
     }
 
+    private func writePages(_ changes: PhotoSetWall, groups: [SemanticPhotoSet], totals: PhotoSetTotals) {
+        guard let browser, let prior = pageVersion, let revision else { return }
+        let current = SetPageVersion(scope: prior.scope, edits: revision, people: prior.people, recycle: prior.recycle)
+        pageVersion = current
+        let directory = browser.db.directory, corrections = browser.db.identities.corrections
+        browser.setPageQueue.async { [access] in
+            // The edit journal is authoritative. If another device won
+            // this race the next page request rebuilds from that journal.
+            guard let index = try? SemanticIndex(directory: directory) else { return }
+            try? index.saveSetList(changes, groups: groups, version: current,
+                                   generation: index.setListGeneration(), access: access, corrections: corrections,
+                                   flag: StopFlag(), replacing: prior, totals: totals)
+        }
+    }
+
     func backToWall() {
+        opening = nil
         organizer = nil
         browser?.needsDisplay = true
     }
@@ -523,10 +705,10 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     func activate(_ i: Int) {
         guard organizer == nil, !restoring, revision != nil, let browser, browser.workspace?.tool === self else { return }
         checkAccess()
-        guard let groups, groups.indices.contains(i) else { return }
-        let group = groups[i]
+        guard let wall, wall.cards.indices.contains(i), !flag.value else { return }
         coverIndex = i
-        browser.pickPhotoSet(group)
+        if paged { readMembers(id: wall.cards[i].id) }
+        else { browser.pickPhotoSet(wall.groups[i]) }
     }
 
     func leave() {
@@ -554,7 +736,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
             if event.keyCode == 124 { stepPreview(1) }
             return true
         }
-        guard let groups, !groups.isEmpty else { return false }
+        guard let groups = wall?.cards, !groups.isEmpty else { return false }
         let index = coverIndex
         let step = WallLayout(browser.bounds.width).columns
         let next: Int
@@ -611,20 +793,28 @@ private struct DayLine: View {
     }
 }
 
-private struct SetCard: View {
+private struct SetCard: View, Equatable {
     let pipeline: Pipeline
-    let group: SemanticPhotoSet
+    let group: PhotoSetCard
     let width: CGFloat
     let selected: Bool
     let session: PhotoSetSession
-    let action: () -> Void
+    let index: Int
     @State private var hovered = false
+
+    static func == (lhs: SetCard, rhs: SetCard) -> Bool {
+        let a = lhs.group, b = rhs.group
+        return lhs.session === rhs.session && lhs.index == rhs.index && lhs.width == rhs.width &&
+            lhs.selected == rhs.selected && a.id == b.id && a.total == b.total &&
+            a.name == b.name && a.timeRange == b.timeRange && a.cover.cacheID == b.cover.cacheID &&
+            a.previews.elementsEqual(b.previews) { $0.cacheID == $1.cacheID }
+    }
 
     var body: some View {
         let height = width * 1.02
         let strip = (height - 3) * 0.23
         let outline = RoundedRectangle(cornerRadius: 11)
-        Button(action: action) {
+        Button(action: { session.activate(index) }) {
             VStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
                     WorkspaceThumbnail(pipeline: pipeline, shot: group.cover, fill: true, onFailure: session.failedCover)
@@ -638,7 +828,7 @@ private struct SetCard: View {
                 }
                 .background(Color.white.opacity(0.06))
                 .overlay(alignment: .topTrailing) {
-                    Text("\(group.photos.count) 张").font(.system(size: 12, weight: .medium))
+                    Text("\(group.total) 张").font(.system(size: 12, weight: .medium))
                         .monospacedDigit().foregroundStyle(.white)
                         .padding(.horizontal, 9).padding(.vertical, 5)
                         .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 6)).padding(11)
@@ -657,7 +847,7 @@ private struct SetCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).onHover { hovered = $0 }
-        .accessibilityLabel("\(group.name)，\(group.photos.count) 张，\(group.timeRange)")
+        .accessibilityLabel("\(group.name)，\(group.total) 张，\(group.timeRange)")
         .accessibilityHint("进入选片")
         .onAppear { session.visibleCards.insert(group.id) }
         .onDisappear { session.visibleCards.remove(group.id) }
@@ -669,17 +859,17 @@ private struct PhotoSetPanel: View {
     @ObservedObject var session: PhotoSetSession
 
     private func header(_ wall: PhotoSetWall) -> some View {
-        let count = wall.days.filter { $0.date != nil }.count
-        let pending = wall.days.reduce(0) { $0 + $1.pending }
+        let count = wall.totals.days, pending = wall.totals.pending
         return HStack(alignment: .firstTextBaseline) {
             Text(session.entry == .library ? "全部套图" : "搜索结果").font(.system(size: 26, weight: .semibold))
             Button("撤销", systemImage: "arrow.uturn.backward", action: session.undo)
                 .disabled(!session.canUndo).help("撤销上次调整 ⌘Z")
             Spacer()
             ViewThatFits(in: .horizontal) {
-                Text("\(count) 个拍摄日　·　\(wall.groups.count) 套　·　\(wall.count) 张　·　\(pending) 张待整理")
-                Text("\(wall.groups.count) 套 · \(wall.count) 张 · \(pending) 张待整理")
+                Text("\(count) 个拍摄日　·　\(wall.totals.sets) 套　·　\(wall.count) 张　·　\(pending) 张待整理")
+                Text("\(wall.totals.sets) 套 · \(wall.count) 张 · \(pending) 张待整理")
             }.foregroundStyle(.secondary).monospacedDigit()
+                .accessibilityValue("已加载 \(wall.cards.count) 套")
         }.padding(.bottom, 16)
     }
 
@@ -696,11 +886,24 @@ private struct PhotoSetPanel: View {
                             ForEach(wall.days) { day in
                                 Section {
                                     ForEach(day.cards, id: \.self) { i in
-                                        SetCard(pipeline: pipeline, group: wall.groups[i], width: layout.cardWidth,
-                                                selected: i == focus, session: session) { session.activate(i) }.id(i)
+                                        SetCard(pipeline: pipeline, group: wall.cards[i], width: layout.cardWidth,
+                                                selected: i == focus, session: session, index: i).equatable().id(i)
                                     }
                                 } header: {
                                     DayLine(day: day) { session.organize(day) }.id(day.id)
+                                        .onAppear {
+                                            if wall.days.suffix(2).contains(where: { $0.id == day.id }) { session.nextPage() }
+                                        }
+                                }
+                            }
+                            if let cursor = wall.cursor {
+                                Section {
+                                    if !session.issue.isEmpty {
+                                        Button("重试加载更多", action: session.nextPage).padding()
+                                    } else {
+                                        ProgressView().controlSize(.small).padding().id("next-" + cursor)
+                                            .onAppear(perform: session.nextPage)
+                                    }
                                 }
                             }
                         }
@@ -740,7 +943,7 @@ private struct PhotoSetPanel: View {
                         }
                 }
             } else if session.issue.isEmpty {
-                ProgressView("正在整理可浏览的照片…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                ProgressView("正在读取套图…").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ContentUnavailableView {
                     Label("套图暂不可用", systemImage: "square.stack")
@@ -765,7 +968,7 @@ extension Browser {
 
     func showPhotoSets(_ entry: PhotoSetSession.Entry = .library) {
         if setPicker != nil { returnToPhotoSets(); return }
-        guard !searching, !transfers.busy, !clearingAnalysis else { toast("请等待当前任务完成"); return }
+        guard entry == .library || !searching, !transfers.busy, !clearingAnalysis else { toast("请等待当前任务完成"); return }
         do {
             let session = try PhotoSetSession(self, entry: entry)
             openWorkspace("按套图浏览", tool: session, PhotoSetPanel(pipeline: pipe, session: session))
