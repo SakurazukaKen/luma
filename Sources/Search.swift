@@ -561,12 +561,12 @@ extension SearchScope {
             (browser.sharedCheckpoint?.complete ?? browser.online))
         #if LUMA2
         if !browser.folderPath.isEmpty { countChoices = true }
-        faceCopies = browser.peopleFilter.map { $0.matches?.cacheIDs ?? [] }
+        if browser.setPicker == nil { faceCopies = browser.peopleFilter.map { $0.matches?.cacheIDs ?? [] } }
         observedSource = browser.observedSourceIdentities
         if browser.loadedSource?.firstScreen == true { sourceKnown = false }
         #endif
-        search = browser.photoSearch
-        order = browser.searchOrder
+        search = browser.setPicker == nil ? browser.photoSearch : PhotoSearch()
+        order = browser.setPicker == nil ? browser.searchOrder : nil
         sharedRoot = browser.root
     }
 
@@ -637,6 +637,13 @@ extension Browser {
                  preserveView: Bool = false, afterSelection: (() -> Void)? = nil) {
         let requester = grouped ? searchSession : nil
         pendingSearch?.stop()
+        if let setPicker, setPicker.root != root { discardSetPicker() }
+        if let setPicker {
+            pendingSearch = nil
+            filterSet(setPicker, keeping: requested, at: fallback, preserveView: preserveView)
+            afterSelection?()
+            return
+        }
         let flag = StopFlag()
         pendingSearch = flag
         #if LUMA2

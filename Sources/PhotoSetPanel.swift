@@ -3,7 +3,8 @@ import SwiftUI
 final class PhotoSetSession: ObservableObject, WorkspaceTool {
     private weak var browser: Browser?
     private let access: AnalysisAccess
-    private let analysis, results: UUID
+    private let analysis: UUID
+    private var results: UUID
     private let original: String?
     private var epoch: Int64?
     private let flag = StopFlag()
@@ -11,9 +12,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     let title: String
     @Published private(set) var groups: [SemanticPhotoSet]?
     @Published private(set) var issue = ""
-    @Published private(set) var expanded: Int?
     @Published private(set) var coverIndex = 0
-    @Published private(set) var memberIndex = 0
     private(set) var visible = 0
     private(set) var catalog: PhotoSetCatalog?
     let libraryID: String
@@ -93,7 +92,6 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         stop()
         catalog = nil
         groups = nil
-        expanded = nil
         issue = "检索结果或分析授权已变化，请返回选片后重新打开套图。"
     }
 
@@ -109,36 +107,26 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         return (try? SemanticIndex.browsingEpoch(in: directory, access: access)) == epoch
     }
 
+    func resume() {
+        guard let browser, browser.workspace?.tool === self else { return }
+        results = browser.resultGeneration
+        checkAccess()
+    }
+
     func checkAccess() {
+        if browser?.setPicker?.covers.tool === self { return }
         guard valid else { invalidate(); return }
         if let groups, groups.indices.contains(coverIndex), !allows(groups[coverIndex].cover) { invalidate() }
     }
 
     func activate(_ i: Int) {
         guard valid else { invalidate(); return }
-        guard let browser, let groups else { return }
-        if let expanded {
-            let photos = groups[expanded].photos
-            guard photos.indices.contains(i) else { return }
-            let shot = photos[i]
-            guard allows(shot), let position = browser.list.firstIndex(where: { $0.id == shot.id && $0.cacheID == shot.cacheID })
-            else { invalidate(); return }
-            browser.closeWorkspace(forSelection: true)
-            browser.switchMode(false)
-            browser.select(position, reset: true)
-        } else {
-            guard groups.indices.contains(i) else { return }
-            let group = groups[i]
-            guard allows(group.cover) else { invalidate(); return }
-            coverIndex = i
-            memberIndex = group.photos.firstIndex { $0.cacheID == original } ?? 0
-            expanded = i
-        }
-    }
-
-    func back() {
-        if expanded != nil { expanded = nil }
-        else { leave() }
+        guard let browser, let groups, groups.indices.contains(i) else { return }
+        let group = groups[i]
+        guard allows(group.cover) else { invalidate(); return }
+        coverIndex = i
+        let name = group.isPending ? "待整理" : String(format: "套图 %02d", i + 1)
+        browser.pickPhotoSet(group.photos, title: name + "  ·  " + (group.day ?? "日期未知"))
     }
 
     func leave() {
@@ -150,10 +138,9 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
 
     func handle(_ event: NSEvent) -> Bool {
         guard let browser, event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
-        if event.keyCode == 53 { back(); return true }
+        if event.keyCode == 53 { leave(); return true }
         guard let groups, !groups.isEmpty else { return false }
-        let index = expanded == nil ? coverIndex : memberIndex
-        let count = expanded.map { groups[$0].photos.count } ?? groups.count
+        let index = coverIndex
         let step = Self.columns(browser.bounds.width)
         let next: Int
         switch event.keyCode {
@@ -164,8 +151,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         case 36, 76: if !event.isARepeat { activate(index) }; return true
         default: return false
         }
-        if expanded == nil { coverIndex = min(max(0, next), count - 1) }
-        else { memberIndex = min(max(0, next), count - 1) }
+        coverIndex = min(max(0, next), groups.count - 1)
         return true
     }
 }
@@ -177,41 +163,34 @@ private struct PhotoSetPanel: View {
     private func header(_ groups: [SemanticPhotoSet]) -> some View {
         HStack(spacing: 14) {
             Button(action: session.leave) { Label("逐张浏览", systemImage: "rectangle") }
-            if let i = session.expanded {
-                Button(action: session.back) { Label("全部套图", systemImage: "square.stack") }
-                Text("第 \(i + 1) 套  ·  \(groups[i].photos.count) 张").font(.headline)
-                if groups[i].isFaceSuggestion { Text("相似人脸建议").foregroundStyle(Color(nsColor: gold)) }
-            } else {
-                Text("\(groups.count) 套  ·  \(session.visible) 张").font(.headline).monospacedDigit()
-                if session.visible < session.total {
-                    Text("已跳过 \(session.total - session.visible) 张排除、不可见或重复照片").font(.caption)
-                }
+            Text("\(groups.count) 套  ·  \(session.visible) 张").font(.headline).monospacedDigit()
+            if session.visible < session.total {
+                Text("已跳过 \(session.total - session.visible) 张排除、不可见或重复照片").font(.caption)
             }
             Spacer()
             Text(session.title).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
         }.padding(.horizontal, 20).frame(height: 50)
     }
 
-    private func card(_ shot: Shot, group: SemanticPhotoSet?, height: CGFloat, selected: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func card(_ group: SemanticPhotoSet, height: CGFloat, selected: Bool) -> some View {
+        let shot = group.cover
+        return VStack(alignment: .leading, spacing: 8) {
             WorkspaceThumbnail(pipeline: pipeline, shot: shot).frame(height: height)
                 .overlay(alignment: .topTrailing) {
-                    if let group {
-                        Label("\(group.photos.count) 张", systemImage: "square.stack.fill")
-                            .font(.callout.weight(.medium)).monospacedDigit()
-                            .padding(.horizontal, 9).padding(.vertical, 5)
-                            .background(Color(nsColor: bg).opacity(0.86), in: Capsule())
-                            .padding(9)
-                    }
+                    Label("\(group.photos.count) 张", systemImage: "square.stack.fill")
+                        .font(.callout.weight(.medium)).monospacedDigit()
+                        .padding(.horizontal, 9).padding(.vertical, 5)
+                        .background(Color(nsColor: bg).opacity(0.86), in: Capsule())
+                        .padding(9)
                 }
             HStack {
-                Text(group?.isPending == true ? "待整理" : shot.main).lineLimit(1).truncationMode(.middle).fontWeight(.medium)
+                Text(group.isPending ? "待整理" : shot.main).lineLimit(1).truncationMode(.middle).fontWeight(.medium)
                     .foregroundStyle(selected ? Color(nsColor: accent) : .primary)
                 Spacer(minLength: 0)
-                if group?.isFaceSuggestion == true {
+                if group.isFaceSuggestion {
                     Text("人脸建议").font(.caption).foregroundStyle(Color(nsColor: gold))
                 } else {
-                    Text(group?.day ?? shot.indexedCaptureDay ?? "日期未知").font(.caption).foregroundStyle(.secondary)
+                    Text(group.day ?? "日期未知").font(.caption).foregroundStyle(.secondary)
                 }
             }.padding(.horizontal, 4)
         }.padding(7)
@@ -220,9 +199,9 @@ private struct PhotoSetPanel: View {
             .help(shot.path(shot.main))
     }
 
-    private func grid(_ groups: [SemanticPhotoSet], photos: [Shot]? = nil) -> some View {
-        let count = photos?.count ?? groups.count
-        let focus = photos == nil ? session.coverIndex : session.memberIndex
+    private func grid(_ groups: [SemanticPhotoSet]) -> some View {
+        let count = groups.count
+        let focus = session.coverIndex
         return GeometryReader { geometry in
             let n = min(max(2, count), PhotoSetSession.columns(geometry.size.width))
             let height = min(340, (geometry.size.width - 40 - CGFloat(n - 1) * 14) / CGFloat(n) * 0.67)
@@ -230,9 +209,8 @@ private struct PhotoSetPanel: View {
                 ScrollView {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: n), spacing: 14) {
                         ForEach(0..<count, id: \.self) { i in
-                            let shot = photos?[i] ?? groups[i].cover
                             Button { session.activate(i) } label: {
-                                card(shot, group: photos == nil ? groups[i] : nil, height: height, selected: i == focus)
+                                card(groups[i], height: height, selected: i == focus)
                             }.buttonStyle(.plain).id(i)
                         }
                     }.padding(20)
@@ -252,18 +230,13 @@ private struct PhotoSetPanel: View {
                     ContentUnavailableView("没有可显示的套图", systemImage: "square.stack",
                         description: Text("当前范围没有可浏览的照片。"))
                 } else {
-                    // Leave the cover grid mounted so Esc restores its exact scroll position.
-                    ZStack {
-                        grid(groups).opacity(session.expanded == nil ? 1 : 0)
-                            .allowsHitTesting(session.expanded == nil).accessibilityHidden(session.expanded != nil)
-                        if let index = session.expanded { grid(groups, photos: groups[index].photos) }
-                    }
+                    grid(groups)
                 }
                 Divider()
                 HStack {
-                    Text(session.expanded == nil ? "按原结果顺序显示封面。相似人脸仅作建议，不修改标注。" : "组内保留原排序，点按照片可回到逐张选片。")
+                    Text("按原结果顺序显示封面。相似人脸仅作建议，不修改标注。")
                     Spacer()
-                    Text(session.expanded == nil ? "方向键选择    ↩ 展开    Esc 返回选片" : "方向键选择    ↩ 查看原片    Esc 返回套图")
+                    Text("方向键选择    ↩ 进入选片    Esc 返回选片")
                 }.foregroundStyle(.secondary).font(.callout).padding(.horizontal, 20).frame(height: 40)
             } else if session.issue.isEmpty {
                 ProgressView("正在整理可浏览的照片…").frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -273,13 +246,14 @@ private struct PhotoSetPanel: View {
                 } description: { Text(session.issue) } actions: { Button("返回逐张浏览", action: session.leave) }
             }
         }
-        .onExitCommand(perform: session.back)
+        .onExitCommand(perform: session.leave)
         .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in session.checkAccess() }
     }
 }
 
 extension Browser {
     func showPhotoSets() {
+        if setPicker != nil { returnToPhotoSets(); return }
         guard !searching, !transfers.busy, !clearingAnalysis else { toast("请等待当前任务完成"); return }
         guard !list.isEmpty else { toast("当前范围没有符合条件的照片"); return }
         do {

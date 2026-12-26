@@ -108,6 +108,7 @@ try checkFolderTree(temporary, jpeg: jpeg)
 try testGemmaSearch(temporary, jpeg: jpeg)
 try checkSmartAlbums(in: temporary, image: image.cgImage!)
 try testBrowseRatings(in: temporary)
+try checkSetPicker(in: temporary)
 testPreviewCacheID(in: temporary)
 
 let photos = temporary.appendingPathComponent("样片", isDirectory: true)

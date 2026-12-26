@@ -1,0 +1,140 @@
+import AppKit
+
+struct PhotoSetPicker {
+    let covers: Workspace
+    let photos: [Shot]
+    let title: String
+    let root: String
+    private let selected: String?
+    private let index: Int
+    private let filter: Filter
+    private let location: LocationFilter
+    private let grid, strip, zoom: Bool
+    private let offset: NSPoint
+    private let gridY, stripX: CGFloat
+    #if LUMA2
+    private let checked: Set<String>
+    #endif
+
+    init(_ browser: Browser, covers: Workspace, photos: [Shot], title: String) {
+        self.covers = covers
+        self.photos = photos
+        self.title = title
+        root = browser.root
+        selected = browser.current?.id
+        index = browser.index
+        filter = browser.filter
+        location = browser.locationFilter
+        grid = browser.grid
+        strip = browser.strip
+        zoom = browser.zoom
+        offset = browser.offset
+        gridY = browser.gridY
+        stripX = browser.stripX
+        #if LUMA2
+        checked = browser.checkedPhotos
+        #endif
+    }
+
+    func restore(in browser: Browser) {
+        browser.grid = grid
+        browser.strip = strip
+        browser.filter = filter
+        browser.locationFilter = location
+        #if LUMA2
+        browser.checkedPhotos = checked
+        #endif
+        browser.rebuild(selected, at: index) {
+            if browser.current?.id == selected {
+                browser.zoom = zoom
+                browser.offset = offset
+                browser.gridY = gridY
+                browser.stripX = stripX
+            }
+            (covers.tool as? PhotoSetSession)?.resume()
+        }
+    }
+}
+
+extension Browser {
+    func pickPhotoSet(_ photos: [Shot], title: String) {
+        guard let covers = workspace else { return }
+        // Keep the actual cover scroll view mounted for the return trip.
+        setPicker = PhotoSetPicker(self, covers: covers, photos: photos, title: title)
+        covers.content.isHidden = true
+        workspace = nil
+        window?.makeFirstResponder(self)
+        filter = .all
+        #if LUMA2
+        checkedPhotos = []
+        #endif
+        locationFilter = .all
+        strip = true
+        switchMode(true)
+        rebuild()
+    }
+
+    func returnToPhotoSets() {
+        guard let picker = setPicker else { return }
+        closeWorkspace()
+        setPicker = nil
+        workspace = picker.covers
+        picker.covers.content.frame = workspaceFrame
+        picker.covers.content.isHidden = false
+        window?.makeFirstResponder(self)
+        picker.restore(in: self)
+    }
+
+    func discardSetPicker() {
+        guard let picker = setPicker else { return }
+        setPicker = nil
+        picker.covers.tool?.stop()
+        picker.covers.content.removeFromSuperview()
+        if workspace == nil {
+            searchField.isHidden = false
+            inspectorView?.isHidden = inspectorMode == .tasks
+            #if LUMA2
+            searchPanel?.isHidden = false
+            #endif
+        }
+    }
+
+    // Do not revive a removed copy or silently substitute a new file at
+    // its path. A paged source may hold members outside the loaded page.
+    private func visibleSetMembers(_ photos: [Shot]) -> [Shot] {
+        guard let access = try? currentAnalysisAccess() else { return [] }
+        #if LUMA2
+        lazy var folder = Set(currentSource?.folder.photos.map(\.cacheID) ?? [])
+        #endif
+        return RecycledCopies(directory: db.directory).visible(photos).filter { member in
+            guard access.visible(member) else { return false }
+            let id = db.identity(member)
+            if combined.local.copies(id).contains(where: { $0.cacheID == member.cacheID }) { return true }
+            #if LUMA2
+            guard sharedCheckpoint?.revoked != true else { return false }
+            if currentSource != nil { return folder.contains(member.cacheID) }
+            #endif
+            return combined.source.copies(id).contains { $0.cacheID == member.cacheID }
+        }
+    }
+
+    // A cover already supplies the permitted, ordered members. The entry
+    // query, folder page and its sort order only select covers.
+    func filterSet(_ picker: PhotoSetPicker, keeping requested: String?, at fallback: Int, preserveView: Bool) {
+        let keep = preserveView ? current?.id ?? requested : requested
+        let result = SearchScope(self).run(visibleSetMembers(picker.photos), keep: keep, flag: StopFlag(), merge: false)
+        list = result?.photos ?? []
+        resultCounts = result?.counts ?? SearchCounts()
+        #if LUMA2
+        checkedPhotos.formIntersection(list.lazy.map(\.cacheID))
+        #endif
+        if preserveView, let selected = result?.selected {
+            index = selected
+            updateInspector()
+            needsDisplay = true
+        } else {
+            gridY = 0
+            select(result?.selected ?? fallback, reset: true)
+        }
+    }
+}
