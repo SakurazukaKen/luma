@@ -6,13 +6,14 @@ import Foundation
 struct PhotoSetSuggestions {
     struct Frame {
         let identity: String
-        let captured: String?
+        let seconds: Int?
+        let hasFaceResult: Bool
         let faces: [FaceDetection]
         let vector: [Float]
         var people: [PeopleEdit]? = []
         var faceGroup: String?
 
-        var seconds: Int? {
+        static func seconds(_ captured: String?) -> Int? {
             guard let captured else { return nil }
             let parts = captured.dropFirst(11).split(separator: ":").compactMap { Int($0) }
             return parts.count == 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : nil
@@ -35,9 +36,16 @@ struct PhotoSetSuggestions {
         }
 
         var foreground: [FaceDetection] {
-            guard let people, !people.isEmpty else { return faces }
-            let bystanders = people.compactMap(\.person).filter { !$0.role.isSubject }
-            return faces.filter { face in !bystanders.contains { Self.contains($0, face) } }
+            guard faces.count > 1 || people?.isEmpty == false else { return faces }
+            let bystanders = (people ?? []).compactMap(\.person).filter { !$0.role.isSubject }
+            let visible = faces.filter { face in !bystanders.contains { Self.contains($0, face) } }
+            // Only a clearly dominant subject can relegate tiny background
+            // faces. Explicitly marked subjects always take precedence.
+            guard visible.count > 1, owners.isEmpty else { return visible }
+            let areas = visible.map { NormalizedBox($0.box)?.area ?? 0 }
+            guard let largest = areas.max(), let i = areas.firstIndex(of: largest),
+                  Self.clear(visible[i]) else { return visible }
+            return visible.indices.compactMap { areas[$0] > largest * 0.24 ? visible[$0] : nil }
         }
 
         var face: FaceDetection? {
@@ -70,16 +78,27 @@ struct PhotoSetSuggestions {
 
     private struct Subjects {
         var assigned: [Int: String]
-        let centers: [String: [[Float]]]
+        var centers: [String: [[Float]]]
+        var diverse = Set<String>()
 
-        func subject(for vector: [Float]) -> String? {
+        func covers(_ vector: [Float], isolated: Bool) -> Bool {
+            centers.contains { id, views in
+                let cutoff: Float = isolated && diverse.contains(id) ? 0.435 : 0.50
+                return views.contains { vDSP.dot($0, vector) >= cutoff }
+            }
+        }
+
+        func subject(for vector: [Float], direct: Bool = false) -> String? {
             var best: Float = 0, second: Float = 0, winner = ""
             for (id, references) in centers {
                 let score = references.reduce(Float(0)) { max($0, vDSP.dot(vector, $1)) }
                 if score > best { second = best; best = score; winner = id }
                 else { second = max(second, score) }
             }
-            return best >= 0.50 && best - second >= FaceDetection.minGap ? winner : nil
+            if best >= 0.50 && best - second >= FaceDetection.minGap { return winner }
+            // A clear profile can agree with the pooled face more than
+            // with any individual view. Never extend this to weak evidence.
+            return direct && diverse.contains(winner) && best > 0.435 && best - second > 0.085 ? winner : nil
         }
     }
 
@@ -116,26 +135,66 @@ struct PhotoSetSuggestions {
                 samples[slot].add(vector)
             } else { samples.append(Sample(vector)) }
         }
-        // Distinct confirmed models always compete, even when the detector
-        // returns practically identical embeddings for them.
-        var centers = known
-        for sample in samples.sorted(by: { $0.support > $1.support }) {
-            try flag.checkpoint()
-            let center = sample.center
-            if !centers.values.contains(where: { $0.contains { vDSP.dot($0, center) >= 0.50 } }) {
-                centers["unknown-\(centers.count)"] = [center]
-            }
-        }
+        var matches = Subjects(assigned: assigned, centers: known)
+        try addRepresentatives(samples, to: &matches)
         // Revisit even the earliest seed. No accepted face can shift another
         // person's representative or propagate its own identity to a neighbour.
-        var matches = Subjects(assigned: assigned, centers: centers)
         for (i, vector) in candidates {
             try flag.checkpoint()
-            if let winner = matches.subject(for: vector) {
+            if let winner = matches.subject(for: vector, direct: true) {
                 matches.assigned[i] = winner
             } else { evidence[i].basis = .conflict }
         }
         return matches
+    }
+
+    private func addRepresentatives(_ samples: [Sample], to matches: inout Subjects) throws {
+        // Rank distinct views by support. Squared excess gives close
+        // neighbours more weight than marginal matches to several people.
+        let views = samples.map(\.center)
+        var density = samples.map { Float($0.support) * 0.5 * 0.5 }
+        for i in views.indices {
+            try flag.checkpoint()
+            for j in 0..<i {
+                let match = vDSP.dot(views[i], views[j]) - 0.50
+                guard match > 0 else { continue }
+                density[i] += match * match * Float(samples[j].support)
+                density[j] += match * match * Float(samples[i].support)
+            }
+        }
+
+        // Pool different views around fixed, well-supported faces. A
+        // member never moves the seed used to admit another member.
+        var pools = [(views: Sample, count: Int)]()
+        for i in views.indices.sorted(by: { density[$0] > density[$1] }) {
+            try flag.checkpoint()
+            let view = views[i]
+            var best: Float = 0, second: Float = 0, winner = 0
+            for (j, pool) in pools.enumerated() {
+                let score = vDSP.dot(pool.views.seed, view)
+                if score > best { second = best; best = score; winner = j }
+                else { second = max(second, score) }
+            }
+            if best < 0.50 {
+                pools.append((Sample(view), samples[i].support))
+            } else if best - second >= FaceDetection.minGap {
+                pools[winner].views.add(view)
+                pools[winner].count += samples[i].support
+            }
+        }
+        // Distinct confirmed models always compete, even when the detector
+        // returns practically identical embeddings for them.
+        for pool in pools.sorted(by: { $0.count > $1.count }) {
+            try flag.checkpoint()
+            let center = pool.views.center
+            // An isolated angle is a query, not its own rival. Repeated
+            // faces still compete, as do all manually confirmed people.
+            if !matches.covers(center, isolated: pool.count == 1) {
+                let id = "unknown-\(matches.centers.count)"
+                matches.centers[id] = [center]
+                if pool.views.support >= 3 { matches.diverse.insert(id) }
+            }
+        }
     }
 
     private struct Block {
@@ -285,41 +344,71 @@ struct PhotoSetSuggestions {
         }
     }
 
-    // Only bridge a short, uninterrupted take bounded by direct hits.
-    // Walking from anchor to anchor prevents inferred shots becoming anchors.
+    // Freeze the direct votes. An inferred detail cannot endorse another
+    // detail, even within the same uninterrupted take.
     private func fillGaps(_ evidence: inout [PhotoSetEvidence], subjects: Subjects) throws {
-        var previous: Int?
-        for right in frames.indices where evidence[right].setID != nil {
+        let direct = evidence.map(\.setID)
+        let weak = frames.indices.map { i in
+            let frame = frames[i]
+            return evidence[i].basis == .missing && frame.people?.isEmpty == true &&
+                frame.faces.count <= 1 && frame.face == nil && frame.faceGroup == nil && !frame.vector.isEmpty
+        }
+        for i in frames.indices where weak[i] {
             try flag.checkpoint()
-            defer { previous = right }
-            guard let left = previous, (2...3).contains(right - left),
-                  let id = evidence[left].setID, continuous(left, right) else { continue }
-            let gap = (left + 1)..<right
-            let nearby = max(0, left - 2)...min(frames.count - 1, right + 2)
-            let competition = evidence[right].setID != id || nearby.contains { j in
-                guard let other = evidence[j].setID, evidence[j].basis != .neighbors else { return false }
-                return other != id && continuous(left, j)
+            guard let time = frames[i].seconds else { continue }
+            var nearby = [Int](), intervening = [Int]()
+            for step in [-1, 1] {
+                let count = nearby.count
+                for distance in 1...10 {
+                    let j = i + distance * step
+                    guard frames.indices.contains(j), let other = frames[j].seconds, abs(other - time) <= 45,
+                          continuous(j - step, j) else { break }
+                    if direct[j] == nil {
+                        if nearby.count == count && (!weak[j] || !frames[j].faces.isEmpty) {
+                            intervening.append(j)
+                        }
+                        if !weak[j] { break }
+                    } else {
+                        guard continuous(i, j) else { break }
+                        nearby.append(j)
+                    }
+                }
             }
-            if competition {
-                for i in gap where frames[i].face == nil && continuous(left, i) { evidence[i].basis = .conflict }
+            guard nearby.count >= 2, let id = direct[nearby[0]] else { continue }
+            // Even a single competing face without a set must veto a
+            // return to the preceding portraits.
+            guard nearby.allSatisfy({ direct[$0] == id }),
+                  intervening.allSatisfy({ j in
+                      guard weak[j], let face = frames[j].faces.first,
+                            let subject = subjects.subject(for: face.vector) else { return false }
+                      return subject == subjects.assigned[nearby[0]]
+                  }) else {
+                evidence[i].basis = .conflict
                 continue
             }
-            guard gap.allSatisfy({ i in
-                let frame = frames[i]
-                guard evidence[i].basis == .missing, frame.people?.isEmpty == true,
-                      frame.faces.count <= 1, frame.face == nil, frame.faceGroup == nil,
-                      continuous(left, i), continuous(i, right),
-                      i == gap.lowerBound || continuous(i - 1, i) else { return false }
-                guard let weak = frame.faces.first else { return true }
-                guard let before = frames[left].face, let after = frames[right].face,
-                      let subject = subjects.subject(for: weak.vector),
-                      subject == subjects.assigned[left], subject == subjects.assigned[right] else { return false }
-                return min(weak.similarity(before), weak.similarity(after)) >= FaceDetection.minCosine
-            }) else { continue }
-            for i in gap {
-                evidence[i] = PhotoSetEvidence(setID: id, basis: .neighbors,
-                    supportingIdentities: [frames[left].identity, frames[right].identity])
+
+            if let face = frames[i].faces.first {
+                guard let subject = subjects.subject(for: face.vector),
+                      nearby.allSatisfy({ subjects.assigned[$0] == subject }) else { continue }
+                nearby = nearby.filter { j in
+                    guard let other = frames[j].face else { return false }
+                    return face.similarity(other) >= FaceDetection.minCosine
+                }
+                guard nearby.count >= 2 else { continue }
             }
+            if let left = nearby.first(where: { $0 < i }), let right = nearby.first(where: { $0 > i }) {
+                guard continuous(left, right) else { continue }
+            } else {
+                // One-sided votes need a current detection result, a close
+                // visual match to both votes and one very near hit.
+                guard frames[i].hasFaceResult else { continue }
+                nearby = nearby.filter { vDSP.dot(frames[i].vector, frames[$0].vector) > 0.915 }
+                let close = (time - 15)...(time + 15)
+                guard nearby.count >= 2, nearby.contains(where: { frames[$0].seconds.map(close.contains) == true })
+                else { continue }
+            }
+            evidence[i] = PhotoSetEvidence(setID: id, basis: .neighbors,
+                supportingIdentities: nearby.sorted().map { frames[$0].identity })
         }
     }
 
@@ -416,11 +505,12 @@ extension PhotoSetSuggestions {
         }
 
         func frame(_ profile: SemanticProfile) -> Frame {
-            var vector = [Float](), faces = [FaceDetection]()
+            var vector = [Float](), faces = [FaceDetection](), hasFaceResult = false
             if let data = features?.faces, let stored = try? JSONDecoder().decode(FaceFrame.self, from: data),
                stored.source == member.shot.frameVersion, stored.model == FaceDetection.version,
                FaceDetection.validFrame(stored.detections) {
                 faces = stored.detections
+                hasFaceResult = true
             }
             if let bytes = features?.vector, profile.validUnitVector(bytes) {
                 vector = bytes.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
@@ -439,7 +529,8 @@ extension PhotoSetSuggestions {
                     return hidden.contains { Frame.contains(person, $0) }
                 }
             }
-            return Frame(identity: member.identity, captured: member.shot.capture?.captured,
+            return Frame(identity: member.identity, seconds: Frame.seconds(member.shot.capture?.captured),
+                         hasFaceResult: hasFaceResult,
                          faces: faces, vector: vector, people: edits, faceGroup: choices.group)
         }
     }
