@@ -40,6 +40,16 @@ struct PhotoSetPicker {
         #endif
     }
 
+    // The standard browser, menus and shortcuts must not apply source or
+    // Lightroom criteria behind the picker, even for a stale menu item.
+    func allows(_ filter: Filter) -> Bool {
+        [.all, .unrated, .rated, .three, .four, .five].contains(filter)
+    }
+
+    func blocks(_ command: NSMenuItem) -> Bool {
+        [18, 20, 94].contains(command.tag)
+    }
+
     // A rating can remove a photo from the current star filter. Allow undo
     // against the whole set, but only for this visit and still-visible copies.
     func canUndo(in browser: Browser) -> Bool {
@@ -78,6 +88,8 @@ struct PhotoSetPicker {
 }
 
 extension Browser {
+    var canFilterByLocation: Bool { !singlePhoto && setPicker == nil }
+
     var photoSetSession: PhotoSetSession? {
         (setPicker?.covers.tool as? PhotoSetSession) ?? (workspace?.tool as? PhotoSetSession)
     }

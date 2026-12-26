@@ -284,7 +284,7 @@ final class Main: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if sender.tag == 82 { return PoseWindow.shared.show(from: window, db: b.db) }
         guard !PoseWindow.shared.isPresenting else { return }
         if sender.tag == 93 { b.toggleTasks(); return }
-        if b.setPicker != nil && [18, 20, 94].contains(sender.tag) { return }
+        if b.setPicker?.blocks(sender) == true { return }
         if b.workspace != nil {
             if sender.tag == 7, let editor = window.firstResponder as? NSTextView, editor.isEditable {
                 editor.undoManager?.undo()

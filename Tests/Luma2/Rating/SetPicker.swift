@@ -47,6 +47,10 @@ func checkSetPicker(in temporary: URL) throws {
            "点击封面直接在标准网格显示本套全部成员 · \(sets.issue) \(browser.list.map(\.stem))")
 
     let all = browser.list.map(\.stem)
+    browser.setFilter(.lrZero)
+    browser.setLocationFilter(.onMac)
+    expect(browser.filter == .all && browser.locationFilter == .all && browser.list.map(\.stem) == all,
+           "套内不接收来自外层菜单的位置或 Lightroom 筛选命令")
     let menu = browser.filterOptions()
     for option in [Filter.all, .unrated, .rated, .three, .four, .five] {
         expect(menu.item(withTitle: option.title) != nil, "套内星级菜单缺少" + option.title)

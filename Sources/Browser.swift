@@ -790,6 +790,7 @@ final class Browser: NSView {
         rebuild()
     }
     func setFilter(_ f: Filter) {
+        guard setPicker?.allows(f) != false else { return }
         if f == .done {
             setLocationFilter(.onMac)
             return
@@ -798,7 +799,7 @@ final class Browser: NSView {
         rebuild(current?.id)
     }
     func setLocationFilter(_ value: LocationFilter) {
-        guard !singlePhoto else { return }
+        guard canFilterByLocation else { return }
         if !combinesCopies && !root.isEmpty {
             onMac = false
             unified = true
@@ -1115,8 +1116,6 @@ final class Browser: NSView {
         #endif
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if setPicker != nil, event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command,
-           ["1", "2", "3"].contains(event.charactersIgnoringModifiers ?? "") { return true }
         #if LUMA2
         if workspace == nil, event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command,
            event.charactersIgnoringModifiers == "f" {
@@ -1129,6 +1128,8 @@ final class Browser: NSView {
             return true
         }
         #endif
+        if setPicker != nil, event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command,
+           ["1", "2", "3"].contains(event.charactersIgnoringModifiers ?? "") { return true }
         #if !LUMA_PREVIEW
         if workspace == nil, event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command {
             #if LUMA2
