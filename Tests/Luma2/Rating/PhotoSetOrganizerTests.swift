@@ -219,6 +219,12 @@ func checkPhotoSetOrganizer(_ temporary: URL, jpeg: Data) throws {
     portrait[0] = 1
     let face = FaceDetection(box: [0.1,0.1,0.5,0.5], eyes: [[0.2,0.2],[0.4,0.2]], confidence: 0.95, vector: portrait)
     let october = try (0..<4).map { try photo("补拍\($0)", $0, day: 16) }
+    let remain = try photo("仍待核对", 8, day: 12)
+    inventory = automatic + [remain]
+    let (activeReader, inProgress) = try open()
+    inProgress.organize(inProgress.days[0])
+    inProgress.toggle(remain)
+    expect(inProgress.days.first?.pending == 5, "没有结果时同日照片仍待整理")
     for shot in automatic + october {
         try index.analyzeFaces(shot, access: AnalysisAccess(folders: []), detect: { _ in [face] }, authorized: { true })
     }
@@ -229,6 +235,15 @@ func checkPhotoSetOrganizer(_ temporary: URL, jpeg: Data) throws {
         try db.peopleSQL("INSERT INTO features.frame_eg2_560 VALUES(?,'view',X'00')", [shot.frameVersion])
     }
     try db.peopleSQL("DETACH DATABASE features")
+    inProgress.refreshCovers()
+    let analyzedBy = Date().addingTimeInterval(2)
+    while inProgress.groups?.isEmpty == true && Date() < analyzedBy {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    expect(inProgress.groups?.first?.photos.count == 4 && inProgress.days.first?.pending == 1 &&
+           inProgress.organizer?.selected == [remain.cacheID] && activeReader.semanticTask == nil,
+           "停留在当天整理时补齐已授权索引，自动更新建议并保留仍可见勾选，不启动模型")
+    inProgress.leave()
     inventory = Array(october.dropFirst())
     let (maker, hand) = try open()
     hand.organize(hand.days[0])

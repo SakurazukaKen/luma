@@ -546,6 +546,13 @@ final class SemanticIndex {
         }
     }
 
+    // Only compare SQLite data_version on the same connection. Appending
+    // an authorized result leaves the revocation generation unchanged.
+    func resultChanges() throws -> () -> Bool {
+        let initial = try revision().external
+        return { [self] in (try? revision().external) != initial }
+    }
+
     struct Selection {
         let offsets: [Int]
         let access: AnalysisAccess

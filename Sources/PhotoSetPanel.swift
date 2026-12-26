@@ -7,6 +7,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     private var results: UUID
     private let original: String?
     private var epoch: Int64?
+    private var resultsChanged: (() -> Bool)?
     private var restoring = false
     private var revision: Int64?
     private var previewOnline = false
@@ -84,6 +85,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
                 let db = try Ratings(url)
                 let index = try SemanticIndex(directory: db.directory)
                 let epoch = try index.analysisGeneration()
+                let changed = try index.resultChanges()
                 let ranked: [Shot]
                 if let scope {
                     // A remote match can precede the local mirror. Keep it too.
@@ -97,20 +99,21 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
                 if catalog.records.sets != groups.records.sets || catalog.records.members != groups.records.members {
                     DispatchQueue.main.async { [weak self] in self?.browser?.scheduleRatingCheck() }
                 }
-                return (catalog, PhotoSetWall(catalog, focusing: original), epoch, revision)
+                return (catalog, PhotoSetWall(catalog, focusing: original), epoch, revision, changed)
             }
             DispatchQueue.main.async {
                 guard let self, !flag.value, previews.failed == self.failedPreviews else { return }
                 guard let browser = self.browser, browser.setPicker?.id == picking else { return }
                 guard picking == nil ? self.valid : self.authorized else { self.invalidate(clearSelection: true); return }
                 do {
-                    let (catalog, wall, epoch, revision) = try work.get()
+                    let (catalog, wall, epoch, revision, changed) = try work.get()
                     guard try self.browser?.db.photoSetRevision(libraryID) == revision else {
                         self.load(after: after)
                         return
                     }
                     self.revision = revision
                     self.epoch = epoch
+                    self.resultsChanged = changed
                     self.previewOnline = previews.online
                     if self.catalog == nil {
                         self.catalog = catalog
@@ -161,7 +164,10 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         }
         let corrections = browser.db.identities.corrections
         checkingPreviews = true
-        DispatchQueue.global(qos: .utility).async { [weak self, flag] in
+        DispatchQueue.global(qos: .utility).async { [weak self, flag, resultsChanged] in
+            // The existing per-day fingerprints skip unchanged suggestions,
+            // including days unaffected by new faces or image features.
+            let refreshed = resultsChanged?() == true
             var lost = [Shot](), recovered = [String]()
             for card in cards where !flag.value {
                 if let cover = card.coverPhoto, !previews.available(cover, checkingCover: true) {
@@ -175,7 +181,7 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
             DispatchQueue.main.async { [lost, recovered] in
                 guard let self else { return }
                 self.checkingPreviews = false
-                guard self.valid, !self.restoring, !lost.isEmpty || !recovered.isEmpty else { return }
+                guard self.valid, !self.restoring, refreshed || !lost.isEmpty || !recovered.isEmpty else { return }
                 self.failedPreviews.formUnion(lost.map(\.cacheID))
                 self.failedPreviews.subtract(recovered)
                 self.load()
