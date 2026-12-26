@@ -193,6 +193,8 @@ final class Browser: NSView {
                 oldValue?.revoked != sharedCheckpoint?.revoked ||
                 oldValue?.protected != sharedCheckpoint?.protected ||
                 previousAI != sharedAIExcluded {
+                let sets = (setPicker?.covers.tool ?? workspace?.tool) as? PhotoSetSession
+                sets?.checkAccess()
                 peopleAccessChanged()
             }
             #else
@@ -978,7 +980,7 @@ final class Browser: NSView {
         needsDisplay = true
     }
     func undo() {
-        guard let entry = history.last else {
+        guard let entry = history.last, setPicker?.canUndo(in: self) != false else {
             toast("没有可撤销的评分或整理记录")
             return
         }
@@ -1114,6 +1116,8 @@ final class Browser: NSView {
         #endif
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if setPicker != nil, event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command,
+           ["1", "2", "3"].contains(event.charactersIgnoringModifiers ?? "") { return true }
         #if LUMA2
         if workspace == nil, event.modifierFlags.intersection([.command, .option, .shift, .control]) == .command,
            event.charactersIgnoringModifiers == "f" {
@@ -1162,7 +1166,7 @@ final class Browser: NSView {
         #if LUMA2
         if k == 53 && beforeSearch != nil { exitSearch(); return }
         if k == 53 && readingSourceFolder { refresh(); return }
-        if e.modifierFlags.contains(.option), (k == 123 || k == 124 || k == 0), let page = currentSource?.page {
+        if setPicker == nil, e.modifierFlags.contains(.option), (k == 123 || k == 124 || k == 0), let page = currentSource?.page {
             if !e.isARepeat { browseLoadedSource(k == 0 ? nil : page + (k == 123 ? -1 : 1)) }
             return
         }

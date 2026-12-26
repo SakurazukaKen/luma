@@ -19,7 +19,18 @@ struct SemanticPhotoSet: Identifiable {
     let isPending: Bool
     var isFaceSuggestion = false
     var evidence = [String: PhotoSetEvidence]()
-    var cover: Shot { photos[0] }
+    var number = 0
+    var name: String { isPending ? "待整理" : String(format: "套图 %02d", number) }
+    private(set) var coverPhoto: Shot?
+    private(set) var previews = [Shot]()
+    var cover: Shot { coverPhoto ?? photos[0] }
+
+    mutating func displayCover(_ shot: Shot) {
+        coverPhoto = shot
+        let others = photos.filter { $0.id != shot.id }
+        // Round to the nearest third, including the first and last frame.
+        previews = others.count <= 4 ? others : (0...3).map { others[($0 * (others.count - 1) + 1) / 3] }
+    }
 }
 
 // Filtering chooses which cards to show. The day organizer can still reach

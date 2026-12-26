@@ -90,6 +90,10 @@ private actor WorkspaceTileReader {
 
     func thumbnail(_ shot: Shot) -> CGImage? {
         guard !Task.isCancelled else { return nil }
+        #if LUMA2
+        if let frame = shot.frameVersion, let source = CGImageSourceCreateWithURL(OfflineThumbnails.file(frame) as CFURL, nil),
+           let thumbnail = decode(source, 480) { return thumbnail }
+        #endif
         return render(Request(shot: shot, quality: .tile))
     }
 }
@@ -97,14 +101,23 @@ private actor WorkspaceTileReader {
 struct WorkspaceThumbnail: View {
     let pipeline: Pipeline
     let shot: Shot
+    var fill = false
     @State private var image: NSImage?
 
     var body: some View {
         ZStack {
             Color(nsColor: bg)
-            if let image { Image(nsImage: image).resizable().scaledToFit() }
+            if let image, fill {
+                GeometryReader { geometry in
+                    let size = geometry.size
+                    let scale = max(size.width / image.size.width, size.height / image.size.height)
+                    let width = image.size.width * scale, height = image.size.height * scale
+                    Image(nsImage: image).resizable().frame(width: width, height: height)
+                        .offset(x: (size.width - width) * 0.5, y: (size.height - height) * 0.34)
+                }
+            } else if let image { Image(nsImage: image).resizable().scaledToFit() }
             else { Image(systemName: "photo").foregroundStyle(.secondary) }
-        }.clipShape(RoundedRectangle(cornerRadius: 5)).task(id: shot.cacheID) {
+        }.clipShape(RoundedRectangle(cornerRadius: fill ? 0 : 5)).task(id: shot.cacheID) {
             image = pipeline.get(shot, .tile) ?? pipeline.get(shot, .view)
             if image == nil, let tile = await WorkspaceTileReader.shared.thumbnail(shot), !Task.isCancelled {
                 image = NSImage(cgImage: tile, size: .zero)

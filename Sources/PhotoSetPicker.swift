@@ -5,6 +5,7 @@ struct PhotoSetPicker {
     let photos: [Shot]
     let title: String
     let root: String
+    private let undoStart: Int
     private let selected: String?
     private let index: Int
     private let filter: Filter
@@ -21,6 +22,7 @@ struct PhotoSetPicker {
         self.photos = photos
         self.title = title
         root = browser.root
+        undoStart = browser.history.count
         selected = browser.current?.id
         index = browser.index
         filter = browser.filter
@@ -36,7 +38,19 @@ struct PhotoSetPicker {
         #endif
     }
 
-    func restore(in browser: Browser) {
+    // A rating can remove a photo from the current star filter. Allow undo
+    // against the whole set, but only for this visit and still-visible copies.
+    func canUndo(in browser: Browser) -> Bool {
+        guard browser.history.count > undoStart, let last = browser.history.last else { return false }
+        let edits = last.batch.map { batch in
+            Array(browser.history.reversed().prefix { $0.batch == batch })
+        } ?? [last]
+        guard edits.count <= browser.history.count - undoStart else { return false }
+        let allowed = Set(browser.visibleSetMembers(photos).map(\.cacheID))
+        return edits.allSatisfy { allowed.contains($0.shot.cacheID) }
+    }
+
+    func restoreView(in browser: Browser) {
         browser.grid = grid
         browser.strip = strip
         browser.filter = filter
@@ -44,6 +58,11 @@ struct PhotoSetPicker {
         #if LUMA2
         browser.checkedPhotos = checked
         #endif
+    }
+
+    func restore(in browser: Browser) {
+        restoreView(in: browser)
+        (covers.tool as? PhotoSetSession)?.beginRestore()
         browser.rebuild(selected, at: index) {
             if browser.current?.id == selected {
                 browser.zoom = zoom
@@ -75,14 +94,18 @@ extension Browser {
     }
 
     func returnToPhotoSets() {
-        guard let picker = setPicker else { return }
+        revealSetList()?.restore(in: self)
+    }
+
+    func revealSetList() -> PhotoSetPicker? {
+        guard let picker = setPicker else { return nil }
         closeWorkspace()
         setPicker = nil
         workspace = picker.covers
         picker.covers.content.frame = workspaceFrame
         picker.covers.content.isHidden = false
         window?.makeFirstResponder(self)
-        picker.restore(in: self)
+        return picker
     }
 
     func discardSetPicker() {
@@ -101,7 +124,7 @@ extension Browser {
 
     // Do not revive a removed copy or silently substitute a new file at
     // its path. A paged source may hold members outside the loaded page.
-    private func visibleSetMembers(_ photos: [Shot]) -> [Shot] {
+    func visibleSetMembers(_ photos: [Shot]) -> [Shot] {
         guard let access = try? currentAnalysisAccess() else { return [] }
         #if LUMA2
         lazy var folder = Set(currentSource?.folder.photos.map(\.cacheID) ?? [])

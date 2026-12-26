@@ -38,6 +38,17 @@ func checkPhotoSetPages(_ temporary: URL, jpeg: Data) throws {
             throw fault("翻页只决定列出的套图，须显示同一整套全部照片 · " + session.issue)
         }
         firstID = group.id
+        if page == 1 {
+            session.activate(0)
+            browser.keyDown(with: NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .option,
+                timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+                isARepeat: false, keyCode: 123)!)
+            waitForPhotos(browser)
+            expect(browser.currentSource?.page == page && browser.list.count == SourceFolder.pageSize + 1,
+                   "套内按住 Option 切图不切换来源分页")
+            browser.returnToPhotoSets()
+            waitForPhotos(browser)
+        }
         session.leave()
     }
     let active = try open()
@@ -86,7 +97,7 @@ private func checkPhotoSetPeople(_ root: URL, jpeg: Data) throws {
         try db.index([shot], receipts: [:])
         var vector = [Float](repeating: 0, count: 512)
         vector[0] = 1
-        let face = FaceDetection(box: [0.1,0.1,0.5,0.5], eyes: [[0.2,0.2],[0.4,0.2]], confidence: 0.94, vector: vector)
+        let face = FaceDetection(box: [0.1,0.1,0.5,0.5], eyes: [[0.2,0.2],[0.4,0.2]], confidence: i == 2 ? 0.99 : 0.94, vector: vector)
         var detections = [face]
         if i == 4 {
             vector[0] = 0
@@ -123,6 +134,7 @@ private func checkPhotoSetPeople(_ root: URL, jpeg: Data) throws {
         return groups.filter { !$0.isPending }
     }
     guard try browse().first?.photos.count == 3 else { throw fault("三张直接命中应可浏览同一自动套图") }
+    guard try browse().first?.cover.id == photos[1].id else { throw fault("无星套图优先清晰主体") }
     let people = try LocalPeople(library: PeopleLibrary(url: db.url, root: root.path, checkpoint: nil,
         photos: photos, corrections: db.identities.corrections, access: access, exclusions: []), flag: flag)
     let groups = try people.list(q: "", offset: 0, limit: 20, version: nil, flag: flag)
