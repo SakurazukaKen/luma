@@ -181,10 +181,11 @@ struct PhotoSetOrganizerPanel: View {
     }
 
     private func basis(_ shot: Shot) -> String {
-        if organizer.current.adjusted.contains(shot.cacheID) { return "手动调整" }
+        let basis = organizer.current.evidence[shot.cacheID]?.basis
+        if organizer.current.adjusted.contains(shot.cacheID), basis?.needsReview != true { return "手动调整" }
         if let id = organizer.current.recommendations[shot.cacheID],
            let target = organizer.groups.first(where: { $0.id == id }) { return "建议移入" + target.name }
-        switch organizer.current.evidence[shot.cacheID]?.basis {
+        switch basis {
         case .annotation: return "人工标注"
         case .direct: return "人脸与画面"
         case .neighbors: return "前后照片推断"

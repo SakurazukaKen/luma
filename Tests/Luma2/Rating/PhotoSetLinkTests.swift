@@ -126,7 +126,16 @@ func checkPhotoSetLinks(_ temporary: URL, jpeg: Data) throws {
     expect(review.editSource(conflict)?.id == other.id &&
            disputed.previewReferences.map(\.id) == [other.id],
            "跨日保留关联，放大时提供原片以供核对")
+    disputed.closePreview()
+    disputed.toggle(conflict)
+    disputed.split()
     disputed.leave()
+    let (keeper, resolved) = try open()
+    resolved.organize(resolved.days[0])
+    resolved.preview(conflict)
+    expect(resolved.organizer?.current.isPending == false && resolved.previewReferences.map(\.id) == [other.id] &&
+           keeper.editSource(conflict)?.id == other.id, "跨日疑点可再次核对，保留手动为成片新建的套图")
+    resolved.leave()
     let north = try photo("IMG_1234", "北", folder: "北")
     let south = try photo("IMG_1234", "南", folder: "南")
     let same = try photo("IMG_1234", time: nil, folder: "导出")

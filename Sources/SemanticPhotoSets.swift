@@ -3,6 +3,8 @@ import Foundation
 enum PhotoSetBasis {
     case annotation, direct, neighbors, missing, conflict
     case linked, editDateConflict, possibleEdit, ambiguousEdit
+
+    var needsReview: Bool { self == .editDateConflict || self == .ambiguousEdit }
 }
 
 struct PhotoSetEvidence {
@@ -84,15 +86,13 @@ extension PhotoSetMember {
     // A crop may point to a retouch, itself linked to an original. Use the
     // first independent placement, keeping the immediate link for review.
     mutating func resolveOriginal(_ links: [String: String], visible: [String: [Shot]], records: PhotoSetRecords) {
-        if let manual = records.members[identity]?.value, manual.adjusted {
-            day = day ?? manual.day
-            return
-        }
+        let manual = records.members[identity]?.value
+        if manual?.adjusted == true { day = day ?? manual?.day }
         guard let source = links[identity] else { return }
         var current = identity, visited: Set<String> = [identity]
         var dates = Set(copies.compactMap(\.indexedCaptureDay))
         var originalDay: String?
-        while records.members[current]?.value?.adjusted != true, let next = links[current] {
+        while let next = links[current], current == identity || records.members[current]?.value?.adjusted != true {
             guard visited.insert(next).inserted, let originals = visible[next] else {
                 review = PhotoSetEvidence(basis: .missing)
                 return
@@ -107,6 +107,7 @@ extension PhotoSetMember {
             }
             current = next
         }
+        guard manual?.adjusted != true else { return }
         follows = current
         day = originalDay
     }

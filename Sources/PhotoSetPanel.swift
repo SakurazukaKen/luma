@@ -237,10 +237,10 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
 
     var previewReferences: [Shot] {
         guard let browser, let organizer, let photo = organizer.viewing,
-              !organizer.current.adjusted.contains(photo.cacheID),
               let evidence = organizer.current.evidence[photo.cacheID],
+              evidence.basis.needsReview || !organizer.current.adjusted.contains(photo.cacheID),
               !evidence.supportingIdentities.isEmpty else { return [] }
-        let visible = (catalog?.allGroups ?? []).flatMap(\.photos)
+        let visible = (catalog?.allGroups ?? []).lazy.flatMap(\.photos)
         return evidence.supportingIdentities.compactMap { id in visible.first { browser.db.identity($0) == id } }
     }
 
