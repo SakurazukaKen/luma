@@ -212,6 +212,8 @@ func checkPhotoSetOrganizer(_ temporary: URL, jpeg: Data) throws {
     // An earlier import can change the first photo used to identify the
     // suggestion. Reopen without the previous day's in-memory suggestions.
     let automatic = try (0..<4).map { try photo("秋\($0)", $0, day: 12) }
+    var closeUp = try photo("特写", 0, day: 12)
+    closeUp.evidence?.capture = Capture(captured: "2025:03:12 09:00:30")
     let index = try SemanticIndex(directory: base)
     var portrait = [Float](repeating: 0, count: 512)
     portrait[0] = 1
@@ -222,10 +224,17 @@ func checkPhotoSetOrganizer(_ temporary: URL, jpeg: Data) throws {
     try db.peopleSQL("ATTACH DATABASE ? AS features", [base.appendingPathComponent(SemanticIndex.namespace + ".sqlite").path])
     let featureBytes = "0000803f" + String(repeating: "00", count: SemanticEncoder.bytes - 4)
     try db.peopleSQL("INSERT INTO features.image_eg2_560 VALUES('view',X'\(featureBytes)')")
-    for shot in automatic {
+    for shot in automatic + [closeUp] {
         try db.peopleSQL("INSERT INTO features.frame_eg2_560 VALUES(?,'view',X'00')", [shot.frameVersion])
     }
     try db.peopleSQL("DETACH DATABASE features")
+    inventory = [automatic[0], closeUp, automatic[1]]
+    let (zoomClient, zoom) = try open()
+    zoom.organize(zoom.days[0])
+    zoom.preview(closeUp)
+    expect(zoom.previewReferences.map(\.stem) == ["秋0", "秋1"] && zoomClient.setPicker == nil,
+           "整理时放大特写，可核对作为建议依据的前后两张照片")
+    zoom.leave()
     inventory = Array(automatic.suffix(2))
     let (firstClient, first) = try open()
     first.organize(first.days[0])

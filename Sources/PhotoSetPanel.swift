@@ -174,6 +174,14 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         organizer?.previewIndex = index
     }
 
+    var previewReferences: [Shot] {
+        guard let browser, let organizer, let photo = organizer.viewing,
+              !organizer.current.adjusted.contains(photo.cacheID),
+              let evidence = organizer.current.evidence[photo.cacheID], evidence.basis == .neighbors else { return [] }
+        let visible = organizer.groups.flatMap(\.photos)
+        return evidence.supportingIdentities.compactMap { id in visible.first { browser.db.identity($0) == id } }
+    }
+
     func stepPreview(_ delta: Int) {
         guard let state = organizer, let i = state.previewIndex else { return }
         let count = state.current.photos.count

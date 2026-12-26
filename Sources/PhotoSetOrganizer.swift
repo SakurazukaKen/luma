@@ -128,6 +128,7 @@ struct PhotoSetOrganizerPanel: View {
         switch organizer.current.evidence[shot.cacheID]?.basis {
         case .annotation: return "人工标注"
         case .direct: return "人脸与画面"
+        case .neighbors: return "前后照片推断"
         case .conflict: return "线索冲突"
         default: return "线索不足"
         }
@@ -147,8 +148,9 @@ struct PhotoSetOrganizerPanel: View {
                     }
                 }
                 .overlay(alignment: .bottomLeading) {
-                    let pending = organizer.current.isPending || organizer.current.adjusted.contains(shot.cacheID)
-                    Text(pending ? basis(shot) : time(shot)).font(.system(size: 11)).foregroundStyle(.white)
+                    let explain = organizer.current.isPending || organizer.current.adjusted.contains(shot.cacheID)
+                        || organizer.current.evidence[shot.cacheID]?.basis == .neighbors
+                    Text(explain ? basis(shot) : time(shot)).font(.system(size: 11)).foregroundStyle(.white)
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 5)).padding(5)
                 }
@@ -173,6 +175,16 @@ struct PhotoSetOrganizerPanel: View {
             Color.black.opacity(0.88).onTapGesture(perform: session.closePreview)
             VStack(spacing: 14) {
                 WorkspaceThumbnail(pipeline: pipeline, shot: shot).id(shot.cacheID)
+                let references = session.previewReferences
+                if !references.isEmpty {
+                    HStack(spacing: 12) {
+                        Text("参考照片").foregroundStyle(.secondary)
+                        ForEach(references, id: \.cacheID) { photo in
+                            WorkspaceThumbnail(pipeline: pipeline, shot: photo).frame(width: 56, height: 64)
+                            Text(time(photo)).monospacedDigit()
+                        }
+                    }
+                }
                 HStack(spacing: 10) {
                     Button { session.stepPreview(-1) } label: { Image(systemName: "arrow.left") }
                     Text("\(time(shot))　\(index + 1) / \(organizer.current.photos.count)").monospacedDigit()
