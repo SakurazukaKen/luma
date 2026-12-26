@@ -350,9 +350,9 @@ func checkSemanticPhotoSets(_ base: URL) throws {
         }
         return shot
     }
-    let together = try portrait("duo1", [(person, "红", .primary), (other, "蓝", .secondary), (third, "", .background)])
-    let swapped = try portrait("duo2", [(other, "蓝", .primary), (person, "红", .secondary), (third, "", .ignored)])
-    let solo = try portrait("solo", [(person, "红", .primary), (other, "蓝", .background)])
+    let together = try portrait("duo1", [(person, "红裙", .primary), (other, "蓝裙", .secondary), (third, "", .background)])
+    let swapped = try portrait("duo2", [(other, "蓝裙", .primary), (person, "红裙", .secondary), (third, "", .ignored)])
+    let solo = try portrait("solo", [(person, "红裙", .primary), (other, "蓝裙", .background)])
     let pairSets = try browse([swapped, solo, together])
     guard pairSets.count == 2, pairSets.allSatisfy({ !$0.isPending }),
           pairSets.contains(where: { Set($0.photos.map(\.id)) == [together.id, swapped.id] && $0.photos.count == 2 }),
@@ -360,11 +360,11 @@ func checkSemanticPhotoSets(_ base: URL) throws {
         throw fault("反复同框的甲乙交换站位仍独立成套，忽略背景及已忽略的人物，不重复计入单人套")
     }
 
-    let replacement = try portrait("substitute", [(person, "红", .primary), (third, "蓝", .secondary)])
-    let changedLook = try portrait("costume", [(other, "红", .primary), (person, "蓝", .secondary)])
-    let obscured = try portrait("obscured", [(person, "红", .primary), (other, "", .secondary)])
-    let hiddenLook = try portrait("obscured-again", [(other, "", .primary), (person, "红", .secondary)])
-    let duplicate = try portrait("duplicate", [(person, "红", .primary), (person, "蓝", .secondary)])
+    let replacement = try portrait("substitute", [(person, "红裙", .primary), (third, "蓝裙", .secondary)])
+    let changedLook = try portrait("costume", [(other, "红裙", .primary), (person, "蓝裙", .secondary)])
+    let obscured = try portrait("obscured", [(person, "红裙", .primary), (other, "", .secondary)])
+    let hiddenLook = try portrait("obscured-again", [(other, "", .primary), (person, "红裙", .secondary)])
+    let duplicate = try portrait("duplicate", [(person, "红裙", .primary), (person, "蓝裙", .secondary)])
     let uncertain = [replacement, changedLook, obscured, hiddenLook, duplicate]
     let mixed = try browse(uncertain + [solo, swapped, together])
     guard mixed.count == 3, mixed.flatMap(\.photos).count == 8,
@@ -428,7 +428,7 @@ func checkSemanticPhotoSets(_ base: URL) throws {
         _ = try db.savePerson(.init(frame: db.annotationFrame(shot)!, box: [0.5,0,1,1], role: role), on: shot)
     }
     _ = try db.savePerson(.init(frame: db.annotationFrame(partial)!, box: [0,0,0.4,1], role: .primary,
-                                model: person.id.uuidString, look: "红"), on: partial)
+                                model: person.id.uuidString, look: "红裙"), on: partial)
     let extras = try browse(singlesA + [passerBy, ignored, partial])
     guard extras.filter({ !$0.isPending }).map({ $0.photos.map(\.id) }) ==
             [(singlesA + [passerBy, ignored]).map(\.id)],

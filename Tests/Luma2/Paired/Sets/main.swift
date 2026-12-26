@@ -105,7 +105,7 @@ while let command = readLine() {
         try reconnect()
         let model = try db.saveProfile(ModelProfile(cn: "测试"))
         for shot in browser.list {
-            let look = shot.stem <= "4" ? "红" : shot.stem <= "6" ? "蓝" : "绿"
+            let look = shot.stem <= "4" ? "红裙" : shot.stem <= "6" ? "蓝裙" : "绿裙"
             _ = try db.savePerson(.init(frame: db.annotationFrame(shot)!, box: [0,0,1,1], role: .primary,
                                         model: model.id.uuidString, look: look), on: shot)
         }

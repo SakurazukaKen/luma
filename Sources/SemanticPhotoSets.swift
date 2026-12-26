@@ -144,17 +144,47 @@ extension PhotoSetMember {
     }
 }
 
+// Keep the two annotation vocabularies separate. A confirmed costume is
+// usable when no more specific clothing label was recorded for this shot.
+// These are grouping hints only. Neither writes back to the person record.
+enum PhotoSetOutfit: Equatable {
+    case label(String)
+    case costume(String)
+
+    var key: String {
+        switch self {
+        case .label(let text): return "look:" + text
+        case .costume(let id): return "costume:" + id
+        }
+    }
+
+    private static let colors: Set<String> = [
+        "黑", "白", "银", "灰", "金", "棕", "红", "粉", "紫", "蓝", "青", "绿", "黄", "橙", "米", "未知"
+    ]
+
+    init?(_ person: Occurrence) {
+        // The free-form 妆造 field can include separate makeup, hair and
+        // accessory notes. Keep named outfits, discard those notes alone.
+        let labels = person.look.components(separatedBy: CharacterSet(charactersIn: "、，,；;"))
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { item in
+                !item.isEmpty && !Self.colors.contains(ManualColors.key(item)) &&
+                    !["妆容", "发型", "发色", "道具", "外搭"].contains(where: item.hasPrefix) &&
+                    !["妆", "发", "马尾", "帽"].contains(where: item.hasSuffix)
+            }
+        if !labels.isEmpty { self = .label(labels.joined(separator: "、")) }
+        else if let id = person.cos?.costume, !id.isEmpty { self = .costume(id) }
+        else { return nil }
+    }
+}
+
 extension Occurrence {
     func photoSetID(in libraryID: String, day: String) -> String? {
         guard !model.isEmpty, let outfit = photoSetOutfit else { return nil }
-        return hashName([libraryID, day, model, outfit].joined(separator: "\0"))
+        return hashName([libraryID, day, model, outfit.key].joined(separator: "\0"))
     }
 
-    var photoSetOutfit: String? {
-        if let costume = cos?.costume, !costume.isEmpty { return "costume:" + costume }
-        let label = look.trimmingCharacters(in: .whitespaces)
-        return label.isEmpty ? nil : "look:" + label
-    }
+    var photoSetOutfit: PhotoSetOutfit? { PhotoSetOutfit(self) }
 }
 
 extension Ratings {
@@ -198,7 +228,7 @@ extension Ratings {
                 guard try edits.allSatisfy(approved) else { return nil }
                 let owners = edits.compactMap(\.person).filter(\.role.isSubject)
                 guard owners.allSatisfy({ $0.model.isEmpty || models.contains($0.model) }) else { return nil }
-                let labels = owners.map { $0.model + "\0" + ($0.photoSetOutfit ?? "") }.sorted()
+                let labels = owners.map { $0.model + "\0" + ($0.photoSetOutfit?.key ?? "") }.sorted()
                 if let subjects, labels != subjects { return nil }
                 subjects = labels
                 // Never transport regions across different rendered frames.

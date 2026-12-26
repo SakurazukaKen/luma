@@ -227,7 +227,7 @@ struct PhotoSetSuggestions {
     }
 
     private struct Outfit {
-        let label: String?
+        let label: PhotoSetOutfit?
         var representatives: [[Float]]
         var views: Block
 
