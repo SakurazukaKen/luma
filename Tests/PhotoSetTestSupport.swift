@@ -1,5 +1,37 @@
 import AppKit
 
+// Commit on a second connection after the request has begun. Use the same
+// location write as the transfer manager, without touching an actual share.
+func checkConcurrentPhotoSearch(_ db: Ratings, photos: [Shot], library: String) throws {
+    let transfer = try Ratings(db.url)
+    func duringTransfer(_ read: (StopFlag) throws -> Void) throws {
+        let flag = StopFlag()
+        var checkpoints = 0, written = false
+        flag.pausedByTask = {
+            checkpoints += 1
+            if checkpoints == 2 {
+                do {
+                    try transfer.link("transfer-" + UUID().uuidString, "destination")
+                    written = true
+                } catch { return false }
+            }
+            return false
+        }
+        try read(flag)
+        guard written else { throw fault("检索期间后台传输应能独立提交") }
+    }
+    try duringTransfer { flag in
+        let catalog = try db.photoSetCatalog(photos, matching: photos, libraryID: library,
+                                            access: AnalysisAccess(folders: []), flag: flag)
+        guard catalog.groups.count == 2, catalog.groups.flatMap(\.photos).count == photos.count else {
+            throw fault("传输回执不能打断或改变按造型分套")
+        }
+    }
+    try duringTransfer { flag in
+        _ = try ColorSearch(db.url).index(from: db.url, flag: flag)
+    }
+}
+
 // An empty wall is a valid result. Each scenario decides whether a day or
 // particular group is required after the session has finished loading.
 func openPhotoSets(in browser: Browser) throws -> PhotoSetSession {

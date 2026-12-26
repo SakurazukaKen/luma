@@ -177,22 +177,8 @@ final class LocalPeople: PeopleDirectory {
     private func attachIndex() throws {
         let path = db.directory.appendingPathComponent(SemanticIndex.namespace + ".sqlite").path
         try db.peopleSQL("ATTACH DATABASE ? AS features", [path])
-        try db.peopleSQL("CREATE TABLE IF NOT EXISTS local_people(id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
-        for (schema, tables) in [("main", ["local_people", "face_correction", "people_event", "photo_correction"]),
-                                 ("features", ["face_frame"])] {
-            try db.peopleSQL("CREATE TABLE IF NOT EXISTS \(schema).people_epoch(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)")
-            try db.peopleSQL("INSERT OR IGNORE INTO \(schema).people_epoch VALUES (1,0)")
-            for table in tables {
-                // An empty, never-scanned library has no identity tables yet.
-                if table == "photo_correction", sqlite3_table_column_metadata(db.db, "main", table, nil, nil, nil, nil, nil, nil) != SQLITE_OK { continue }
-                for operation in ["insert", "update", "delete"] {
-                    try db.peopleSQL("""
-                        CREATE TRIGGER IF NOT EXISTS \(schema).people_watch_\(table)_\(operation)
-                        AFTER \(operation) ON \(table) BEGIN UPDATE people_epoch SET revision=revision+1; END
-                        """)
-                }
-            }
-        }
+        try db.watchPeopleEdits()
+        try db.watchPeopleTables(in: "features", tables: ["face_frame"])
     }
 
     private func currentEpoch() throws -> String {

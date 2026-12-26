@@ -228,7 +228,11 @@ final class Browser: NSView {
     var backupRows: [String: Int]?
     var library = [Shot]() { didSet { backupTask?.stop() } }
     private(set) var resultGeneration = UUID()
-    var list = [Shot]() { didSet { resultGeneration = UUID() } }
+    // A background recount can publish the same rows again. Keep open
+    // tools on their snapshot unless the order or photo data actually changed.
+    var list = [Shot]() {
+        didSet { if list != oldValue { resultGeneration = UUID() } }
+    }
     var byDate = [String: [Shot]](), dates = [String]()
     var filter = Filter.all, day: String?
     var locationFilter = LocationFilter.all
@@ -330,7 +334,7 @@ final class Browser: NSView {
     var clearingPoseCache = false
     #endif
     weak var guidedPreview: PosePhotoBridge?
-    var photoPoseGeneration = UUID() { didSet { guidedPreview?.recheckPresentation() } }
+    var manualReadGeneration = UUID() { didSet { guidedPreview?.recheckPresentation() } }
     var inspection: PhotographyInspection?
     var editOriginal: (photo: Shot, library: String)?
     var markedDates: Set<String> { unified ? markedLocal.union(markedRemote) : onMac ? markedLocal : markedRemote }

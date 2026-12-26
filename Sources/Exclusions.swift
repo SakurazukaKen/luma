@@ -16,20 +16,29 @@ extension Browser {
         try analysisAccessReader()()
     }
 
+    // In-flight inventory requests are not a policy change. Readers can use
+    // the last applied snapshot until quarantine or a new policy supersedes it.
+    // New analysis, exports and writes still use currentAnalysisAccess().
+    func browsingAnalysisAccess() throws -> AnalysisAccess {
+        try analysisAccessReader(readingSnapshot: true)()
+    }
+
     // Capture only values on the UI thread. People browsing can resolve the
     // stored policy on the same background queue as its inventory.
-    func analysisAccessReader(duringPhotoPose: Bool = false) -> () throws -> AnalysisAccess {
+    func analysisAccessReader(readingSnapshot: Bool = false) -> () throws -> AnalysisAccess {
         let url = db.url, root = root, previous = mac.previousOnly, syncing = sharedSync != nil
         let local = localAIExcluded, shared = sharedAIExcluded
         return {
-            guard !syncing || duringPhotoPose else { throw fault("请等待共享保护记录核对完成") }
+            guard !syncing || readingSnapshot else { throw fault("请等待共享保护记录核对完成") }
             let library = try SharedLibrary(url)
             if let protection = try library.protection() {
+                if syncing && protection.pending { throw fault("正在应用新的共享保护记录") }
                 var access = protection.access(local: local, currentRoot: root)
                 access.browseOnly = previous
                 return access
             }
             let stored = try library.checkpoint()
+            if syncing, stored?.ratingService != nil { throw fault("共享图库还没有可核对的保护记录") }
             if stored?.protected == true { throw fault("缺少授权记录，请同步共享图库") }
             let folders = stored.map { $0.folders($0.aiExcluded) } ?? []
             return AnalysisAccess(folders: local.union(shared).union(folders), browseOnly: previous)

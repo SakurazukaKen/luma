@@ -7,6 +7,8 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     private var results: UUID
     private let original: String?
     private var epoch: Int64?
+    private var peopleRevision: Int64?
+    private var loading = 0
     private var resultsChanged: (() -> Bool)?
     private var restoring = false
     private var revision: Int64?
@@ -34,17 +36,17 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         self.browser = browser
         libraryID = browser.photoSetLibraryID
         sourceAllowed = browser.photoSetSourceAllowed
-        analysis = browser.analysisGeneration
+        analysis = browser.manualReadGeneration
         results = browser.resultGeneration
         original = browser.current?.cacheID
-        access = try browser.currentAnalysisAccess()
+        access = try browser.browsingAnalysisAccess()
     }
 
     private var authorized: Bool {
         guard let browser, !flag.value else { return false }
         return browser.photoSetLibraryID == libraryID && browser.photoSetSourceAllowed == sourceAllowed &&
-            browser.analysisGeneration == analysis && !browser.clearingAnalysis &&
-            (try? browser.currentAnalysisAccess()) == access
+            browser.manualReadGeneration == analysis && !browser.clearingAnalysis &&
+            (try? browser.browsingAnalysisAccess()) == access
     }
 
     private var valid: Bool {
@@ -79,10 +81,13 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
         #else
         let source = browser.combined.source.photos
         #endif
+        loading += 1
         browser.semantic.queries.async { [weak self, flag, access, original, libraryID] in
             let work = Result {
                 try flag.checkpoint()
                 let db = try Ratings(url)
+                try db.watchPeopleEdits()
+                let people = try db.peopleEditRevision()
                 let index = try SemanticIndex(directory: db.directory)
                 let epoch = try index.analysisGeneration()
                 let changed = try index.resultChanges()
@@ -99,20 +104,24 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
                 if catalog.records.sets != groups.records.sets || catalog.records.members != groups.records.members {
                     DispatchQueue.main.async { [weak self] in self?.browser?.scheduleRatingCheck() }
                 }
-                return (catalog, PhotoSetWall(catalog, focusing: original), epoch, revision, changed)
+                return (catalog, PhotoSetWall(catalog, focusing: original), epoch, revision, people, changed)
             }
             DispatchQueue.main.async {
-                guard let self, !flag.value, previews.failed == self.failedPreviews else { return }
+                guard let self else { return }
+                self.loading -= 1
+                guard !flag.value, previews.failed == self.failedPreviews else { return }
                 guard let browser = self.browser, browser.setPicker?.id == picking else { return }
                 guard picking == nil ? self.valid : self.authorized else { self.invalidate(clearSelection: true); return }
                 do {
-                    let (catalog, wall, epoch, revision, changed) = try work.get()
+                    let (catalog, wall, epoch, revision, people, changed) = try work.get()
                     guard try self.browser?.db.photoSetRevision(libraryID) == revision else {
                         self.load(after: after)
                         return
                     }
                     self.revision = revision
+                    self.issue = ""
                     self.epoch = epoch
+                    self.peopleRevision = people
                     self.resultsChanged = changed
                     self.previewOnline = previews.online
                     if self.catalog == nil {
@@ -153,7 +162,13 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
     // both the main queue and the semantic query queue.
     func refreshCovers() {
         checkAccess()
-        guard valid, !restoring, !checkingPreviews, let browser, let catalog else { return }
+        guard valid, !restoring, loading == 0, !checkingPreviews, let browser, let catalog else { return }
+        // Keep the displayed wall and organizer usable while changed
+        // annotations are regrouped. Ignore an unrelated transfer commit.
+        if let peopleRevision, let current = try? browser.db.peopleEditRevision(), current != peopleRevision {
+            load()
+            return
+        }
         if previewOnline != browser.online { load(); return }
         var visible = visibleCards
         if let groups, groups.indices.contains(coverIndex) { visible.insert(groups[coverIndex].id) }
@@ -181,7 +196,8 @@ final class PhotoSetSession: ObservableObject, WorkspaceTool {
             DispatchQueue.main.async { [lost, recovered] in
                 guard let self else { return }
                 self.checkingPreviews = false
-                guard self.valid, !self.restoring, refreshed || !lost.isEmpty || !recovered.isEmpty else { return }
+                guard self.valid, !self.restoring, self.loading == 0,
+                      refreshed || !lost.isEmpty || !recovered.isEmpty else { return }
                 self.failedPreviews.formUnion(lost.map(\.cacheID))
                 self.failedPreviews.subtract(recovered)
                 self.load()

@@ -195,8 +195,13 @@ extension Ratings {
         try flag.checkpoint()
         let index = try SemanticIndex(directory: directory)
         let epoch = try index.analysisGeneration()
-        let revision = try payloads(Int64.self, "PRAGMA data_version")
         guard try index.policyToken() == access.token else { throw fault("套图检索授权已变化") }
+
+        // All annotation, link and membership reads belong to one WAL snapshot.
+        // A transfer may commit locations or ratings while we group the day.
+        // Finish the read before choosing or persisting covers on this connection.
+        try peopleSQL("BEGIN DEFERRED")
+        defer { _ = try? peopleSQL("ROLLBACK") }
 
         let selected = Set(hits.map(\.cacheID))
         var copies = [String: [Shot]](), matched = Set<String>()
@@ -320,10 +325,12 @@ extension Ratings {
             if evidence.basis == .direct { groups[slot].isFaceSuggestion = true }
         }
         try flag.checkpoint()
-        guard try revision == payloads(Int64.self, "PRAGMA data_version"),
-              RecycledCopies(directory: directory).visible(members.map(\.shot)).count == members.count,
-              try index.policyToken() == access.token, try index.analysisGeneration() == epoch else {
-            throw fault("标注、分析或授权已变化，请重新检索")
+        guard RecycledCopies(directory: directory).visible(members.map(\.shot)).count == members.count else {
+            throw fault("套图中的照片已被回收")
+        }
+        guard try index.policyToken() == access.token else { throw fault("套图检索授权已变化") }
+        guard try index.analysisGeneration() == epoch else {
+            throw fault("套图使用的分析结果已被清理")
         }
         let removals = PhotoSetRemovals(trash: trash, access: access, visible: copies.keys, corrections: identities.corrections)
         return PhotoSetCatalog(allGroups: groups, matching: matching, matched: matched, records: records, removals: removals)

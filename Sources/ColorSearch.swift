@@ -170,8 +170,10 @@ final class ColorSearch {
                 throw error
             }
             let index = try ColorIndex(facts, flag: flag)
-            guard try version() == current else { throw fault("人物标注库正在更新，请重新检索") }
-            cached = (current, index)
+            // This search owns the coherent snapshot above. A concurrent
+            // commit invalidates reuse, not the result the user asked for.
+            // version() still rejects a replaced or detached database.
+            if try version() == current { cached = (current, index) }
             return index
         }
     }

@@ -100,6 +100,36 @@ struct PeopleEdit: Codable, Identifiable, Equatable {
 }
 
 extension Ratings {
+    // The directory and the set wall consume the same human decisions.
+    // Keep this clock independent of ratings, transfer receipts and caches.
+    func watchPeopleEdits() throws {
+        try peopleSQL("CREATE TABLE IF NOT EXISTS local_people(id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
+        try watchPeopleTables(in: "main", tables: [
+            "local_people", "face_correction", "people_event", "people_owner", "people_service", "photo_correction"
+        ])
+    }
+
+    func watchPeopleTables(in schema: String, tables: [String]) throws {
+        try peopleSQL("CREATE TABLE IF NOT EXISTS \(schema).people_epoch(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)")
+        try peopleSQL("INSERT OR IGNORE INTO \(schema).people_epoch VALUES (1,0)")
+        for table in tables {
+            // A never-scanned library has no photo identity journal yet.
+            if table == "photo_correction", sqlite3_table_column_metadata(db, schema, table, nil, nil, nil, nil, nil, nil) != SQLITE_OK { continue }
+            for operation in ["insert", "update", "delete"] {
+                try peopleSQL("""
+                    CREATE TRIGGER IF NOT EXISTS \(schema).people_watch_\(table)_\(operation)
+                    AFTER \(operation) ON \(table) BEGIN UPDATE people_epoch SET revision=revision+1; END
+                    """)
+            }
+        }
+    }
+
+    func peopleEditRevision() throws -> Int64 {
+        guard let revision = try payloads(Int64.self, "SELECT revision FROM main.people_epoch WHERE id=1").first
+        else { throw fault("无法读取人物标注版本") }
+        return revision
+    }
+
     func preparePeople() throws {
         guard sqlite3_exec(db, """
             CREATE TABLE IF NOT EXISTS cos_rejection(

@@ -91,6 +91,7 @@ func checkSemanticPhotoSets(_ base: URL) throws {
     limited.deleted = [c.id: [c.frameVersion!: 1]]
     let catalogBrowser = Browser(db)
     catalogBrowser.root = base.path
+    try checkConcurrentPhotoSearch(db, photos: [a,b,d], library: catalogBrowser.photoSetLibraryID)
     func catalog(_ photos: [Shot], access: AnalysisAccess, flag: StopFlag = StopFlag()) throws -> [SemanticPhotoSet] {
         try db.photoSetCatalog(photos, matching: photos, libraryID: catalogBrowser.photoSetLibraryID,
                                access: access, flag: flag).groups

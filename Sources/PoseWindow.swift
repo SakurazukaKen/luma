@@ -377,7 +377,7 @@ final class PosePhotoBridge: NSObject, WKScriptMessageHandlerWithReply {
 
     private func validate() throws -> AnalysisAccess? {
         guard demo != nil || currentFrame,
-              (selection == nil ? browser.analysisGeneration : browser.photoPoseGeneration) == generation,
+              (selection == nil ? browser.analysisGeneration : browser.manualReadGeneration) == generation,
               !browser.clearingAnalysis, !browser.transfers.busy, browser.copying == nil,
               access.allows(shot), try browser.db.people(on: shot) == subjects else { return nil }
         if let selection { return try selection.checkedAccess(in: browser, verified: shot) }

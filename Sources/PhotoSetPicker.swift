@@ -147,7 +147,7 @@ extension Browser {
     // Do not revive a removed copy or silently substitute a new file at
     // its path. A paged source may hold members outside the loaded page.
     func visibleSetMembers(_ photos: [Shot]) -> [Shot] {
-        guard let access = try? currentAnalysisAccess() else { return [] }
+        guard let access = try? browsingAnalysisAccess() else { return [] }
         #if LUMA2
         lazy var folder = Set(currentSource?.folder.photos.map(\.cacheID) ?? [])
         #endif

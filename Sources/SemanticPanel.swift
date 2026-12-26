@@ -87,7 +87,7 @@ final class SemanticWorkspace: ObservableObject, WorkspaceTool {
 
 extension Browser {
     func stopSemanticAnalysis() {
-        photoPoseGeneration = UUID()
+        manualReadGeneration = UUID()
         stopBackgroundAnalysis()
     }
 

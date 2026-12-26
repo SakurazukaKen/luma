@@ -216,7 +216,7 @@ struct PreferenceScope {
 
 extension Browser {
     func preferenceScope() -> PreferenceScope {
-        PreferenceScope(photos: list, db: db, access: try? currentAnalysisAccess())
+        PreferenceScope(photos: list, db: db, access: try? browsingAnalysisAccess())
     }
 
     func openPreferencePhoto(_ shot: Shot) {

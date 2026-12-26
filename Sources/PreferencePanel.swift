@@ -33,15 +33,15 @@ final class PreferenceSession: ObservableObject, WorkspaceTool {
     init(_ browser: Browser) {
         self.browser = browser
         scope = browser.preferenceScope()
-        generation = browser.analysisGeneration
+        generation = browser.manualReadGeneration
         results = browser.resultGeneration
     }
 
     func checkAccess() -> Bool {
         guard let browser, browser.workspace?.tool === self else { return false }
-        guard browser.analysisGeneration == generation, browser.resultGeneration == results,
+        guard browser.manualReadGeneration == generation, browser.resultGeneration == results,
               !browser.clearingAnalysis, !browser.searching,
-              (try? browser.currentAnalysisAccess()) == scope.access else {
+              (try? browser.browsingAnalysisAccess()) == scope.access else {
             browser.closeWorkspace()
             browser.toast("分析授权或图库已变化，请重新打开统计")
             return false

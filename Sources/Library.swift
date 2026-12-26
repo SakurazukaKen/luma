@@ -15,7 +15,7 @@ func file(_ path: String) -> URL { URL(fileURLWithPath: path, isDirectory: false
 func ext(_ name: String) -> String { (name as NSString).pathExtension.lowercased() }
 func fault(_ s: String) -> NSError { NSError(domain: "Luma", code: 1, userInfo: [NSLocalizedDescriptionKey: s]) }
 
-struct Shot: Codable {
+struct Shot: Codable, Equatable {
     let folder: String
     let stem: String
     let files: [String]

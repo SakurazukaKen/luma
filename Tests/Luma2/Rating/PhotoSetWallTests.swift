@@ -26,6 +26,7 @@ func checkPhotoSetWall(_ temporary: URL, jpeg: Data) throws {
     browser.root = base.path
     browser.library = [blue, later, red]
     browser.recount()
+    try checkConcurrentPhotoSearch(db, photos: browser.library, library: browser.photoSetLibraryID)
     func open() throws -> PhotoSetSession {
         waitForPhotos(browser)
         return try openPhotoSets(in: browser)
@@ -35,6 +36,15 @@ func checkPhotoSetWall(_ temporary: URL, jpeg: Data) throws {
     browser.setFilter(.five)
     expect(browser.list.isEmpty, "入口的星级条件应无命中")
     let filtered = try open()
+    let unchanged = browser.list
+    browser.list = unchanged
+    browser.sharedSync = StopFlag()
+    browser.stopBackgroundAnalysis()
+    filtered.checkAccess()
+    expect(filtered.issue.isEmpty && filtered.wall != nil && (try? browser.currentAnalysisAccess()) == nil &&
+           browser.visibleSetMembers([red, later]).count == 2,
+           "后台同步期间保留同一批可浏览结果，新增分析仍须先核对")
+    browser.sharedSync = nil
     expect(filtered.groups?.map { $0.photos.map(\.stem) } == [["红一", "红二"]],
            "解除星级条件后保留名称条件，展示命中的整套")
     expect(filtered.groups?.first?.cover.id == later.id, "主图取整套最高星，允许在命中范围外")
@@ -166,5 +176,30 @@ func checkPhotoSetWall(_ temporary: URL, jpeg: Data) throws {
     expect(browser.current == nil && browser.batchSelection.isEmpty && shared.catalog == nil && shared.groups == nil,
            "套内选片时撤权应立即清除选片、勾选和隐藏封面")
     shared.leave()
+    browser = try Browser(Ratings(db.url))
+    browser.root = base.path
+    browser.library = [blue, later, red]
+    browser.recount()
+    browser.rebuild()
+    let watching = try open()
+    let writer = try Ratings(db.url)
+    let revision = try writer.peopleEditRevision()
+    try writer.link("test-remote", "test-local")
+    let afterReceipt = try writer.peopleEditRevision()
+    expect(revision == afterReceipt, "收到传输路径不重新分套")
+    guard let prior = try writer.people(on: blue).first, var newLook = prior.person else {
+        throw fault("缺少蓝裙标注")
+    }
+    newLook.look = "红裙"
+    _ = try writer.savePerson(newLook, on: blue, replacing: prior)
+    watching.refreshCovers()
+    expect(watching.groups?.count == 2 && watching.issue.isEmpty, "标注变化时先保留现有封面")
+    let deadline = Date().addingTimeInterval(3)
+    while watching.groups?.count == 2 && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    expect(watching.groups?.first?.photos.count == 3 && watching.issue.isEmpty,
+           "后台更新标注后自动应用新的分套结果")
+    watching.leave()
     print("PASS · 跨日封面、分散取样、评分冲突、定位、搜索与撤权")
 }

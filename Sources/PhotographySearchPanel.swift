@@ -19,17 +19,17 @@ final class PhotographySession: ObservableObject, WorkspaceTool {
         self.browser = browser
         photos = browser.list
         current = browser.current
-        generation = browser.analysisGeneration
+        generation = browser.manualReadGeneration
         results = browser.resultGeneration
-        policy = try browser.currentAnalysisAccess()
+        policy = try browser.browsingAnalysisAccess()
     }
 
     private var valid: Bool {
         guard let browser, browser.workspace?.tool === self else { return false }
-        return browser.analysisGeneration == generation && browser.resultGeneration == results &&
+        return browser.manualReadGeneration == generation && browser.resultGeneration == results &&
             !browser.clearingAnalysis && !browser.transfers.busy &&
             !browser.searching && browser.current?.cacheID == current?.cacheID &&
-            (try? browser.currentAnalysisAccess()) == policy
+            (try? browser.browsingAnalysisAccess()) == policy
     }
 
     func stop() { flag.stop() }

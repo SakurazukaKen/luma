@@ -26,8 +26,8 @@ final class PoseReferenceSession: ObservableObject, WorkspaceTool {
         photos = browser.list
         excluded = browser.effectiveExclusions
         saved = try browser.db.customPoses()
-        access = try browser.currentAnalysisAccess()
-        generation = browser.analysisGeneration
+        access = try browser.browsingAnalysisAccess()
+        generation = browser.manualReadGeneration
         results = browser.resultGeneration
     }
 
@@ -38,9 +38,9 @@ final class PoseReferenceSession: ObservableObject, WorkspaceTool {
 
     private var valid: Bool {
         guard let browser, browser.workspace?.tool === self else { return false }
-        return generation == browser.analysisGeneration && results == browser.resultGeneration &&
+        return generation == browser.manualReadGeneration && results == browser.resultGeneration &&
             !browser.searching && !browser.clearingAnalysis && !browser.transfers.busy &&
-            browser.effectiveExclusions == excluded && (try? browser.currentAnalysisAccess()) == access
+            browser.effectiveExclusions == excluded && (try? browser.browsingAnalysisAccess()) == access
     }
 
     private var model: URL { Bundle.main.resourceURL!.appendingPathComponent("Pose/pose-model.js") }

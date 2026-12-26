@@ -133,7 +133,7 @@ extension Browser {
         guard sharedSync != nil else { return try currentAnalysisAccess() }
         let library = try SharedLibrary(db.url)
         if shot.sharedRevision == nil, shot.sharedDigests == nil, try library.protection()?.pending != true {
-            let access = try analysisAccessReader(duringPhotoPose: true)()
+            let access = try analysisAccessReader(readingSnapshot: true)()
             if access.canCachePhotoPose(shot) { return access }
         }
         try PhotoPoseWait.untilFinished(&photoPoseSync)
@@ -163,7 +163,7 @@ extension Browser {
             let previous = RatingSnapshot(db)
             #endif
             let directory = db.directory
-            let generation = photoPoseGeneration
+            let generation = manualReadGeneration
             let flag = StopFlag()
             #if LUMA2
             flag.pausedByTask = { [holds] in holds.holds(.pose) }
@@ -174,7 +174,7 @@ extension Browser {
                 func authorized(_ verified: Shot?) throws -> AnalysisAccess? {
                     try PhotoPoseWait.check(flag) { [weak self, weak parent] in
                         guard let self, let parent, window === parent, photoPoseTask === flag,
-                              !flag.value, photoPoseGeneration == generation,
+                              !flag.value, manualReadGeneration == generation,
                               !clearingAnalysis, !transfers.busy, copying == nil else { return nil }
                         return try selection.checkedAccess(in: self, verified: verified)
                     }
@@ -228,10 +228,10 @@ extension Browser {
             let flag = StopFlag()
             photoPoseTask = flag
             stopSlide()
-            pending.group.notify(queue: .main) { [weak self, weak parent = window, root, photoPoseGeneration] in
+            pending.group.notify(queue: .main) { [weak self, weak parent = window, root, manualReadGeneration] in
                 guard let self, photoPoseTask === flag else { return }
                 photoPoseTask = nil
-                guard self.root == root, self.photoPoseGeneration == photoPoseGeneration,
+                guard self.root == root, self.manualReadGeneration == manualReadGeneration,
                       window === parent, current?.cacheID == selected.cacheID else { return }
                 showPhotoPose(detect: detect, present: present)
             }
