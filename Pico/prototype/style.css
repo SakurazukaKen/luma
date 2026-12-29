@@ -295,14 +295,14 @@ body #toast{bottom:110px;left:50%;transform:translateX(-50%);white-space:nowrap}
 #studio button[aria-pressed=true]{background:var(--active);color:var(--blue);border-color:#7ce0c957}
 #studio [data-tool=redo] svg{transform:scaleX(-1)}
 #studio [data-tool=save],#studio #choice .line button:last-child{background:var(--blue);font-weight:600;color:#102621;padding-inline:20px}
-.sTop,.sLeft,.sRow,.sSwitch,.sCaption,.sItem,.sStatus{display:flex;align-items:center;gap:6px}
+.sTop,.sLeft,.sRow,.sCaption,.sItem,.sStatus{display:flex;align-items:center;gap:6px}
 .sTop,.sRow,.sCaption,.sStatus{justify-content:space-between}
 .sTop{flex:none;padding:10px 18px 10px 10px;background:#181a20;border-bottom:1px solid var(--line)}
 .sLeft strong{font-size:17px;letter-spacing:.05em;margin-right:10px}
 .sLeft small{padding-left:15px;border-left:1px solid var(--line)}
 .sBody,.sView{display:flex;min-height:0;min-width:0;flex:1}
 .sView{position:relative;flex-direction:column;background:radial-gradient(ellipse at 49% 48%,#373d48,#191c23 65%,#111318)}
-.sSpace{position:relative;min-height:0;min-width:0;flex:1;overflow:hidden;touch-action:none;isolation:isolate;cursor:grab}
+.sSpace{position:relative;min-height:0;min-width:0;flex:1;overflow:hidden;touch-action:none;isolation:isolate;cursor:default}
 .sSpace:before{content:"";position:absolute;pointer-events:none;inset:53% -20% -35%;background-image:linear-gradient(#a8c7ee17 1px,transparent 1px),linear-gradient(90deg,#a8c7ee17 1px,transparent 1px);background-size:60px 44px;transform:perspective(380px) rotateX(62deg);mask-image:radial-gradient(ellipse,#000 14%,transparent 69%)}
 #poseSurface,#markers{position:absolute;inset:0;width:100%;height:100%}
 #markers{pointer-events:none}
@@ -317,30 +317,20 @@ body #toast{bottom:110px;left:50%;transform:translateX(-50%);white-space:nowrap}
 .sDot.flip b{right:42px;left:auto}
 .sDot.chosen b,.sDot:hover b{display:block}
 .sSpace.grabbing,.sSpace.grabbing *{cursor:grabbing}
-.sTools,#sMode{position:absolute;top:18px;display:flex;gap:2px;padding:3px;border-radius:13px;border:1px solid #ffffff1f;background:#14171c99;backdrop-filter:blur(20px)}
+.sTools{position:absolute;top:18px;display:flex;gap:2px;padding:3px;border-radius:13px;border:1px solid #ffffff1f;background:#14171c99;backdrop-filter:blur(20px)}
 .sTools{left:19px}
-#sMode{left:50%;transform:translateX(-50%)}
-#sMode:empty{display:none}
-#studio .sTools button,#studio #sMode button{padding:0 10px;min-height:32px}
+#studio .sTools button{padding:0 10px;min-height:32px}
 .sAngle{position:absolute;top:30px;right:24px;font-variant-numeric:tabular-nums;pointer-events:none}
 #sTip{position:absolute;bottom:5px;left:0;width:100%;text-align:center;pointer-events:none;text-shadow:0 1px 4px #000}
 .sTrial{padding:10px 0 18px;display:flex;justify-content:center}
-.sSwitch{background:#ecf4f4;color:#18242b;min-width:218px;padding:3px 6px;border-radius:40px;box-shadow:0 8px 20px #0004;justify-content:space-between}
-.sSwitch b{font-size:13px}
-#studio .sSwitch button:hover{background:#18253917;border-radius:40px}
 .sPanel{background:#191b21;flex:none;width:clamp(254px,23vw,314px);overflow:auto;border-left:1px solid var(--line);padding:22px 20px}
 .sCaption{font-size:15px;margin-bottom:12px}
 #sNote{font-size:13px;line-height:1.65;margin:0 0 16px;color:var(--sub)}
 .sParts{display:grid;grid-template-columns:1fr 1fr;gap:6px}
 .sParts button:first-child{grid-column:1/-1}
+.sParts button{touch-action:none;cursor:grab}
 #studio .sParts button,#studio .sRow button,#studio .sItem button{border:1px solid #ffffff12;background:#24272f;min-height:39px}
 #studio .sParts button[aria-pressed=true],#studio .sRow button[aria-pressed=true]{border-color:#7ce0c95c;background:#7ce0c91c;color:var(--blue)}
-#studio[data-scheme=A] .sParts button:first-child{display:none}
-#studio[data-scheme=A][data-whole=true] .sParts{display:none}
-#studio[data-scheme=C] .sParts{grid-template-columns:1fr;gap:4px}
-#studio[data-scheme=C] .sPanel .sParts button{min-height:34px}
-#studio[data-scheme=C] .sParts button{text-align:left;justify-content:space-between;padding-inline:14px}
-#studio[data-scheme=C] .sParts button[aria-pressed=true]:after{content:'已锁定';font-size:11px}
 #studio .sPanel button:enabled:hover{background:#ffffff1f}
 .sPanel button{flex:1}
 .sRow{margin:9px 0}
@@ -356,8 +346,7 @@ body #toast{bottom:110px;left:50%;transform:translateX(-50%);white-space:nowrap}
 .sItem small{margin-right:auto}
 @media(max-width:990px){
  .sAngle{display:none}
- #sMode{left:auto;right:14px;transform:none}
- #studio .sTools button,#studio #sMode button{font-size:12px;padding:0 7px}
+ #studio .sTools button{font-size:12px;padding:0 7px}
  .sPanel{padding:15px;width:225px}
  .sLeft small{display:none}
  .sTools{left:14px}
@@ -368,7 +357,6 @@ body #toast{bottom:110px;left:50%;transform:translateX(-50%);white-space:nowrap}
  #studio .sPanel .sParts{display:flex;flex-wrap:wrap;gap:4px}
  #studio .sPanel .sParts button{flex:1;padding:0 7px;min-width:46px;min-height:35px}
  #studio .sPanel .sParts button:after{display:none}
- #studio[data-scheme=A][data-whole=true] .sPanel .sParts{display:none}
  .sLeft{gap:0}.sLeft strong{font-size:14px;margin:0}
  #studio .sTop button{font-size:12px;padding:0 6px;min-width:28px}
  .sTop{padding:5px;gap:0}
@@ -376,9 +364,36 @@ body #toast{bottom:110px;left:50%;transform:translateX(-50%);white-space:nowrap}
  #sNote{font-size:12px;margin-bottom:8px}
  .sTrial{padding:2px 0 8px}
  #sTip{display:none}
- .sTools,#sMode{top:6px;padding:2px}
- .sTools{left:5px}#sMode{right:5px}
- #studio .sTools button,#studio #sMode button{padding:0 4px;min-width:31px;min-height:29px}
- #studio .sSwitch button{min-height:29px}
+ .sTools{top:6px;padding:2px}
+ .sTools{left:5px}
+ #studio .sTools button{padding:0 4px;min-width:31px;min-height:29px}
  .sDot{width:35px;height:35px}
+}
+
+.sGrasp{display:flex;align-items:center;justify-content:center;gap:10px;height:43px;padding:0 24px;border-radius:28px;background:#232b31;border:1px solid #3b4951;color:#cbdbdd;font-size:14px}
+.sGrasp i{border:1px solid currentColor;width:13px;height:13px;display:block;border-radius:50%;box-shadow:0 0 0 3px #92ffe620}
+#studio[data-phase=aim] .sGrasp{background:#1a3936;color:#87eed6;border-color:#6bdbc28c}
+#studio[data-phase=grab] .sGrasp{background:var(--blue);color:#102a28}
+#studio[data-phase=grab] .sGrasp i{background:currentColor}
+#studio .sDot{cursor:grab}
+#studio .sDot[data-joint=whole] i{border-radius:6px;transform:rotate(45deg);background:#183347;border-color:#b3dfff}
+#studio .sDot[data-joint=whole] b{display:block;color:#b3dfff}
+#studio[data-phase=grab] .sDot:not(.chosen){opacity:.4;pointer-events:none}
+#studio[data-phase=grab] .sDot.chosen i{background:#7ce0c9;box-shadow:0 0 0 8px #7ce0c935}
+#studio[data-phase=grab] .sDot.chosen i:before{background:#063232}
+.sMeter,.sModes{display:flex;align-items:center;justify-content:space-between;gap:6px;color:var(--sub);font-size:12px}
+.sMeter{background:#111419;border-radius:13px;padding:12px 14px;border:1px solid #30363c}
+.sMeter b{display:block;font-size:17px;font-weight:520;color:var(--blue);font-variant-numeric:tabular-nums}
+.sMeter>div:last-child{min-width:57px}
+.sModes{font-size:11px;margin:8px 0 16px}
+.sArc{position:relative;width:50px;height:28px;margin-top:3px;border-radius:30px 30px 0 0;border:3px solid #465259;border-bottom:0}
+.sArc i{width:2px;position:absolute;left:calc(50% - 1px);bottom:1px;height:23px;transform-origin:center bottom;background:#7ce0c9;border-radius:2px}
+.sArc:after{content:"";position:absolute;bottom:-2px;left:calc(50% - 4px);width:8px;height:8px;background:#7ce0c9;border-radius:50%}
+@media(max-width:990px){.sMeter{padding:10px 8px}.sMeter b{font-size:15px}.sModes{font-size:10px}}
+@media(max-width:720px){
+ .sGrasp{height:32px;font-size:12px}
+ .sPanel{height:30dvh}
+ .sMeter{padding:6px 12px}
+ .sMeter b{display:inline;margin-left:7px}
+ .sModes{margin:6px 0 9px}
 }

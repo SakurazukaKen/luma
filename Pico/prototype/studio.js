@@ -1,4 +1,4 @@
-// Throwaway interaction study. ?view=pose&variant=A/B/C uses the same model, pose and camera.
+// Throwaway eye + hand study. The pointer stands in for gaze and grip, Q/E for wrist roll.
 // Everything here, including the mock shelf, lives only in this tab.
 const studio=(()=>{
  const ui=document.createElement('dialog')
@@ -8,14 +8,13 @@ const studio=(()=>{
  const q=s=>ui.querySelector(s)
  const tools={centerHead:'头部',centerShoulder:'躯干',leftWrist:'左腕',rightWrist:'右腕',leftAnkle:'左踝',rightAnkle:'右踝'}
  const names={whole:'整件',...tools}
- const schemes={A:'切换模式',B:'直接抓取',C:'锁定目标'}
  const plus=(a,b)=>a.map((x,i)=>x+b[i]),minus=(a,b)=>a.map((x,i)=>x-b[i]),times=(a,k)=>a.map(x=>x*k)
  const length=a=>Math.hypot(...a),clamp=(n,lo,hi)=>Math.max(lo,Math.min(hi,n))
  const toRad=d=>d*Math.PI/180
  const hash=JSON.stringify
  const shelf=[]
  let s,origin,entry,clean,undoList,redoList,gesture,display,render,mesh,bodyKey,scheduled
- let scheme='A',lastScheme,selected='leftWrist',whole=false,angle=0,elevation=.12
+ let selected=null,whole=false,angle=0,elevation=.12
  const el=(key,label,glyph='')=>'<button type="button" data-tool="'+key+'" title="'+label+'" aria-label="'+label+'">'+(glyph?icon(glyph):label)+'</button>'
  const tool=k=>q('[data-tool="'+k+'"]')
  const sc=()=>({width:display.clientWidth,height:display.clientHeight})
@@ -25,10 +24,12 @@ const studio=(()=>{
    '<div class="sBody"><section class="sView"><div class="sSpace">'+
     '<canvas id="poseSurface" aria-label="可旋转的三维人体白模"></canvas><div id="markers"></div>'+
     '<div class="sTools">'+el('front','正面')+el('side','侧面')+el('back','背面')+el('fit','视角复位','reset')+'</div>'+
-    '<div class="sAngle"></div><div id="sMode"></div><div id="sTip"></div></div>'+
-    '<div class="sTrial"><div class="sSwitch">'+el('prev','上一方案','left')+'<b></b>'+el('next','下一方案','right')+'</div></div></section>'+
+    '<div class="sAngle"></div><div id="sTip">移到圆点预选 · 按住抓取 · 右键拖动绕看</div></div>'+
+    '<div class="sTrial"><div class="sGrasp"><i></i><b id="sAim"></b></div></div></section>'+
    '<aside class="sPanel"><div class="sCaption"><b id="sTitle"></b><small id="sCount"></small></div>'+
-   '<p id="sNote"></p><div class="sParts">'+Object.entries(names).map(([k,n])=>el('pick-'+k,n)).join('')+'</div>'+
+   '<p id="sNote">按住控制点拖动。抓取时按 Q / E 转腕，松键停转。按住 Shift 加快。</p>'+
+   '<div class="sMeter"><div class="sArc"><i id="sNeedle"></i></div><div>腕偏角<b id="wristAngle"></b></div><div>转速<b id="wristSpeed"></b></div></div>'+
+   '<div class="sModes"><span>位移 1 ∶ 1</span><span>滚轮调腕偏 · R 回正</span></div><div class="sParts">'+Object.entries(names).map(([k,n])=>el('pick-'+k,n)).join('')+'</div>'+
    '<div class="sRow" id="depthRow">'+el('far','推远')+'<span id="sDepth"></span>'+el('near','拉近')+'</div>'+
    '<div class="sRow sLocks">'+el('leftLock','固定左脚')+el('rightLock','固定右脚')+'</div>'+
    '<div class="sCaption"><b>整件摆放</b>'+el('home','居中')+'</div>'+
@@ -41,23 +42,29 @@ const studio=(()=>{
   const u=new URL(location.href)
   u.searchParams.set('layout',variant)
   u.searchParams.set('view','pose')
-  u.searchParams.set('variant',scheme)
+  u.searchParams.delete('variant')
   try{history.replaceState(null,'',u)}catch{}
  }
  function open(){
   if(person<0||person===2||!ready.has(shotKey(id,person))||ui.open)return
   ui.innerHTML=markup()
   display=q('#poseSurface')
-  scheme=lastScheme||(params.get('view')==='pose'&&Object.hasOwn(schemes,params.get('variant'))?params.get('variant'):'A')
   angle=-.22;elevation=.12
-  selected='leftWrist';whole=false
+  selected=null;whole=false
   const b=poseFor(id,person)
-  load({pose:b,initial:b,figure:figureFor(id),hair,shift:[0,0,0],pan:[0,0],turn:0,size:1,left:false,right:false},-1)
-  space=false
+  load({pose:b,initial:b,figure:figureFor(id),hair,shift:[0,0,0],pan:[0,0],roll:{},turn:0,size:1,left:false,right:false},-1)
+  focus=null
   ui.showModal()
   tool('exit').blur()
   q('#choice').addEventListener('cancel',e=>{e.preventDefault();dismiss()})
   display.parentNode.addEventListener('pointerdown',start)
+  display.parentNode.addEventListener('pointerover',aim)
+  // The list duplicates the same targets if two projected joints overlap.
+  const list=q('.sParts')
+  list.addEventListener('pointerover',aim)
+  list.addEventListener('pointerleave',()=>pointAt(null))
+  list.addEventListener('pointerdown',start)
+  display.parentNode.addEventListener('pointerleave',()=>pointAt(null))
   display.parentNode.addEventListener('pointermove',move)
   display.parentNode.addEventListener('pointerup',end)
   display.parentNode.addEventListener('pointercancel',lost)
@@ -99,41 +106,26 @@ const studio=(()=>{
   to.push(s);s=from.pop()
  }
  function current(){return whole?'whole':selected}
- function changeScheme(dir){
-  lastScheme=scheme='ABC'[('ABC'.indexOf(scheme)+dir+3)%3]
-  setUrl()
- }
  function selectTarget(k){
   whole=k==='whole'
   if(!whole)selected=k
  }
- const locked=k=>k.endsWith('Ankle')&&s[k.slice(0,-5)]
+ const locked=k=>k?.endsWith('Ankle')&&s[k.slice(0,-5)]
  function update(){
   if(!ui.open)return
-  const part=current(),target=names[part]
-  ui.dataset.scheme=scheme
-  ui.dataset.whole=whole
-  q('.sSwitch b').textContent=scheme+'　'+schemes[scheme]
-  const modes=q('#sMode')
-  if(scheme==='A'&&!modes.children.length)modes.innerHTML=el('place','移动整件')+el('joints','摆姿')
-  if(scheme!=='A')modes.replaceChildren()
-  if(scheme==='A'){
-   press('place',whole);press('joints',!whole)
-  }
-  q('#sTitle').textContent=scheme==='C'?'锁定目标':'调整部位'
+  const part=current()
+  q('#sTitle').textContent='手眼协同'
   q('#sCount').textContent='撤销 '+undoList.length+' / 50'
-  q('#sNote').textContent=scheme==='A'?'先选模式。固定脚底后，试着拖动躯干。':scheme==='B'?'拖圆点调关节，拖身体移动整件。重叠时从下方选取。':'先选部位，随后在画面任意处拖动。按住空格可绕看。'
-  q('#sTip').textContent=scheme==='C'?'拖动画面调整'+target+'　·　右键绕看':(scheme==='A'&&whole?'拖动白模移动整件':'拖动圆点摆姿')+'　·　拖空白处绕看'
-  for(const k in names)press('pick-'+k,part===k)
+  feedback()
   for(const side of ['left','right']){
    press(side+'Lock',s[side])
    tool(side+'Lock').textContent=(s[side]?'解锁':'固定')+(side==='left'?'左':'右')+'脚'
   }
   tool('undo').disabled=!undoList.length
   tool('redo').disabled=!redoList.length
-  tool('reset').disabled=hash(s.pose)===hash(s.initial)&&!length(s.shift)
-  tool('near').disabled=tool('far').disabled=locked(part)||whole
-  q('#depthRow').hidden=whole
+  tool('reset').disabled=hash(s.pose)===hash(s.initial)&&!length(s.shift)&&!Object.values(s.roll).some(Boolean)
+  tool('near').disabled=tool('far').disabled=!part||locked(part)||whole
+  q('#depthRow').hidden=!part||whole
   tool('smaller').disabled=s.size<=.5
   tool('bigger').disabled=s.size>=1.4
   q('#sSize').textContent=Math.round(s.size*100)+'%'
@@ -146,10 +138,11 @@ const studio=(()=>{
  function press(key,on){tool(key).setAttribute('aria-pressed',on)}
  function stats(){
   const part=current(),k=gesture?.kind
+  syncWrist()
   const deg=Math.round(angle*180/Math.PI)
   q('.sAngle').textContent='环视 '+((deg%360+360)%360)+'°'
-  q('#sInfo').textContent=(k==='orbit'?'绕看':names[part])+(k&&k!=='orbit'?' · 拖动中':'')
-  if(!whole){
+  q('#sInfo').textContent=k==='orbit'?'绕看':k?names[k]+' · 抓取中':part?'上次选中 · '+names[part]:'等待抓取'
+  if(!whole&&selected){
    const depth=Math.round((s.pose[selected][2]-s.initial[selected][2]+s.shift[2])*100)
    q('#sDepth').textContent=locked(part)?'已固定':(depth>0?'+':'')+depth+' cm'
    q('#sDepth').title='相对初始姿势，沿人物正前方的位移。仅为模型示意。'
@@ -174,7 +167,7 @@ const studio=(()=>{
   const density=Math.min(gesture ? .65 : 1.5,(gesture?480:1080)/v.height)
   const width=Math.round(v.width*density),height=Math.round(v.height*density)
   if(mesh!==s.pose){
-   render=PoseModel.prepare(s.pose,undefined,s.figure,s.hair)
+   render=PoseModel.prepare(s.pose,undefined,s.figure,s.hair,toRad(s.roll.centerHead||0))
    bodyKey=PoseModel.landmarks(s.pose,s.figure)
    mesh=s.pose
   }
@@ -182,10 +175,9 @@ const studio=(()=>{
   if(display.width!==width||display.height!==height){display.width=width;display.height=height}
   display.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(pixels),width,height),0,0)
   const layer=q('#markers')
-  const handles=Object.keys(tools).map(name=>({name,p:camera.project(bodyKey[name])})).sort((a,b)=>a.p[2]-b.p[2])
+  const handles=Object.keys(names).map(name=>({name,p:camera.project(bodyKey[name==='whole'?'root':name])})).sort((a,b)=>a.p[2]-b.p[2])
   layer.innerHTML=handles.map(({name,p:[x,y]})=>{
-   const active=name===current()
-   if((whole&&scheme==='A')||(scheme==='C'&&!active))return ''
+   const active=name===(gesture?.kind||focus)
    const lock=locked(name)
    const side=x>v.width*.67?' flip':''
    return '<span class="sDot'+(active?' chosen':'')+(lock?' fixed':'')+side+'" data-joint="'+name+'" title="'+names[name]+'" style="left:'+x+'px;top:'+y+'px"><i></i><b>'+names[name]+(lock?' · 固定':'')+'</b></span>'
@@ -217,54 +209,146 @@ const studio=(()=>{
   const changes=key==='centerHead'?PoseModel.tilt(body,key,target):PoseModel.reach(body,key,target)
   return {...data,pose:{...body,...changes}}
  }
- function onBody(e){
-  const rect=display.getBoundingClientRect()
-  const x=(e.clientX-rect.left)*display.width/rect.width,y=(e.clientY-rect.top)*display.height/rect.height
-  return display.getContext('2d').getImageData(Math.floor(x),Math.floor(y),1,1).data[3]>150
+ // The grip fixes the target and the camera basis. Each pose is solved from the
+ // grab-time snapshot. Only wrist angular velocity is integrated over time.
+ const limits={centerHead:65,centerShoulder:48,leftWrist:85,rightWrist:85,leftAnkle:32,rightAnkle:32}
+ const cross=([x,y,z],[a,b,c])=>[y*c-z*b,z*a-x*c,x*b-y*a]
+ function rotatePoint(p,a,b,degrees){
+  const axis=minus(b,a),len=length(axis)
+  if(len<1e-6)return p
+  const u=times(axis,1/len),v=minus(p,a)
+  const dot=u.reduce((sum,x,i)=>sum+x*v[i],0)
+  const c=Math.cos(toRad(degrees)),sn=Math.sin(toRad(degrees))
+  return plus(a,plus(plus(times(v,c),times(cross(u,v),sn)),times(u,dot*(1-c))))
  }
- let space=false
+ function twist(data,key,delta){
+  if(!delta)return data
+  if(key==='whole')return {...data,turn:(data.turn+delta)%360}
+  const pose={...data.pose},roll={...data.roll,[key]:(data.roll[key]||0)+delta}
+  if(key==='centerShoulder'){
+   for(const k in pose)if(/^(left|right)(Shoulder|Elbow|Wrist)$|^centerHead$/.test(k)){
+    pose[k]=rotatePoint(pose[k],pose.root,pose.centerShoulder,delta)
+   }
+  }else if(key!=='centerHead'){
+   // Swivel the bend plane around the fixed end target, keeping both bone lengths.
+   const side=key.startsWith('left')?'left':'right',arm=key.endsWith('Wrist')
+   const hinge=side+(arm?'Elbow':'Knee'),pivot=pose[side+(arm?'Shoulder':'Hip')]
+   pose[hinge]=rotatePoint(pose[hinge],pivot,pose[key],delta)
+  }
+  return {...data,pose,roll}
+ }
+ function speedFor(deg){
+  return Math.sign(deg)*90*clamp((Math.abs(deg)-5)/40,0,1)
+ }
+ let focus=null,clockId=0
+ function pointAt(key){
+  if(gesture||focus===key)return
+  focus=key
+  feedback()
+ }
+ function feedback(){
+  const key=gesture?.kind||focus
+  const held=gesture&&key!=='orbit'
+  ui.dataset.phase=held?'grab':key&&key!=='orbit'?'aim':'idle'
+  for(const dot of ui.querySelectorAll('.sDot'))dot.classList.toggle('chosen',dot.dataset.joint===key)
+  q('#sAim').textContent=key==='orbit'?'绕看白模':key?names[key]+(locked(key)?' · 已固定':held?' · 已抓住':' · 可抓取'):'注视控制点'
+  q('#sAim').dataset.key=key||''
+  for(const k in names)press('pick-'+k,k===(key||current()))
+ }
+ function syncWrist(){
+  const g=gesture,active=g&&g.kind!=='orbit'
+  const wrist=active?g.wrist:0,rate=active?g.rate:0
+  const stop=active&&g.blocked
+  q('#wristAngle').textContent=wrist+'°'
+  q('#wristSpeed').textContent=stop?'已到限位':(rate>0?'+':'')+rate.toFixed(1).replace(/\.0$/,'')+'°/s'
+  q('#sNeedle').style.transform='rotate('+wrist+'deg)'
+  q('#sTurn').textContent=Math.round(s.turn)+'°'
+ }
+ function applyGrip(){
+  const g=gesture,{kind,before,camera,dx,dy,dz}=g
+  let moved=before
+  if(kind==='whole'){
+   moved={...before,pan:[clamp(before.pan[0]+dx/display.clientWidth,-.42,.42),clamp(before.pan[1]+dy/display.clientHeight,-.39,.39)]}
+  }else if(dx||dy||dz){
+   const delta=minus(camera.unproject([dx,dy,dz]),camera.unproject([0,0,0]))
+   moved=bend(before,kind,delta)
+  }
+  s=twist(moved,kind,g.spin)
+  stats()
+  redraw()
+ }
+ function advance(now){
+  const g=gesture
+  if(!g||g.kind==='orbit')return
+  const seconds=Math.max(0,now-g.time)/1000
+  g.time=now
+  if(!g.rate||!seconds)return
+  const base=g.before.roll[g.kind]||0
+  const next=g.spin+g.rate*seconds
+  const cap=limits[g.kind]
+  const spin=cap?clamp(next,-cap-base,cap-base):next
+  g.blocked=spin!==next
+  if(spin!==g.spin){g.spin=spin;applyGrip()}
+  else syncWrist()
+ }
+ function tick(){
+  if(!gesture?.rate)return
+  advance(performance.now())
+  if(!gesture.blocked)clockId=requestAnimationFrame(tick)
+ }
+ function wrist(deg){
+  const g=gesture
+  if(!g||g.kind==='orbit')return
+  advance(performance.now())
+  cancelAnimationFrame(clockId)
+  g.wrist=clamp(deg,-45,45)
+  g.rate=speedFor(g.wrist);g.blocked=false
+  syncWrist()
+  if(g.rate)clockId=requestAnimationFrame(tick)
+ }
+ function aim(e){
+  if(gesture)return
+  pointAt(pointKey(e))
+ }
+ function pointKey(e){
+  return e.target.closest('[data-joint]')?.dataset.joint||e.target.closest('[data-tool^="pick-"]')?.dataset.tool.slice(5)||null
+ }
  function start(e){
-  if(e.target.closest('button')||![0,2].includes(e.button))return
-  if(gesture){cancel();tip('双手冲突，已取消本次拖动');return}
+  const joint=pointKey(e)
+  if((!joint&&e.target.closest('button'))||![0,2].includes(e.button))return
+  if(gesture){cancel();tip('双手冲突，已取消本次抓取');return}
   if(!e.isPrimary)return
-  const joint=e.target.closest('[data-joint]')?.dataset.joint
-  let kind='orbit'
-  if(!space&&e.button!==2){
-   if(scheme==='C')kind=current()
-   else if(joint)kind=joint
-   else if((scheme==='B'||whole)&&onBody(e))kind='whole'
-  }
+  const kind=e.button===2?'orbit':joint
+  // A miss never grabs the body or a previously highlighted point.
+  if(!kind){pointAt(null);return}
   if(kind!=='orbit'){
+   if(locked(kind)){tip('脚底已固定，请先解锁');return}
    selectTarget(kind)
-   if(locked(kind)){tip('脚底已固定，请先解锁');update();return}
   }
-  gesture={id:e.pointerId,kind,x:e.clientX,y:e.clientY,before:s,angle,elevation,camera:PoseModel.camera(view())}
+  gesture={id:e.pointerId,kind,x:e.clientX,y:e.clientY,before:s,angle,elevation,camera:PoseModel.camera(view()),
+   dx:0,dy:0,dz:0,spin:0,wrist:0,rate:0,time:performance.now()}
   display.parentNode.setPointerCapture(e.pointerId)
   display.parentNode.classList.add('grabbing')
   update()
  }
  function move(e){
-  if(!gesture||gesture.id!==e.pointerId)return
-  const {kind,before,camera}=gesture,dx=e.clientX-gesture.x,dy=e.clientY-gesture.y
-  if(!gesture.moved&&Math.hypot(dx,dy)<3)return
-  gesture.moved=true
-  if(kind==='orbit'){
-   angle=gesture.angle+dx*.012
-   elevation=clamp(gesture.elevation+dy*.008,-1.05,1.05)
-  }else if(kind==='whole'){
-   s={...before,pan:[clamp(before.pan[0]+dx/display.clientWidth,-.42,.42),clamp(before.pan[1]+dy/display.clientHeight,-.39,.39)]}
-  }else{
-   const delta=minus(camera.unproject([dx,dy,0]),camera.unproject([0,0,0]))
-   s=bend(before,kind,delta)
-  }
-  stats()
-  redraw()
+  if(!gesture){aim(e);return}
+  if(gesture.id!==e.pointerId)return
+  const g=gesture
+  g.dx=e.clientX-g.x;g.dy=e.clientY-g.y
+  if(g.kind==='orbit'){
+   angle=g.angle+g.dx*.012;elevation=clamp(g.elevation+g.dy*.008,-1.05,1.05)
+   stats();redraw()
+  }else applyGrip()
  }
  function finish(abort){
   if(!gesture)return
-  const g=gesture;gesture=null
+  if(!abort)advance(performance.now())
+  cancelAnimationFrame(clockId)
+  const g=gesture
+  gesture=null;focus=null
   if(abort){s=g.before;angle=g.angle;elevation=g.elevation}
-  else if(g.moved&&g.kind!=='orbit')commit(g.before)
+  else if(g.kind!=='orbit')commit(g.before)
   const stage=display.parentNode
   stage.classList.remove('grabbing')
   if(stage.hasPointerCapture(g.id))stage.releasePointerCapture(g.id)
@@ -278,7 +362,9 @@ const studio=(()=>{
  }
  function wheel(e){
   e.preventDefault();e.stopPropagation()
-  if(!gesture&&e.deltaY)action(e.deltaY<0?'bigger':'smaller')
+  if(!e.deltaY)return
+  if(gesture){gesture.key=null;wrist(gesture.wrist-Math.sign(e.deltaY)*5)}
+  else action(e.deltaY<0?'bigger':'smaller')
  }
  function action(k){
   if(gesture){cancel();return}
@@ -287,21 +373,18 @@ const studio=(()=>{
   else switch(k){
    case 'undo':historyMove(true);update();return
    case 'redo':historyMove(false);update();return
-   case 'reset':s={...s,pose:s.initial,shift:[0,0,0]};break
+   case 'reset':s={...s,pose:s.initial,shift:[0,0,0],roll:{}};break
    case 'home':s={...s,size:1,turn:0,pan:[0,0]};break
    case 'front':case 'side':case 'back':
     angle=toRad(({front:0,side:90,back:180})[k]-s.turn)
     elevation=.035;break
    case 'fit':angle=0;elevation=.12;break
-   case 'prev':case 'next':changeScheme(k==='prev'?-1:1);break
-   case 'place':whole=true;break
-   case 'joints':whole=false;break
    case 'smaller':case 'bigger':s={...s,size:clamp(Math.round(s.size*10)+(k==='bigger'?1:-1),5,14)/10};break
    case 'ccw':case 'cw':s={...s,turn:(s.turn+(k==='ccw'?-15:15))%360};break
    case 'leftLock':s={...s,left:!s.left};break
    case 'rightLock':s={...s,right:!s.right};break
    case 'near':case 'far':
-    if(!whole&&!locked(selected))s=bend(s,selected,[0,0,k==='near' ? .03 : -.03])
+    if(selected&&!whole&&!locked(selected))s=bend(s,selected,[0,0,k==='near' ? .03 : -.03])
     break
    case 'save':save(false);return
    case 'copy':dismiss();save(true);return
@@ -348,7 +431,7 @@ const studio=(()=>{
  }
  function list(){
   ask('<h2>摆件架</h2><p>本次试用的临时副本，刷新网页后清空。</p>'+
-   shelf.map((item,i)=>'<div class="sItem"><b>摆件 '+(i+1)+'</b><small>'+Math.round(item.size*100)+'% · '+item.turn+'°</small>'+el('load-'+i,'打开')+el('delete-'+i,'删除')+'</div>').join('')+
+   shelf.map((item,i)=>'<div class="sItem"><b>摆件 '+(i+1)+'</b><small>'+Math.round(item.size*100)+'% · '+Math.round(item.turn)+'°</small>'+el('load-'+i,'打开')+el('delete-'+i,'删除')+'</div>').join('')+
    '<div class="line">'+el('cancel','返回')+el('copy','另存副本')+'</div>')
  }
  function restore(index){
@@ -380,14 +463,32 @@ const studio=(()=>{
    else action('exit')
    return
   }
-  if(e.code==='Space'&&!e.target.closest('button:focus-visible')){space=true;e.preventDefault();return}
+  if(gesture&&gesture.kind!=='orbit'){
+   const g=gesture
+   if(['KeyQ','KeyE','KeyR','KeyW','KeyS','ShiftLeft','ShiftRight'].includes(e.code)){
+    e.preventDefault()
+    if(!e.repeat){
+     if(e.code==='KeyR'){g.key=null;wrist(0)}
+     else if(e.code==='KeyW'||e.code==='KeyS'){
+      if(g.kind!=='whole'){g.dz+=e.code==='KeyW' ? .02 : -.02;applyGrip()}
+     }else{
+      if(e.code==='KeyQ'||e.code==='KeyE')g.key=e.code
+      if(g.key)wrist((g.key==='KeyQ'?-1:1)*(e.shiftKey?45:25))
+     }
+    }
+    return
+   }
+  }
   const command=e.metaKey||e.ctrlKey
-  const k=command&&e.key.toLowerCase()==='z'?(e.shiftKey?'redo':'undo'):({ArrowLeft:'prev',ArrowRight:'next'})[e.key]
+  const k=command&&e.key.toLowerCase()==='z'?(e.shiftKey?'redo':'undo'):null
   if(k){e.preventDefault();action(k)}
  },true)
- window.addEventListener('keyup',e=>{if(e.code==='Space')space=false})
- ui.addEventListener('cancel',e=>{e.preventDefault();action('exit')})
- window.addEventListener('blur',()=>{space=false;cancel()})
+ window.addEventListener('keyup',e=>{
+  if(!gesture?.key)return
+  if(e.code===gesture.key){gesture.key=null;wrist(0)}
+  else if(e.code.startsWith('Shift'))wrist(gesture.key==='KeyQ'?-25:25)
+ })
+ window.addEventListener('blur',()=>{cancel();if(ui.open)pointAt(null)})
  document.addEventListener('visibilitychange',()=>{if(document.hidden)cancel()})
  window.addEventListener('resize',()=>{if(ui.open){cancel();redraw()}})
  return {open}
