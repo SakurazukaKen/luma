@@ -1,7 +1,5 @@
 // These hand-authored example poses illustrate the choice of subject only.
-function modelFor(i,p){
- const key=shotKey(i,p)
- if(renderers.has(key))return renderers.get(key)
+function poseFor(i,p){
  const b=PoseModel.demo()
  const [left,right,spread,lean]=[
  [[.32,.77,.19,1.0],[-.32,.25,-.27,0],.14,.02],
@@ -20,8 +18,13 @@ function modelFor(i,p){
   b[side+'Elbow']=[arm[0],arm[1],.09];b[side+'Wrist']=[arm[2],arm[3],.19]
   b[side+'Knee']=[sign*(spread+.12)/2,-.42,.08];b[side+'Ankle']=[sign*spread,-.84,-.03]
  }
- const neutral=[3,5,7].includes(i)
- const renderer=PoseModel.prepare(PoseModel.fit(b),undefined,neutral?'neutral':'female',hair)
+ return PoseModel.fit(b)
+}
+const figureFor=i=>[3,5,7].includes(i)?'neutral':'female'
+function modelFor(i,p){
+ const key=shotKey(i,p)
+ if(renderers.has(key))return renderers.get(key)
+ const renderer=PoseModel.prepare(poseFor(i,p),undefined,figureFor(i),hair)
  renderers.set(key,renderer)
  return renderer
 }
@@ -29,7 +32,7 @@ function drawModels(moving=false){
  cancelAnimationFrame(frame)
  if(page!=='model')return
  frame=requestAnimationFrame(()=>{
- for(const c of document.querySelectorAll('canvas')){
+ for(const c of document.querySelectorAll('.model canvas')){
   const scale=Math.min(920/c.clientHeight,moving?.6:1.45)
   const width=c.width=Math.max(1,Math.floor(c.clientWidth*scale)),height=c.height=Math.max(1,Math.floor(c.clientHeight*scale))
   const layered=overlay&&!solo
@@ -43,7 +46,7 @@ function drawModels(moving=false){
 }
 window.addEventListener('resize',()=>drawModels())
 const sample=Number(params.get('sample'))-1
-if(params.get('view')==='model'){
+if(['model','pose'].includes(params.get('view'))){
  id=Number.isInteger(sample)&&shots[sample]?sample:0
  enterModel()
 }else paint()

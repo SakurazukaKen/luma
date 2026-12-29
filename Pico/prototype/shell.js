@@ -92,7 +92,7 @@ function models(s){
  else if(available)output=(both?[0,1]:[person]).map(p=>'<canvas data-person="'+p+'" aria-label="旋转白模"></canvas>').join('')
  else output='<div class="empty">'+(jobs.has(key)?'正在模拟识别':'未识别')+jobButton()+'</div>'
  const choices=id===1&&!selection&&!inspect?'<div class="line">'+[0,1,2].map(p=>toggle('person:'+p,p===2?'双人同场':'人物 '+(p+1),'',person===p,p===2?'双人同场':'人物 '+(p+1),p===2&&(!ready.has('1/0')||!ready.has('1/1')))).join('')+'</div>':''
- const tools=available?'<div class="toolbar glass">'+btn('mout','缩小白模','minus')+btn('mreset','恢复原片视角','reset')+btn('min','放大白模','zoom')+toggle('overlay','叠加','',layer,'叠加')+toggle('solo','收起照片','picture',solo,solo?'恢复对照':'收起照片')+'</div>':''
+ const tools=available?'<div class="toolbar glass">'+btn('mout','缩小白模','minus')+btn('mreset','恢复原片视角','reset')+btn('min','放大白模','zoom')+toggle('overlay','叠加','',layer,'叠加')+toggle('solo','收起照片','picture',solo,solo?'恢复对照':'收起照片')+(!both?btn('pose','进入摆姿试验','cube','摆姿','primary'):'')+'</div>':''
  return '<section class="pair"><div class="screen '+(solo?'solo':layer?'overlay':'')+(focused?' focused':'')+'" style="--alpha:'+opacity/100+';--cx:'+(id===1?(person===0?25:76):50)+'%">'+(solo?'':photo(s,true))+'<div class="model">'+output+'</div></div><div class="modelbar">'+choices+tools+'</div></section>'
 }
 function shellAction(k,n){

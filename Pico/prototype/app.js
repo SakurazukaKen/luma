@@ -12,7 +12,7 @@ for(let i=0;i<64;i++){
 }
 const modes={A:'底部胶片带',B:'侧边选片墙',C:'环绕选片'}
 const params=new URLSearchParams(location.search)
-let variant=params.get('variant')
+let variant=params.get(params.get('view')==='pose'?'layout':'variant')
 if(!Object.hasOwn(modes,variant))variant='A'
 let favorites=false,day=0,filter=0,id=0,page=params.get('view')==='grid'?'grid':'photo',person=-1,solo=false
 const requestedCols=columnOptions().indexOf(Number(params.get('columns')))
@@ -136,8 +136,10 @@ function applyZoom(){
 function changeZoom(next){zoom=Math.max(1,Math.min(3,next));if(zoom===1)resetPhoto();clampPan();paint()}
 function clampPan(){const r=(zoom-1)*50;tx=Math.max(-r,Math.min(r,tx));ty=Math.max(-r,Math.min(r,ty))}
 function syncView(){
+ if($('#studio')?.open)return
  const u=new URL(location.href)
  const inGrid=(page==='model'?reviewOrigin?.page:page)==='grid'
+ u.searchParams.delete('layout')
  u.searchParams.set('variant',variant)
  u.searchParams.delete('sample')
  if(inGrid){
@@ -240,6 +242,7 @@ function handle(action){
  if(k==='heart')return edit('fav',!shots[id].fav)
  if(k==='fit'||k==='in'||k==='out')return changeZoom(k==='fit'?1:zoom+(k==='in'?.5:-.5))
  if(k==='model')return enterModel()
+ if(k==='pose')return studio.open()
  if(k==='back'){
   ;({id,page,day,filter,zoom,tx,ty,inspect,datesOpen}=reviewOrigin)
   reviewOrigin=null;solo=false;resetLook();paint();return

@@ -284,3 +284,101 @@ body #toast{bottom:110px;left:50%;transform:translateX(-50%);white-space:nowrap}
  .grid .tile.current{outline-width:2px}
  .tile b,.grid .tile b{gap:1px;font-size:11px}
 }
+
+/* Posing study, kept inside the prototype dialog. */
+#studio{position:fixed;inset:0;width:100vw;height:100dvh;max-width:none;max-height:none;border:0;border-radius:0;padding:0;margin:0;background:#121419;color:var(--ink);overscroll-behavior:none}
+#studio[open]{display:flex;flex-direction:column}
+#studio button{border-radius:10px;padding:0 13px;min-width:36px;min-height:37px;font-size:13px}
+#studio button:has(svg){padding:0 8px}
+#studio button svg{width:19px;height:19px}
+#studio small,.sAngle,.sStatus,#sTip{color:var(--sub);font-size:12px}
+#studio button[aria-pressed=true]{background:var(--active);color:var(--blue);border-color:#7ce0c957}
+#studio [data-tool=redo] svg{transform:scaleX(-1)}
+#studio [data-tool=save],#studio #choice .line button:last-child{background:var(--blue);font-weight:600;color:#102621;padding-inline:20px}
+.sTop,.sLeft,.sRow,.sSwitch,.sCaption,.sItem,.sStatus{display:flex;align-items:center;gap:6px}
+.sTop,.sRow,.sCaption,.sStatus{justify-content:space-between}
+.sTop{flex:none;padding:10px 18px 10px 10px;background:#181a20;border-bottom:1px solid var(--line)}
+.sLeft strong{font-size:17px;letter-spacing:.05em;margin-right:10px}
+.sLeft small{padding-left:15px;border-left:1px solid var(--line)}
+.sBody,.sView{display:flex;min-height:0;min-width:0;flex:1}
+.sView{position:relative;flex-direction:column;background:radial-gradient(ellipse at 49% 48%,#373d48,#191c23 65%,#111318)}
+.sSpace{position:relative;min-height:0;min-width:0;flex:1;overflow:hidden;touch-action:none;isolation:isolate;cursor:grab}
+.sSpace:before{content:"";position:absolute;pointer-events:none;inset:53% -20% -35%;background-image:linear-gradient(#a8c7ee17 1px,transparent 1px),linear-gradient(90deg,#a8c7ee17 1px,transparent 1px);background-size:60px 44px;transform:perspective(380px) rotateX(62deg);mask-image:radial-gradient(ellipse,#000 14%,transparent 69%)}
+#poseSurface,#markers{position:absolute;inset:0;width:100%;height:100%}
+#markers{pointer-events:none}
+.sDot{position:absolute;transform:translate(-50%,-50%);display:grid;place-items:center;pointer-events:auto;width:42px;height:42px;cursor:move}
+.sDot i{display:grid;place-items:center;width:19px;height:19px;border-radius:50%;background:#183c3bbd;border:1.5px solid #9cffe9;box-shadow:0 1px 7px #0007}
+.sDot i:before{content:"";width:7px;height:7px;border-radius:50%;background:#a9ffea}
+.sDot.chosen,.sDot:hover{z-index:2}
+.sDot.chosen i,.sDot:hover i{width:23px;height:23px;background:#10372f;border:2px solid white;box-shadow:0 0 0 6px #7ce0c92c,0 0 18px #71ffec77}
+.sDot.fixed i{background:#694918;border-color:#ffce73}
+.sDot.fixed i:before{border-radius:2px;background:#ffce73}
+.sDot b{display:none;position:absolute;left:42px;pointer-events:none;background:#101416de;border-radius:8px;padding:5px 10px;white-space:nowrap;color:var(--blue);font-size:12px;font-weight:500;border:1px solid #7ce0c944}
+.sDot.flip b{right:42px;left:auto}
+.sDot.chosen b,.sDot:hover b{display:block}
+.sSpace.grabbing,.sSpace.grabbing *{cursor:grabbing}
+.sTools,#sMode{position:absolute;top:18px;display:flex;gap:2px;padding:3px;border-radius:13px;border:1px solid #ffffff1f;background:#14171c99;backdrop-filter:blur(20px)}
+.sTools{left:19px}
+#sMode{left:50%;transform:translateX(-50%)}
+#sMode:empty{display:none}
+#studio .sTools button,#studio #sMode button{padding:0 10px;min-height:32px}
+.sAngle{position:absolute;top:30px;right:24px;font-variant-numeric:tabular-nums;pointer-events:none}
+#sTip{position:absolute;bottom:5px;left:0;width:100%;text-align:center;pointer-events:none;text-shadow:0 1px 4px #000}
+.sTrial{padding:10px 0 18px;display:flex;justify-content:center}
+.sSwitch{background:#ecf4f4;color:#18242b;min-width:218px;padding:3px 6px;border-radius:40px;box-shadow:0 8px 20px #0004;justify-content:space-between}
+.sSwitch b{font-size:13px}
+#studio .sSwitch button:hover{background:#18253917;border-radius:40px}
+.sPanel{background:#191b21;flex:none;width:clamp(254px,23vw,314px);overflow:auto;border-left:1px solid var(--line);padding:22px 20px}
+.sCaption{font-size:15px;margin-bottom:12px}
+#sNote{font-size:13px;line-height:1.65;margin:0 0 16px;color:var(--sub)}
+.sParts{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.sParts button:first-child{grid-column:1/-1}
+#studio .sParts button,#studio .sRow button,#studio .sItem button{border:1px solid #ffffff12;background:#24272f;min-height:39px}
+#studio .sParts button[aria-pressed=true],#studio .sRow button[aria-pressed=true]{border-color:#7ce0c95c;background:#7ce0c91c;color:var(--blue)}
+#studio[data-scheme=A] .sParts button:first-child{display:none}
+#studio[data-scheme=A][data-whole=true] .sParts{display:none}
+#studio[data-scheme=C] .sParts{grid-template-columns:1fr;gap:4px}
+#studio[data-scheme=C] .sPanel .sParts button{min-height:34px}
+#studio[data-scheme=C] .sParts button{text-align:left;justify-content:space-between;padding-inline:14px}
+#studio[data-scheme=C] .sParts button[aria-pressed=true]:after{content:'已锁定';font-size:11px}
+#studio .sPanel button:enabled:hover{background:#ffffff1f}
+.sPanel button{flex:1}
+.sRow{margin:9px 0}
+.sRow[hidden]{display:none}
+.sRow span{text-align:center;min-width:72px;font-size:13px}
+.sLocks{padding-bottom:20px;margin-bottom:14px;border-bottom:1px solid var(--line)}
+#studio .sCaption button{flex:none;font-size:12px;color:var(--blue)}
+.sStatus{display:grid;margin-top:20px;border-top:1px solid var(--line);padding-top:16px}
+#sInfo{font-size:14px;color:var(--blue)}
+#sToast{position:absolute;top:75px;left:50%;transform:translateX(-50%);padding:10px 18px;background:#0a1015ef;border:1px solid var(--line);border-radius:20px;pointer-events:none}
+#sToast:empty{display:none}
+.sItem{margin:6px 0}
+.sItem small{margin-right:auto}
+@media(max-width:990px){
+ .sAngle{display:none}
+ #sMode{left:auto;right:14px;transform:none}
+ #studio .sTools button,#studio #sMode button{font-size:12px;padding:0 7px}
+ .sPanel{padding:15px;width:225px}
+ .sLeft small{display:none}
+ .sTools{left:14px}
+}
+@media(max-width:720px){
+ .sBody{flex-direction:column}
+ .sPanel{width:100%;height:26dvh;border-left:0;border-top:1px solid var(--line);padding:12px 15px}
+ #studio .sPanel .sParts{display:flex;flex-wrap:wrap;gap:4px}
+ #studio .sPanel .sParts button{flex:1;padding:0 7px;min-width:46px;min-height:35px}
+ #studio .sPanel .sParts button:after{display:none}
+ #studio[data-scheme=A][data-whole=true] .sPanel .sParts{display:none}
+ .sLeft{gap:0}.sLeft strong{font-size:14px;margin:0}
+ #studio .sTop button{font-size:12px;padding:0 6px;min-width:28px}
+ .sTop{padding:5px;gap:0}
+ .sCaption{margin-bottom:4px}
+ #sNote{font-size:12px;margin-bottom:8px}
+ .sTrial{padding:2px 0 8px}
+ #sTip{display:none}
+ .sTools,#sMode{top:6px;padding:2px}
+ .sTools{left:5px}#sMode{right:5px}
+ #studio .sTools button,#studio #sMode button{padding:0 4px;min-width:31px;min-height:29px}
+ #studio .sSwitch button{min-height:29px}
+ .sDot{width:35px;height:35px}
+}
