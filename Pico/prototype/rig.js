@@ -20,7 +20,8 @@ function modelFor(i,p){
   b[side+'Elbow']=[arm[0],arm[1],.09];b[side+'Wrist']=[arm[2],arm[3],.19]
   b[side+'Knee']=[sign*(spread+.12)/2,-.42,.08];b[side+'Ankle']=[sign*spread,-.84,-.03]
  }
- const renderer=PoseModel.prepare(PoseModel.fit(b),undefined,[3,5,7].includes(i)?'neutral':'female','short')
+ const neutral=baseView||legacy.has(key)||[3,5,7].includes(i)
+ const renderer=PoseModel.prepare(PoseModel.fit(b),undefined,neutral?'neutral':'female',hair)
  renderers.set(key,renderer)
  return renderer
 }
@@ -31,11 +32,18 @@ function drawModels(moving=false){
  for(const c of document.querySelectorAll('canvas')){
   const scale=Math.min(920/c.clientHeight,moving?.6:1.45)
   const width=c.width=Math.max(1,Math.floor(c.clientWidth*scale)),height=c.height=Math.max(1,Math.floor(c.clientHeight*scale))
-  const view={width,height,zoom:modelZoom*.87,yaw,pitch,background:'transparent',ground:true,panY:.035,dragging:moving}
+  const layered=overlay&&!solo
+  const shift=id===1&&person!==2?(person===0?-.24:.26):id===0?.034:0
+  const view={width,height,zoom:modelZoom*(focused?1.28:.87),yaw,pitch,background:'transparent',ground:!layered,
+    panX:layered&&!focused?shift:0,panY:layered&&id===0?0:.035,dragging:moving}
   const pixels=modelFor(id,+c.dataset.person)(view)
   c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(pixels),width,height),0,0)
  }
  })
 }
 window.addEventListener('resize',()=>drawModels())
-paint()
+const sample=Number(params.get('sample'))-1
+if(params.get('view')==='model'){
+ id=Number.isInteger(sample)&&shots[sample]?sample:0
+ enterModel()
+}else paint()
