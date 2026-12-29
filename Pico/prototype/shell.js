@@ -18,37 +18,37 @@ function icon(name){
 }
 const modelBadge=()=>'<i title="有白模">'+icon('cube')+'</i>'
 let film=true,inspect=false,datesOpen=false
-let overlay=false,focused=false,opacity=62,hair='short',baseView=false
-const legacy=new Set(['2/0'])
+let overlay=false,focused=false,opacity=62,hair='short'
 function resetLook(){
  renderers.clear()
- overlay=focused=baseView=false;opacity=62;hair='short'
+ overlay=focused=false;opacity=62;hair='short'
 }
 function toggle(act,title,glyph,on,text='',disabled=false){
  return btn(act,title,glyph,text,on?'active':'',disabled).replace('<button ','<button aria-pressed="'+on+'" ')
 }
 function help(){
- modal('<h2>空间选片 · 合成图库</h2><p>G 切换网格，E 单张，方向键或 J / K 翻片，I 照片信息，M 白模。单张滚轮翻片，捏合或 + / − 缩放，拖动平移。按 Esc 逐层返回。</p><p>1–5 打星，0 清分，F 收藏，⌘Z 或 Ctrl+Z 撤销。更改评分或收藏后，当前照片会停留到你手动换片。</p><p>这里使用预设动作和公开示范模型。第二张可模拟多人生成，第三张可模拟旧网格补算。无真实上传，刷新丢弃本次修改。</p><div class="line">'+btn('close','关闭说明','','知道了','primary')+'</div>')
+ modal('<h2>空间选片 · 合成图库</h2><p>G 切换网格，E 单张，方向键或 J / K 翻片，I 照片信息，M 白模。单张滚轮翻片，捏合或 + / − 缩放，拖动平移。按 Esc 逐层返回。</p><p>1–5 打星，0 清分，F 收藏，⌘Z 或 Ctrl+Z 撤销。更改评分或收藏后，当前照片会停留到你手动换片。</p><p>这里使用预设动作和公开示范模型。第二张可模拟多人生成，第三张可试用单人识别。无真实上传，刷新丢弃本次修改。</p><div class="line">'+btn('close','关闭说明','','知道了','primary')+'</div>')
+}
+function modelStatus(i){
+ if(isReady(i))return '可预览'
+ return jobs.has(shotKey(i,0))||jobs.has(shotKey(i,1))?'正在模拟识别':'未识别'
 }
 function photoPanel(s){
  if(!s)return '<h3>照片信息</h3><p>没有选中的照片</p>'
  return '<h3>照片信息</h3><div class="ref '+picClass(id)+'" style="'+coords(id)+'"></div><h4>'+s.name+'</h4><dl>'+
-  [['拍摄日',days[s.day-1]],['Luma 评分',s.stars?s.stars+' 星':'未评分'],['收藏',s.fav?'已收藏':'未收藏'],['拍摄主体',id===1?'2 人':'1 人'],['白模',legacy.has(shotKey(id,0))?'仅原片网格':isReady(id)?'可预览':'待生成']].map(([k,v])=>'<dt>'+k+'</dt><dd>'+v+'</dd>').join('')+'</dl>'+
+  [['拍摄日',days[s.day-1]],['Luma 评分',s.stars?s.stars+' 星':'未评分'],['收藏',s.fav?'已收藏':'未收藏'],['拍摄主体',id===1?'2 人':'1 人'],['白模','<span id="modelStatus">'+modelStatus(id)+'</span>']].map(([k,v])=>'<dt>'+k+'</dt><dd>'+v+'</dd>').join('')+'</dl>'+
   btn('model','打开白模对照','cube','照片转白模','shade')
 }
 function controls(){
  const group=id===1,available=person===2||ready.has(shotKey(id,person))
- const styleable=available&&!legacy.has(shotKey(id,person))
  const neutral=[3,5,7].includes(id)
  return '<h3>三维人体白模</h3><h4>拍摄主体</h4><div>'+shots[id].name+'</div>'+
   (group?'<div class="segments">'+[0,1,2].map(p=>toggle('person:'+p,p===2?'双人同场':'人物 '+(p+1),'',person===p,p===2?'双人同场':'人物 '+(p+1),p===2&&(!ready.has('1/0')||!ready.has('1/1')))).join('')+'</div>':'')+
   (available?'<h4>对照与视角</h4><div class="segments">'+toggle('pair','并排','',!solo&&!overlay,'并排')+toggle('overlay','叠加','',overlay&&!solo,'叠加')+toggle('solo','仅白模','',solo,'仅白模')+'</div>'+
     (overlay&&!solo?'<label>不透明度 <output id="blend">'+opacity+'%</output><input id="alpha" type="range" min="10" max="100" value="'+opacity+'"></label>':'')+
     '<div class="segments">'+toggle('focus','聚焦人物','',focused,'聚焦人物',person===2)+btn('mreset','恢复原片视角','reset','原片视角')+'</div>'+
-    (styleable?'<h4>造型</h4>'+toggle('base','切换示范基础体','',baseView,baseView?'恢复示范造型':'查看基础体')+
-      (!baseView&&!neutral?'<label>发型<select id="hair">'+Object.entries(PoseModel.hairStyles).map(([key,name])=>'<option value="'+key+'" '+(key===hair?'selected':'')+'>'+name+'</option>').join('')+'</select></label>':''):
-      '<h4>仅有原片网格</h4><p>可继续查看。补算成功后开放造型。</p>'+jobButton()) :
-    '<p>'+(person===-1?'选择照片中的人物':jobs.has(shotKey(id,person))?'正在模拟生成':'未生成白模')+'</p>')+
+    (!neutral?'<h4>造型</h4><label>发型<select id="hair">'+Object.entries(PoseModel.hairStyles).map(([key,name])=>'<option value="'+key+'" '+(key===hair?'selected':'')+'>'+name+'</option>').join('')+'</select></label>':'') :
+    '<p>'+(person===-1?'选择照片中的人物':jobs.has(shotKey(id,person))?'可以返回选片，识别完成后会有提示。':'识别后可在这里调整造型和视角。')+'</p>')+
   '<small>合成样片 · 预设动作与示范造型</small>'
 }
 function paintShell(s,rows){
@@ -79,8 +79,8 @@ function paintShell(s,rows){
  $('#switcher').hidden=cmp||grid||params.get('compare')!=='1'
 }
 function jobButton(){
- const key=shotKey(id,person),busy=jobs.has(key),old=legacy.has(key)
- const text=busy?'取消任务':old?'模拟补算骨架':'模拟生成'
+ const key=shotKey(id,person),busy=jobs.has(key)
+ const text=busy?'取消识别':'识别并生成白模'
  return btn(busy?'stop:'+key:'request',text,busy?'clear':'cube',text,'primary')
 }
 function models(s){
@@ -90,10 +90,10 @@ function models(s){
  let output
  if(selection)output='<div class="empty">选择拍摄主体<div class="line">'+btn('person:0','左侧人物','','人物 1','shade')+btn('person:1','右侧人物','','人物 2','shade')+'</div></div>'
  else if(available)output=(both?[0,1]:[person]).map(p=>'<canvas data-person="'+p+'" aria-label="旋转白模"></canvas>').join('')
- else output='<div class="empty">'+(jobs.has(key)?'正在模拟生成':'还没有白模')+jobButton()+'</div>'
+ else output='<div class="empty">'+(jobs.has(key)?'正在模拟识别':'未识别')+jobButton()+'</div>'
  const choices=id===1&&!selection&&!inspect?'<div class="line">'+[0,1,2].map(p=>toggle('person:'+p,p===2?'双人同场':'人物 '+(p+1),'',person===p,p===2?'双人同场':'人物 '+(p+1),p===2&&(!ready.has('1/0')||!ready.has('1/1')))).join('')+'</div>':''
  const tools=available?'<div class="toolbar glass">'+btn('mout','缩小白模','minus')+btn('mreset','恢复原片视角','reset')+btn('min','放大白模','zoom')+toggle('overlay','叠加','',layer,'叠加')+toggle('solo','收起照片','picture',solo,solo?'恢复对照':'收起照片')+'</div>':''
- return '<section class="pair"><div class="screen '+(solo?'solo':layer?'overlay':'')+(focused?' focused':'')+'" style="--alpha:'+opacity/100+';--cx:'+(id===1?(person===0?25:76):50)+'%">'+(solo?'':photo(s,true))+'<div class="model">'+output+'</div></div><div class="modelbar">'+choices+tools+(legacy.has(key)&&!inspect?jobButton():'')+'</div></section>'
+ return '<section class="pair"><div class="screen '+(solo?'solo':layer?'overlay':'')+(focused?' focused':'')+'" style="--alpha:'+opacity/100+';--cx:'+(id===1?(person===0?25:76):50)+'%">'+(solo?'':photo(s,true))+'<div class="model">'+output+'</div></div><div class="modelbar">'+choices+tools+'</div></section>'
 }
 function shellAction(k,n){
  if(k==='showGrid'||k==='showPhoto'){
@@ -111,7 +111,6 @@ function shellAction(k,n){
   case 'film': film=!film;break
   case 'pair': solo=overlay=false;break
   case 'overlay': overlay=solo||!overlay;solo=false;break
-  case 'base': baseView=!baseView;renderers.clear();break
   case 'focus': focused=!focused;break
   default:return false
  }

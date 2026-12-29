@@ -30,7 +30,8 @@ function gridControls(){
 }
 let reviewOrigin=null
 let consent=false,modelZoom=1,yaw=0,pitch=0,zoom=1,tx=0,ty=0,toastTimeout,frame,pendingConfirm
-const edits=[],scrolls={},jobs=new Map(),ready=new Set(['0/0','2/0','4/0','7/0']),views={},renderers=new Map()
+// Only complete recognitions get a badge or preview. Sample 3 has no skeleton.
+const edits=[],scrolls={},jobs=new Map(),ready=new Set(['0/0','4/0','7/0']),views={},renderers=new Map()
 function notify(msg){$('#toast').textContent=msg;clearTimeout(toastTimeout);toastTimeout=setTimeout(()=>$('#toast').textContent='',2400)}
 function filtered(s){return (!favorites||s.fav)&&(!filter||(filter===1?!s.stars:s.stars>=filter-1))}
 function eligible(s){return (!day||s.day===day)&&filtered(s)}
@@ -171,37 +172,46 @@ function setFilter(d,f,fav=favorites){viewSave();day=d;filter=f;favorites=fav
 }
 function modal(html){popup.innerHTML=html;if(!popup.open)popup.showModal()}
 function taskList(){
- const keys=[...jobs.keys(),...[...ready].filter(k=>!jobs.has(k))]
+ const keys=[...jobs.keys(),...ready]
  modal('<h2>后台任务 · 模拟</h2>'+keys.map(key=>{
    const [i,p]=key.split('/').map(Number),s=shots[i],busy=jobs.has(key)
-   return '<div class="task"><div class="'+picClass(i)+'" style="'+coords(i)+'"></div><span>'+s.name+' · 人物 '+(p+1)+'<small>'+(busy?(legacy.has(key)?'正在模拟补算骨架':'正在模拟生成'):legacy.has(key)?'仅有原片网格':'白模已就绪')+'</small></span>'+btn((busy?'stop:':'open:')+key,busy?'取消任务':'查看白模','',busy?'取消':'查看','shade')+'</div>'
+   return '<div class="task"><div class="'+picClass(i)+'" style="'+coords(i)+'"></div><span>'+s.name+' · 人物 '+(p+1)+'<small>'+(busy?'正在模拟识别':'白模已就绪')+'</small></span>'+btn((busy?'stop:':'open:')+key,busy?'取消任务':'查看白模','',busy?'取消':'查看','shade')+'</div>'
  }).join('')+'<div class="line">'+btn('close','返回','','返回','primary')+'</div>')
 }
 function request(){
- const key=shotKey(id,person);if((ready.has(key)&&!legacy.has(key))||jobs.has(key)||person<0||person===2)return
+ const key=shotKey(id,person)
+ if(ready.has(key)||jobs.has(key)||person<0||person===2)return
+ if(consent)return enqueue(key)
  pendingConfirm=key
- if(consent&&!legacy.has(key))return enqueue(key)
- modal('<h2>'+(legacy.has(key)?'补算所选人物的原片骨架':'确认整图分析')+'</h2><p>本次模拟为所选人物更新网格、骨架、相机和尺度。</p><p>接收方为「演示计算节点」，当前使用合成图库。此原型不会向外发送照片。</p><p>正式应用会发送整张照片，包括同框其他人。识别和生成白模可能需要再次发送。</p><p>本次使用期间，同一图库和节点只确认一次。更换图库或节点将再次确认。</p><div class="line">'+btn('close','取消','','取消','shade')+btn('confirm',legacy.has(key)?'确认补算':'本次允许并生成','',legacy.has(key)?'确认补算':'本次允许并生成','primary')+'</div>')
+ modal('<h2>确认整图分析</h2><p>识别所选人物并生成白模。接收方为「演示计算节点」，此原型仅模拟识别，不会向外发送照片。</p><p>正式应用会发送整张照片，包括同框其他人。识别和生成白模可能需要再次发送。</p><p>本次使用期间，同一图库和节点只确认一次。更换图库或节点将再次确认。</p><div class="line">'+btn('close','取消','','取消','shade')+btn('confirm','本次允许并识别','','本次允许并识别','primary')+'</div>')
 }
 function enqueue(key){
- if(key!==shotKey(id,person)||jobs.has(key)||(ready.has(key)&&!legacy.has(key)))return
- jobs.set(key,setTimeout(()=>{
-  ready.add(key);jobs.delete(key);legacy.delete(key)
-  const name=shots[+key.split('/')[0]].name
-  notify(name+' · 白模已就绪')
-  if(popup.open&&popup.querySelector('.task'))taskList()
-  if(page==='model'&&shotKey(id,person)===key)paint()
-  else{
-   if(id===1&&ready.has('1/0')&&ready.has('1/1')){
-    for(const both of document.querySelectorAll('[data-act="person:2"]'))both.disabled=false
-   }
-   $('#activity').textContent=jobs.size||''
-   const t=$('[data-act="shot:'+key.split('/')[0]+'"]');if(t&&!t.querySelector('i'))t.insertAdjacentHTML('beforeend',modelBadge())}
- },4200));paint()
+ if(key!==shotKey(id,person)||jobs.has(key)||ready.has(key))return
+ const task=setTimeout(()=>finishRecognition(key,task,{skeleton:true,mesh:true}),4200)
+ jobs.set(key,task)
+ paint()
+}
+function finishRecognition(key,task,result){
+ if(!jobs.has(key)||jobs.get(key)!==task)return
+ jobs.delete(key)
+ const complete=result?.skeleton&&result.mesh
+ if(complete)ready.add(key)
+ const photoId=+key.split('/')[0]
+ notify(shots[photoId].name+(complete?' · 白模已就绪':' · 未识别，请重试'))
+ if(popup.open&&popup.querySelector('.task'))taskList()
+ if(page==='model'&&shotKey(id,person)===key)return paint()
+ $('#activity').textContent=jobs.size||''
+ if(id===1&&ready.has('1/0')&&ready.has('1/1')){
+  for(const both of document.querySelectorAll('[data-act="person:2"]'))both.disabled=false
+ }
+ const tile=$('[data-act="shot:'+photoId+'"]')
+ if(complete&&tile&&!tile.querySelector('i'))tile.insertAdjacentHTML('beforeend',modelBadge())
+ const status=$('#modelStatus')
+ if(status&&photoId===id)status.textContent=modelStatus(id)
 }
 function enterModel(p,source=id){
  if(page!=='model')reviewOrigin={id,page,day,filter,zoom,tx,ty,inspect,datesOpen}
- resetLook();inspect=innerWidth>=850;datesOpen=false
+ resetLook();inspect=innerWidth>=950;datesOpen=false
  id=source;person=p??(id===1?-1:0)
  page='model';modelZoom=1;pitch=yaw=0;solo=false;paint()
 }
@@ -213,8 +223,8 @@ function handle(action){
  if(k==='help')return help()
  if(k==='close'){popup.close();return}
  if(k==='tasks')return taskList()
- if(k==='confirm'){popup.close();if(!legacy.has(pendingConfirm))consent=true;enqueue(pendingConfirm);return}
- if(k==='stop'){clearTimeout(jobs.get(v));jobs.delete(v);if(popup.open)taskList();paint();notify('已取消模拟生成');return}
+ if(k==='confirm'){popup.close();consent=true;enqueue(pendingConfirm);return}
+ if(k==='stop'){clearTimeout(jobs.get(v));jobs.delete(v);if(popup.open)taskList();paint();notify('已取消识别');return}
  if(k==='open'){
   popup.close()
   const [x,p]=v.split('/').map(Number)

@@ -20,7 +20,7 @@ function modelFor(i,p){
   b[side+'Elbow']=[arm[0],arm[1],.09];b[side+'Wrist']=[arm[2],arm[3],.19]
   b[side+'Knee']=[sign*(spread+.12)/2,-.42,.08];b[side+'Ankle']=[sign*spread,-.84,-.03]
  }
- const neutral=baseView||legacy.has(key)||[3,5,7].includes(i)
+ const neutral=[3,5,7].includes(i)
  const renderer=PoseModel.prepare(PoseModel.fit(b),undefined,neutral?'neutral':'female',hair)
  renderers.set(key,renderer)
  return renderer
